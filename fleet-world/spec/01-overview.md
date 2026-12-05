@@ -7,7 +7,8 @@ Fleet World is an operator's view of a `heavy-duty/crew` fleet, presented as a s
 - **Each box is a droid.** Every agent box (a member of a room) appears as a droid whose model is chosen by its **role** alone (triage, builder, reviewer; planner, sentinel, mechanic). The vendor behind the box (claude, codex, grok, kimi…) has **no visual effect**. Its behaviour (working at its bench, wandering, asleep in its pod, collapsed) shows its live state.
 - **Each room is a building.** Every crew room is a **crew building**. The host's three "chairs" (planner, sentinel, mechanic) each get a **host building**, staffed by a single droid.
 - **The settlement is the fleet's shape.** You see at a glance which rooms exist, which are staffed enough to run, which are working right now and which need you, without reading a table.
-- **The world is also a builder.** The operator places buildings, waits for them to be constructed, trains (hires) droids into them, and demolishes them (discharging their members first). In the real product these map to crew actions (see doc 09).
+- **The world is also a builder.** The operator places buildings, waits for them to be constructed, trains (hires) droids into them, and demolishes them (discharging their members first). In the real product these map to crew actions (see doc 09): training is `crew hire` and is done once the box is hired; discharge deletes the member's box and everything belonging to it; demolish deletes the fleet.
+- **The world is the floor.** In crew, Fleet World replaces the floor's 2D Call and Cell desktop views and is served as the floor's main page. Phones get their own simple app (decided 2026-12-05; doc 09 §7).
 - **The HUD carries the operator's work.** Panels for *Needs you*, *Rooms*, *Activity*, *Host* capacity and *Commands* frame the world, and clicking any droid opens its card with a live **video-call** portrait.
 
 Fleet World is a view over crew, not a game with its own economy. Everything it shows MUST come from the fleet's real state in LIVE mode, or from a clearly labelled demo dataset in demo mode.
@@ -72,9 +73,12 @@ These come from the product owner's reviews. Hold to them.
 
 **In scope**
 - Everything in docs 02–08, wired to crew's real data and actions (doc 09).
+- Retiring the floor's 2D Call and Cell desktop views, with a parity checklist and redirects (doc 09 §7, doc 10 M10).
 - A Building Gallery and a Droid Clip Gallery as developer and QA pages, if the repo's conventions allow (doc 10).
 
 **Out of scope for now**
 - More than one biome, and the biome picker at bootstrap. The data model MUST be ready for them (doc 02, doc 06).
-- Multiplayer or shared editing of a world.
+- Live multiplayer editing of a world. (Several operators share one host's world, and every operator login may edit it, one save at a time with an etag and a journal; doc 09 §6.)
+- Fleets on other hosts (multi-host is a separate epic).
+- A standalone demo build. The demo lives inside the app ("Load demo host").
 - Sound.

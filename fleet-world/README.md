@@ -9,6 +9,17 @@ It holds two things:
 
 Parent issue: [heavy-duty/crew#932](https://github.com/heavy-duty/crew/issues/932) (Fleet World concept). Where this branch and the issue disagree, the branch is newer: doc 09 lists what it supersedes. The main change is that droids are now **role-based**, not vendor-based.
 
+**Product-owner decisions (2026-12-05).** Every open question is decided; doc 09 §11 has the table. The ones that shape the product most:
+
+- **Fleet World is the new floor.** It replaces the floor's 2D Call and Cell desktop views and is served as the floor's main page. The phone view stays as its own simple app.
+- One repository per fleet; fixed 10 seats; **one role per member**.
+- Training ends when the box is hired, and the droid then waits as LOGIN NEEDED.
+- Discharge deletes the member's box and everything belonging to it (`crew box rm`). Demolish deletes the fleet. Host buildings can be demolished too, in reverse build order.
+- Every Needs you item can be dismissed (a real reject verb).
+- The world layout lives on the host, and every operator login may edit it, journalled.
+- Assets ship in the installer. **There is no standalone demo build**: the demo lives inside the app ("Load demo host").
+- Fleets on other hosts are not drawn.
+
 **This branch is self-contained.** Every runtime asset the prototype uses is included: droid and building models, textures, room exports, the layout JSON and the build-script inputs. Nothing outside the branch is needed to rebuild Fleet World. The multi-GB raw sources the droids were generated from are not included. They are not needed, and doc 08 describes how they were made in case you ever want to regenerate them.
 
 ### Live prototypes (artifacts)
@@ -35,8 +46,8 @@ The artifacts are private to their owner, so an implementer may not be able to o
 | 06 | [spec/06-data-model.md](spec/06-data-model.md) | World JSON schema, migrations, building and droid state machines, events, placeholder versus live data |
 | 07 | [spec/07-performance.md](spec/07-performance.md) | Budgets, techniques that matter, measured numbers, pitfalls, the stress test |
 | 08 | [spec/08-asset-pipeline.md](spec/08-asset-pipeline.md) | How every model, texture, room and building was produced, and how to regenerate it |
-| 09 | [spec/09-crew-integration.md](spec/09-crew-integration.md) | Mapping every world concept to crew's real data and actions; delivery inside `crew floor` |
-| 10 | [spec/10-implementation-plan.md](spec/10-implementation-plan.md) | Ordered milestones, acceptance criteria, tests, visual QA, risks, open questions, definition of done |
+| 09 | [spec/09-crew-integration.md](spec/09-crew-integration.md) | Mapping every world concept to crew's real data and actions; delivery as the floor's main page in `crew floor`; the Call/Cell parity checklist; the decisions of 2026-12-05 |
+| 10 | [spec/10-implementation-plan.md](spec/10-implementation-plan.md) | Ordered milestones (including M10, retiring the Call and Cell), acceptance criteria, tests, visual QA, risks, decisions, definition of done |
 
 ## The reference prototype
 

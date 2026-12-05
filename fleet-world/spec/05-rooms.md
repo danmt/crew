@@ -736,6 +736,6 @@ The original layouts were drawn as a 3 × 3 grid (v4/v5). Two cubicles were remo
 7. **Stress numbers not recorded**: the final gap ratio and stall counts for v6 under `?stress=1` are unverified. Run them and record a baseline in CI.
 8. **Sentinel walls**: 203 small rects. The nav cost is fine at 0.25 m cells, but a polygon-based wall representation MAY be cleaner.
 9. **Host buildings have no collision between droids** (one each). If crew ever puts visitors in host buildings, they need the crew-room collision code.
-10. **Open question**: should a crew building hold more than one triage, or more than 10 seats? The current product-owner standard says no (both MUST stay fixed).
+10. **Decided (2026-12-05)**: a crew building holds one triage and exactly 10 seats, fixed (doc 09 §11 Q4).
 11. **Open question**: where should the slot colours, `RoomTint` and room colours live in crew's data model (per fleet, per seat)? See the crew-integration docs.
 12. **Open question**: should layouts be data files served by crew (`layout.json` per building type) or embedded in the page, as the prototype does? Recommendation: ship them as static JSON next to the models, versioned with them.

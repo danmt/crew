@@ -28,7 +28,7 @@ Product-owner requirements that bind this document come from the saved design br
 | **Selection levels: world → room → member, Esc up one level.** Room: its crew as cards with still miniatures, state colour, hover-highlight, seat pips, training queue. Member: live 3D portrait plus an HP-style health bar, vitals, a 24 h strip and conditions. | §3.5 (portrait, card), §3.7 (health) | Data exists: `/api/health?box=` (#899), unit `vitals`, `sessions`. The health formula is §3.7. |
 | **No messaging a whole group.** A multi-selection gets Pause, Restart and Wake only. | §3.6 (multi-selection row) | Per-member actions exist. The page MUST NOT offer Message on a group. |
 | **Help is first-class**: a first-steps checklist, a contextual hint line, tooltips on every command, hover tags, a `?` overlay with every control and a state legend | §3.6 (Help), doc 10 M6 | Page-only. The prototype's `CMDS` tooltip table (script line 2172) is the starting text. |
-| **The phone is its own simple app**: fleets → members → member (vitals, Pause/Restart/Logs, Messages with a pinned composer). No world, map or console. | §7.4 (phones) | **Exists**: the floor's phone view from #930/#931 is exactly that. The world MUST hand phones to it. |
+| **The phone is its own simple app**: fleets → members → member (vitals, Pause/Restart/Logs, Messages with a pinned composer). No world, map or console. | §7.4 (phones) | **Exists**: the floor's phone view from #930/#931 is exactly that. **It stays** when the desktop Call and Cell are retired (Q2, decided 2026-12-05). It is extracted into its own page (doc 10, M10), and the world hands phones to it. |
 | **The operator's own 3D droid models replace the placeholders**; clips follow state | doc 04, doc 05; §7.3 (assets) | The models now exist (`reference/fleet/m/`). The #932 blocker "the operator's 3D droid models" is **resolved**. |
 | "Many miniatures are still images rendered once per (droid, state) and cached; only the member portrait is live" | doc 05; §3.5 | Page-only. The key is now **(role, state)**, not (vendor, state) (§0.2). |
 
@@ -43,7 +43,7 @@ Product-owner requirements that bind this document come from the saved design br
 | An abstract world floor | **The planet and its biome**: generated alien terrain, seeded, with one data-driven biome now and an admin pick at bootstrap later (brief 2026-12-04) | §6.2, doc 02. |
 | "A live 3D portrait" | **The video-call portrait**: the live render styled as a video call (signal bars, call timer), not CCTV | §3.5, doc 05. |
 | "Seat capacity is a field, 1 to 10. A room has exactly that many desks." | **Every crew building is the same standard room with 10 seats** (station standard, v4 to v6). | **Decided (product owner, 2026-12-05):** fixed at 10. A fleet uses up to 10 members. There is no capacity field and no way to change it. The prototype's `found()` seat argument (script line 2097) is dead and MUST NOT become a field. |
-| "There is no Call page and no Cell page" | **Kept for now.** #932 itself says "we stay on the Fleet → Call → Cell views of #930 for now". The phone app *is* the floor's phone view. | §7.1 recommends a sibling at `/world/` first. Retiring the Call/Cell is a later decision: doc 10, M10, and Q2. |
+| "There is no Call page and no Cell page" | **Confirmed and in scope (product owner, 2026-12-05, Q2 = B): Fleet World is the new floor.** It replaces the Call and the Cell as the floor's desktop page. The phone app stays as its own simple app. | §7: the world is served at `/`. During development it is previewed at `/world/`. Doc 10 M10 retires the 2D desktop views, with a parity checklist, redirects, and removal of dead code and tests. |
 | "The prototype already loads a dropped .glb" | Drop-in GLB loading is a developer affordance, not a product feature. Assets ship vendored and role-named (§7.3). | MUST NOT ship as an operator feature in v1. |
 
 ### 0.3 #932's "Blocked on" and "Open" items
@@ -52,9 +52,9 @@ Product-owner requirements that bind this document come from the saved design br
 |---|---|
 | Blocked on: the one-fleet-one-repository roster rule ("needs its own issue") | Doc 10 **M0** (a Discussion, then triage mints the issue) and **M1** (enforcement, G21). |
 | Blocked on: the operator's 3D droid models | **Resolved**: the role droids and buildings in `reference/fleet/m/`. Doc 10 M2 vendors them. |
-| Blocked on: #930 / PR #931 (the HUD) | **Resolved**: #930 is closed by #931. Its console, Messages and health work carry over: the world reuses the same endpoints and links to the Cell. |
-| Open: what a room shows when its fleet runs on another host | Out of scope for v1 (a crew service is one machine, #822). Open question **Q14**. Default: not drawn. |
-| Open: whether the floor keeps the 2D room art once droids are 3D | Open question **Q2/Q10**. Default: the Call and Cell keep their 2D art, and the world is 3D. |
+| Blocked on: #930 / PR #931 (the HUD) | **Resolved**: #930 is closed by #931. Its console, Messages and health work carry over: the world reuses the same endpoints, and the Cell's tabs move into the world's member console (§7.5). |
+| Open: what a room shows when its fleet runs on another host | **Decided 2026-12-05 (Q14):** not drawn. A crew service is one machine (#822), and multi-host is a separate epic. |
+| Open: whether the floor keeps the 2D room art once droids are 3D | **Decided 2026-12-05 (Q2, Q10):** no. The world replaces the Call and Cell, and their 2D canvas art (the vendor robots and rooms) is removed in doc 10 M10. |
 | Open: how the poll maps onto droid positions without jitter (state changes become walks) | Answered in §5.2 (a diff by box; a behaviour change animates as a walk; no teleport after first load). An acceptance criterion in doc 10 M4. |
 
 ---
@@ -62,7 +62,11 @@ Product-owner requirements that bind this document come from the saved design br
 ## 1. Ground rules
 
 1. **The role picks the droid. The vendor never does.** The member's role (triage, builder or reviewer; for the host chairs, planner, sentinel or mechanic) alone selects the droid model, paint, glow and behaviour. The vendor (`claude`, `codex`, `grok`, `kimi` or an operator profile) MUST NOT affect any visual or behavioural property. At most it is a text detail on the member card (for example "claude · opus"). The page MUST NOT infer a role from a vendor, a box name or anything else (§3.2).
-2. **This is a change from the existing floor, and the plan must say so.** fleet-floor draws vendor-specific units: "**claude** an armored humanoid, **codex** a 6-legged spider, **grok** a floating astronaut, **kimi** a hovering screen-face drone" (`fleet-floor/README.md`, "The four vendors render as distinct units"). `shared/docs/roles.md:19` says tactics droids are drawn "in their vendor's colour", and `:22` says the mechanic wears "claude's droid until its own art lands". Fleet World reverses that rule. The delivery MUST update `shared/docs/roles.md`'s Embodiment column, and MUST NOT change the Call or the Cell, which keep their vendor units (§7.4).
+2. **This reverses the existing floor's rule, and the retirement resolves it.** Today's fleet-floor draws vendor-specific units: "**claude** an armored humanoid, **codex** a 6-legged spider, **grok** a floating astronaut, **kimi** a hovering screen-face drone" (`fleet-floor/README.md`, "The four vendors render as distinct units"). `shared/docs/roles.md:19` says tactics droids are drawn "in their vendor's colour", and `:22` says the mechanic wears "claude's droid until its own art lands".
+   - Fleet World replaces the Call and the Cell (Q2, decided 2026-12-05), so those vendor units are **retired with them** (doc 10 M10). There is no long-term conflict to manage, and no separate role-droid update of the old views (Q10).
+   - Until M10 lands, the old views keep their art unchanged. No milestone edits them except to remove them.
+   - The phone app keeps no vendor art. If it shows a picture of a member, it uses the role still (§3.2).
+   - The delivery MUST update `shared/docs/roles.md`'s Embodiment column to the role droids.
 3. **A view over crew, with no economy of its own.** Everything shown in LIVE mode MUST come from a collector endpoint. The page MUST NOT simulate findings, sessions, spend or progress in LIVE mode. The prototype's `sustTick` (script line 893), `spendOf` (926) and the training timer `TRAIN_S` (29) are demo-only.
 4. **The CLI's verbs, not a new flow.** Every mutating world action MUST end in an existing `crew` verb or collector action, or in a new one specified here. The floor's principle holds: "the floor adds no flow of its own" (`fleet-floor/README.md`, "The CLI's verbs, from the floor").
 5. **The collector decides; the page does not re-derive.** Verdicts such as `hired`, `ping.wedged`, `status` and building status inputs are served. The page MUST NOT recombine ingredients into its own rule (see the #486 commentary in `fleet-floor/server/floor/fleet.py:376-392`).
@@ -78,12 +82,12 @@ The words overlap between the world and crew, and three of them collide. Impleme
 |---|---|---|
 | **Room**, crew building | **fleet** (a project fleet: one directory in the service's index, `/var/lib/crew/fleets/<id>/`, holding a `fleet.roster`) | `floor/fleets.py:list_fleets()` (lines 51-64). The world's "room" is a whole fleet. |
 | Room id (sign text) | fleet id | `RE_FLEET_ID = ^[a-z][a-z0-9-]{0,29}$` (`floor/fleets.py:15`). |
-| Room repository | first entry of the fleet's `repos.txt` (the work registry) | `server.py:_registry_repos()` (around line 517); `floor/registry.py` `KINDS["work"]`. A fleet MAY list several repositories. The sign shows the first, and the card lists the rest. |
+| Room repository | the **one** work entry of the fleet's `repos.txt` (the work registry) | `server.py:_registry_repos()` (around line 517); `floor/registry.py` `KINDS["work"]`. One repository per project fleet, enforced (Q1, decided 2026-12-05). A legacy fleet with several entries is drawn closed with "needs one repository" (§3.1). |
 | Host building | **chair fleet**: the reserved fleet `planner`, `sentinel` or `mechanic` | `cli/crew:chair_cmd` (3922-3981); `floor/front.py:fleets_listing()` marks `chair` (lines 154-159). |
 | **Droid** | **member**: one roster line, one box | `floor/roster.py:read_roster()` (162-191). |
-| Droid role | the roster line's role column | It is served as the key **`room`** in the unit record, a legacy name (`roster.py:186`). See §3.2. |
+| Droid role | the roster line's role column: **one role per member** (Q3, decided 2026-12-05) | It is served as the key **`room`** in the unit record, a legacy name (`roster.py:186`). See §3.2. |
 | Seat or slot (0 to 9, with its colour) | *none* | Missing. It is world state (§6.3). |
-| "Room" in fleet-floor's Cell ("click any unit to zoom into its full room") | a member's console | Not the world's room. |
+| "Room" in fleet-floor's Cell ("click any unit to zoom into its full room") | a member's console | Not the world's room. The Cell is retired in doc 10 M10, and this sense of "room" goes with it. |
 
 ---
 
@@ -110,7 +114,7 @@ Each row gives the world concept, the crew source of truth, its status (**exists
 | World concept | Crew source of truth | Status | Contract |
 |---|---|---|---|
 | Droid identity | roster line → unit record `box` (`units.py`, `unit_defaults()` 674-754 plus the roster keys) | exists | `box` is the droid's stable id. A box name is unique on the host (incus), so it is unique across fleets. |
-| **Droid role → model, paint, behaviour** | roster column 3, read by `read_roster()` as **`room`** (`roster.py:186`); the save path accepts `roles` or `room` and splits on `,` (`roster.py:314-316`) | **partial** | The role is explicit per member, so the world MUST NOT infer it. Two gaps: (a) the key is named `room`, and (b) a line MAY carry several roles (`builder,reviewer`), while a droid shows one. **Proposal:** every unit record in `/api/fleet` and `/api/world/state` gains `roles: ["builder","reviewer"]`, as written, and `role: "builder"`, the **droid role**, decided by the collector: the first listed role that is a droid role for the member's fleet kind (crew fleet: triage, builder, reviewer; chair fleet: its chair). A line with no droid role gets `role: null`, and the page draws no droid, with a card notice "role X has no droid". `room` stays for compatibility. The open question of a multi-role display is §11 Q3. |
+| **Droid role → model, paint, behaviour** | roster column 3, read by `read_roster()` as **`room`** (`roster.py:186`); the save path accepts `roles` or `room` and splits on `,` (`roster.py:314-316`) | **partial** | The role is explicit per member, so the world MUST NOT infer it. **One role per member (Q3 = B, decided 2026-12-05).**<br>• Crew MUST refuse a roster line with more than one role in a **project** fleet, in `roster_set` (`roster.py:455`), in the CLI's roster readers (`crew new`, `crew up`, `crew hire --role`), and in `registry`-adjacent validation. The refusal names the line.<br>• Existing multi-role lines are **reported** (by `crew status`, and as a unit `role_error`) and **drawn with a warning** until fixed.<br>**Fields:** every unit record in `/api/fleet` and `/api/world/state` gains:<br>• `role`: the line's single role, when it is a droid role for the fleet kind (crew fleet: triage, builder, reviewer; chair fleet: its chair);<br>• `roles`: the column as written, for the report;<br>• `role_error`: `""`, `"multi-role"` or `"unknown-role"`.<br>When `role_error` is set, `role` is `null`.<br>**Drawing:** a member with `role: null` takes its seat as a neutral, role-less **hologram placeholder** with a warning plate ("one role per member: fix its roster line" or "role X has no droid"). It never gets a droid chosen by heuristic. `room` stays for compatibility. |
 | Droid models | doc 04 (role → asset) | world | builder → builder body, reviewer → reviewer body, triage → triage body, planner → ADMIRAL LD-01, sentinel → the squid-hunter sentinel, mechanic → the mechanic. Asset files that still carry vendor names (`c7_*`, `codex_*`, `grok_*` textures in `reference/fleet/m/`) MUST be renamed by role when vendored (§7.3). |
 | Vendor (agent profile) | roster column 2 → unit `agent`; the live engine's reading is `agent_actual` | exists | **Card text only**, for example "agent: codex". No colour, model, paint, clip or sound may depend on it. The prototype's `VC`/`VCS` vendor palette (script lines 25-26) MUST NOT be ported. |
 | Model (`opus`, `sonnet`…) | `model=` token → `read_roster()` `model` (`roster.py:182`); offered models are in `GET /api/roster` `models` (#915) | exists | Card text, next to the vendor. |
@@ -130,7 +134,7 @@ The droid behaviour MUST be derived from `status`, with `intent` and `ping.wedge
 
 | # | Condition (served fields) | Droid behaviour | Badge or plate on the label |
 |---|---|---|---|
-| 1 | `hired == "no"` and a create or hire job for this box is running (`GET /api/jobs` `current.box`) | **training** | job's last line and elapsed time |
+| 1 | `hired == "no"` and the box is in the training queue (`GET /api/world/train`) or its create or hire job is running (`GET /api/jobs` `current.box`) | **training** | its phase (§5.3): place in line, or the job's last line and elapsed time |
 | 2 | `hired == "no"` | no droid; seat "not created" | none |
 | 3 | `ping.wedged == true` | **silent** | `UNREACHABLE` (the served `note`) |
 | 4 | `status == "silent"` | **silent** | `SILENT` |
@@ -185,7 +189,7 @@ Silent and held members count as staffed (they are hired). A building whose ever
 
 | Panel / item | Crew source of truth | Status | Contract |
 |---|---|---|---|
-| **Needs you** (top of every dock and in the Host window) | `GET /api/queue` → `queue.py:snapshot()`: `items[] {source: planner / mechanic / sentinel, kind, ref, repo, title, url, at, actions}`, `errors[]` | exists | Approve → `POST /api/queue/approve {source, ref}`. Dismiss → `POST /api/queue/dismiss {ref}` (sentinel findings only). **Gap:** in crew only sentinel findings can be dismissed. Planner proposals and mechanic remedies have no dismiss (`queue.py:107-116`), while the prototype dismisses all three (`needAct`, script line 915). Until a reject verb exists, the Dismiss button on planner and mechanic items MUST be absent, or MUST link to the issue. Proposed: `POST /api/queue/reject {source, ref, reason}` labels the issue `rejected`, comments, and closes. Open question §11 Q7. |
+| **Needs you** (top of every dock and in the Host window) | `GET /api/queue` → `queue.py:snapshot()`: `items[] {source: planner / mechanic / sentinel, kind, ref, repo, title, url, at, actions}`, `errors[]` | exists | Approve → `POST /api/queue/approve {source, ref}`. Dismiss is a real reject for every source (Q7 = B, decided 2026-12-05).<br>**Today:** only sentinel findings can be dismissed (`POST /api/queue/dismiss {ref}`). Planner proposals and mechanic remedies have no dismiss (`queue.py:107-116`).<br>**New:** `POST /api/queue/reject {source, ref, reason?}` and the CLI verb `crew queue reject <source> <ref> [--reason <text>]` (§4.5). Semantics per source:<br>• **planner** proposal: label `rejected`, comment "Rejected by <actor>: <reason>", close.<br>• **mechanic** remedy: label `rejected` and `done`, comment, close. `remedy_pass` already skips `done` (`shared/lib/host/sched.sh:613-614`), so the host never runs it. The diagnosis's finding stays open until it clears.<br>• **sentinel** finding: the existing acknowledgement (`queue.py:dismiss`), until it clears and opens again.<br>The Dismiss button MUST appear on all three, and every reject is journalled with the actor. |
 | Needs you ordering | newest first (`queue.py:103`) | exists | The prototype sorts critical first, then mechanic, sentinel, planner (script line 909). The page MAY re-sort for display, critical first. |
 | **Rooms** panel (one row per room: id, members/seats, working, silent) | per-fleet unit lists | partial | `GET /api/world/state` (§4.1) carries every fleet's units, so the page counts. |
 | Room board ("ready", "prs", "merged" counts; `BOARD` list) | per unit: `queue[]` (the last tick's detected work, `units.py:690`); merged per repository in 7 d: `GET /api/flow` (`crew flow --json`, #948) | partial | Ready issues and open PRs per repository are not served. Proposed: `GET /api/world/boards` (§4.6), engine App, cached 5 min: `{repo: {ready, open_prs, items: [{number, title, kind}] (≤ 8)}}`. Until then, show the union of the members' `queue[]`, labelled "detected last tick". |
@@ -195,13 +199,13 @@ Silent and held members count as staffed (they are hired). A building whose ever
 | **Host**: SEATS | none | derived | used = drawable members across project fleets; total = 10 × placed crew buildings. Page-computed. Chairs are not counted. |
 | **Host**: POOL | `/api/host` `host.pool {name, total_bytes, used_bytes}`; `null` when unreadable from the account | exists | `null` → the bar shows "not readable" and is not zero. |
 | Selected droid's **video-call portrait** | the unit record; three.js render (doc 05) | exists (data) | The overlay reads unit `status`, `cur`, `up`, `ping.ms` (signal bars), `note`. The "REC" / "LIVE" dot follows the page mode, not a fake. |
-| Droid card | unit record; `/api/health?box=` (24 h by status, #899); `/api/logs?box=` | exists | Vendor and model as text (§3.2). "Open console" → `/f/<fleet>/#/m/<box>` (the floor's Cell). |
+| Droid card and member console | unit record; `/api/health?box=` (24 h by status, #899); `/api/logs?box=`; the Cell's tabs (Live, Health, Size, Logins, Scope, Settings, Logs, Messages) over their existing endpoints | exists | Vendor and model as text (§3.2). The Cell is retired (Q2), so its tabs move **into** the world's member console (§7.5). There is no "Open console" link to an old page. |
 | **Spend** window | `GET /api/spend` → `crew usage --json` (`store.py:spend`, 1058-1150): `by_fleet`, `by_member`, `by_kind`, `by_account`, `daily`, unpriced counted apart | exists | **Gap:** no `by_role`, which the prototype groups by (`SPV.g`, script line 931). The page MAY derive it by joining `by_member` with roster roles. Proposed `by_role` in `store.spend` for exactness. |
 | Account weekly limit (`ACCTS`: week, last-hit, then, lim) | `GET /api/pressure` `accounts` (`pressure.py:231-260`): this week's tokens against the week it last hit its limit | exists | Primary reading. The weekly limit matters more than dollars (brief). |
 | **Scheduler** window (awake, queue, why) | `GET /api/policy` → `crew policy --json` `sched` (#935, #936) | exists | Read-only. The host ticks every 5 min (`TICK_S = 300`, `floor/__init__.py`). |
 | **Policy** window | `GET/POST /api/policy` (`policy.py:snapshot`, `set_values`); keys in `POLICY_KEYS` (`policy.sh:36`) | exists | POST `{"set": {KEY: VALUE}}` is mutating and host-wide. The prototype's `PGROUPS` grouping (script line 999) MAY be reused. |
 | **Jobs** window | `GET /api/jobs` (`jobs.py`), `?id=` | exists | Host-wide running job, per-fleet recent jobs. |
-| **Vault** | `GET /api/engine` (App status), `GET /api/pool` (credential pool), `GET /api/credentials` (per member, kinds only) | exists | Never shows a secret. Mutations are the floor's existing `credentials-set`, `pool-*` and engine routes. The world MAY link to the floor's Vault tab instead of re-implementing it (recommended for v1, §7.5). |
+| **Vault** | `GET /api/engine` (App status), `GET /api/pool` (credential pool), `GET /api/credentials` (per member, kinds only) | exists | Never shows a secret. Mutations are the floor's existing `credentials-set`, `pool-*` and engine routes. Because the Call is retired (Q2), the world MUST re-draw Vault itself (§7.5 parity). Linking to an old tab is allowed only as a temporary step before M10. |
 | Toasts | action replies and the activity feed | exists | No toast without a served event in LIVE mode. |
 | Minimap | world layout plus building status | world | Doc 06 and doc 03. |
 
@@ -219,7 +223,7 @@ Scope is **H** for host-wide, **F** for one fleet, **M** for one member. "Mutati
 | **Planner** (L) | H | select the planner droid; `GET /api/planner` | exists | no | |
 | **Sentinel** (I) | H | select the sentinel droid; `GET /api/sentinel` plus the proposed diagnoses | partial | no | |
 | **Mechanic** (M) | H | select the mechanic droid; `GET /api/queue` (waiting remedies) plus the proposed remedies | partial | no | |
-| **Vault** (K) | H | `/api/engine`, `/api/pool`, `/api/credentials` | exists | via the floor | v1 MAY open the floor's Vault (`/#/credentials`) in a new tab. |
+| **Vault** (K) | H | `/api/engine`, `/api/pool`, `/api/credentials` | exists | yes (set, rotate, assign; engine App) | A world window, at parity with the Call's Vault tab before M10 retires it (§7.5). |
 | **Help** (?) | page | none | world | no | Client-only. |
 | **New room** (E) | H | `POST /api/fleets {"id"}` → `crew init --fleet <id>` (`front.py:create_fleet`, 198-222); then `POST /f/<id>/api/command {"action":"registry-set","kind":"work","entries":["owner/repo"]}` (`actions.py:261`); then `PUT /api/world` adds the building | exists in parts | yes | Proposed composite: `POST /api/world/rooms` (§4.3). The id is derived from the repository name, validated against `RE_FLEET_ID`, and MUST NOT be `planner`, `sentinel`, `mechanic` or `default`. |
 | **Start all** (S) | H | per fleet: `POST /f/<id>/api/command {"action":"start-all"}` (`actions.py:681`) | exists per fleet | yes | Host-wide = every project fleet in turn. Proposed `POST /api/world/command {"action":"start-all"}` (§4.3) so the page does not orchestrate N requests. |
@@ -233,15 +237,15 @@ Scope is **H** for host-wide, **F** for one fleet, **M** for one member. "Mutati
 | Member **Stop / Start** | M | `crew stop` / `crew start` through `/api/command` (#898) | exists | yes | |
 | Member **Message** | M | `{"action":"message","box","prompt"}` | exists | yes (starts a session) | One message at a time per member, as in the floor. |
 | Chair **Restart** | M | the same restart, on the chair fleet's path `/f/<chair>/api/command` | exists | yes | |
-| **Train a member** (B, V, T in a room) | F | 1. `GET /f/<id>/api/roster` (etag); 2. `POST /f/<id>/api/command {"action":"roster-set","members":[…+new line],"etag"}` (`roster.py:roster_set`, 455); 3. `POST /f/<id>/api/jobs {"verb":"create","box","plan":true}` then `{"confirm":<plan id>}` → `crew up <box>`: created, started, hired; 4. credentials: `pool-assign` if the pool has a matching entry, else the operator logs the box in (Credentials panel / `box shell`) | exists in parts | yes | Proposed composite: `POST /api/world/train` (§4.3). The training dialog MUST ask for the **role** (from the button), the **agent** (vendor; a text choice from `GET /api/roster` `agents`), the **model** (`models`), the **size** and the box name (default `<fleet>-<role>[-n]`), and SHOULD offer a pool entry. The prototype's round-robin vendor (`train()`, script line 2083) MUST NOT be ported. The seat is reserved in the world layout when the job starts. The training bar shows the job's phase (§5.3), not a timer. Refusals: no free seat (10), a second triage, a building under construction, a job already running (409 from the one-job slot). |
+| **Train a member** (B, V, T in a room) | F | 1. `GET /f/<id>/api/roster` (etag); 2. `POST /f/<id>/api/command {"action":"roster-set","members":[…+new line],"etag"}` (`roster.py:roster_set`, 455); 3. `POST /f/<id>/api/jobs {"verb":"create","box","plan":true}` then `{"confirm":<plan id>}` → `crew up <box>`: created, started, hired; 4. credentials: `pool-assign` if the pool has a matching entry, else the operator logs the box in (Credentials panel / `box shell`) | exists in parts | yes | Proposed composite: `POST /api/world/train` (§4.3). The training dialog MUST ask for the **role** (from the button), the **agent** (vendor; a text choice from `GET /api/roster` `agents`), the **model** (`models`), the **size** and the box name (default `<fleet>-<role>[-n]`), and SHOULD offer a pool entry. The prototype's round-robin vendor (`train()`, script line 2083) MUST NOT be ported. The seat is reserved when the item is enqueued (see the queue below). The training bar shows the job's phase (§5.3), not a timer. **Training is done when the box is created, set up and hired** (`hired == "yes"`; Q5 = A, decided 2026-12-05). The droid then stands at its seat as **LOGIN NEEDED** (§3.3 row 11) until a human logs it in through Vault or `box shell`. Login is not a training phase. Refusals: no free seat (10), a second triage, a building under construction. A busy job slot is not a refusal: the item waits in the queue. |
 | **Train a chair** (empty host building) | H | `crew planner init` / `crew sentinel init` / `crew mechanic init` (`chair_cmd`), then `crew --fleet <chair> up <name>`, then credentials | **missing** on the floor | yes | Proposed: job verb `chair-init` with `{chair, agent, size, repo, login?}` (§4.3), followed by the ordinary `create` job on `/f/<chair>/`. Refused when the chair already has a member ("one per building"). Unlock order (doc 06): Planner HQ, then Sentinel watch, then Mechanic shop. |
 | **Cancel training (refund)** | F | none for a queued item; a running `create` job cannot be undone in place | **missing** | yes | See "Training queue, costs and refunds" below. |
 | **Multi-selection** (box-select or Select the crew, A) | M × n | per-member `pause`, `restart`, `wake-silent` | exists per member | yes | #932: a group gets **Pause, Restart and Wake only**. Message MUST NOT be offered to a group. Each member is its own action and claim (#766), and the console shows one result row per member. |
 | **Construct a building** | H | world layout only (`PUT /api/world`); a crew building is constructed *for* an existing fleet or with **New room** | world | layout only | The construction animation is presentational (doc 03). The fleet exists when `POST /api/fleets` returns, not when the animation ends. |
-| **Demolish a crew building** | F | 1. for each member: `{"action":"unhire","box","logout":<bool>}` (`crew unhire`: claims back to the board), then **delete the box** (new verb, decided 2026-12-05); 2. `roster-set` with no members; 3. **delete** the fleet: **missing**; 4. `PUT /api/world` removes the building | **partial** | yes, destructive | Crew today deletes no box ("Nothing is ever deleted", `examples/fleet.roster` header; `fleet-floor/README.md`, roster). **Discharge overrides this for demolish:** it deletes the boxes (decided 2026-12-05). Proposed: CLI verb `crew fleet rm <id>` plus `POST /api/world/demolish` (§4.3). **Decided (product owner, 2026-12-05): the fleet is deleted, not archived.** To get it back, the operator places the building again and founds a new fleet. **Discharge deletes each member's box and everything belonging to it** (the box, its data, its pool assignment, its roster entry; decided 2026-12-05). Demolish normally happens on an empty building, typically during construction, so no discharge is needed. Discharge is the escape hatch for demolishing a building that still has droids. Crew has no box-delete verb today (`cli/crew` reports and leaves off-roster boxes, line ~1001), so this needs a new verb, proposed `crew box rm <box>` (stop, unhire, delete the box and its data), behind the typed-name confirmation. The verb refuses while any member is hired, or while the fleet's child floor holds an action. Boxes stay stopped on the host and are listed by `crew status`. Discharge happens first, then the animation (brief). |
-| **Demolish a host building** | H | unhire the chair member, then delete the chair fleet | missing | yes, destructive | MUST require typing the chair's name. Open question §11 Q8: whether a chair building may be demolished at all while the chair is the scheduler's reserved slot. |
-| **Discharge one member** | M | `unhire` + `roster-set` removing the line | exists | yes | "Discharge" is the world's word for unhire-and-remove. The confirm names both steps. |
-| **Load demo world** | page | none | demo only | no | Available only in demo mode. In LIVE mode the button becomes **Arrange automatically**: it places every unplaced fleet and chair on free terrain, writing the layout only. |
+| **Demolish a crew building** | F | 1. if it has members, **discharge** each (below); 2. delete the fleet: **missing**; 3. `PUT /api/world` removes the building | **partial** | yes, destructive | **Decided 2026-12-05 (Q6): demolish deletes the fleet.** It is not archived. To get it back, the operator places the building again and founds a new fleet.<br>• Demolish normally happens on an **empty** building (typically still under construction), so nothing is discharged.<br>• Discharge is the **escape hatch** for a building that still has droids. The dialog lists each member that will be discharged, and its box deleted.<br>• Proposed CLI verb `crew fleet rm <id>`. It deletes `fleets/<id>/` (the roster, `fleet.conf`, `repos.txt`, its store, its journals) and stops its child floor. It refuses while the roster still names a member, a chair id without `--chair`, or while the fleet holds an action or a job. `fleet_dirs` and `list_fleets()` stop listing it.<br>• `POST /api/world/demolish` (§4.3) runs discharge, then `fleet rm`, then the layout removal, behind the typed-name confirmation. The demolition animation plays after the deletions succeed (brief: discharge first, then the animation). |
+| **Demolish a host building** | H | discharge the chair member (below), then `crew fleet rm <chair> --chair`, then the layout removal | **missing** | yes, destructive | **Decided 2026-12-05 (Q8 = A): allowed, the same as a crew building.** It deletes the chair droid's box and its fleet.<br>• It MUST require typing the building's chair name.<br>• Host buildings are demolished in **reverse build order**: the Mechanic shop first, then the Sentinel watch, then Planner HQ. A host building is refused while a host building built after it still stands, with the reason ("demolish the Mechanic shop first").<br>• The confirm MUST say what stops working: no planner proposals, no diagnoses or no remedies until a new chair is trained.<br>• Rebuilding follows the normal unlock order (doc 06). |
+| **Discharge one member** | M | `crew unhire <box>` (claims back to the board), then the new **`crew box rm <box>`**, then `roster-set` without the line, then the seat is freed | **missing** (`box rm`) | yes, destructive | **Decided 2026-12-05 (Q6): discharge deletes the member's box and everything belonging to it.** That means the box and its data, its snapshots, its pool assignment, its roster line, its registry overrides (`repos.d/<box>.txt`) and its seat.<br>• Crew deletes no box today ("Nothing is ever deleted", `examples/fleet.roster` header; off-roster boxes are reported and left alone). So this needs the new verb `crew box rm <box> [--logout]`.<br>• `crew box rm` unhires if needed, stops the box, deletes it and its snapshots through `box` (the box CLI's own delete verb, run as the `crew` account), removes the roster line (journalled), the pool assignment and the overrides, and keeps the fleet's store rows (history, spend) as history.<br>• It refuses a box that is not on any fleet's roster on this host, and a box that holds an action.<br>• The world's confirm requires the box name typed. The host's store keeps its sessions and spend for the Spend window. |
+| **Load demo host** (start screen) | page | none | in-app demo | no | Kept as part of the app (Q12, decided 2026-12-05). In LIVE mode it opens a **sandboxed preview**: demo data, a DEMO badge, every action simulated, and nothing written to `/api/world` or crew. Leaving it returns to the host's world unchanged (§9). Next to it, LIVE offers **Arrange automatically**: it places every unplaced fleet and chair on free terrain, writing the layout only. |
 
 #### Training queue, costs and refunds (#932)
 
@@ -250,10 +254,11 @@ Scope is **H** for host-wide, **F** for one fleet, **M** for one member. "Mutati
 - **Costs (exists, derived).** A member's box size is its `size=` token, or its role conf's default (`shared/conf/roles/<role>.conf`, "Box resources for `crew new`"), with the presets served in `GET /api/host` `presets` (s 2 CPU/4 GiB, m 4/8, l 8/16, xl 16/32; `cli/crew:3869-3870`). The cost chip on a Train button MUST show the CPU and memory of the size the dialog will use, plus one seat. The resource bar MUST compare the cost against the host's room: memory against the scheduler budget (`/api/policy` `sched.memory`), CPU against `host.cpus` × `HOST_CPU_RATIO_PCT`, disk against the pool less `HOST_DISK_RESERVE`. The button is disabled, with the reason, when a cost does not fit. The prototype's flat `COST={cpu:2,mem:4}` (script line 29) MUST NOT be ported. Note that crew's own rule is that allotted is not used (`cmd_host`'s footnote, `cli/crew:3907`): the bar shows *allotted* against the budget, and says so.
 - **Queue (missing).** The host runs one job at a time and refuses a second with `409 busy` (`jobs.py`; `fleet-floor/README.md`, "One job at a time on the host"). A training queue therefore needs a server-side **queue of pending `create` jobs**, not a client timer:
   - Proposed: `POST /api/world/train` enqueues `{fleet, role, agent, model, size, box, pool, actor, at}` into `<data dir>/world/train-queue.json` (one host-wide queue, FIFO, a fleet's items in order).
-  - The front runs the head item as soon as the job slot is free: roster-set, then the plan, then the confirm, run as the enqueuing operator's confirmed intent. The enqueue *is* the confirmation, because the dialog showed the plan's summary (box name, size, host room) before enqueueing.
+  - The front runs the head item as soon as the job slot is free: roster-set, then the plan, then the confirm, run as the enqueuing operator's confirmed intent. **The enqueue is the confirmation** (Q15 = A, decided 2026-12-05), because the dialog showed the plan's summary (box name, size, host room) before enqueueing.
+  - If the plan at the head is **stale or fails** (for example the roster changed, the host room shrank, or the plan errored), the queue **stops**. Nothing behind it runs, and the world asks in Needs you (source `world`, kind `training`): **Retry** re-plans and continues, and **Remove** refunds the item and continues.
   - `GET /api/world/train` lists the queue with each item's phase (§5.3), and every tab and operator sees the same queue.
 - **Reservation.** An enqueued item reserves its seat in the layout (`seats[fleet][box] = slot`, marked `reserved`) and its cost in the resource bar (shown hatched), so two operators cannot train into the same seat.
-- **Refund (missing).** `DELETE /api/world/train/<id>` (or `POST …/cancel`) removes a **queued** item before its job starts. The seat and the reserved cost return (the refund), and nothing reaches crew. Once its job has started, cancel is refused with "the box is being created; discharge it when it is done". There is no partial refund: crew cannot un-create a box (`crew` deletes nothing). The prototype's instant refund at any point (`cancelTrain`, script line 2084) MUST NOT be ported.
+- **Refund (missing).** `DELETE /api/world/train/<id>` (or `POST …/cancel`) removes a **queued** item before its job starts. The seat and the reserved cost return (the refund), and nothing reaches crew. Once its job has started, cancel is refused with "the box is being created; discharge it when it is done". There is no partial refund: a started create runs to its end, and **Discharge** (`crew box rm`) removes the result. The prototype's instant refund at any point (`cancelTrain`, script line 2084) MUST NOT be ported.
 - **Queue slot images.** Each slot shows the cached still of the **role's** droid (§0.2), with the role, the vendor as text, and the phase.
 
 ### 3.7 Health bar (#932)
@@ -319,7 +324,8 @@ Each is a thin orchestrator over existing verbs. It holds the host's one-job slo
 | `POST /api/jobs` verb `chair-init` | `{"chair","agent","size","repo"?,"login"?}` | `crew <chair> init …` as a job, under the maintenance lock. |
 | `POST /api/jobs` verb `up-all` / `down-all` | `{"plan":true}` / `{"confirm"}`, `include_chairs: true` (default; decided) | `crew --fleet <id> up` for each project fleet in one job, with one plan. |
 | `POST /api/world/command` | `{"action":"start-all" or "stop-all" or "wake-silent","include_chairs":true,"force"?}` | The per-fleet action on each fleet in turn. Per-fleet results. |
-| `POST /api/world/demolish` | `{"fleet","logout":bool,"confirm":"<fleet id typed>"}` | unhire every member → roster-set empty → `crew fleet rm <id>` (new) → layout removal. Stops at the first failed step and reports. |
+| `POST /api/world/demolish` | `{"fleet","confirm":"<fleet id typed>"}` | For each member: `crew box rm <box>` (new; unhire, stop, delete the box and everything belonging to it) → `crew fleet rm <id>` (new; with `--chair` for a host building, refused out of reverse build order) → layout removal. Stops at the first failed step and reports. |
+| `POST /api/world/discharge` | `{"fleet","box","confirm":"<box typed>"}` | `crew box rm <box>` → seat freed in the layout. |
 
 ### 4.4 `GET /api/world/activity?since=<cursor>`
 
@@ -330,7 +336,8 @@ A merged, newest-first feed of `{at, fleet, box?, source, text, level}` from: ne
 - `GET /api/sentinel` adds `cleared[]` (§3.4).
 - `GET /api/sentinel/diagnoses` → `{"diagnoses":[{"finding","number","url","verdict","title","updated","excerpt"}]}`, through the engine App, cached 60 s, `?fresh=1`.
 - `GET /api/mechanic/remedies` → `{"remedies":[{"number","url","action","box","lane"?,"until"?,"state","updated"}]}`; `state` is derived as in §3.4.
-- `POST /api/queue/reject` (optional, §11 Q7).
+- `POST /api/queue/reject {source, ref, reason?}` (decided, Q7): semantics in §3.5. It is backed by the new CLI verb `crew queue reject <source> <ref> [--reason <text>]`, which goes through the engine App as `queue.py:approve` does. The verb sits beside a read-only `crew queue [--json]` that prints the same list as `GET /api/queue`. `crew queue` is host-level, so it joins the many-fleets allowlist in the dispatcher (`cli/crew:7830-7833`).
+- Needs you gains one more source, **world**: a stopped training queue (§3.6). Its actions are Retry and Remove.
 
 ### 4.6 `GET /api/world/boards`
 
@@ -340,8 +347,9 @@ Per project-fleet repository: ready issues and open PRs, through the engine App,
 
 | Field | Type | Source |
 |---|---|---|
-| `roles` | string[] | `read_roster()`'s role column split on `,`, in written order |
-| `role` | string or null | the droid role (§3.2), decided in `units.py` |
+| `role` | string or null | the member's one role, when it is a droid role for the fleet kind (§3.2), decided in `units.py`; `null` when `role_error` is set |
+| `role_error` | string | `""`, `"multi-role"` (a legacy line with several roles, refused for new lines) or `"unknown-role"` |
+| `roles` | string[] | the role column as written, for the report |
 | `fleet` | string | the serving child's fleet id (needed once units from many fleets are merged) |
 
 These are additive. Existing readers (`app.js`, the drill's floor-vs-CLI agreement) are unaffected.
@@ -377,7 +385,7 @@ The collector's own tiers are fixed by the floor: ping 10 s (`PING_INTERVAL_S`),
 
 ### 5.3 Training and construction progress
 
-Crew reports no percentage. The training bar MUST be phase-based from the job record (`GET /api/jobs` `current`: verb, box, last printed line, elapsed): **roster saved** (10%), **planned** (20%), **creating** (20 to 70%, eased by elapsed time against the median of recent create jobs), **hiring** (70 to 90%), **login** (90 to 99%, until `authfail` is empty), **on duty** (100%, `hired == "yes"`). A failed job turns the bar red with its last line. The bar MUST NOT reach 100% on a timer.
+Crew reports no percentage. The training bar MUST be phase-based from the job record (`GET /api/jobs` `current`: verb, box, last printed line, elapsed): **queued** (0%, with its place in line), **roster saved** (10%), **planned** (20%), **creating** (20 to 75%, eased by elapsed time against the median of recent create jobs), **setting up and hiring** (75 to 99%), **trained** (100%, `hired == "yes"`; Q5 = A). The login is not a phase: a trained droid stands at its seat as LOGIN NEEDED until a human logs it in. A failed job turns the bar red with its last line. The bar MUST NOT reach 100% on a timer.
 
 ---
 
@@ -387,13 +395,14 @@ Crew reports no percentage. The training bar MUST be phase-based from the job re
 
 | Option | Verdict |
 |---|---|
-| Browser `localStorage` (the prototype's `WKEY="fleetworld.v1"`, script line 1579) or the artifact DB (`wPlatform`, 1585) | MUST NOT be the source of truth in LIVE mode. The world is the host's, several operators share one floor (#923), and a second browser would see a different planet. It is allowed only in demo mode. |
+| Browser `localStorage` (the prototype's `WKEY="fleetworld.v1"`, script line 1579) or the artifact DB (`wPlatform`, 1585) | MUST NOT be the source of truth in LIVE mode. The world is the host's, several operators share one floor (#923), and a second browser would see a different planet. The in-app demo host (§9) keeps its sandbox in memory, or under `localStorage` key `fleetworld.demo.v1`, and never touches the host's world. The artifact DB is a prototype artifact and MUST NOT be ported. |
 | **Server-side file, owned by the crew service** | **Chosen.** `<data dir>/world/world.json`, where data dir is `floor/fleets.py:data_dir()` (`CREW_DATA_DIR`, default `/var/lib/crew`, #822), owned by the `crew` account, mode `0640`. Served by `GET/PUT /api/world` (§4.2). |
 
 - The document is doc 06's schema (`version`, `seed`, `biome`, `buildings[]` `{type, fleet, x, z, rot, color, built_at}`), with `zone` renamed to `fleet`, plus `seats {<fleet>: {<box>: <slot or "desk">}}`. The prototype's `staff` (`wData`, 1582) MUST NOT be persisted: staffing is crew's truth, read live.
 - Missing file → the server creates `{version:1, seed:<random 31-bit>, biome:<bootstrap biome>, buildings:[]}` on first GET, and the page offers the builder.
 - A fleet, chair or member never depends on the layout. Deleting `world.json` loses only placement, colours and seats.
 - `crew service teardown` keeps the data (README, Install), and so keeps the world. `--purge` removes it.
+- **Every operator login may edit the layout** (Q13 = A, decided 2026-12-05). Every change is journalled in `.world-journal.log` with the actor, what changed (building placed, moved, rotated or removed; seat assigned or freed; colour) and the before and after etags.
 
 ### 6.2 Biome at server bootstrap (later feature)
 
@@ -410,62 +419,117 @@ Crew reports no percentage. The training bar MUST be phase-based from the job re
 
 ---
 
-## 7. Delivery: where Fleet World lives
+## 7. Delivery: Fleet World is the new floor
+
+**Decided 2026-12-05 (Q2 = B): Fleet World is the new floor.** It becomes the floor's main desktop page and replaces the Call (the god-view) and the Cell (the member console). The phone view stays as its own simple app, per #932. The retirement of the 2D desktop views is part of this project (doc 10, M10), not a later decision.
 
 ### 7.1 Options considered
 
 | Option | For | Against | Verdict |
 |---|---|---|---|
-| A. Replace the god-view (the Call) | one top level | The Call is the tested, phone-capable, WebGL-free operations view. Walks (`browser.js`, `churn.js`, `transition.js`…) and the drill depend on it. WebGL-less browsers would lose the floor. | **Rejected.** |
-| B. A third level inside `fleet-floor/index.html` | one page | Puts three.js and ~5 MB of assets into the committed, self-contained 1.1 MB page that `cli.sh`, `ci-floor`'s freshness check and every walk read. Every page test would load WebGL. | **Rejected.** |
-| C. A **sibling page in the fleet-floor product**, served by the same collector at `/world/`, linked both ways with the Call and the Cell | Shares the collector, auth, actions and conventions; the existing page stays as it is; own build and tests | Needs static asset serving and vendored three.js | **Recommended.** |
-| D. A separate top-level `fleet-world/` product with its own server | isolation | A second server, auth and scope label. It duplicates the collector. | Rejected. |
+| A. A sibling page at `/world/`, with the Call and Cell kept | Lowest risk; the existing walks are untouched | Two desktop floors to keep in parity forever. #932 says "no Call page and no Cell page". | Rejected by the product owner (Q2). |
+| **B. The world is the floor's desktop page at `/`, and the Call and Cell are retired** | One floor; the #932 direction; role droids everywhere; no vendor-art conflict | The Call's tested operations surface (tabs, actions, walks, drill reads) must reach parity in the world before it goes | **Decided.** It is delivered in two stages (§7.4). |
+| C. A third level inside today's `fleet-floor/index.html` | One page | Puts three.js and ~5 MB of assets into the 1.1 MB canvas page that is being retired anyway | Rejected. |
+| D. A separate top-level product with its own server | Isolation | A second server and auth; it duplicates the collector | Rejected. |
 
 ### 7.2 Layout in the repository
 
-Fleet World MUST live under `fleet-floor/world/`. This puts it under the `scope:fleet-floor` label (`.github/labeler.yml:43-45`, `fleet-floor/**`), the `ci-floor` workflow and `fleet-floor/test/parts.map`, with no new scope row.
+Fleet World lives under `fleet-floor/`, so it stays under the `scope:fleet-floor` label (`.github/labeler.yml:43-45`, `fleet-floor/**`), the `ci-floor` workflow and `fleet-floor/test/parts.map`, with no new scope row.
+
+**During M2 to M9** (the world is built beside the old page):
 
 ```
 fleet-floor/world/
   README.md            # what it is, how it is served, assets, licences
   build.sh             # sh, no deps: concatenates src/ into index.html; writes assets/manifest.json with sha256s
-  index.html           # built, committed (like fleet-floor/index.html): page + inline CSS/JS, NO inline assets
-  src/                 # style.css, body.html, *.js (split by doc 02..08 concern)
+  index.html           # built, committed: page + inline CSS/JS + inline three.js; NO inline assets
+  src/                 # style.css, body.html, *.js (split by doc 02..08 concern); demo.js (the in-app demo host)
   vendor/three/        # three.min.js, GLTFLoader.js, SkeletonUtils.js, meshopt_decoder.js — r146 pinned, MIT LICENSE, VERSION, SHA256SUMS
   assets/              # role-named models and textures (§7.3), manifest.json
-  dev/                 # building gallery, droid clip gallery, stress harness (not served)
+  dev/                 # building gallery, droid clip gallery, QA and stress harness (not served)
 ```
 
-The spec folder `fleet-world/` (this branch) is documentation and reference. It is **not** under any `scope:*` row: `scope-coverage.yml` will flag it on the PR that lands it. That PR MUST either add `fleet-world/**` to `scope:docs` in `.github/labeler.yml`, or declare it in `.github/scope-coverage.allow` with a reason. The implementation's final milestone SHOULD remove `fleet-world/reference/` (13 MB) once the rebuild supersedes it (doc 10).
+**After M10** (the end state):
+
+```
+fleet-floor/
+  index.html, build.sh, src/   # THE WORLD (moved up from fleet-floor/world/), served at /
+  assets/, vendor/three/       # as above
+  phone/                       # the phone app, extracted from today's src/app.js: index.html, build.sh, src/
+  server/                      # the collector, unchanged in shape, plus the routes of §4
+  test/                        # world walks; the phone walks; the Call/Cell walks removed or ported
+  dev/                         # world galleries and QA; the old 2D asset map (whiteboard) removed
+```
+
+The spec folder `fleet-world/` (this branch) is documentation and reference. It is **not** under any `scope:*` row: `scope-coverage.yml` will flag it on the PR that lands it. That PR MUST either add `fleet-world/**` to `scope:docs` in `.github/labeler.yml`, or declare it in `.github/scope-coverage.allow` with a reason. M10 SHOULD remove `fleet-world/reference/` (13 MB) once the rebuild supersedes it.
 
 ### 7.3 three.js and the assets
 
 fleet-floor's constraint is "self-contained, dependency-free … no build tools, no network, no external assets" (`fleet-floor/README.md:3-4`). The prototype loads three.js r146 from a CDN (four `<script src="https://cdn.jsdelivr.net/...">` tags) and fetches ~4.9 MB from `m/`. Both must change.
 
-- **No network.** three.js MUST be vendored (`fleet-floor/world/vendor/three/`, the exact r146 files the prototype uses, with `LICENSE` (MIT), `VERSION` and `SHA256SUMS`). `build.sh` MUST verify the checksums. A CDN URL anywhere in the built page MUST fail a test. Upgrading three.js is its own PR.
+- **No network.** three.js MUST be vendored (`vendor/three/`, the exact r146 files the prototype uses, with `LICENSE` (MIT), `VERSION` and `SHA256SUMS`). `build.sh` MUST verify the checksums. A CDN URL anywhere in the built page MUST fail a test. Upgrading three.js is its own PR.
 - **Dependency-free build.** `build.sh` stays POSIX sh plus `base64` and `sha256sum`: no npm and no bundler. Plain concatenation in a fixed order, as `fleet-floor/build.sh` does.
 - **Assets: served, not inlined.** Inlining ~5 MB of glTF and WebP as base64 into a committed HTML would add ~6.6 MB, make every asset change a giant diff, and slow every test that reads the page. Instead:
-  - The page is one committed `index.html` with CSS, JS and the three.js vendor files inlined (~0.9 MB). Inlining three.js keeps the page working when served by any static server.
-  - Assets are files under `fleet-floor/world/assets/`, named by role (`builder.glb`… never `codex_*` or `c7_*`), each listed in `manifest.json` with its sha256 and size. The prototype's `ASSET` table (script line 4) is the model for the manifest.
+  - The page is one committed `index.html` with CSS, JS and three.js inlined (~0.9 MB).
+  - Assets are files under `assets/`, named by role (`builder.glb`, never `codex_*` or `c7_*`), each listed in `manifest.json` with its sha256 and size. The prototype's `ASSET` table (script line 4) is the model for the manifest.
   - The prototype stores glTF as JSON with a base64 `bin64` buffer (`glbFromJson0`, script line 260). The rebuild SHOULD store binary `.glb` (25% smaller, no decode step), keeping meshopt compression.
-  - The collector serves `GET /world/` (the page) and `GET /world/assets/<name>` from an allowlist built from `manifest.json` at startup (no path traversal, no directory listing), with `Cache-Control: private, max-age=31536000, immutable` and the URL carrying the sha (`?v=<sha8>`), the correct `Content-Type` (`model/gltf-binary`, `image/webp`, `application/json`), and `X-Content-Type-Options: nosniff`.
-- **Demo from disk.** `fetch()` of sibling files fails under `file://` in Chrome, so `open fleet-floor/world/index.html` cannot load assets. Therefore:
-  - `fleet-floor/world/build.sh --standalone` MUST produce `world-standalone.html` with every asset inlined (~8 MB). It is built on demand, **not committed**, and `.gitignore`d. It is the "double-click it" DEMO.
-  - Serving `fleet-floor/world/` with any static server (`python3 -m http.server`) MUST also run DEMO, because no `/api/world/state` answers.
-- **Installer size.** `dist/make-installer.sh` packs the whole tree except `.git` (line 79), and `fleet-floor/dev/` is already 50 MB. Adding ~5 MB of assets is proportionate, but doc 10 lists it as a risk with a measured before and after.
+  - The collector serves the assets from an allowlist built from `manifest.json` at startup (no path traversal, no directory listing), with `Cache-Control: private, max-age=31536000, immutable`, the URL carrying the sha (`?v=<sha8>`), the correct `Content-Type` (`model/gltf-binary`, `image/webp`, `application/json`), and `X-Content-Type-Options: nosniff`.
+- **Shipping (Q11 = A, decided 2026-12-05).** The assets ship **in the installer payload** with the rest of the tree (`dist/make-installer.sh` packs everything but `.git`, line 79). M2 records the payload size before and after.
+- **No standalone demo build (Q12, decided 2026-12-05).** Only the app itself ships. There is no `--standalone` build, no committed or released single-file demo, and no `file://` mode. Opening `index.html` from disk shows a notice ("serve it with `crew floor`") instead of a broken loader. The demo lives **inside** the app as the start screen's **Load demo host** (§9). For development, any static server over the directory boots the app into its demo, because no collector answers.
 
-### 7.4 How `crew floor` serves it, and how the levels link
+### 7.4 How `crew floor` serves it, in two stages
 
-- `crew floor` (`cli/crew:cmd_floor`, 7549) is unchanged. `floor.py` gains the `/world/` and `/world/assets/` routes in `server.py:do_GET` (around line 325, next to `/`), served by the **front** only (host-wide, like `/api/fleets`). Under `/f/<id>/world/` the front MUST redirect to `/world/`.
-- The empty lobby (`floor/lobby.html`, #831) gains a **World** link. On a host with no fleets, the world opens in builder mode with only Planner HQ available.
-- The Call's and the Cell's command cards gain **World** (key `W`). The world's building card gains **Open console** → `/f/<fleet>/`, and the member card gains **Open console** → `/f/<fleet>/#/m/<box>`.
-- **The visual rule differs between levels, deliberately.** The Call and the Cell keep vendor units (the four vendor robots, `fleet-floor/README.md`). The world draws role droids. A test MUST assert that the world never reads `agent` for any visual (§9), and the README MUST state the difference so that no reviewer "fixes" one to match the other. Unifying the floor on role droids is a separate discussion, out of scope.
-- WebGL unavailable (no `WebGL2RenderingContext`, or context creation fails): `/world/` MUST show a plain notice with a link to the Call and MUST NOT spin.
-- Phones (under ~700 px): the world is a landscape, desktop view (station standard). On a phone it MUST redirect to the Call's phone list (`fleet-floor/README.md`, HUD section).
+`crew floor` (`cli/crew:cmd_floor`, 7549) is unchanged as a command. The routes change in two stages.
 
-### 7.5 What v1 does not re-implement
+**Stage 1, preview (M2 to M9).** The world is served by the front at `/world/` and `/world/assets/<name>`, behind auth, next to the unchanged Call at `/`. The Call's command card and the lobby gain a **World (preview)** link. The world's member console reuses the Cell's tabs as they reach parity. Until a tab is ported, it MAY open the old tab in a new window. Under `/f/<id>/world/` the front redirects to `/world/`.
 
-The world MUST NOT fork the floor's heavier editors. For v1, Vault, Credentials, Roster editing, Size and Logs MAY open the floor's own tab in a new browser tab (`/f/<id>/#/…`). Needs you, the Scheduler, Policy, Spend, Jobs and the chair windows are re-drawn in the world's HUD over the same endpoints.
+**Stage 2, the switch (M10).** It ships only when the parity checklist (§7.5) is green.
+
+| Route | Before | After |
+|---|---|---|
+| `/` (desktop) | the Call of the home fleet | **the world** (host-wide) |
+| `/` (phone, under ~700 px) | the Call's phone layout | the world's first script redirects to `/phone/` |
+| `/phone/` | none | **the phone app**: fleets → members → member (vitals, Pause/Stop/Restart/Logs, Messages with the pinned composer), using the per-fleet APIs |
+| `/f/<id>/` | that fleet's Call | redirect: desktop → `/#/b/<id>` (the world, that building open); phone → `/phone/#/f/<id>` |
+| `/f/<id>/#/m/<box>`, `#/m/<box>/<tab>`, `#/member/<box>` (#870) | the Cell, a tab, Settings | redirect to `/#/m/<box>/<tab>` (the world's member console, same tab names) |
+| `#/members`, `#/repositories`, `#/credentials`, `#/host`, `#/jobs` (#930) | Call tabs | redirect to the world's windows: Rooms, the building's Board, Vault, Host, Jobs |
+| `/world/` | the preview | redirect to `/` |
+| `/f/<id>/api/…`, `/api/…` | the APIs | **unchanged** |
+| `/` with no fleets (#831 lobby) | `lobby.html` | the world in builder mode (only Planner HQ available). `lobby.html` is removed. |
+
+The redirects are served by the front (a `302` for paths), plus a small hash-router shim in the world's first script for hash routes, so every bookmarked link from #870 and #930 still lands somewhere meaningful. A test MUST walk every old address.
+
+Other rules:
+
+- **WebGL unavailable** (no `WebGL2RenderingContext`, or context creation fails): the world MUST show a plain notice and link to `/phone/`, which works on a desktop as a simple list. It MUST NOT spin. (The old fallback, the Call, no longer exists after M10.)
+- **Phones** (under ~700 px): the world is a landscape, desktop view (station standard). Phones go to `/phone/`. The phone app keeps the #930 phone scope and draws no 3D. It shows at most the role's cached still per member, never vendor art.
+
+### 7.5 Parity checklist: what the world MUST carry before the switch
+
+Everything the Call and the Cell do today MUST be reachable in the world, or be consciously dropped with the product owner's sign-off, before M10 flips `/`. This table is the checklist. Every row needs a walk that passes against the stub.
+
+| Today (Call / Cell) | Endpoint | World home |
+|---|---|---|
+| Seat grid, map, state counters, status effects (silent, limited, disarmed, resize pending) | `/api/fleet` | home view, minimap, Rooms panel, building plates (§3) |
+| Fleet switcher, **+ New fleet** | `/api/fleets` | buildings; **New room** (§3.6) |
+| Board (quest log), Activity | unit `queue`, sessions | building Board window, Activity panel (§3.5) |
+| Needs you, planner decision | `/api/queue`, `/api/planner` | Needs you panel and window (§3.5) |
+| Tab **Crew** (`#/members`): member cards, Add member, roster editing (#764) with etag, model (#915), size (#922) | `/api/roster`, `roster-set` | building console: crew cards; member console Settings; Train (§3.6) |
+| Tab **Repositories** (`#/repositories`): work and notify registries, overrides (#488), review panel (#879) | `/api/registries`, `/api/panel`, `registry-*`, `panel-set` | building console: Scope window (one work repository per fleet, Q1; notify list and overrides as today) |
+| Tab **Vault** (`#/credentials`): credentials (#765), pool (#780), engine App (#864) | `/api/credentials`, `/api/pool`, `/api/engine` | Vault window (§3.5) |
+| Tab **Host**: machine, boxes, Policy (#935), the queue (#936), Sentinel, Spend (#944), Pressure and Flow (#945 to #948) | `/api/host`, `/api/policy`, `/api/sentinel`, `/api/spend`, `/api/pressure`, `/api/flow` | Host bars; Scheduler, Policy, Spend, Sentinel windows; a **Pressure** window |
+| Tab **Jobs** (#815): Up, Down, Create, Hire, Upgrade (incl. Hire on a disarmed member, #912), Resize plans | `/api/jobs` | Jobs window; Up and Down; member console Upgrade, Hire, Resize |
+| Start all, Stop all, Wake silent | `/api/command` | Commands panel and room commands (§3.6) |
+| Cell tabs Live, Health (#899), Size, Logins, Scope, Settings, Logs (transcripts), **Messages** (#930) | `/api/health`, `/api/logs`, `/api/command` | member console, same tab names and keys `1` to `7`, `M` for Messages |
+| Cell actions Pause/Resume, Restart (graceful/force, #486), Stop/Start, Unhire, Logout, Force stop, Message | `/api/command` | member console; Discharge replaces Unhire-then-remove (§3.6); Unhire alone stays available |
+| One action control (#900), in-flight claims (#766), job bar | `/api/actions`, `/api/jobs` | the same rules on every world control (§8) |
+| STALE badge, DEMO badge, unauthorized | — | §5.2, §9 |
+| Engine App manifest flow (#864) | `/api/engine/*`, `/engine/callback` | Vault window; the callback redirects back to `/` |
+| Operator logins (#923) | Basic auth | unchanged |
+| Phone view | the same `index.html` under 700 px | `/phone/` |
+| `crew floor` prints the URL and password; `crew status` agreement in the drill | — | unchanged; the drill reads the world (doc 10 M9) |
+
+Dropping any row requires an explicit product-owner decision, recorded in the M10 PR.
 
 ---
 
@@ -473,7 +537,7 @@ The world MUST NOT fork the floor's heavier editors. For v1, Vault, Credentials,
 
 ### 8.1 Authentication
 
-- Every new route, including `/world/` and its assets, MUST pass `Handler.authed()` (`server.py:67-93`): operator logins from `floor-operators` (scrypt, #923) when present, otherwise the shared `CREW_FLOOR_USER`/`CREW_FLOOR_PASS`. The failed-login throttle (five a minute per address) applies. No asset is public: the models are harmless, but an unauthenticated route widens the surface for nothing.
+- Every new route, including the world page (`/world/` in stage 1, `/` after the switch), `/phone/` and the assets, MUST pass `Handler.authed()` (`server.py:67-93`): operator logins from `floor-operators` (scrypt, #923) when present, otherwise the shared `CREW_FLOOR_USER`/`CREW_FLOOR_PASS`. The failed-login throttle (five a minute per address) applies. No asset is public: the models are harmless, but an unauthenticated route widens the surface for nothing.
 - `do_PUT` currently answers `405` after auth (`server.py:467-477`). `PUT /api/world` MUST be routed explicitly. Every other method on the new paths MUST answer `405` after auth, never before (the comment at `server.py:463-466`).
 - Every mutation MUST carry `self.actor()` into its journal (`server.py:95-103`).
 - The world's own child-floor calls go through `front.proxy`, which already forwards the actor in `X-Crew-Floor-Actor` (`front.py:166-167`).
@@ -482,7 +546,7 @@ The world MUST NOT fork the floor's heavier editors. For v1, Vault, Credentials,
 
 | Mutating | Endpoint |
 |---|---|
-| yes | `PUT /api/world` (layout only); `POST /api/world/rooms`, `/api/world/train`, `/api/world/command`, `/api/world/demolish`; `POST /api/jobs` (all verbs, including the new `chair-init`, `up-all`, `down-all`); `POST /f/<id>/api/command` (every action); `POST /api/policy`; `POST /api/planner/approve`; `POST /api/queue/approve`, `/dismiss`, `/reject`; `POST /api/fleets`; the engine routes |
+| yes | `PUT /api/world` (layout only); `POST /api/world/rooms`, `/api/world/train` (and `DELETE …/train/<id>`), `/api/world/command`, `/api/world/demolish`, `/api/world/discharge`; `POST /api/jobs` (all verbs, including the new `chair-init`, `up-all`, `down-all`); `POST /f/<id>/api/command` (every action); `POST /api/policy`; `POST /api/planner/approve`; `POST /api/queue/approve`, `/dismiss`, `/reject` (and `crew queue reject`); `POST /api/fleets`; the engine routes |
 | no | every `GET` listed in §3 and §4 |
 
 Rules:
@@ -491,7 +555,7 @@ Rules:
 - **CSRF.** The floor relies on HTTP Basic auth, which browsers attach automatically to same-origin requests, and `read_json_body` (`server.py:261-270`) does not check `Content-Type`. A cross-site `<form enctype="text/plain">` can therefore deliver a JSON-shaped body. Every new mutating route MUST require `Content-Type: application/json` and a custom header `X-Crew-Floor: 1` (which forces a CORS preflight that the floor never grants), and SHOULD reject a request whose `Sec-Fetch-Site` is `cross-site`. The world page sends both headers. This gap exists today on `/api/command`, `/api/jobs` and the rest. It MUST be raised as a separate Discussion, and MUST NOT be fixed silently inside a world PR.
 - **No secrets.** The world never sends or displays a credential. Training's pool option sends only an entry name. A login value is entered only in the floor's Credentials panel.
 - **Untrusted text.** Box names, notes, issue titles, log lines and finding text are attacker-influenced (a PR title reaches a caption). HTML MUST be set with `textContent` or escaped. Canvas textures (signs, labels) are safe by construction, but MUST cap length.
-- **Headers.** Keep `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer` (`server.py:300-301`), and add a CSP for `/world/`: `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; worker-src blob:`. No third-party origin is allowed, which the vendoring makes true.
+- **Headers.** Keep `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer` (`server.py:300-301`), and add a CSP for the world and phone pages: `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; worker-src blob:`. No third-party origin is allowed, which the vendoring makes true.
 - **The examples fallback.** Under the shipped `examples/` fallback the floor refuses to serve (#244). The world inherits that refusal and MUST NOT offer a builder over a definition nobody wrote.
 
 ---
@@ -500,17 +564,22 @@ Rules:
 
 | Aspect | DEMO | LIVE |
 |---|---|---|
-| How it is chosen | `file://` (standalone build); or served with no `/api/world/state` (a static server); or `?demo=1` | Served by `crew floor` and `/api/world/state` answers `200` with `live: true` |
+| How it is chosen | The start screen's **Load demo host** (in LIVE, a sandboxed preview); or `?demo=1`; or served by a plain static server where no `/api/world/state` answers (development only). There is no `file://` mode and no standalone build (Q12). | Served by `crew floor` and `/api/world/state` answers `200` with `live: true` |
 | Badge | `◈ DEMO DATA` | `◈ LIVE`, or `◈ STALE` after two missed polls |
 | Data | `fleet-floor/world/src/demo.js`: a fixed dataset shaped **exactly** like `/api/world/state`, `/api/queue`, `/api/sentinel`, `/api/spend`… (ported from the prototype's `ZONES`, `SUST`, `ACCTS`, `LEAD`, but with crew's field names) | the collector |
 | Simulation | Allowed and labelled: the sustainment loop (findings → diagnosis → remedy), state shuffles, the training timer | **None.** Every change comes from a poll |
-| World layout | `localStorage` key `fleetworld.demo.v1`; **Load demo world** and **Build your own** | `GET/PUT /api/world`; **Arrange automatically** for unplaced fleets |
+| World layout | in memory, or `localStorage` key `fleetworld.demo.v1`; **Load demo host** and **Build your own** (the builder in the sandbox) | `GET/PUT /api/world`; **Arrange automatically** for unplaced fleets |
 | Actions | Simulated locally, toasted "demo: nothing was sent" | Real, with confirm tiers (§8.2) |
-| Start screen | Load demo world / Build your own | Skipped when the host's world has buildings. Otherwise, builder mode with "your host has N fleets not on the map" |
+| Start screen | Load demo host / Build your own | Skipped when the host's world has buildings. Otherwise, builder mode with "your host has N fleets not on the map". **Load demo host** is still offered, and opens the sandbox. |
 
 - The demo dataset MUST pass the same schema validation as live answers. A test feeds the demo objects through the page's live `apply*` functions, so the two paths cannot drift. This is the floor's rule that the switch hides the mode from everything downstream (`app.js:1679`: "Server unit -> the record every panel already reads").
 - A served page whose `/api/world/state` answers `401` MUST NOT fall back to DEMO. It says "unauthorized". A collector that answers with zero fleets is LIVE and empty, not DEMO (the floor's rule at `app.js:1750-1759`).
 - In demo mode the role rule still holds: demo members carry `role` and `agent`, and droids are chosen by `role`.
+- **The demo inside LIVE (Q12 kept the in-app demo).** In LIVE, **Load demo host** MUST open a sandbox that cannot reach crew:
+  - every request goes to the in-page demo store, and `api()` refuses non-GET calls while the sandbox is open (asserted by a test);
+  - the DEMO badge is shown, and the layout is never PUT;
+  - **Leave demo** restores the live world and resumes polling.
+  Without these guards, the in-app demo would conflict with LIVE, because the prototype's demo overwrote the saved world. The guards resolve that conflict, and they are a requirement, not an option.
 
 ---
 
@@ -518,51 +587,54 @@ Rules:
 
 | # | Gap | Proposal | Section |
 |---|---|---|---|
-| G1 | Role served as `room`; multi-role lines; no droid-role verdict | `roles[]`, `role`, `fleet` on every unit | 3.2, 4.7 |
+| G1 | Role served as `room`; multi-role lines accepted; no droid-role verdict | **one role per member** enforced for project fleets (Q3); `role`, `role_error`, `roles`, `fleet` on every unit | 3.2, 4.7 |
 | G2 | No host-wide aggregate | `GET /api/world/state` | 4.1 |
 | G3 | No server-side world layout | `GET/PUT /api/world`, `<data dir>/world/world.json` | 4.2, 6 |
 | G4 | Biome at bootstrap | `crew service setup --biome`, `WORLD_BIOME` in `service.conf` | 6.2 |
 | G5 | Seats and slot colours | `world.json.seats` | 6.3 |
-| G6 | Fleet removal | `crew fleet rm <id>` (deletes the fleet; decided 2026-12-05), `POST /api/world/demolish` | 3.6, 4.3 |
+| G6 | Fleet removal | `crew fleet rm <id> [--chair]` (deletes the fleet; Q6, Q8), `POST /api/world/demolish` | 3.6, 4.3 |
 | G7 | Chair init from the floor | job verb `chair-init` | 3.6, 4.3 |
 | G8 | Host-wide Up/Down, Start/Stop all | job verbs `up-all`/`down-all`; `POST /api/world/command` | 3.6, 4.3 |
 | G9 | Training as one action | `POST /api/world/train` | 3.6, 4.3 |
 | G10 | Diagnoses | `GET /api/sentinel/diagnoses` | 3.4, 4.5 |
 | G11 | Remedy history and state | `GET /api/mechanic/remedies` | 3.4, 4.5 |
 | G12 | Cleared findings | `cleared[]` on `/api/sentinel` | 3.4 |
-| G13 | Reject a proposal or remedy | `POST /api/queue/reject` | 3.5 |
+| G13 | Reject a proposal or remedy | `POST /api/queue/reject` plus `crew queue reject` (Q7) | 3.5, 4.5 |
 | G14 | Host-wide activity feed | `GET /api/world/activity` | 3.5, 4.4 |
 | G15 | Repository boards (ready, open PRs) | `GET /api/world/boards` | 3.5, 4.6 |
 | G16 | Spend by role | `by_role` in `store.spend` | 3.5 |
 | G17 | Planner plans and cross-repo lists | `plans[]`, `cross_repo[]` on `/api/planner` | 3.4 |
 | G18 | Host name | `host.name` in `/api/world/state` | 3.1 |
 | G19 | CSRF hardening (floor-wide) | JSON content type plus `X-Crew-Floor` header; a separate Discussion | 8.2 |
-| G20 | `roles.md` says vendor colour | update the Embodiment column | 1 |
+| G20 | `roles.md` says vendor colour | update the Embodiment column to role droids; the vendor units retire with the Call and Cell | 1 |
 | G21 | One fleet = one repository (#932 blocker) | a project fleet's `repos.txt` holds exactly one work entry: refused by `registry-set` and `crew init --fleet --repo`, reported by `crew status` for existing fleets | 0.3, 3.1 |
 | G22 | ~~Seat capacity 1 to 10 (#932)~~ | Not needed: seats are fixed at 10 (decided 2026-12-05) | 3.2 |
 | G23 | Training queue and refund (#932) | `POST/GET /api/world/train`, cancel while queued; `train-queue.json` | 3.6 |
 | G24 | Health as one served decision | `hp` on each unit (§3.7) | 3.7 |
+| G25 | Box deletion | `crew box rm <box>` (unhire, stop, delete the box and everything belonging to it; Q6); `POST /api/world/discharge` | 3.6, 4.3 |
+| G26 | The world as the floor | `/` serves the world; `/phone/` serves the extracted phone app; redirects for every old address; the parity checklist | 7.4, 7.5 |
+| G27 | A stopped training queue needs a person | Needs you source `world` (Retry, Remove) | 3.6, 4.5 |
 
 ---
 
-## 11. Open questions for the product owner
+## 11. Questions for the product owner: all decided
 
-Q1, Q4, Q6 and Q9 were answered by the product owner on 2026-12-05. Their rows record the decision, which is binding. The other questions keep their defaults until answered.
+The product owner answered Q1, Q4, Q6 and Q9, then every remaining question, on **2026-12-05**. Every row records a binding decision. The spec above is written to them. A later change goes through the product owner and this table.
 
-| # | Question | Default if unanswered |
+| # | Question | Decision |
 |---|---|---|
-| Q1 | One fleet = one repository. | **Decided 2026-12-05: yes, one repository per fleet.** Crew enforces it: `registry-set kind=work` refuses a second entry. Existing multi-repository fleets are drawn closed with "needs one repository" until the operator splits them. There is no automatic migration. |
-| Q2 | #932 says "no Call page and no Cell page". Should the world eventually **replace** the Call and Cell on the desktop, or stay a sibling at `/world/`? Should it also be reachable per fleet? | Sibling first (§7.1). Replacing the Call/Cell is decided after M9, on evidence. The per-fleet URL redirects to `/world/` with that building open. |
-| Q3 | A member with **several roles** (`builder,reviewer`): one droid (which?) or a combined badge? | The first droid role listed draws the droid. The card lists all roles. |
-| Q4 | Seat capacity. | **Decided 2026-12-05: fixed at 10.** A fleet uses up to 10 members. It is not a field and cannot be changed. The world refuses training at 10, and longer rosters go to the overflow strip. |
-| Q5 | **Training** needs a login: is pool assignment mandatory to "finish" training, or does the droid stand at its seat as **held / LOGIN NEEDED** until a human logs it in? | It stands as held with LOGIN NEEDED. The bar completes at hired. |
-| Q6 | Demolish: archive or delete the fleet? | **Decided 2026-12-05: delete it.** To bring it back, place the building again. Members are discharged first, and **discharge deletes their boxes and everything belonging to them** (decided 2026-12-05). Demolish is normally done on an empty building (e.g. during construction); discharge is the escape hatch for a building that still has droids. |
-| Q7 | **Dismiss** on planner and mechanic items: add a reject verb to crew, or show Approve only? | Approve only, plus "open issue". `/api/queue/reject` after the owner agrees. |
-| Q8 | May a **host building** be demolished while its chair is the scheduler's reserved slot? Does demolishing Planner HQ unhire the planner? | Allowed only with the typed name. It unhires the chair and archives its fleet. |
+| Q1 | One fleet = one repository? | **Decided 2026-12-05: yes, one repository per fleet, enforced.** `registry-set kind=work` refuses a second entry. Existing multi-repository fleets are drawn closed with "needs one repository" until the operator splits them. There is no automatic migration. |
+| Q2 | Should the world replace the Call and the Cell on the desktop (#932: "no Call page and no Cell page")? | **Decided 2026-12-05: B. Fleet World is the new floor.** It is the floor's main desktop page at `/`, and the 2D Call and Cell desktop views are retired within this project (doc 10, M10: parity checklist §7.5, redirects §7.4, dead code and tests removed, README and docs updated). The phone view stays as its own simple app (`/phone/`), per #932. |
+| Q3 | A member with several roles? | **Decided 2026-12-05: B. One role per member.** Crew refuses a multi-role line in a project fleet. Existing multi-role lines are reported and drawn as a role-less placeholder with a warning until fixed. There is no droid-choice heuristic (§3.2). |
+| Q4 | Seat capacity? | **Decided 2026-12-05: fixed at 10.** A fleet uses up to 10 members. It is not a field and cannot be changed. The world refuses training at 10, and longer rosters go to the overflow strip. |
+| Q5 | When is training done? | **Decided 2026-12-05: A. When the box is created, set up and hired.** The droid then stands at its seat as LOGIN NEEDED until a human logs it in (§3.6, §5.3). |
+| Q6 | Demolish: archive or delete the fleet? | **Decided 2026-12-05: delete it.** To bring it back, place the building again. Discharge **deletes each member's box and everything belonging to it**, through the new `crew box rm`. Demolish normally happens on an empty building, and discharge is the escape hatch for one that still has droids. |
+| Q7 | Dismiss on planner and mechanic items? | **Decided 2026-12-05: B. Add a real reject verb:** `POST /api/queue/reject` and `crew queue reject`. Every Needs you item can be dismissed (§3.5, §4.5). |
+| Q8 | May a host building be demolished? | **Decided 2026-12-05: A. Yes,** with the typed name, in reverse build order (Mechanic shop, then Sentinel watch, then Planner HQ). It deletes the chair droid's box and its fleet, the same as a crew building (§3.6). |
 | Q9 | Host Stop all / Down: include the chairs? | **Decided 2026-12-05: yes,** they include the three chair droids. |
-| Q10 | Should the existing floor's Call/Cell eventually switch to **role droids** too? | No change in this project. Recorded as a follow-up discussion. |
-| Q11 | Ship the ~5 MB of assets in the installer payload, or as a separate release asset? | In the payload (the tree is already ~50 MB with `fleet-floor/dev/`). |
-| Q12 | Is the standalone demo HTML a **release artifact** (attached to each release), or developer-only? | Developer-only, built on demand. |
-| Q13 | Who may edit the layout: every operator login, or only the service admin? | Every operator login (the floor has no roles), journalled. |
-| Q14 | #932 open item: what a room shows when its fleet runs on **another host**. | Not drawn. A crew service is one machine (#822). Multi-host is a separate epic. |
-| Q15 | Training queue: should an enqueued item run unattended later (the enqueue counts as confirmation), or wait for the operator to confirm its plan when it reaches the head? | The enqueue confirms, because the dialog showed the plan summary. A plan that fails or goes stale at the head stops the queue and asks the operator. |
+| Q10 | Should the old Call/Cell switch to role droids? | **Decided 2026-12-05: covered by Q2.** They are replaced by the world, so there is no separate update. The vendor-robot conflict is resolved by retirement. |
+| Q11 | Where do the ~5 MB of assets ship? | **Decided 2026-12-05: A. In the installer payload.** |
+| Q12 | A standalone demo HTML? | **Decided 2026-12-05: no standalone demo build.** Only the app ships. The in-app demo ("Load demo host" on the start screen) stays, as a sandbox that cannot reach crew while LIVE (§9). This resolves the one conflict found: the prototype's demo overwrote the saved world. |
+| Q13 | Who may edit the layout? | **Decided 2026-12-05: A. Every operator login,** and every change is journalled (§6.1). |
+| Q14 | A fleet on another host? | **Decided 2026-12-05: A. Not drawn.** Multi-host is a separate epic. |
+| Q15 | Does enqueueing training count as confirmation? | **Decided 2026-12-05: A. Yes.** A stale or failed plan at the head of the queue stops the queue and asks in Needs you (§3.6). |

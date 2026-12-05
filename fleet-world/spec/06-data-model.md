@@ -200,7 +200,7 @@ The implementation MUST save on every operator decision listed above. Progress f
 - Writes are debounced by 1.5 s and record `at: Date.now()`. Failures are logged (`console.warn("world save", …)`) and never shown to the operator.
 - Everything degrades to localStorage only when `window.claude` is missing or either capability resolves `null`.
 
-In crew, the world document MUST be persisted server-side, per operator or per host ([01-overview.md](01-overview.md), doc 09). A local cache MAY be kept, keyed by host and operator, with the server copy authoritative.
+In crew, the world document MUST be persisted server-side, **one per host** (`<data dir>/world/world.json`, doc 09 §6), shared by every operator login, and every edit journalled (decided 2026-12-05, Q13). A local cache MAY be kept, keyed by host, with the server copy authoritative. Only the in-app demo host keeps its sandbox in `localStorage` (`fleetworld.demo.v1`). The platform db path is a prototype artifact and MUST NOT be ported.
 
 **Export** (`wExport`, `index.html:2209`) writes `JSON.stringify(wData(), null, 2)` as `fleet-world.json`. It goes through the `downloads` capability when present (toast "World exported" or "Export cancelled"); otherwise it uses a Blob URL and a temporary `<a download>` (revoked after 500 ms).
 
@@ -436,7 +436,7 @@ The world's own runtime record for a placed building (`newB`, `index.html:2039`)
 | moving | Place | ghost valid | standing (no construction) | save; toast "… moved" |
 | moving | Esc / cancel | — | standing at the original spot | — |
 | standing | Demolish (asks "Demolish · discharge N?") | `wbProt` is empty: no sentinel standing for the planner, no mechanic for the sentinel, no crew building for the mechanic | demolishing | discharge (section 5.3); closes if open; save; toast "Demolishing … · N discharged" |
-| demolishing | `p ≥ 1` | — | unplaced | save; toast "The … is gone" (crew: "· its crew waits, stopped, for a new building") |
+| demolishing | `p ≥ 1` | — | unplaced | save; toast "The … is gone" (crew: "· its crew waits, stopped, for a new building"; prototype only: live, the fleet is deleted) |
 
 Opening is orthogonal to the lifecycle and only allowed while standing:
 
@@ -516,10 +516,10 @@ The host droid's mesh is visible only while staffed (`consTick` sets `b.root.vis
 | held | Resume / Start / Wake | idle | crew | commands |
 | any | no tick from an awake box | silent | crew instruments | a one-off demo timer: `kimi-reviewer` goes silent 6 s after load (`index.html:2601`) |
 | silent | Restart | asleep, then idle after 2.6 s (spawn effect, log "restarted · signal back") | crew restart | `restart` command |
-| any but silent | its building is demolished | held, `doing = "discharged · its building is coming down"` | crew stop | `demoStart` |
+| any but silent | its building is demolished | held, `doing = "discharged · its building is coming down"` | the box is deleted (`crew box rm`; decided 2026-12-05) | `demoStart` |
 | any | remedy "restart <box>" runs | asleep, then idle after 2.6 s | host remedy | `runRemedy` |
 
-**Discharge semantics.** Demolishing a crew building *holds* its members; it does not delete them. They stay in the crew, unhoused, until a new building is placed for the crew. The confirm button counts them: "Demolish · discharge N?" with N = `Z.members.length`. The implementation MUST make the live meaning explicit (doc 09): stop the boxes, never delete the crew.
+**Discharge semantics.** Demolishing a crew building *holds* its members; it does not delete them. They stay in the crew, unhoused, until a new building is placed for the crew. The confirm button counts them: "Demolish · discharge N?" with N = `Z.members.length`. **This is superseded in the live product (decided 2026-12-05, doc 09 §3.6):** discharge **deletes** each member's box and everything belonging to it (`crew box rm`), and demolish then **deletes** the fleet (`crew fleet rm`). Demolish normally happens on an empty building; discharge is the escape hatch for one that still has droids. Host buildings follow the same rule, in reverse build order. The prototype's "held, unhoused" behaviour MUST NOT be ported.
 
 **Who counts as staffing** (section 6): `held` and `asleep` members count as present; `silent` members do not; members still in training do not exist yet.
 
@@ -606,9 +606,9 @@ The world is driven by changes in fleet state and by operator actions. The proto
 | train member | crew, role, seat? | `train` | crew hire |
 | cancel training | crew, entry | `cancelTrain` | crew cancel hire |
 | train host droid / cancel | host role | `hTrain` / `hCancel` | provision or cancel the host role (Q1) |
-| demolish with discharge | crew or host role, box list | `demoStart` | stop (hold) those boxes, then remove the building |
+| demolish with discharge | crew or host role, box list | `demoStart` | `crew box rm` each box, `crew fleet rm` the fleet, then remove the building (doc 09 §3.6) |
 | pause / resume, restart, wake, stop room, start room, pause all, restart all, wake all | box(es) | command handlers (`index.html:2826–2836`) | crew box actions |
-| approve / dismiss a need | need id | `need:ok`, `need:no` | crew approve; dismiss stays local (Q5) |
+| approve / dismiss a need | need id | `need:ok`, `need:no` | crew approve; dismiss is a crew reject for every source (`/api/queue/reject`, decided 2026-12-05) |
 | message a member | box, text | `MSGS` | crew messages |
 
 ### 7.3 UI side effects (all derived)
@@ -690,6 +690,6 @@ Everything below that is not "world" MUST come from crew in live mode. A demo mo
 - **Q2. Crew identity in the world document.** Which stable key does crew offer for a crew (id, repo slug)? What happens to a saved building whose crew is deleted: dropped silently, kept as an orphan shell, or shown as "unassigned"?
 - **Q3. Crew colours.** Are they assigned by the world (first free of eight, as the prototype does), stored in crew, or derived from a hash of the key? They must be stable across reloads and devices.
 - **Q4. Seed determinism across implementations.** Must an exported world reproduce the *same* scatter in the new implementation, or only the same seed number? If the former, the prototype's generator (`planetScatter`, `index.html:1975`, with its `bldRand` stream) becomes part of the format.
-- **Q5. Where dismissals live.** Should "Dismiss" on a need be a crew action (acknowledge) or a local view filter?
+- **Q5. Where dismissals live.** Should "Dismiss" on a need be a crew action (acknowledge) or a local view filter? **Decided 2026-12-05:** a crew action. A real reject verb (`POST /api/queue/reject`, `crew queue reject`) dismisses planner proposals, mechanic remedies and sentinel findings (doc 09 §3.5).
 - **Q6. Construction time.** Is construction purely cosmetic (8 s), or should it reflect real provisioning of the crew room (and then come from crew)?
-- **Q7. Per-operator vs per-host worlds.** The prototype keeps one world per person (`data/users/<id>/world`). If several operators share a host, do they share one layout?
+- **Q7. Per-operator vs per-host worlds.** The prototype keeps one world per person (`data/users/<id>/world`). If several operators share a host, do they share one layout? **Decided 2026-12-05:** yes. One world per host, every operator login may edit it, every change journalled (doc 09 §6).

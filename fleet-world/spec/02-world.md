@@ -834,7 +834,7 @@ Hover titles on the canvas, for non-building picks:
   - On start, if the platform copy differs from what loaded locally, is valid, and no `?world=` override is present, it is loaded quietly and the start screen is closed.
   - If the platform has nothing, the local world is written up.
   - Outside the viewer everything degrades to localStorage only.
-  - In crew, the equivalent MUST be the crew server's per-host world record (see `06-data-model.md`). The world belongs to the **host**, not the browser.
+  - In crew, the equivalent MUST be the crew server's per-host world record (`<data dir>/world/world.json`, doc 09 §6). The world belongs to the **host**, not the browser. The artifact platform path (`wPlatform`) MUST NOT be ported. `localStorage` is used only by the in-app demo host.
 - **Validation** (`wCheck`, `index.html:2131`). A world MUST be validated before loading:
   - a `buildings` array;
   - known types;
@@ -984,11 +984,13 @@ The prototype exposes hooks for headless screenshots. An implementation MAY keep
 
 ## Open questions
 
+Questions 2, 3, 5 and 8 were decided by the product owner on 2026-12-05 (doc 09 §11). The answers are noted inline.
+
 1. **Biome selection.** Who picks the biome, and when? The current plan is an admin at host bootstrap, later. Is the seed per host or per world, if a host could ever have several worlds?
-2. **World ownership.** In crew, is the world one per host (shared by everyone who views that host) or per user? The prototype stores it per user. The product intent suggests per host, with only admins able to edit.
-3. **Edit permissions.** Should non-admin viewers see World ▾ → builder, New empty terrain and Import at all?
+2. **World ownership.** In crew, is the world one per host (shared by everyone who views that host) or per user? The prototype stores it per user. The product intent suggests per host, with only admins able to edit. **Decided 2026-12-05:** one world per host, and every operator login may edit it, with every change journalled (doc 09 §6, Q13).
+3. **Edit permissions.** Should non-admin viewers see World ▾ → builder, New empty terrain and Import at all? **Decided 2026-12-05:** every operator login is an editor (Q13). There is no separate viewer role.
 4. **Camera rotation.** Should rotation in quarter turns (Q/E) be added, so that rotated buildings can be seen from their door side?
-5. **Demo in production.** Should "Load demo host" exist against a live fleet at all, or only in a sandbox or onboarding mode? Loading it would replace the real layout.
+5. **Demo in production.** Should "Load demo host" exist against a live fleet at all, or only in a sandbox or onboarding mode? Loading it would replace the real layout. **Decided 2026-12-05:** it stays in the app, and against a live host it opens a sandbox that never writes to crew or to the host's world (doc 09 §9, Q12). There is no standalone demo build.
 6. **First steps.** Persist the step completion per user, and retire the panel after completion?
 7. **Deep links.** Which deep links (`#room-N`, `#sentinel`) should become stable crew URLs?
-8. **Phone.** A simplified world map on phones, or none?
+8. **Phone.** A simplified world map on phones, or none? **Decided 2026-12-05:** none. Phones get the floor's own simple phone app (#932; doc 09 §7.4, Q2).
