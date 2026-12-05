@@ -567,6 +567,7 @@ Crew members are trained in their crew building (the rooms and droids docs cover
 ```
 
 - Demolish MUST ask for confirmation in place, stating how many droids it discharges.
+- **Decided (product owner, 2026-12-05): in the product, discharge deletes each member's box and everything belonging to it, and demolish deletes the fleet.** The prototype only holds (stops) crew members, which is a placeholder. Demolish is normally used on an empty building, typically one still under construction, and needs no discharge. Discharge is the escape hatch for a building that still has droids, so its confirmation MUST say the boxes will be deleted. See doc 09 §11 Q6.
 - **Crew building**: every member not silent becomes `held` (stopped), its activity text "discharged · its building is coming down"; the crew log records "building demolished · N members discharged and stopped". The crew and its members persist, unhoused; placing the building again rehouses them (held members count as present for status, 5.1).
 - **Host building**: the droid leaves: a floating "discharged" in `#ff8a7a` over it, its trained flag and any training in progress are cleared (`staff[kind] = 0`).
 - Demolition removes the building from the saved world immediately (a building being demolished is not written to the save).

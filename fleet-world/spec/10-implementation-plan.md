@@ -275,7 +275,7 @@ The order is a dependency order. M2 and M3 MAY overlap with M1 once M1's endpoin
 **Files.** `cli/crew` (new `cmd_fleet` or an `init`-sibling verb), `fleet-floor/server/floor/{fleets.py,front.py,world.py}`, `fleet-floor/world/src/demolish.js`, `README.md` (the verb), and `shared/docs/` if host maintenance is affected.
 
 **Acceptance.**
-- Demolishing a 3-member fleet on the stub unhires all three, empties the roster, and deletes the fleet directory. `GET /api/fleets` no longer lists it. Its boxes remain listed by `crew status` as off-roster and stopped.
+- Demolishing a 3-member fleet on the stub unhires all three, empties the roster, and deletes the fleet directory. `GET /api/fleets` no longer lists it. Its three boxes are deleted (discharge, decided) and no longer appear in `crew status`.
 - A failure at unhire #2 stops the sequence with an accurate report, and the building stays.
 - `crew fleet rm` refuses a fleet with a hired member.
 - Nothing is deleted on disk.
@@ -445,7 +445,7 @@ Fleet World is done when all of the following hold:
    - role droids.
 5. **The builder works end to end.**
    - Place Planner HQ → train the planner → Sentinel watch → Mechanic shop → found a room for a repository → train triage, builder and reviewer → the building goes closed → open → operating.
-   - Demolish a room → its members are discharged and the fleet deleted, with boxes kept stopped.
+   - Demolish a room → its members are discharged and the fleet deleted, and their boxes deleted (discharge deletes everything; decided).
    - All of it in LIVE against the stub, and the read-only half on a real host in the drill.
 6. **Operations work.** Needs you approve and dismiss; Scheduler, Policy, Spend, Jobs, Planner, Sentinel, Mechanic and Vault (or its link); Start all, Stop all, Up and Down (chairs excluded by default); member and room actions with claims and confirm tiers.
 7. **Fast and smooth.** Doc 07's budgets and §4.3's thresholds are met. No shader compiles after warm-up. No teleports.
