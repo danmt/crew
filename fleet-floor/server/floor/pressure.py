@@ -300,11 +300,16 @@ def fold_flow(pages, spend=None, now=None, days=7):
                               if r.get("state") in ("CHANGES_REQUESTED", "APPROVED", "COMMENTED")))
             runs = []
             for cm in ((pr.get("commits") or {}).get("nodes") or []):
-                for su in (((cm.get("commit") or {}).get("checkSuites") or {}).get("nodes") or []):
-                    for cr in ((su.get("checkRuns") or {}).get("nodes") or []):
-                        a, b = _epoch(cr.get("startedAt")), _epoch(cr.get("completedAt"))
-                        if a is not None and b is not None:
-                            runs.append((a, b))
+                commit = cm.get("commit") or {}
+                # The head's check runs, from its status rollup: the latest run
+                # of each check. A page cached before the rollup reads its suites.
+                found = list((((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []))
+                for su in ((commit.get("checkSuites") or {}).get("nodes") or []):
+                    found += ((su.get("checkRuns") or {}).get("nodes") or [])
+                for cr in found:
+                    a, b = _epoch((cr or {}).get("startedAt")), _epoch((cr or {}).get("completedAt"))
+                    if a is not None and b is not None:
+                        runs.append((a, b))
             if runs:
                 ci.append(max(b for _a, b in runs) - min(a for a, _b in runs))
         fleet = (js or {}).get("fleet")
@@ -336,12 +341,16 @@ def fold_flow(pages, spend=None, now=None, days=7):
         "cost_per_merged_usd": round(total_cost / allrows["merged"], 2) if allrows["merged"] and total_cost else None}}
 
 
+# One page per repository. GitHub refuses a query past its resource limits
+# ("Resource limits for this query exceeded"), so the head's checks come from
+# its status rollup, one connection, never suites x runs (#963): 50 PRs x 10
+# suites x 30 runs was refused on a busy repository.
 FLOW_QUERY = """query($owner:String!,$name:String!){repository(owner:$owner,name:$name){
 pullRequests(states:MERGED,first:50,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
 number createdAt mergedAt
 reviews(first:30){nodes{state}}
 closingIssuesReferences(first:3){nodes{timelineItems(first:30,itemTypes:LABELED_EVENT){nodes{... on LabeledEvent{createdAt label{name}}}}}}
-commits(last:1){nodes{commit{checkSuites(first:10){nodes{checkRuns(first:30){nodes{startedAt completedAt}}}}}}}
+commits(last:1){nodes{commit{statusCheckRollup{contexts(first:50){nodes{... on CheckRun{startedAt completedAt}}}}}}}
 }}}}"""
 
 
