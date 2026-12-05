@@ -7613,7 +7613,12 @@ function hudSync(){var A=window.FLOORAPP;if(!A)return;var L=hudLevel(),key=L.lv+
   if(L.fleet!==null&&L.fleet!==prev.fleet)A.setFleet(L.fleet,L.fleet?fleetSnap(L.fleet):window.FLEETWORLD.hostSnapshot());
   var st=A.state();
   if(L.lv==="member"){if(st.view!=="room"||st.box!==L.box)A.nav("#/m/"+encodeURIComponent(L.box));}
-  else if(st.view==="room")A.nav("#/");
+  else if(st.view==="room"){
+    /* the member stood on left the world's state before the HUD's own poll saw it: hand the HUD that snapshot, so it
+       says WHICH box went away and drops it from the board (applyFleet), rather than leaving the console in silence */
+    var gs=prev.lv==="member"&&prev.fleet===L.fleet&&L.fleet?fleetSnap(L.fleet):null;
+    if(gs&&gs.units.length&&!gs.units.some(function(u){return u.box===st.box;}))A.setFleet(L.fleet,gs);
+    if(A.state().view==="room")A.nav("#/");}
   hudChrome();}
 /* the HUD moved on its own: follow it */
 /* an address that names a building (route.js: /f/<id>/, #/b/<id>, an old Call tab): open it once the world has it, then the

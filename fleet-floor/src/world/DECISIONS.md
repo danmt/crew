@@ -230,3 +230,8 @@ which way this implementation went. "A" is what was built.
     passes left two walkers pinned in a corner at 0.96 in two runs of three.
     B: the six passes as ported, with a bar the stress walk missed half the
     time.
+41. **A member that vanishes is named.** A: when the world's own state loses the
+    member the console stands on, the world hands the HUD that snapshot, so
+    the HUD says WHICH box left the fleet and drops it from the board, as its
+    roster poll does (churn walk). B: the world going back to the building
+    alone, before the HUD's poll, in silence, with the box still on the board.

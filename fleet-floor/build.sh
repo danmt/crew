@@ -44,7 +44,7 @@ fonts() {
 # The assets, by name, size and content: the collector's allowlist, and the
 # name of the browser's asset cache (it changes whenever an asset does).
 manifest() {
-  LC_ALL=C ls assets | LC_ALL=C sort | grep -E '\.(glb|webp)$' | while read -r f; do
+  find assets -maxdepth 1 -type f \( -name '*.glb' -o -name '*.webp' \) -printf '%f\n' | LC_ALL=C sort | while read -r f; do
     printf '%s %s %s\n' "assets/$f" "$(wc -c < "assets/$f" | tr -d ' ')" "$(sha256 "assets/$f" | cut -c1-64)"
   done
 }

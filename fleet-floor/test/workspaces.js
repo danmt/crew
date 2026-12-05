@@ -124,15 +124,16 @@ const stubLines = () => (fs.existsSync(STUB_LOG) ? fs.readFileSync(STUB_LOG, 'ut
   // HELD until both tabs have seen it: a job of fixed length ended before the
   // other tab's poll on a slow runner, and the walk read that as no job bar.
   fs.writeFileSync(SLEEP_FILE, 'hold');
+  // A loaded runner took 14s from this click to the job starting: the waits allow for it.
   await a.click('[data-jobconfirm]');
-  await a.waitForFunction(() => document.querySelector('#jobbar.run .spin'), null, { timeout: 15000 }).catch(async (e) => {
+  await a.waitForFunction(() => document.querySelector('#jobbar.run .spin'), null, { timeout: 45000 }).catch(async (e) => {
     throw new Error(e.message + ' :: ' + JSON.stringify(await a.evaluate(async () => ({
       bar: (document.getElementById('jobbar') || {}).outerHTML, jobs: await (await fetch('/api/jobs')).text(),
       panel: (document.getElementById('jobstate') || {}).textContent, hash: location.hash }))) + ' stub: ' + stubLines().slice(-3).join(' / '));
   });
   ok('job bar: a running job shows a spinner', true);
   ok('job bar: it names the verb and the fleet', /crew up ws-two/.test(await a.textContent('#jobbar')) && /fleet second/.test(await a.textContent('#jobbar')));
-  await b.waitForFunction(() => document.querySelector('#jobbar.run'), null, { timeout: 15000 });
+  await b.waitForFunction(() => document.querySelector('#jobbar.run'), null, { timeout: 45000 });
   ok('job bar: another fleet\'s tab shows the host\'s running job', /fleet second/.test(await b.textContent('#jobbar')));
   ok('job bar: every job button there is held', await b.$eval('#g-up', (e) => e.disabled && e.classList.contains('jheld')));
   ok('job panel: a spinner while it runs', !!(await a.$('#jobstate .spin')));
