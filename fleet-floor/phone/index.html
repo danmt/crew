@@ -3696,11 +3696,12 @@ function refreshJobPanel(){
       JOB_REFRESHED[j.id]=1;
       if(PAGE.route==="member"&&PAGE.box===j.box)pageRefresh();
     }
-    if(j.plan&&j.state==="done"&&j.rc===0){
-      acts.innerHTML='<button class="lbtn" data-jobconfirm="'+esc(j.id)+'" data-verb="'+esc(j.verb)+'" data-box="'+esc(j.box||"")+'">Run '+esc(planRunText(j))+' — as planned above</button>';
-    }else if(j.plan&&!run){
-      acts.innerHTML='<div class="regnote">The plan did not succeed (exit '+esc(String(j.rc))+'): nothing to confirm.</div>';
-    }else acts.innerHTML="";
+    /* Rewritten only when it changes: the open panel refreshes every second,
+       and a confirm button replaced under the pointer loses the click. */
+    var ah=j.plan&&j.state==="done"&&j.rc===0
+      ?'<button class="lbtn" data-jobconfirm="'+esc(j.id)+'" data-verb="'+esc(j.verb)+'" data-box="'+esc(j.box||"")+'">Run '+esc(planRunText(j))+' — as planned above</button>'
+      :j.plan&&!run?'<div class="regnote">The plan did not succeed (exit '+esc(String(j.rc))+'): nothing to confirm.</div>':"";
+    if(acts.dataset.html!==ah){acts.innerHTML=ah;acts.dataset.html=ah;}
   }).catch(function(){});
 }
 /* What a plan's confirmation runs: its argv without the --dry-run. */

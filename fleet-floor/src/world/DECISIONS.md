@@ -235,3 +235,10 @@ which way this implementation went. "A" is what was built.
     the HUD says WHICH box left the fleet and drops it from the board, as its
     roster poll does (churn walk). B: the world going back to the building
     alone, before the HUD's poll, in silence, with the box still on the board.
+42. **A step that cannot end clear is not taken.** A: after the separating
+    passes, a walker still inside another goes back to where it last stood
+    clear (the one that is not a builder first), and waits. The west aisle is
+    one builder wide (3.16 m): a builder (2.5 m with its legs) and anyone else
+    side by side there cannot be pushed apart, only into the walls, which push
+    back. Stress after: worst 0.998-1.00 in 6 of 6 runs, stalls <= 3.
+    B: more passes; the walls win every time (CI saw 0.966).

@@ -199,10 +199,24 @@ function anchored(d){var u=d.u;return (d.ph&&d.ph!=="floor")||u.state==="silent"
 var COLPEN=0;
 /* until no pair overlaps: a walker pinned against a wall can only slide along the contact, which clears a few
    millimetres a pass, so a tight corner takes more passes than open floor (doc 07 B10: worst gap >= 1.00) */
-function collide(){for(var it=0;it<16;it++){COLPEN=0;collide1();if(it>=2&&COLPEN<.002)return;}
+function collide(){collidePasses();settleClear();}
+function collidePasses(){for(var it=0;it<16;it++){COLPEN=0;collide1();if(it>=2&&COLPEN<.002)return;}
   /* still touching (two walkers in a corner, each sliding along the other): one straight pass, no slide, so no body
      ends a step inside another; the few centimetres it may take from a wall's margin the next step's walk gives back */
   for(it=0;it<12;it++){COLPEN=0;collide1(true);if(COLPEN<.002)return;}}
+/* A step that cannot end clear is not taken (doc 07 B10). Where the walls leave no room to part (a builder, 2.5 m across,
+   and anyone else side by side in an aisle one builder wide), pushing apart only fights the walls: the walker that
+   yields goes back to where it last stood clear and waits, the builder last; if that is not enough, both go back.
+   A droid that moved further than a step since (seated, arranged, respawned) is not sent back. */
+function overlapPairs(){var o=[];for(var i=0;i<DROIDS.length;i++)for(var j=i+1;j<DROIDS.length;j++){var a=DROIDS[i],b=DROIDS[j];if(a.Z!==b.Z)continue;
+  if(anchored(a)&&anchored(b))continue;var ca=bodyC(a),cb=bodyC(b);if(Math.hypot(cb[0]-ca[0],cb[1]-ca[1])<pairR(a,ca,b,cb)-.002)o.push([a,b]);}return o;}
+function stepBack(d){if(anchored(d)||d.okx==null)return false;var p=d.root.position,m=Math.hypot(p.x-d.okx,p.z-d.okz);
+  if(m<1e-6||m>.75)return false;p.x=d.okx;p.z=d.okz;return true;}
+function settleClear(){for(var n=0;n<6;n++){var ov=overlapPairs();if(!ov.length)break;var moved=false;
+    ov.forEach(function(pr){var y=pr[0].u.role==="builder"&&pr[1].u.role!=="builder"?pr[1]:pr[1].u.role==="builder"&&pr[0].u.role!=="builder"?pr[0]:pr[1];
+      if(stepBack(y))moved=true;else if(stepBack(y===pr[0]?pr[1]:pr[0]))moved=true;});
+    if(!moved)break;}
+  DROIDS.forEach(function(d){var p=d.root.position;d.okx=p.x;d.okz=p.z;});}
 function collide1(straight){
   for(var i=0;i<DROIDS.length;i++)for(var j=i+1;j<DROIDS.length;j++){
     var a=DROIDS[i],b=DROIDS[j];if(a.Z!==b.Z)continue;
