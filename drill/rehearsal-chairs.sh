@@ -126,10 +126,19 @@ sed -i "s|^$MECHANIC_BOX $AGENT mechanic size=s\$|$MECHANIC_BOX $AGENT mechanic 
 for chair in sentinel mechanic; do
   b="$SENTINEL_BOX"; [ "$chair" = mechanic ] && b="$MECHANIC_BOX"
   MINTED="$MINTED $b"
-  "$CREW" --fleet "$chair" up "$b" >"$TMP/up-$chair.out" 2>&1
-  t "chairs: the $chair's box minted, started and hired on this tree" 0 "$?"
-  "$CREW" --fleet "$chair" creds push "$b" --entries "$REHEARSAL_CREDS" >"$TMP/creds-$chair.out" 2>&1
-  t "chairs: the pool logs the $chair in ($REHEARSAL_CREDS)" 0 "$?"
+  # rc32's sentinel `up` read red and cleanup deleted its output unread
+  # (#964): a red step prints its tail, and the leg stops there, since every
+  # later row reads a chair that never came up.
+  "$CREW" --fleet "$chair" up "$b" >"$TMP/up-$chair.out" 2>&1; step_rc=$?
+  t "chairs: the $chair's box minted, started and hired on this tree" 0 "$step_rc"
+  if [ "$step_rc" -ne 0 ]; then
+    echo "  read: crew --fleet $chair up $b, last lines:"; tail -n 20 "$TMP/up-$chair.out" | sed 's/^/    /'; exit 0
+  fi
+  "$CREW" --fleet "$chair" creds push "$b" --entries "$REHEARSAL_CREDS" >"$TMP/creds-$chair.out" 2>&1; step_rc=$?
+  t "chairs: the pool logs the $chair in ($REHEARSAL_CREDS)" 0 "$step_rc"
+  if [ "$step_rc" -ne 0 ]; then
+    echo "  read: crew --fleet $chair creds push $b, last lines:"; tail -n 20 "$TMP/creds-$chair.out" | sed 's/^/    /'; exit 0
+  fi
 done
 gh api -X PUT "repos/$HOME_R/collaborators/$BOT" -f permission=push >/dev/null 2>&1 || true
 box_in "$SENTINEL_BOX" -- bash -lc "gh api /user/repository_invitations --jq '.[] | select(.repository.owner.login == \"$OWNER\") | .id' \
