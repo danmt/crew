@@ -567,6 +567,23 @@ FAIL=$((FAIL + $(sed -n 's/^passed \([0-9]*\), failed \([0-9]*\)$/\2/p' <<<"$CHA
   t planner-duty-plan-pass "SESSION plan o/log" "$(cat "$DUTY_DIR/sessions")"
   t planner-duty-direct-autonomy-acts 1 "$(grep -c 'Act directly on plans' "$DUTY_DIR/prompt.plan")"
   t planner-duty-plan-stamped "$(date +%F)" "$(cat "$DUTY_DIR/.plan-last")"
+  # (#962) A home with no open issue, under duty.sh's own `set -euo pipefail`:
+  # the escalation elsewhere still buys its session and the tick lives. Not in
+  # an `||` list, where bash would switch `set -e` off and hide the exit.
+  DUTY_DIR="$TMP/lead-duty-empty"; mkdir -p "$DUTY_DIR"; REPOS_FILE="$DUTY_DIR/repos.txt"
+  printf 'o/log\n' >"$REPOS_FILE"; printf 'o/a\no/b\n' >"$DUTY_DIR/planner-repos.txt"
+  gh() {
+    case "$*" in
+      *"-R o/a "*"--label cross-repo"*) printf '3\t2026-12-04T08:00:00Z\tneeds the box first\n' ;;
+    esac
+  }
+  (
+    set -euo pipefail
+    PLANNER_PLAN_HOUR=23 WAKE_REASON=escalation#o/a#3 duty_planner >/dev/null
+    echo lived >"$DUTY_DIR/lived"
+  )
+  t planner-duty-empty-home-tick-lives lived "$(cat "$DUTY_DIR/lived" 2>/dev/null)"
+  t planner-duty-empty-home-still-wakes "SESSION planner o/log" "$(cat "$DUTY_DIR/sessions" 2>/dev/null)"
   suite_finish >"$TMP/lead.result"
 )
 LEAD_RESULT="$(cat "$TMP/lead.result" 2>/dev/null)"
