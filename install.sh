@@ -169,8 +169,8 @@ PAYLOAD_EXCLUDED_PATHS=(
   postmortems      # repo records
   protocols        # repo records
   shared/test      # the engine suite, run from a checkout — and `crew upgrade` pushes shared/ to every box
-  fleet-floor/dev  # the design-time asset map: 163 webp, 27 gif, 25 png, shipped only in dev/whiteboard.html
-  fleet-floor/src  # the page's sources; `crew floor` serves the committed index.html and CI asserts it fresh
+  fleet-floor/dev  # the world's vendoring tools (models into assets/); nothing in it is served
+  fleet-floor/src  # the pages' sources; `crew floor` serves the committed index.html, phone/ and assets/, and CI asserts them fresh
   fleet-floor/build.sh  # the src/ concatenator, whose only inputs are excluded above
   fleet-floor/test # the collector + page suite, run from a checkout
 )

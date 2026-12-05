@@ -1105,6 +1105,23 @@ case "${1:-}" in
       *) echo "stub-box: unhandled incus passthrough '$*'" >&2; exit 2 ;;
     esac ;;
   start) echo running > "$STATEDIR/$2.state"; echo "started $2" ;;
+  # `box rm [--force] <box>` — box's own delete (#932: crew box rm). The box
+  # and its snapshots go: the state reads `absent` from here on, as a box
+  # that was never made. A running box is refused without --force, as box
+  # refuses it; `<box>.rmfail` makes the delete fail, for the refusal paths.
+  rm)
+    shift
+    _force=0
+    [ "${1:-}" != --force ] || { _force=1; shift; }
+    _rst="$(state_of "${1:-}")"
+    if [ -z "${1:-}" ] || [ -z "$_rst" ] || [ "$_rst" = absent ]; then
+      echo "Error: Instance not found \"${1:-}\"" >&2; exit 1
+    fi
+    [ ! -e "$STATEDIR/$1.rmfail" ] || { echo "Error: failed to delete \"$1\"" >&2; exit 1; }
+    if [ "$_rst" = running ] && [ "$_force" -eq 0 ]; then
+      echo "Error: The instance is running; stop it first or use --force" >&2; exit 1
+    fi
+    echo absent > "$STATEDIR/$1.state"; echo "deleted $1" ;;
   snapshot) echo "snapshotted $2 as $3" ;;
   # `crew new` mints infrastructure only; the stub records the mint so a test
   # can assert the sizing/template arguments without owning an Incus (#75).

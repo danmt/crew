@@ -14,12 +14,12 @@ underneath.
 | Layer | Role | Clock | Embodiment |
 | --- | --- | --- | --- |
 | strategy | the operator | — | — |
-| operations: the plan | **planner** | daily, and on approvals | **ADMIRAL** on the **FLAG-1 bridge** |
+| operations: the plan | **planner** | daily, and on approvals | the planner droid, at its desk in the **planner** building of Fleet World |
 | operations: the day | **foreman** (0.1.5) | minutes | a projection in every view, full-screen on the wall: no droid, no room |
-| tactics | **triage, builder, reviewer** | the tick | droids in their rooms, in their vendor's colour |
+| tactics | **triage, builder, reviewer** | the tick | one role droid per member (a triage, a builder, a reviewer: the role picks the droid, never the vendor), in its fleet's room — one repository per room, one role per member |
 | sustainment | **instruments** (code) | every tick | the sentinel's gauges: no unit |
-| sustainment | **sentinel** | on a finding | **SQUIDDY** in the **static gallery** |
-| sustainment | **mechanic** | on a diagnosis that needs action | claude's droid until its own art lands |
+| sustainment | **sentinel** | on a finding | the sentinel droid, in the **sentinel** building |
+| sustainment | **mechanic** | on a diagnosis that needs action | the mechanic droid, in the **mechanic** building |
 
 ## The chairs
 
@@ -30,7 +30,7 @@ fleet cap, the scheduler admits it first, never stops it for room or
 idleness, and its memory comes off the budget before the fleets'. Each one's
 own repository goes first in its `repos.txt` (heavy-duty/log by default; the
 chairs tell their records apart by label). Every chair is a full member
-otherwise: hire, credentials and the pool, its Cell, Messages.
+otherwise: hire, credentials and the pool, its member console in the world, Messages.
 
 ### Planner (#938)
 
@@ -119,8 +119,8 @@ dismissed until it clears and opens again). The foreman will speak it.
 role and account, tokens by class, cost by the rate card (unpriced apart),
 each account's limit history, and sessions dying at launch. The agents run on
 subscription accounts, so an account's **weekly limit** is what stops work;
-dollars are the rate card's reading. The floor shows it on the Host tab, on a
-member's Cell and on the Call's plate; `FLEET_DAILY_TOKENS` (off by default)
+dollars are the rate card's reading. The floor shows it on the Host tab, in a
+member's console and on a building's console; `FLEET_DAILY_TOKENS` (off by default)
 holds a fleet's candidates past its daily tokens, never `attention`.
 
 ## Pressure (#945-#948)

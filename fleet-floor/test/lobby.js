@@ -1,18 +1,19 @@
-/* fleet-floor/test/lobby.js — the floor on a host with no fleets (#831),
+/* fleet-floor/test/lobby.js — the floor on a host with no fleets (#831, #932),
  * driven for real.
  *
  *   node lobby.js <base-url> <user> <pass>
  *
  * Run by test/floor/workspaces.sh against a collector whose fleet index is
- * empty. The lobby is the page at /, and its one action is New fleet: a bad id
- * is refused where it is typed, a good one makes the fleet and opens its page.
- * Prints `walk: N ok, M failed` last; the caller holds N to its recorded count.
+ * empty. The lobby page is gone (#932): `/` is the world, which on an empty
+ * host opens on its start screen, and Build your own opens the builder with
+ * the host buildings to place and no crew building to offer. The first fleet
+ * is then made the way the page's New fleet makes it (POST /api/fleets), and
+ * the world picks it up on its next read. Prints `walk: N ok, M failed` last;
+ * the caller holds N to its recorded count.
  */
-const { chromium } = require('playwright-core');
+const W = require('./worldpage');
 
 const [, , BASE, USER, PASS] = process.argv;
-const CHROME = process.env.PW_CHROME
-  || process.env.HOME + '/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome';
 let pass = 0; const fails = [];
 const ok = (name, cond, detail = '') => {
   if (cond) { pass++; console.log(`  ok   ${name}`); }
@@ -20,31 +21,34 @@ const ok = (name, cond, detail = '') => {
 };
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: CHROME });
-  const ctx = await browser.newContext({ httpCredentials: { username: USER, password: PASS }, viewport: { width: 1280, height: 800 } });
+  const browser = await W.launch();
+  const ctx = await browser.newContext({ httpCredentials: { username: USER, password: PASS }, viewport: { width: 1600, height: 1000 } });
   const errors = [];
   const p = await ctx.newPage();
   p.on('pageerror', (e) => errors.push(e.message));
-  await p.goto(BASE + '/');
-  ok('lobby: / says the host has no fleet', (await p.textContent('#lead')) === 'No fleets on this host yet.');
-  ok('lobby: titled for it', (await p.title()) === 'Fleet Floor · no fleet yet', await p.title());
-  ok('lobby: the id field has focus', await p.evaluate(() => document.activeElement && document.activeElement.id === 'fid'));
+  const resp = await p.goto(BASE + '/', { waitUntil: 'domcontentloaded', timeout: 180000 });
+  ok('empty host: / is the world, under its CSP', resp.status() === 200
+     && /default-src 'self'/.test(resp.headers()['content-security-policy'] || '') && (await p.title()) === 'Fleet World',
+     resp.status() + ' ' + (await p.title()));
+  ok('empty host: the world loads', await W.loaded(p));
+  const s = await p.evaluate(() => FLEETWORLD.stats());
+  ok('empty host: it opens on the start screen, nothing placed', s.start && s.placed === 0, JSON.stringify(s));
+  ok('empty host: the HUD is on the host, no fleet', await W.until(p, () => window.FLOORAPP && FLOORAPP.state().fleet === '', null, 10000));
 
-  // A bad id never leaves the page: the field's own pattern refuses it.
-  await p.fill('#fid', 'Bad Id');
-  await p.click('#go');
-  await p.waitForTimeout(300);
-  ok('lobby: a bad id is refused where it is typed', new URL(p.url()).pathname === '/', p.url());
-  ok('lobby: ...and no fleet was asked for', ((await (await ctx.request.get(BASE + '/api/fleets')).json()).fleets || []).length === 0);
+  await p.click('#wsown');
+  ok('empty host: Build your own opens the builder', await W.until(p, () => FLEETWORLD.stats().wb, null, 10000));
+  const keys = await p.$$eval('#wb [data-wbc^="place:"]', (b) => b.map((x) => x.dataset.wbc));
+  ok('empty host: the builder offers the Planner HQ and no crew building', keys.includes('place:planner')
+     && !keys.some((k) => /^place:crew:/.test(k)), keys.join(' '));
 
-  // A good one makes the fleet and opens its page.
-  await p.fill('#fid', 'first');
-  await Promise.all([p.waitForURL(BASE + '/f/first/', { timeout: 30000 }), p.click('#go')]);
-  ok('lobby: New fleet opens the fleet made', new URL(p.url()).pathname === '/f/first/', p.url());
-  await p.waitForFunction(() => document.getElementById('fleetsel').style.display !== 'none', null, { timeout: 30000 });
-  const opts = await p.$$eval('#fleetsel option', (o) => o.map((x) => x.value));
-  ok('first fleet: the switcher lists it, then New fleet', opts.join(' ') === 'first +new', opts.join(' '));
-  ok('first fleet: the page is titled for it', (await p.title()) === 'Fleet Floor · first', await p.title());
+  // The first fleet, as the page's New fleet asks for it.
+  const made = await p.evaluate(() => fetch('/api/fleets', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'first' }) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) })));
+  ok('first fleet: New fleet makes it, at its own address', made.status === 200 && made.body && made.body.url === '/f/first/', JSON.stringify(made));
+  await p.reload({ waitUntil: 'domcontentloaded' });
+  await W.loaded(p);
+  ok('first fleet: the world has it, its building yet to place', await W.until(p, () => (FLEETWORLD.fleets() || []).some((f) => f.id === 'first' && !f.placed), null, 60000),
+     JSON.stringify(await p.evaluate(() => FLEETWORLD.fleets())));
   ok('walk: no page error', errors.length === 0, errors.join(' | '));
 
   await browser.close();

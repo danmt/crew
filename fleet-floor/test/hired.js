@@ -18,17 +18,15 @@
  * the acceptance criterion — a console must appear without an operator
  * restarting `crew floor`.
  *
- * Everything below is read off the RENDERED PAGE: FLOORDEV.grid() reports the
- * cells the floor actually laid out, and the empty state is DOM. /api/fleet is
+ * Everything below is read off the RENDERED PAGE: the fleet's building in the
+ * world (#932) offers a member as a droid at a seat or a chip on its overflow
+ * strip, and those are what is counted; the counts are the HUD's tiles. /api/fleet is
  * read exactly twice, and only to prove the fixture is the fixture — a walk
  * that asserted the filter through the API would be green on the regression
  * #203 recorded, where every collector assertion held while the page lied.
  */
 const fs = require('fs');
-const { chromium } = require('playwright-core');
-
-const CHROME = process.env.PW_CHROME
-  || process.env.HOME + '/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome';
+const W = require('./worldpage');
 const [, , url, FIXTURE, USER, PASS] = process.argv;
 
 let failed = 0;
@@ -38,9 +36,7 @@ const ok = (name, cond, detail = '') => {
 };
 
 (async () => {
-  const browser = await chromium.launch({
-    executablePath: CHROME, args: ['--no-sandbox', '--disable-dev-shm-usage'],
-  });
+  const browser = await W.launch();
   const ctx = await browser.newContext({
     viewport: { width: 1400, height: 900 },
     httpCredentials: { username: USER, password: PASS },
@@ -48,9 +44,14 @@ const ok = (name, cond, detail = '') => {
   const page = await ctx.newPage();
   const pageErrors = [];
   page.on('pageerror', (e) => pageErrors.push(e.message));
-  await page.goto(url, { waitUntil: 'load' });
+  const base = new URL(url).origin;
+  await W.seed(base, USER, PASS);
+  await W.openFleet(page, base, 'default', { live: false });
 
-  const cells = () => page.evaluate(() => window.FLOORDEV.grid().n);
+  // What the building offers: its droids, and the overflow strip's chips.
+  const offered = () => page.evaluate(() => FLEETWORLD.droids().filter((d) => d.fleet === 'default').map((d) => d.box)
+    .concat(Array.from(document.querySelectorAll('#wover [data-wover]')).map((b) => b.dataset.wover)));
+  const cells = async () => (await offered()).length;
   const tiles = () => page.evaluate(() =>
     [].map.call(document.querySelectorAll('#tiles .tile'), (t) => ({
       label: t.querySelector('.l').textContent.trim(),
@@ -92,23 +93,14 @@ const ok = (name, cond, detail = '') => {
   ok('hired: the empty floor says none of them is hired',
      (await tileN('hired')) === '0', JSON.stringify(await tiles()));
 
-  const empty = await page.evaluate(() => {
-    const el = document.querySelector('#emptyfloor');
-    if (!el) return null;
-    const r = el.getBoundingClientRect();
-    return { on: el.classList.contains('on'), text: el.textContent.replace(/\s+/g, ' ').trim(),
-             visible: r.width > 0 && r.height > 0 };
+  /* The 2D floor's empty-state card is not drawn over the world (#932): the
+     building stands with its seats empty. The command that populates it is
+     still on the page, on the hired tile, where the operator reads the 0. */
+  const hiredTitle = await page.evaluate(() => {
+    const t = Array.from(document.querySelectorAll('#tiles .tile')).find((e) => /hired/i.test(e.textContent));
+    return t ? t.getAttribute('title') || '' : '';
   });
-  ok('hired: the empty floor is not a blank page', !!empty && empty.on && empty.visible,
-     JSON.stringify(empty));
-  /* The three things a fresh operator needs off a floor with nothing on it:
-     that this is a state and not a failure, how many boxes were declared, and
-     the command that turns one of them into a console. Argument 3 in #204's
-     "why it is not obvious" is a requirement on the fix, and this is it. */
-  ok('hired: the empty floor names the declared count',
-     /\b2\b/.test((empty && empty.text) || ''), (empty && empty.text) || '');
-  ok('hired: the empty floor names the command that populates it',
-     /crew hire/.test((empty && empty.text) || ''), (empty && empty.text) || '');
+  ok('hired: the empty building names the command that populates it', /crew hire/.test(hiredTitle), hiredTitle);
   await page.screenshot({ path: (process.env.SHOT_DIR || '/tmp') + '/hired-empty.png' });
 
   // ---- ...then triage appears ----------------------------------------------
@@ -130,33 +122,33 @@ const ok = (name, cond, detail = '') => {
      the one cell the grid drew and see whose console it is. `ROSTER` is inside
      app.js's IIFE and deliberately not reachable from here, which is the right
      shape — the page's answer to "whose console is this" is the console. */
-  const centre = await page.evaluate(() => {
-    const g = window.FLOORDEV.grid();
-    return { x: g.cell[0].x + g.tw / 2, y: g.cell[0].y + g.th / 2 };
-  });
-  await page.mouse.click(centre.x, centre.y);
-  const opened = await settle(async () =>
-    (await page.locator('body.room').count()) === 1, 8000);
+  /* A droid that has just appeared walks in to its seat, so it is clicked
+     where it is now, again if it moved from under the pointer, as an operator
+     would. */
+  const one = (await offered())[0];
+  let opened = false;
+  for (let k = 0; k < 6 && !opened; k++) {
+    const xy = await page.evaluate((b) => FLEETWORLD.screenOf('droid', b), one);
+    if (xy) await page.mouse.click(xy[0], xy[1]);
+    else await page.click(`#wover [data-wover="${one}"]`).catch(() => {});
+    opened = await settle(async () => (await page.locator('body.room').count()) === 1, 3000);
+  }
   const drawn = opened
     ? (await page.locator('#c-target').textContent()).replace('▸ MESSAGE ', '').trim()
     : null;
   ok('hired: the console that appeared belongs to the box that was hired',
      drawn === 'hf-nothired', String(drawn));
   await page.keyboard.press('Escape');
-  await settle(async () => (await page.locator('body.floor').count()) === 1, 4000);
+  await W.toBuilding(page);
   /* The counts move with it, and only the right one moves: the fleet did not
      grow, so `units` still reads two. A declared count that tracked the grid
      would be the silent omission this issue exists to prevent. */
   ok('hired: the declared count is unchanged by hiring',
      (await tileN('units')) === '2', JSON.stringify(await tiles()));
+  /* The tiles are the HUD's poll of /api/fleet, the droids the world's poll of
+     /api/world/state (#932): the same collector, read on two clocks. */
   ok('hired: the hired count follows the console onto the floor',
-     (await tileN('hired')) === '1', JSON.stringify(await tiles()));
-  const gone = await page.evaluate(() => {
-    const el = document.querySelector('#emptyfloor');
-    return el ? { on: el.classList.contains('on'), text: el.textContent.trim() } : null;
-  });
-  ok('hired: the empty state clears once a console is drawn',
-     !!gone && !gone.on && gone.text === '', JSON.stringify(gone));
+     await settle(async () => (await tileN('hired')) === '1', 40000), JSON.stringify(await tiles()));
   /* ...and the box that still does not exist is still SERVED. This is the
      drill's floor-vs-CLI agreement check reading the same payload: it fails a
      box outright with "not in /api/fleet", so a filter that reached the API

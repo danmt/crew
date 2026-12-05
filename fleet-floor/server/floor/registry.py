@@ -533,6 +533,20 @@ def _journal(actor, action, path, box, entries, added, removed):
     return True, ""
 
 
+def _one_repository(kind, clean):
+    """One fleet, one repository (#932, Q1): a project fleet's work registry
+    names exactly one. The host chairs are exempt — their home is the first
+    entry and the rest is what they watch. A legacy fleet with several keeps
+    running (and is reported); what it cannot do is save a second one."""
+    if kind != "work" or len(clean) <= 1:
+        return ""
+    from floor.roster import _project_fleet
+    if not _project_fleet():
+        return ""
+    return ("one repository per fleet: the work registry names one, not %d (%s) — "
+            "a second repository is a fleet of its own" % (len(clean), ", ".join(map(str, clean))))
+
+
 def set_fleet(kind, entries, actor=""):
     """Rewrite one fleet-wide registry. Returns (result, error).
 
@@ -551,6 +565,9 @@ def set_fleet(kind, entries, actor=""):
     with _LOCKS[kind]:
         source, own = _fleet_source(kind)
         clean, err = validate(entries, probe=set(read_entries(source)))
+        if err:
+            return None, err
+        err = _one_repository(kind, clean)
         if err:
             return None, err
         ok, why = _journal_writable()

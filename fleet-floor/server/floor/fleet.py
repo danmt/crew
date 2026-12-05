@@ -13,7 +13,9 @@ from floor import CREW_ROOT
 from floor import store as fleet_store
 from floor.roster import (CONFIG_DIR, FLOOR_VERSION, agent_conf_path, box_states,
                           read_roster, role_conf_path)
-from floor.units import build_unit, fmt_dur, stuck_verdict, unit_defaults
+from floor.units import (apply_role, build_unit, droid_behaviour, droid_hp, fmt_dur,
+                         stuck_verdict, unit_defaults)
+from floor.fleets import fleet_id_of
 from floor.boxentry import entry_mode, shell_hint
 
 
@@ -217,9 +219,14 @@ class Fleet:
             threads.append(t)
         for t in threads:
             t.join(PROBE_TIMEOUT_S + 15)
+        fid = fleet_id_of(CONFIG_DIR) or "default"
         for u in units:
             if u:
                 u["shell"] = shell_hint(u["box"], u.get("agent"))
+                # The world's additions (#932, doc 09 §4.7): the role decided
+                # here, from the roster line and the fleet kind, never from
+                # the vendor; and the behaviour and health it reads.
+                apply_role(u, fid)
         # The health panel's history (#899): each member's status, landed only
         # where it changed. A store that cannot take it costs the poll nothing.
         try:
@@ -436,6 +443,7 @@ class Fleet:
                 u["note"] = u["note"] or (
                     "heartbeat has not run for %s — the collector cannot reach "
                     "`box list`" % fmt_dur(age))
+                _rejudge(u)
                 units.append(u)
                 continue
             # A box that has missed PING_FAILS_TO_WEDGE pings in a row is
@@ -456,6 +464,7 @@ class Fleet:
                     p["fails"], p["err"])
                 u["note"] = ("%s · %s" % (ping_note, u["note"])
                              if u["note"] else ping_note)
+            _rejudge(u)
             units.append(u)
         return dict(snap, units=units)
 
@@ -478,3 +487,11 @@ class Fleet:
             except Exception as e:                          # noqa: BLE001
                 log("poll failed: %s" % e)
             time.sleep(max(5, self.interval - (time.time() - t0)))
+
+
+def _rejudge(u):
+    """The ping overlay changed what the unit says: its droid's behaviour and
+    health follow it (#932), decided by the same functions as at poll time."""
+    if "role_error" in u:
+        u["behaviour"], u["plate"] = droid_behaviour(u)
+        u["hp"] = droid_hp(u)

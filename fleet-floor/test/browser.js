@@ -1,7 +1,16 @@
 /* fleet-floor/test/browser.js — drive the real page and assert what it renders.
  *
- *   node browser.js <url> <outdir> [user] [pass]
- *   node browser.js file:///.../index.html shots        # DEMO mode
+ *   node browser.js <base-url> <outdir> [user] [pass]        # LIVE: the fleet's building
+ *   node browser.js <base-url>/?demo=1 <outdir> [user] [pass] # DEMO: the world's sandbox
+ *
+ * The floor's page is Fleet World (#932): the HUD this walks is app.js's, over
+ * the world, and the 2D Call and Cell renderer it used to walk is retired. A
+ * fleet is its building (`/?fleet=<id>`, where /f/<id>/ lands), a member is
+ * its console (#/m/<box>), reached from its droid or, past the room's ten
+ * seats, from the overflow strip. What was asserted about the 2D grid's cells
+ * (their layout, their scroll, the canvas byline, the god-view headroom rows,
+ * the state filter chips) went with it; what was asserted about the HUD stays,
+ * over the members the world offers.
  *
  * playwright-core against the cached chromium; no browser download. Basic auth
  * goes through httpCredentials, NOT credentials in the URL — Chrome refuses to
@@ -13,12 +22,11 @@
  * stayed text, that a disabled control is disabled. The screenshots are for
  * humans; the assertions are the test.
  */
-const { chromium } = require('playwright-core');
 const fs = require('fs');
+const W = require('./worldpage');
 const path = require('path');
 
-const CHROME = process.env.PW_CHROME
-  || process.env.HOME + '/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome';
+const CHROME = W.CHROME;
 const [, , URL_ARG, OUT_ARG, USER, PASS] = process.argv;
 /* FLOOR_TEST_READONLY=1 — render and navigate, but never touch a control.
    This walk is written for the stub fleet, where clicking Pause costs nothing.
@@ -81,82 +89,54 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
      Headed mode needs a display, so it stays opt-in and CI never sets it. */
   const HEADED = process.env.FLOOR_TEST_HEADED === '1';
   const SLOWMO = Number(process.env.FLOOR_TEST_SLOWMO || 0) || 0;
-  const browser = await chromium.launch({
-    executablePath: CHROME,
-    headless: !HEADED,
-    slowMo: SLOWMO,
-    args: ['--no-sandbox', '--disable-dev-shm-usage'],
-  });
+  const browser = await W.launch({ headless: !HEADED, slowMo: SLOWMO });
   const ctx = await browser.newContext({
     viewport: { width: 1600, height: 1000 },
     httpCredentials: USER ? { username: USER, password: PASS } : undefined,
   });
   const page = await ctx.newPage();
 
-  /* Observe the shipped canvas call, not the label-producing helper. This is
-     installed before the page loads so removing drawFloorHeader() from the
-     frame path makes the browser assertion red even though FLOORDEV.header()
-     can still describe what the disconnected painter would have drawn. */
-  await page.addInitScript(() => {
-    window.__floorHeaderPaint = [];
-    window.__camHeadroomPaint = [];
-    const fillText = CanvasRenderingContext2D.prototype.fillText;
-    CanvasRenderingContext2D.prototype.fillText = function (text, x, y) {
-      /* The byline sits below the HUD's top frames (#930), so it is recorded
-         by what it says, wherever it lands, as well as anything in the top band. */
-      if (this.canvas && this.canvas.id === 'scene'
-          && (y <= 130 || /^crew |^version unavailable$|^scroll · click a unit to zoom in$/.test(String(text)))) {
-        const metrics = this.measureText(String(text));
-        window.__floorHeaderPaint.push({
-          text: String(text), x, y, align: this.textAlign,
-          viewportWidth: window.innerWidth,
-          width: metrics.width,
-          ascent: metrics.actualBoundingBoxAscent || 0,
-          descent: metrics.actualBoundingBoxDescent || 0,
-        });
-        if (window.__floorHeaderPaint.length > 200) window.__floorHeaderPaint.shift();
-      }
-      if (this.canvas && this.canvas.id === 'scene' &&
-          (/^(MEM|DISK)$/.test(String(text)) || /^\d+(?:\.\d+)?\/\d+(?:\.\d+)?G$/.test(String(text)))) {
-        window.__camHeadroomPaint.push(String(text));
-        if (window.__camHeadroomPaint.length > 400) window.__camHeadroomPaint.shift();
-      }
-      return fillText.apply(this, arguments);
-    };
-  });
-
   const consoleErrors = [];
+  const writes = [];
+  page.on('request', (r) => { if (!['GET', 'HEAD'].includes(r.method())) writes.push(r.method() + ' ' + r.url()); });
   page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
   page.on('pageerror', (e) => consoleErrors.push('pageerror: ' + e.message));
   page.on('dialog', (d) => d.accept());          // confirm() guards
 
   const shot = (n) => page.screenshot({ path: path.join(out, n + '.png') });
 
-  await page.goto(url, { waitUntil: 'load' });
+  /* The world first, then the fleet's building: the HUD this walk reads is on
+     the fleet only there. LIVE opens the host's home fleet (a building is
+     placed for it first if the layout has none — the stub host starts empty;
+     a read-only walk on a real host never writes one); DEMO is the world's
+     sandbox (?demo=1), its first crew building. */
+  const DEMO_URL = /[?&]demo=1/.test(url);
+  const base = new URL(url).origin;
+  let FID = '';
+  if (!DEMO_URL) {
+    const fl = await (await fetch(base + '/api/fleets', { headers: USER ? { Authorization: W.auth(USER, PASS) } : {} })).json();
+    FID = fl.home || ((fl.fleets || [])[0] || {}).id || '';
+    if (!READONLY || FIXTURE) await W.seed(base, USER, PASS);
+    await W.openFleet(page, base, FID, { live: false });
+  } else {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 180000 });
+    await W.loaded(page);
+    await W.until(page, () => FLEETWORLD.stats().mode === 'demo' && (FLEETWORLD.fleets() || []).some((f) => !f.chair && f.placed), null, 60000);
+    FID = await page.evaluate(() => FLEETWORLD.fleets().filter((f) => !f.chair && f.placed)[0].id);
+    await page.evaluate((id) => FLEETWORLD.openFleet(id), FID);
+    await W.until(page, (id) => FLOORAPP.state().fleet === id && FLEETWORLD.stats().open === id, FID, 60000);
+  }
   // Poll for the LIVE flip rather than guessing how long the first poll takes:
   // a fixed wait that expires early mislabels the MODE, and every branch below
   // is then testing the wrong thing. DEMO legitimately never flips, so the
   // timeout is the answer there, not a failure.
-  for (let w = 0; w < 12000; w += 250) {
+  for (let w = 0; w < (DEMO_URL ? 3000 : 30000); w += 250) {
     if ((await page.locator('.demo-badge.live').count()) > 0) break;
     await page.waitForTimeout(250);
   }
   // There are two badges (floor bar + room HUD); goLive() marks both.
   const LIVE = (await page.locator('.demo-badge.live').count()) > 0;
-  console.log(`  mode: ${LIVE ? 'LIVE' : 'DEMO'}${READONLY ? ' (read-only: controls not exercised)' : ''}`);
-  /* Past sixteen seats the Call shows squads by role (#930); every check below
-     reads the seats as canvas cells, so the walk asks for the grid, the way an
-     operator does (the room frame's toggle, G). */
-  if (LIVE) {
-    for (let w = 0; w < 8000; w += 200) {
-      if ((await page.locator('#gridtog').isVisible().catch(() => false))
-          || (await page.evaluate(() => window.FLOORDEV.grid().n)) <= 16) break;
-      await page.waitForTimeout(200);
-    }
-    if (await page.locator('#gridtog').isVisible().catch(() => false)) {
-      if ((await page.locator('#gridtog').getAttribute('aria-pressed')) !== 'true') await page.click('#gridtog');
-    }
-  }
+  console.log(`  mode: ${LIVE ? 'LIVE' : 'DEMO'} · fleet ${FID}${READONLY ? ' (read-only: controls not exercised)' : ''}`);
 
   // Record every command the page posts, so an assertion can name the box a
   // control actually addressed.
@@ -178,20 +158,20 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
   const lastSent = async () => (await sent()).slice(-1)[0] || {};
 
   // ---- floor --------------------------------------------------------------
-  /* The expected cell order comes from the collector, not from a test hook in
-     the app: /api/fleet is the same list, in the same order, that the page
-     laid the floor out from. In DEMO there is no collector, so there is
-     nothing to compare against and the identity check is skipped. */
+  /* The expected members come from the collector, not from a test hook in
+     the app: /api/fleet (the fleet's own, /f/<id>/api/fleet) is the same list,
+     in the same order, that the page built the room from. In DEMO the sandbox
+     answers for the collector, so the roster is the page's own. */
   const snapshot = LIVE
-    ? await page.evaluate(async () => {
-        const r = await fetch(location.origin + '/api/fleet');
+    ? await page.evaluate(async (id) => {
+        const r = await fetch(location.origin + '/f/' + id + '/api/fleet');
         return await r.json();
-      })
+      }, FID)
     : null;
   const roster = LIVE
     ? snapshot.units.map((u) => ({ box: u.box, agent: u.agent, room: u.room, state: u.state,
         hired: u.hired }))
-    : Array.from({ length: 7 }, (_, i) => ({ box: null, agent: null, room: null, state: null }));
+    : (await page.evaluate(() => Object.keys(window.FLOORDEV.states()))).map((box) => ({ box }));
   /* DECLARED vs DEPLOYED (#204). `roster` is what /api/fleet carries — every
      member, hired or not — and `shown` is the subset that gets a console. The
      two used to be the same list, and every assertion below that means "the
@@ -212,148 +192,24 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
      not, and a walk that read the empty floor as a broken renderer would fail
      the drill for doing the right thing.
 
-     So the emptiness is checked rather than assumed: an empty floor passes only
-     if the page SAYS it is empty and names the way out. Same assertion count
-     either way, because the floor in run.sh is exact. The stub fleet always has
-     boxes hired, so this run always takes the second branch. */
+     So the emptiness is checked rather than assumed: an empty building passes
+     only if it offers no member at all — no droid, no overflow — while the tiles
+     still count the roster. Same assertion count either way, because the floor
+     in run.sh is exact. The stub fleet always has boxes hired, so this run
+     always takes the second branch. */
   const emptyFloor = LIVE && !shown.length;
   const emptyState = emptyFloor
-    ? await page.evaluate(() => {
-        const el = document.querySelector('#emptyfloor');
-        if (!el) return null;
-        const r = el.getBoundingClientRect();
-        return { on: el.classList.contains('on'), visible: r.width > 0 && r.height > 0,
-                 text: el.textContent.replace(/\s+/g, ' ').trim() };
-      })
+    ? await page.evaluate((id) => ({ droids: FLEETWORLD.droids().filter((d) => d.fleet === id).length,
+        over: document.querySelectorAll('#wover [data-wover]').length }), FID)
     : null;
-  ok(emptyFloor ? 'floor: a fleet with nothing hired draws the empty state'
+  ok(emptyFloor ? 'floor: a fleet with nothing hired offers no member'
                 : 'floor: roster rendered',
-     emptyFloor
-       ? !!emptyState && emptyState.on && emptyState.visible && /crew hire/.test(emptyState.text)
-       : shown.length > 0,
+     emptyFloor ? emptyState.droids === 0 && emptyState.over === 0 : shown.length > 0,
      emptyFloor ? JSON.stringify(emptyState) : shown.length + ' units');
   if (LIVE) {
-    const header = await page.evaluate(() => window.FLOORDEV.header());
-    const paintedVersion = header.find((h) => /^crew /.test(h.text));
-    const actualPaint = await page.evaluate((label) =>
-      window.__floorHeaderPaint.some((p) => p.text === label.text
-        && p.x === label.x && p.y === label.y), paintedVersion);
-    ok('floor: the canvas header paints the serving host version',
-       !!paintedVersion && paintedVersion.text === snapshot.version && actualPaint,
-       `header=${paintedVersion && paintedVersion.text}, painted=${actualPaint}, api=${snapshot.version}`);
     ok('floor: the serving version is not dropped or hardcoded',
        snapshot.version === process.env.FLOOR_TEST_VERSION,
        `expected ${process.env.FLOOR_TEST_VERSION}, got ${snapshot.version}`);
-    const headroom = await page.evaluate(() => ({
-      measured: window.FLOORDEV.camHeadroom({fields:{
-        mem_total_mb:'8090', mem_avail_mb:'1844',
-        disk_total_mb:'61440', disk_used_mb:'48128',
-      }}),
-      absent: window.FLOORDEV.camHeadroom(null),
-      noMemory: window.FLOORDEV.camHeadroom({fields:{
-        disk_total_mb:'61440', disk_used_mb:'48128',
-      }}),
-      noDisk: window.FLOORDEV.camHeadroom({fields:{
-        mem_total_mb:'8090', mem_avail_mb:'1844',
-      }}),
-      painted: window.__camHeadroomPaint.slice(),
-    }));
-    eq('god view: memory is current/max', '6.1/7.9G', headroom.measured[0][1]);
-    eq('god view: disk is current/max', '47/60G', headroom.measured[1][1]);
-    eq('god view: an old engine gives MEM an em dash', '—', headroom.absent[0][1]);
-    eq('god view: an old engine gives DISK an em dash', '—', headroom.absent[1][1]);
-    eq('god view: an unreadable free gives MEM an em dash', '—', headroom.noMemory[0][1]);
-    eq('god view: an unreadable df gives DISK an em dash', '—', headroom.noDisk[1][1]);
-    ok('god view: the shipped canvas paints both headroom rows',
-       headroom.painted.includes('MEM') && headroom.painted.includes('DISK') &&
-         headroom.painted.some((x) => /^\d+(?:\.\d+)?\/\d+(?:\.\d+)?G$/.test(x)),
-       headroom.painted.join(', '));
-    for (let repeat = 1; repeat <= BYLINE_REPEATS; repeat++) {
-      for (const width of [1400, 1600]) {
-        await page.setViewportSize({ width, height: 1000 });
-        /* Plant a paint from the other width after the resize request. This is
-         the mutation that makes the ordering below bite: clearing before the
-         resize, or not clearing at all, mixes it into the measured frame and
-         fails the viewport-width check instead of depending on scheduler luck. */
-        await page.evaluate(({ text, staleWidth }) => {
-          const label = window.FLOORDEV.header().find((h) => h.text === text);
-          window.__floorHeaderPaint.push({
-            text: label.text, x: label.x, y: label.y, align: label.align,
-            viewportWidth: staleWidth, width: label.width, ascent: 8, descent: 2,
-          });
-        }, { text: snapshot.version, staleWidth: width === 1400 ? 1600 : 1400 });
-        const composition = await page.evaluate(({ version, width: targetWidth }) =>
-          new Promise((resolve) => requestAnimationFrame(() => {
-          // The first resized frame settles layout. Clear only after it has
-          // painted, then read both canvas observations and DOM rectangles in
-          // the following frame so two viewport geometries cannot mix.
-          window.__floorHeaderPaint = [];
-          requestAnimationFrame(() => {
-            const labels = window.FLOORDEV.header();
-            // This set is intentionally exact: the DOM fleetbar owns all other
-            // chrome, so reviving a legacy canvas brand or counter must fail.
-            const expected = [version, 'scroll · click a unit to zoom in'];
-            const wanted = new Set(labels.map((h) => h.text));
-            const paints = window.__floorHeaderPaint
-              .filter((p) => wanted.has(p.text))
-              .filter((p, i, all) => all.findIndex((q) => q.text === p.text
-                && q.x === p.x && q.y === p.y) === i)
-              .map((p) => {
-                let left = p.x;
-                if (p.align === 'center') left -= p.width / 2;
-                if (p.align === 'right' || p.align === 'end') left -= p.width;
-                return {
-                  text: p.text, viewportWidth: p.viewportWidth,
-                  rect: { left, right: left + p.width,
-                    top: p.y - p.ascent, bottom: p.y + p.descent },
-                };
-              });
-            const chrome = Array.from(document.querySelectorAll('.fleetbar *'))
-              .filter((el) => {
-                const r = el.getBoundingClientRect();
-                const s = getComputedStyle(el);
-                return r.width > 0 && r.height > 0 && s.display !== 'none'
-                  && s.visibility !== 'hidden';
-              })
-              .map((el) => {
-                const r = el.getBoundingClientRect();
-                return { name: el.id || el.className || el.tagName,
-                  rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom } };
-              });
-            const overlaps = [];
-            for (const paint of paints) {
-              for (const el of chrome) {
-                const a = paint.rect, b = el.rect;
-                if (a.left < b.right && a.right > b.left
-                    && a.top < b.bottom && a.bottom > b.top) {
-                  overlaps.push({ paint: paint.text, element: String(el.name),
-                    paintRect: a, elementRect: b });
-                }
-              }
-            }
-            const domChrome = document.querySelector('.fleetbar').textContent;
-            resolve({
-              targetWidth, measuredWidth: window.innerWidth,
-              labels: labels.map((h) => h.text), expected,
-              painted: paints.map((p) => p.text),
-              paintWidths: paints.map((p) => p.viewportWidth), overlaps,
-              domOwnsChrome: domChrome.includes('FLEET FLOOR')
-                && document.querySelectorAll('.fleetbar #tiles .tile').length > 0,
-            });
-          });
-          })), { version: snapshot.version, width });
-        const repetition = BYLINE_REPEATS > 1 ? ` (run ${repeat}/${BYLINE_REPEATS})` : '';
-        ok(`floor: canvas byline does not duplicate DOM fleetbar chrome at ${width}px${repetition}`,
-           composition.measuredWidth === width
-             && composition.paintWidths.every((paintWidth) => paintWidth === width)
-             && JSON.stringify(composition.labels) === JSON.stringify(composition.expected)
-             && composition.expected.every((text) => composition.painted.includes(text))
-             && composition.overlaps.length === 0
-             && composition.domOwnsChrome,
-           JSON.stringify(composition));
-      }
-    }
-    await page.setViewportSize({ width: 1600, height: 1000 });
   }
   /* Not just "the word units appears": that is true of an empty fleet too,
      because the tiles always render. Assert the count matches the roster.
@@ -367,40 +223,21 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
      LIVE ? String(roster.length) === tileUnits : /^[1-9]/.test(tileUnits || ''),
      `tile says ${tileUnits}, roster has ${roster.length}`);
 
-  /* The state chips filter the CANVAS by painting a scrim, so an active DOM
-     class says only which button was clicked. FLOORDEV.matched() reports the
-     set left undimmed by the shipped predicate. The adjacent tiles consume
-     that same predicate, and comparing their totals makes a second copy on
-     either side fail this walk as soon as the split changes. */
-  const openFilters = async () => {
-    if (!(await page.locator('.fchip[data-f="state"]').first().isVisible())) await page.click('#ftog');
-  };
+  /* The state split (#203, #611): each member's state as the HUD's tiles count
+     it, read from the shipped fleetState over the page's own roster (the 2D
+     floor's state filter chips are retired with it, #932). The tiles consume
+     the same split, so comparing their totals makes a second copy on either
+     side fail this walk as soon as the split changes. `stateMatches` is the
+     set the old filter chip of that name left undimmed. */
   const stateMatches = async (state) => {
-    await openFilters();
-    await page.locator(`.fchip[data-f="state"][data-v="${state}"]`).click();
-    return await page.evaluate(() => window.FLOORDEV.matched().slice().sort());
+    const m = await page.evaluate(() => window.FLOORDEV.states());
+    return Object.keys(m).filter((b) => state === 'all' || m[b] === state).sort();
   };
-  const stateChipWords = await page.locator('.fchip[data-f="state"]').evaluateAll((chips) =>
-    chips.map((c) => c.textContent.trim()));
-  eq('filter: state chips mirror the tile vocabulary',
-     JSON.stringify(['All', 'Working', 'Idle', 'Asleep', 'Held', 'Suppressed', 'Limited', 'Disarmed', 'Silent']),
-     JSON.stringify(stateChipWords));
-  await openFilters();
-  const stateChipBounds = await page.locator('.fchip[data-f="state"]').evaluateAll((chips) =>
-    chips.map((chip) => {
-      const rect = chip.getBoundingClientRect();
-      return { word: chip.textContent.trim(), left: rect.left, right: rect.right,
-        top: rect.top, bottom: rect.bottom, width: window.innerWidth, height: window.innerHeight };
-    }));
-  ok('filter: every state chip stays inside the CI viewport',
-     stateChipBounds.every((rect) => rect.left >= 0 && rect.top >= 0
-       && rect.right <= rect.width && rect.bottom <= rect.height),
-     JSON.stringify(stateChipBounds));
-  for (const state of ['all', 'working', 'idle', 'asleep', 'suppressed', 'limited', 'disarmed', 'silent']) {
-    await stateMatches(state);
-  }
-  await stateMatches('all');
-  ok('filter: every state chip is operable at the CI viewport', true);
+  const splitWords = await page.evaluate(() => Array.from(new Set(Object.values(window.FLOORDEV.states()))));
+  ok('state: every member\'s state is a word of the tile vocabulary',
+     splitWords.length > 0 && splitWords.every((w) =>
+       ['working', 'idle', 'asleep', 'held', 'suppressed', 'limited', 'disarmed', 'silent'].includes(w)),
+     JSON.stringify(splitWords));
 
   if (LIVE && FIXTURE) {
     /* floor/actions.sh proves wake-silent resumes ff-paused. Put that fixture back in
@@ -434,23 +271,23 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
     const allMatches = await stateMatches('all');
     const trio = ['ff-disarmed', 'ff-paused', 'ff-silent'];
     const amongTrio = (set) => set.filter((box) => trio.includes(box));
-    eq('filter: Disarmed selects the two deliberately-stopped fixtures',
+    eq('state: Disarmed is the two deliberately-stopped fixtures',
        JSON.stringify(['ff-disarmed', 'ff-paused']),
        JSON.stringify(amongTrio(disarmedMatches)));
-    eq('filter: Silent reserves the alarm for the silent fixture',
+    eq('state: Silent is reserved for the silent fixture',
        JSON.stringify(['ff-silent']), JSON.stringify(amongTrio(silentMatches)));
-    eq('filter: Suppressed selects the breaker-stopped fixture',
+    eq('state: Suppressed is the breaker-stopped fixture',
        JSON.stringify(['ff-suppressed']), JSON.stringify(suppressedMatches));
     // The recovered fixtures are absent by name, not by omission: ff-lim-failed
     // (a failed retry), ff-lim-restarted (a newer admitted START) and
     // ff-lim-recovered (a clean session) all carry limit evidence the engine
     // has since let go of, and the filter must not offer any of them as a
     // lane to go and unstick (#611 round 3).
-    eq('filter: Limited selects every current limit fixture',
+    eq('state: Limited is every current limit fixture',
        JSON.stringify(['ff-lim-breaker', 'ff-lim-budget', 'ff-lim-event',
                        'ff-lim-terminal']),
        JSON.stringify(limitedMatches));
-    eq('filter: All keeps all three offline fixtures reachable',
+    eq('state: All keeps all three offline fixtures',
        JSON.stringify(trio.slice().sort()), JSON.stringify(amongTrio(allMatches)));
     const stateTiles = await page.locator('#tiles .tile').evaluateAll((tiles) =>
       tiles.map((t) => ({
@@ -458,13 +295,13 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
         n: Number(t.querySelector('.n').textContent.trim()),
       })));
     const tileNumber = (label) => (stateTiles.find((t) => t.label === label) || {}).n;
-    eq('filter: Disarmed chip and tile count the same boxes',
+    eq('state: Disarmed split and tile count the same boxes',
        disarmedMatches.length, tileNumber('disarmed'));
-    eq('filter: Silent chip and tile count the same boxes',
+    eq('state: Silent split and tile count the same boxes',
        silentMatches.length, tileNumber('silent'));
-    eq('filter: Suppressed chip and tile count the same boxes',
+    eq('state: Suppressed split and tile count the same boxes',
        suppressedMatches.length, tileNumber('suppressed'));
-    eq('filter: Limited chip and tile count the same boxes',
+    eq('state: Limited split and tile count the same boxes',
        limitedMatches.length, tileNumber('limited'));
     eq('limited: terminal evidence is shouted from the god-view', 'LIMITED',
        await page.evaluate(() => window.FLOORDEV.alert('ff-lim-terminal')));
@@ -517,21 +354,23 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
        which expects the next recorded command to come from the open room. */
     await page.evaluate(() => { window.__sent = []; });
   } else if (!LIVE) {
-    const disarmedMatches = await stateMatches('disarmed');
-    const silentMatches = await stateMatches('silent');
-    const suppressedMatches = await stateMatches('suppressed');
-    const limitedMatches = await stateMatches('limited');
-    const allMatches = await stateMatches('all');
-    eq('demo: Disarmed selects no preview unit', JSON.stringify([]),
-       JSON.stringify(disarmedMatches));
-    eq('demo: Silent selects every offline preview unit',
-       JSON.stringify(['kimi-reviewer']), JSON.stringify(silentMatches));
-    eq('demo: Suppressed selects no preview unit', JSON.stringify([]),
-       JSON.stringify(suppressedMatches));
-    eq('demo: Limited selects no preview unit', JSON.stringify([]),
-       JSON.stringify(limitedMatches));
-    ok('demo: no zero LIMITED tile is rendered', !/limited/i.test(tilesText), tilesText);
-    eq('demo: All restores every preview unit', 7, allMatches.length);
+    /* The sandbox's members move (the demo ticks), so DEMO pins the split to
+       its own tiles, read in the same frame, not to names. */
+    const both = await page.evaluate(() => {
+      const m = window.FLOORDEV.states(), c = {};
+      Object.values(m).forEach((v) => { c[v] = (c[v] || 0) + 1; });
+      const t = {};
+      document.querySelectorAll('#tiles .tile').forEach((e) => {
+        t[e.querySelector('.l').textContent.trim()] = Number(e.querySelector('.n').textContent.trim());
+      });
+      return { c, t, n: Object.keys(m).length };
+    });
+    for (const st of ['disarmed', 'silent', 'suppressed', 'limited']) {
+      eq(`demo: ${st[0].toUpperCase() + st.slice(1)} split and tile count the same members`,
+         both.c[st] || 0, both.t[st] || 0);
+    }
+    ok('demo: no zero LIMITED tile is rendered', !!both.c.limited || !/limited/i.test(tilesText), tilesText);
+    eq('demo: All is every member the tile counts', both.t.units, both.n);
   }
   /* ...and the hired tile is the "visible count rather than a silent omission"
      half of #204: a box without a console is omitted from the grid and never
@@ -558,80 +397,10 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
   }
   await shot('01-floor');
 
-  /* Cell geometry comes from the layout itself: FLOORDEV.grid() reports where
-     every roster cell IS under the camera as it stands, plus the camera range.
-     The test used to mirror drawFloor()'s constants and re-derive positions,
-     and every layout change broke the mirror silently — the conference-grid
-     rework (vertical scroll, window-sized tiles) is exactly the kind of change
-     that would have clicked thin air for a whole walk. */
-  const gridAt = () => page.evaluate(() => window.FLOORDEV.grid());
-  const g0 = await gridAt();
-  const vh = await page.evaluate(() => window.innerHeight);
-  const camMax = g0.camMax;
-  /* A slot is clickable when its centre is clear of the fixed chrome: the
-     HUD's top frames (the grid starts below them, at mT) and the bottom
-     console overlay the canvas (#930). The console's height is the layout's,
-     so it is measured, not mirrored: a constant here went stale the day the
-     console grew from a hotbar into map, info and command plates. */
-  const CHROME_TOP = g0.mT;
-  const CHROME_BOT = await page.evaluate(() => {
-    const c = document.getElementById('callcon');
-    // The console is position:fixed, so offsetParent is always null: a
-    // hidden one (the phone) reads as a zero-height rect instead.
-    const r = c ? c.getBoundingClientRect() : null;
-    return r && r.height ? Math.ceil(window.innerHeight - r.top) + 8 : 110;
-  });
-  const slotsOnScreen = async () => {
-    const g = await gridAt();
-    return g.cell
-      .map((c) => ({ i: c.i, x: c.x + g.tw / 2, y: c.y + g.th / 2 }))
-      .filter((c) => c.y >= CHROME_TOP && c.y <= vh - CHROME_BOT);
-  };
-  // The floor scrolls VERTICALLY; a viewport-sized walk steps the camera down.
-  const stepPx = Math.max(150, vh - g0.th - CHROME_TOP - CHROME_BOT);
-  // The camera eases toward its target, so scrolling needs a settle wait.
-  // Absolute positioning: rewind to 0 first, then wheel forward by `cam`, so
-  // the camera lands somewhere known rather than "as far as it got".
-  /* #195 landed an independent fix for the same race while this PR was in
-     review, from the other end: FLOORDEV.cam() is a real hook, and settleCam
-     takes the target to converge ON rather than inferring convergence from a
-     window global. That is the better mechanism and it wins the merge — this
-     branch's version, which polled `window.floorCam` because app.js is inlined
-     as a classic script, is dropped. Both were chasing the same symptom; #195's
-     comment records "15/17 boxes reached, twice, on an idle box". */
-  /* The camera IS readable now: FLOORDEV.cam() (the whiteboard hook postdates
-     the "reading the real camera would need a test hook" decision below, and
-     the hook exists regardless). The fixed waits this replaced covered ~4
-     easing frames on a slow machine — the camera lands half-scrolled and a
-     cell-centre click falls in a gap: that was "15/17 boxes reached", twice,
-     on an idle box. (When this was written, a console dwell also expired
-     every visible portrait still, making post-Escape frames build-heavy;
-     stills are deterministic and permanent since #226, but the easing-vs-
-     fixed-wait race is real on its own.) Poll convergence; on timeout click
-     anyway — every caller still verifies by outcome. */
-  const camAt = () => page.evaluate(() => window.FLOORDEV.cam());
-  const settleCam = async (want) => {
-    for (let w = 0; w < 8000; w += 60) {
-      if (Math.abs((await camAt()) - want) < 0.75) return true;
-      await page.waitForTimeout(60);
-    }
-    return false;
-  };
-  const scrollTo = async (cam) => {
-    await page.mouse.move(700, Math.min(vh - CHROME_BOT, 400));
-    await page.mouse.wheel(0, -(g0.totalH + 2000));
-    await settleCam(0);
-    if (cam > 0) {
-      await page.mouse.wheel(0, cam);
-      await settleCam(Math.min(cam, camMax));
-    }
-  };
-  /* POLL, never sleep-and-hope. A fixed 700 ms for the room to open and 1200 ms
-     for the easing camera to settle is a margin, not a guarantee: on a loaded
-     CI runner a slow frame silently skipped a cell and the reachability count
-     failed. That produced two intermittent red heads on this PR (the paused-box
-     walk, then this one), which is how a suite teaches people to ignore it.
-     One retry per cell, because a miss is nearly always a frame, not a bug. */
+  /* POLL, never sleep-and-hope. A fixed wait for the console to open is a
+     margin, not a guarantee: on a loaded CI runner (and software GL draws a
+     frame in a few hundred milliseconds) a slow frame silently skipped a member
+     and the reachability count failed. */
   const settle = async (pred, ms = 6000, every = 100) => {
     for (let w = 0; w < ms; w += every) {
       if (await pred()) return true;
@@ -639,16 +408,9 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
     }
     return false;
   };
-  // Back out of a console to the floor. Every open/close pair goes through
-  // this, including the ones inside the search below: leaving a console open
-  // makes the next click land inside it instead of on a cell.
-  const leave = async () => {
-    // Esc peels one layer (#930): an open tab's panel, then the Cell.
-    for (let k = 0; k < 3 && (await page.locator('body.floor').count()) !== 1; k++) {
-      await page.keyboard.press('Escape');
-      await settle(async () => (await page.locator('body.floor').count()) === 1, k === 2 ? 4000 : 1500);
-    }
-  };
+  // Back out of a console to the building: Esc peels one layer (#930), an open
+  // tab's panel, then the member. Every open/close pair goes through this.
+  const leave = async () => { await W.toBuilding(page); };
   /* A Cell tab by its key (#930): Live (1) holds the console's widgets and its
      access buttons, Logs (7) its session history. */
   const cellTab = async (key, pane) => {
@@ -656,154 +418,93 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
     await page.keyboard.press(key);
     await settle(async () => await page.locator(`#pgpanes .pane[data-pane="${pane}"]`).isVisible().catch(() => false), 4000);
   };
-  /* NEVER click while a console is open.
-     `leave()` ran only after a SUCCESSFUL read, so a click whose room opened
-     just after its settle window closed left the console up. The next click
-     then landed INSIDE that console, where `body.room` is present and
-     `#c-target` still names the PREVIOUS box — so the settle reported success
-     and the walk recorded a read of a box it had already seen, while the cell
-     it was aiming at was never visited. That is `16 reads -> 16 distinct,
-     roster 17` with a DIFFERENT box missing each run (ff-noauth, ff-disarmed
-     and two others across four), and it gets likelier with every cell added,
-     because every cell is another chance for one settle to lose its race.
-     Escape is idempotent on the floor, so this costs one DOM read per click
-     and removes the class: whatever room appears after a click can only have
-     come from that click. */
-  const ensureFloor = async () => {
-    if ((await page.locator('body.floor').count()) === 1) return;
-    await leave();
-  };
-  // Re-open a unit recorded by the scan, by the position it was found at.
-  /* Re-entry SEARCHES for the box; it does not replay a position.
-     Saved (x, y, cam) cannot reliably reproduce a unit: scrollTo eases and
-     clamps, so the same coordinates under a slightly different camera open a
-     neighbour. Verifying that (the previous fix) correctly turned a silent
-     mis-assertion into an honest failure — `expected ff-firstrun, got null` —
-     but the replay itself is the unsound part. Try the saved spot first as a
-     fast path, then fall back to scanning slots until the wanted box opens. */
-  const openHere = async (x, y) => {
-    // Same guard as the scan (grok, round 1): re-entry can inherit a late-open
-    // room just as the walk could, and then reports the PREVIOUS box as this
-    // click's result. Closing the class on one half only leaves it live on the
-    // other, and enterAt()'s fast path is exactly where a stale console is
-    // most likely — it clicks a remembered position straight after a scroll.
-    await ensureFloor();
-    await page.mouse.click(x, y);
-    const opened = await settle(async () =>
-      (await page.locator('body.room').count()) === 1
-      && ((await page.locator('#c-target').textContent()) || '').includes('MESSAGE'), 4000);
-    if (!opened) return null;
-    return (await page.locator('#c-target').textContent()).replace('▸ MESSAGE ', '').trim();
-  };
+  const conTarget = async () => ((await page.locator('#c-target').textContent()) || '').replace('▸ MESSAGE ', '').trim();
+  /* A member's console, opened from what the building offers for it: its
+     overflow chip when it has no seat, else its address — the droid's click
+     goes to the same address (asserted on one droid below, by a real click).
+     Resolves to the box the console names, or null. */
   const enterAt = async (v) => {
-    // fast path: where we found it last time
-    await scrollTo(v.cam);
-    let got = await openHere(v.x, v.y);
-    if (got === v.got) return got;
-    if (got !== null) await leave();
-    // search: every on-screen slot at every camera step until the box appears
-    for (let cam = 0; ; cam = Math.min(cam + stepPx, camMax)) {
-      await scrollTo(cam);
-      for (const sl of await slotsOnScreen()) {
-        got = await openHere(sl.x, sl.y);
-        if (got === v.got) { v.x = sl.x; v.y = sl.y; v.cam = cam; return got; }
-        if (got !== null) await leave();
-      }
-      if (cam >= camMax) break;
-    }
-    return null;
-  };
-
-  // ---- identity: cell i must open box i, and its controls must target it ---
-  // Two boxes can share an agent+role (nothing forbids it), so a console keyed
-  // by anything but the box name silently shows — and CONTROLS — the wrong box.
-  /* Scan the floor in steps rather than assuming every cell is visible from
-     one end or the other. Two fixed passes (cam 0 and cam max) left a middle
-     cell unreachable once the fleet grew to 15 — and only on a slower runner,
-     where the camera lerp had not fully settled, so it passed locally and went
-     red in CI. Step until every index has been opened or progress stops. */
-  /* Walk by RESULT, not by assumed camera position.
-     The previous version computed each cell's x from the `cam` it had just
-     requested — but scrollTo() eases and clamps, so the camera is not exactly
-     where it was asked to be, and the click landed on a neighbour ("cell 8 is
-     ff-nothired but opened ff-stopped", "15 cells resolved to 14 distinct
-     boxes"). Reading the real camera would need a test hook in production
-     code, so instead: click each on-screen SLOT, record whichever box actually
-     opens, and assert the two properties that do not require knowing the
-     camera —
-       coverage: every DEPLOYED box is reachable, and
-       ordering: boxes read in layout order are consecutive in that same list,
-     which is what catches a cell rendering another unit's identity.
-     Deployed, not declared, since #204: the grid no longer draws a console for
-     a box that was never hired, so `shown` — not `roster` — is what these two
-     properties are about. */
-  const visible = [];
-  const seenBox = new Map();          // box -> first {i-ish slot} we saw it at
-  const orderViolations = [];
-
-
-  for (let cam = 0; ; cam = Math.min(cam + stepPx, camMax)) {
-    await scrollTo(cam);
-    const readHere = [];              // boxes read at this scroll position, in layout order
-    /* Every slot the grid reports is a real roster cell — the layout hook
-       enumerates cells, not grid positions, so there is no "half-empty last
-       column" case to special-case around. A slot that will not open is a
-       lost race, not an absence — retry it once with a longer budget instead
-       of silently recording the box as unreachable. */
-    for (const sl of await slotsOnScreen()) {
-      let opened = false;
-      for (const budget of [4000, 8000]) {
-        await ensureFloor();
-        await page.mouse.click(sl.x, sl.y);
-        opened = await settle(async () =>
-          (await page.locator('body.room').count()) === 1
-          && ((await page.locator('#c-target').textContent()) || '').includes('MESSAGE'), budget);
-        if (opened) break;
-      }
-      // A room that opened after its settle window must not be left up for
-      // the next click to land in.
-      if (!opened) { await ensureFloor(); continue; }
-      const box = (await page.locator('#c-target').textContent()).replace('▸ MESSAGE ', '').trim();
-      readHere.push({ box, i: sl.i });
-      if (!seenBox.has(box)) {
-        seenBox.set(box, true);
-        visible.push({ x: sl.x, y: sl.y, cam, got: box, expect: box });
-      }
+    await leave();
+    const chip = page.locator(`#wover [data-wover="${v.got}"]`);
+    if (await chip.count()) {
+      await chip.click();
+      if (await settle(async () => (await page.locator('body.room').count()) === 1
+          && (await conTarget()) === v.got, 8000)) return v.got;
       await leave();
     }
-    // Ordering: layout order must follow roster order. A cell rendering some
-    // other unit's identity breaks this without needing the camera value.
-    const idx = readHere.map((r) => shown.findIndex((u) => u.box === r.box));
-    for (let k = 1; k < idx.length; k++) {
-      // Increasing, not consecutive: a slot that failed to open is skipped,
-      // which leaves a gap and is not a rendering fault. Going BACKWARDS or
-      // repeating is — that is a cell showing another unit's identity.
-      if (idx[k] >= 0 && idx[k - 1] >= 0 && idx[k] <= idx[k - 1]) {
-        orderViolations.push(`${readHere[k - 1].box}(#${idx[k - 1]}) then ${readHere[k].box}(#${idx[k]})`);
-      }
+    return await W.openMember(page, v.got, 8000);
+  };
+
+  // ---- the building offers every deployed member, once ----------------------
+  /* What the building offers: a droid at a seat for the first ten, the
+     overflow strip for the rest (doc 09 §3.2: never hidden). Read out of the
+     page — the droids the world drew and the chips it lists — not out of
+     /api/fleet, then each one's console is opened from that offer, and the
+     box the console names is what is recorded. Deployed, not declared, since
+     #204: an unhired member gets no droid and no chip. */
+  await settle(async () => {
+    const o = await page.evaluate((id) => FLEETWORLD.droids().filter((d) => d.fleet === id).length
+      + document.querySelectorAll('#wover [data-wover]').length, FID);
+    return o >= shown.length;
+  }, 20000);
+  const offer = await page.evaluate((id) => ({
+    droids: FLEETWORLD.droids().filter((d) => d.fleet === id).map((d) => d.box),
+    over: Array.from(document.querySelectorAll('#wover [data-wover]')).map((b) => b.dataset.wover),
+  }), FID);
+  const offered = offer.droids.concat(offer.over);
+  const visible = [];
+  const seenBox = new Map();
+  for (const box of offered) {
+    let got = null;
+    for (const budget of [8000, 15000]) {
+      got = await enterAt({ got: box });
+      if (got === box) break;
+      void budget;
     }
-    if (seenBox.size >= shown.length) break;
-    if (cam >= camMax) break;
+    if (got === null) continue;
+    if (!seenBox.has(got)) {
+      seenBox.set(got, true);
+      visible.push({ got, expect: got, droid: offer.droids.includes(got) });
+    }
   }
-  await scrollTo(0);
-
-  ok('nav: layout order follows roster order', orderViolations.length === 0,
+  await leave();
+  /* Order: the overflow strip lists in roster order. A chip naming another
+     member's identity, or the strip shuffled under a poll, breaks this. */
+  const orderViolations = [];
+  const idx = offer.over.map((b) => shown.findIndex((u) => u.box === b));
+  for (let k = 1; k < idx.length; k++) {
+    if (idx[k] >= 0 && idx[k - 1] >= 0 && idx[k] <= idx[k - 1]) {
+      orderViolations.push(`${offer.over[k - 1]}(#${idx[k - 1]}) then ${offer.over[k]}(#${idx[k]})`);
+    }
+  }
+  ok('nav: the overflow strip follows roster order', orderViolations.length === 0,
      orderViolations.slice(0, 3).join('; '));
-
-  /* On an all-unhired fleet the correct number of cells is zero, and the
-     assertion that the floor said so is above. Everywhere else, a floor whose
-     cells will not open is exactly the failure this line is for. */
-  ok('nav: cells open', emptyFloor ? visible.length === 0 : visible.length > 0,
+  ok('nav: consoles open', emptyFloor ? visible.length === 0 : visible.length > 0,
      visible.length + ' distinct boxes entered');
-  // Scrolling is what makes this meaningful: without it the tail of the fleet
-  // is never clicked, and the tail is where the odd states live.
-  /* Name the boxes that were missed. "16/17" says a walk failed; it does not
-     say whether the renderer dropped a cell, the cell would not open, or the
-     scan never reached it — and those want three different fixes. */
+  /* Name the boxes that were missed: "16/17" says a walk failed, not whether
+     the world dropped a member or its console would not open. */
   const missed = shown.map((u) => u.box).filter((b) => !seenBox.has(b));
-  ok('nav: every deployed box is reachable by scrolling', seenBox.size === shown.length,
+  ok('nav: every deployed box is reachable from its building', seenBox.size === shown.length,
      `${seenBox.size}/${shown.length} boxes reached` +
      (missed.length ? ` — never opened: ${missed.join(', ')}` : ''));
+  /* ...and a droid is a real way in: a click on one opens ITS console. */
+  if (offer.droids.length) {
+    let clicked = null;
+    for (const box of offer.droids) {
+      await leave();
+      const xy = await page.evaluate((b) => FLEETWORLD.screenOf('droid', b), box);
+      if (!xy) continue;
+      await page.mouse.click(xy[0], xy[1]);
+      if (await settle(async () => (await page.locator('body.room').count()) === 1, 6000)) {
+        clicked = { want: box, got: await conTarget() };
+        if (clicked.got === box) break;
+      }
+    }
+    await leave();
+    ok('nav: a droid click opens that droid\'s console', !!clicked && clicked.got === clicked.want, JSON.stringify(clicked));
+  } else {
+    ok('nav: a droid click opens that droid\'s console', emptyFloor, 'no droid drawn');
+  }
   if (LIVE) {
     // Every deployed box appears exactly once across the scan. Combined with
     // the ordering check above, that is the identity property without needing
@@ -826,7 +527,7 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
        filter that hides nothing has not shipped; a filter that hides a stopped
        or unreachable box has INVERTED the issue — the hired-and-gone-dark box
        is the one an operator most needs on the page. */
-    const drawnButHidden = hiddenBoxes.filter((b) => seenBox.has(b));
+    const drawnButHidden = hiddenBoxes.filter((b) => seenBox.has(b) || offered.includes(b));
     ok('filter: an unhired box gets no console', drawnButHidden.length === 0,
        hiddenBoxes.length
          ? `hidden: ${hiddenBoxes.join(', ')}; wrongly drawn: ${drawnButHidden.join(', ') || 'none'}`
@@ -1472,15 +1173,17 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
         }
       }
     } else {
-      const woff = await page.evaluate(() =>
-        ['g-start', 'g-stop', 'g-wake', 'g-up', 'g-down', 'a-pause', 'a-restart', 'c-send']
-          .filter((id) => document.getElementById(id).classList.contains('woff')).length);
-      // Every control that does something. The pages' tabs (Crew, Repositories,
-      // Vault) open in DEMO too since #930, saying they are live-only; their
-      // writes need a collector either way.
-      eq('demo: all 8 controls disabled', 8, woff);
-      eq('demo: message box disabled', true, await page.locator('#c-in').isDisabled());
-      await shot('05-demo-disabled');
+      /* DEMO is the world's sandbox (#932), not a page with its controls
+         greyed out: a control works on the sandbox's own data and nothing it
+         does leaves the page. Driven, then the wire read. */
+      const nWrites = writes.length;
+      await page.click('#a-pause').catch(() => {});
+      await page.waitForTimeout(1500);
+      eq('demo: a control in the sandbox sends nothing to a collector', '', writes.slice(nWrites).join(' | '));
+      ok('demo: the console says DEMO DATA', await page.evaluate(() =>
+        Array.from(document.querySelectorAll('.demo-badge')).filter((b) => b.getClientRects().length)
+          .every((b) => /DEMO/.test(b.textContent))));
+      await shot('05-demo-sandbox');
     }
     await shot('03-console');
     await leave();

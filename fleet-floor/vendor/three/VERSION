@@ -1,0 +1,1 @@
+three.js r146 (npm three@0.146.0): build/three.min.js, examples/js/loaders/GLTFLoader.js, examples/js/utils/SkeletonUtils.js, the exact files the prototype loaded from cdn.jsdelivr.net/npm/three@0.146.0. Upgrading is its own PR. The meshopt decoder is not vendored: its WASM needs a CSP the page is not served with, so the models ship decoded (dev/demesh.cjs).

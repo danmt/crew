@@ -11,6 +11,11 @@ execs. This package holds what that file used to hold, one module per section
     fleet    the snapshot, refreshed by one background thread
     actions  operator control: the box-side scripts and do_command
     alerts   out-of-band notice when a box goes dark (#481)
+    jobs     the host's one job slot: a fleet's jobs and the host's (#932)
+    queue    Needs you: what waits on the operator, and its reject (#932)
+    world    Fleet World: the layout store, the state, training, rooms,
+             discharge, demolish, and the pages: the world at /, the phone
+             app at /phone/, and every old address redirected (#932)
     server   HTTP: the handler, serve() and main()
 
 This file carries only what the move itself breaks — the paths, which were

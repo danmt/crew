@@ -769,7 +769,10 @@ CMDS=(
   "gold^<box> [--force]^Snapshot a box as a gold image — cut PRE-login, credential-free^cmd_gold"
   "floor^[--port <n>] [--bind <a>] [--local] [--user <u>] [--pass <p>] [--roster <path>] [--interval <s>]^Serve the fleet-floor console on IP:PORT^cmd_floor"
   "service^setup [options] | check | teardown [--purge]^Make this machine's crew service (account, box grant, units), read it back, or remove it — as root^cmd_service"
-  "init^[config-dir] | --fleet <id>^Scaffold a new operator fleet definition, or a new empty fleet in the index^cmd_init"
+  "init^[config-dir] | --fleet <id> [--repo <owner/repo>]^Scaffold a new operator fleet definition, or a new empty fleet in the index^cmd_init"
+  "box^rm <box> [--logout] [--yes]^Discharge a member: unhire it, stop it, delete its box and everything belonging to it but its history^cmd_box"
+  "fleet^rm <id> [--chair] [--yes]^Delete an empty fleet: its roster, registries, store and journals; a host chair needs --chair, last built first^cmd_fleet"
+  "queue^[--json] | reject <planner|mechanic|sentinel> <ref> [--reason <text>]^Needs you: what waits on the operator, and the operator's no to a proposal, a remedy or a finding^cmd_queue"
   "profiles^^List the role and agent profiles this crew resolves^cmd_profiles"
   "help^[<command>]^This help, or 'crew help <command>' for one command^cmd_help"
 )
@@ -881,7 +884,7 @@ ONE SERVICE PER MACHINE (#822)
   stores under /var/lib/crew, boxes in its box project, the floor and the
   schedule as systemd units. Once per machine, as root:
       sudo crew service setup         account, group, box grant, units — no fleet:
-                                      the floor's New fleet makes the first (#831)
+                                      the floor's world builder makes the first (#831)
       sudo crew service check         read it back; exit 1 on drift
       sudo crew service teardown      units, rule and grant gone; data kept
   Members of the 'crew' group run crew as the service (it re-runs itself via
@@ -891,14 +894,27 @@ ONE SERVICE PER MACHINE (#822)
 SEVERAL FLEETS ON ONE HOST (#814)
 
   The service carries any number of fleets, /var/lib/crew/fleets/<id>/.
-      crew init --fleet <id>          a new, EMPTY fleet (or the floor's New fleet)
+      crew init --fleet <id> --repo <owner/repo>
+                                      a new, EMPTY fleet that works that one
+                                      repository (or the floor's New room)
       crew --fleet <id> <command>     run one command against that fleet
+      crew box rm <box> [--yes]       discharge a member: its box and everything
+                                      belonging to it deleted (its history kept)
+      crew fleet rm <id> [--yes]      delete an EMPTY fleet; a host chair needs
+                                      --chair, mechanic, sentinel, planner in turn
+      crew queue reject <source> <ref> [--reason <text>]
+                                      say no to a planner proposal, a mechanic
+                                      remedy or a sentinel finding (Needs you)
   --fleet may sit anywhere on the line; with one fleet it may be left off.
+  A project fleet works ONE repository (its repos.txt names one work entry)
+  and each member has ONE role (#932): both are refused otherwise, and an
+  existing fleet that breaks either is reported by crew status.
   A box belongs to exactly one fleet: up, hire and the floor's roster refuse a
   box another fleet lists. The schedule (tick, restart --all, reset --all, with
   no fleet named) walks every fleet in turn; HOST_SCHEDULE=off in a fleet's
   fleet.conf keeps it off that walk. HOST_MAX_RUNNING caps the boxes all fleets
-  run together. 'crew floor' serves every fleet: one at /, each at /f/<id>/.
+  run together. 'crew floor' serves every fleet as one world at /, the phone
+  app at /phone/; a fleet's old address, /f/<id>/, opens its building.
 
 ENVIRONMENT
   CREW_FLEET        A fleet id, as --fleet.
@@ -934,7 +950,7 @@ EXAMPLES
   box shell --user claude claude-builder   # (box below 0.11.0: box shell claude-builder)
   crew hire claude-builder
 
-  # a god-view of the fleet, reachable from the LAN
+  # the floor: the host as a 3D world (the phone app at /phone/), reachable from the LAN
   crew floor --port 8420
 
   # your own fleet definition, outside the checkout
@@ -2993,7 +3009,7 @@ hire_box() {
 
 cmd_new() {
   need_box
-  local role="" agent="" name="" from=""
+  local role="" agent="" name="" from="" line=""
   # Positional first argument = a roster name.
   if [ $# -gt 0 ]; then
     case "$1" in --*) : ;; *) name="$1"; shift ;; esac
@@ -3009,12 +3025,12 @@ cmd_new() {
     esac
   done
   if [ -n "$name" ] && [ -z "$role$agent" ]; then
-    local line
     line="$(roster_line "$name")"
     [ -n "$line" ] || usage_error "'$name' is not in $ROSTER (or pass --role/--agent for an ad-hoc box)"
     read -r agent role from <<<"$line"
   fi
   if [ -z "$role" ] || [ -z "$agent" ]; then usage_error "usage: crew new <roster-name> | crew new --role <r> --agent <a>"; fi
+  [ -n "$line" ] || one_role_check "$role" "crew new"
   validate_profiles "$agent" "$role"
   require_operator_config "crew new"
   if [ -z "$name" ]; then
@@ -3127,6 +3143,7 @@ cmd_hire() {
     read -r agent role _ <<<"$line"
   fi
   if [ -z "$role" ] || [ -z "$agent" ]; then usage_error "--role and --agent go together"; fi
+  [ "$explicit_profile" -eq 0 ] || one_role_check "$role" "crew hire"
   validate_profiles "$agent" "$role"
   foreign_actor_check
   # 3 is hire_box's SKIP status, which only the fleet verbs need to tell apart
@@ -3258,6 +3275,7 @@ cmd_up() {
   # The fleet's store exists from the first converge (#758): created here if
   # absent, never on a dry run, and never a reason for `up` to stop.
   [ "$dry" -eq 1 ] || store_init
+  fleet_rules_report
 
   # The platform check, at the earliest point on this verb that knows the host
   # (#679 D12). `up` is where a fleet is converged, so it is where a floor is
@@ -7352,6 +7370,7 @@ cmd_status() {
     # shellcheck disable=SC2059
     printf "$fmt" "$name" "$state" "$host" "$hired" "$edisplay" "$ghs_d" "$vs_d" "$note"
   done < <(read_roster)
+  fleet_rules_report
 }
 
 # upgrade_back_to_sleep NAME — a box `crew upgrade` woke goes back to sleep
@@ -7583,8 +7602,8 @@ cmd_floor() {
   # file while fleet.conf and the agent profiles still come from the resolved
   # config dir, so serving a console over a definition that is not the
   # resolved one is CREW_CONFIG_DIR's job.
-  # #831: a host with no fleet yet serves the floor's lobby, whose one action
-  # is New fleet — the way a crew server starts.
+  # #831: a host with no fleet yet serves the floor all the same: the world
+  # opens in its builder (#932), the way a crew server starts.
   local empty=0
   if no_fleet_yet; then empty=1; else require_operator_config "crew floor"; fi
 
@@ -7630,7 +7649,7 @@ cmd_floor() {
     echo "  logins    none: one shared login. Give each person their own: crew operator add <name>"
   fi
   if [ "$empty" -eq 1 ]; then
-    echo "  fleets    none yet — the page's one action is New fleet; then add its members in its Roster"
+    echo "  fleets    none yet — the world opens in its builder: place the Planner HQ, then a room per fleet"
   else
     echo "  polling   every ${interval}s over 'box exec' — nothing runs inside the boxes"
     # Always printed, not only when overridden: which boxes the console is
@@ -7639,7 +7658,7 @@ cmd_floor() {
     # The host's other fleets (#814), each at /f/<id>/ behind this one port.
     local fleet_ids
     fleet_ids="$(fleet_dirs | awk -F '\t' -v d="$CONFIG_DIR" '$2 != d {printf "%s%s", sep, $1; sep=", "}')"
-    [ -z "$fleet_ids" ] || echo "  fleets    this one ($(this_fleet_id)) at /, and $fleet_ids at /f/<id>/ — the page's switcher lists them"
+    [ -z "$fleet_ids" ] || echo "  fleets    $(this_fleet_id) and $fleet_ids — one world at /, a building each (the phone app at /phone/)"
   fi
   [ "$bind" = "127.0.0.1" ] \
     || echo "  NOTE      plain HTTP: the password crosses the network in the clear."
@@ -7670,13 +7689,24 @@ cmd_service() {
 }
 
 cmd_init() {
-  [ "$#" -le 1 ] || usage_error "usage: crew init [config-dir] | crew init --fleet <id>"
-  local target="${1:-}" file name _agent _role _from
+  local target="" repo="" file name _agent _role _from
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --repo) need_value "$@"; repo="$2"; shift 2 ;;
+      -*) usage_error "unknown argument '$1' (usage: crew init [config-dir] | crew init --fleet <id> [--repo <owner/repo>])" ;;
+      *) [ -z "$target" ] || usage_error "usage: crew init [config-dir] | crew init --fleet <id> [--repo <owner/repo>]"
+         target="$1"; shift ;;
+    esac
+  done
   if [ -n "$FLEET_INIT_ID" ]; then
     [ -z "$target" ] || usage_error "crew init --fleet <id> takes no directory: the fleet lives in $(fleets_dir)/<id>"
-    init_fleet "$FLEET_INIT_ID"
+    if [ -n "$repo" ]; then
+      [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$ ]] || usage_error "--repo is owner/repo, not '$repo'"
+    fi
+    init_fleet "$FLEET_INIT_ID" "$repo"
     return 0
   fi
+  [ -z "$repo" ] || usage_error "--repo goes with --fleet <id>: a fleet in the index, for one repository"
   # The plain form scaffolds a definition at a directory you name — a fixture,
   # a drill's own fleet. A fleet the service runs is `init --fleet <id>` (#822).
   [ -n "$target" ] ||
@@ -7704,7 +7734,7 @@ cmd_init() {
 # member at all: its roster keeps the example's header and nothing below it,
 # and repos.txt ships empty as it always has. Nothing can be created or armed
 # from it until somebody adds a line.
-init_fleet() { # ID
+init_fleet() { # ID [REPO]
   local id="$1" target file
   target="$(fleets_dir)/$id"
   [ ! -e "$target" ] || die "refusing to overwrite existing fleet '$id' at $target"
@@ -7714,6 +7744,11 @@ init_fleet() { # ID
   for file in fleet.conf repos.txt notify-repos.txt doctrine.conf; do
     cp "$CREW_ROOT/examples/$file" "$target/$file"
   done
+  if [ -n "${2:-}" ]; then
+    # One fleet, one repository (#932): the work registry names it alone.
+    printf '# %s works one repository (#932): its issues and pull requests are its board.\n%s\n' "$id" "$2" >"$target/repos.txt"
+    echo "fleet '$id' works $2"
+  fi
   echo "initialized fleet '$id': $target (no members yet)"
   echo "add members (the floor's Roster, or edit fleet.roster), then: crew --fleet $id up --dry-run"
 }
@@ -7812,6 +7847,242 @@ fleet_walk() { # VERB ARGS...
   return "${worst:-$EXIT_NOTHING_TO_DO}"
 }
 
+# --- Fleet World's verbs (#932) ------------------------------------------------
+#
+# One fleet, one repository; one role per member: the world draws a project
+# fleet as one building for one repository, and a member as the droid of its
+# one role. Both rules hold for the host's PROJECT fleets — the index's
+# fleets that are not a host chair; a CREW_CONFIG_DIR outside the index (a
+# developer's or a suite's fixture) is not a fleet the world draws. New lines
+# that break them are refused; a legacy fleet that already does is reported
+# by `crew status` and `crew up`, and keeps working.
+project_fleet() {
+  local id
+  id="$(this_fleet_id)"
+  case "$id" in /*|planner|sentinel|mechanic|'') return 1 ;; esac
+  return 0
+}
+# one_role_check ROLES VERB — refuse a new member with several roles.
+one_role_check() {
+  case "$1" in
+    *,*) if project_fleet; then
+           usage_error "$2: one role per member (--role $1) — a project fleet's member is one of triage, builder or reviewer"
+         fi ;;
+  esac
+  return 0
+}
+# fleet_rules_report — the legacy lines and registries #932's rules name, as
+# warnings: what to fix, never a refusal.
+fleet_rules_report() {
+  project_fleet || return 0
+  local name _agent roles n
+  while read -r name _agent roles _rest; do
+    case "$roles" in *,*)
+      echo "warning: $name names several roles ($roles) — one role per member: give it one, or split it into two members" ;;
+    esac
+  done < <(read_roster)
+  n="$(registry_entries "$CONFIG_DIR/repos.txt" | wc -l | tr -d ' ')"
+  case "$n" in
+    1) : ;;
+    0) echo "warning: the work registry ($CONFIG_DIR/repos.txt) names no repository — one fleet, one repository" ;;
+    *) echo "warning: the work registry names $n repositories — one fleet, one repository: keep one, and make a fleet for each of the others" ;;
+  esac
+}
+
+# confirm_typed WHAT NAME — a destructive verb's confirmation: --yes, or the
+# name typed at a terminal. With neither, nothing happens.
+confirm_typed() { # WHAT NAME
+  if [ ! -t 0 ]; then
+    usage_error "$1 deletes $2 and everything belonging to it: confirm by typing its name at a terminal, or pass --yes"
+  fi
+  local answer
+  printf 'crew: %s deletes %s and everything belonging to it. Type %s to go on: ' "$1" "$2" "$2" >&2
+  IFS= read -r answer || answer=""
+  [ "$answer" = "$2" ] || die "not confirmed — nothing was deleted"
+}
+
+# floor_job_running FLEET|BOX — the floor's running job, when it is ANOTHER
+# job than the one this process runs for (CREW_FLOOR_JOB_ID) and names it.
+floor_job_running() { # KEY VALUE
+  local rec="$HOST_STATE_DIR/floor-job.json" line
+  [ -f "$rec" ] || return 1
+  command -v jq >/dev/null 2>&1 || return 1
+  line="$(jq -r --arg k "$1" --arg v "$2" --arg me "${CREW_FLOOR_JOB_ID:-}" '
+    select(.state == "running" and .id != $me and (.[$k] // "") == $v)
+    | "\(.floor_pid // "") crew \((.argv // []) | join(" "))"' "$rec" 2>/dev/null)" || return 1
+  [ -n "$line" ] || return 1
+  # A record whose floor is gone was left by a floor that died mid-job.
+  case "${line%% *}" in ''|*[!0-9]*) ;; *) kill -0 "${line%% *}" 2>/dev/null || return 1 ;; esac
+  echo "${line#* }"
+}
+
+# crew box rm <box> [--logout] [--yes] — discharge: the member's box and
+# everything belonging to it deleted (#932, Q6). Unhired first if it is on
+# duty (its claims go back to the board), stopped, deleted with its
+# snapshots through box's own delete; then its roster line (journalled), its
+# pool assignment and delivery records, its registry overrides, its intent
+# and staging. The fleet's store keeps its sessions and spend as history.
+cmd_box() {
+  case "${1:-}" in
+    rm) shift; box_rm "$@" ;;
+    *) usage_error "usage: crew $(synopsis_of box)" ;;
+  esac
+}
+box_rm() {
+  local b="" yes=0 logout=0 other dir id
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --yes) yes=1; shift ;;
+      --logout) logout=1; shift ;;
+      -*) usage_error "unknown argument '$1' (usage: crew $(synopsis_of box))" ;;
+      *) [ -z "$b" ] || usage_error "usage: crew $(synopsis_of box)"; b="$1"; shift ;;
+    esac
+  done
+  [ -n "$b" ] || usage_error "usage: crew $(synopsis_of box)"
+  need_box
+  require_operator_config "crew box rm"
+  # Which fleet's member it is: this one's, or another fleet's on the host —
+  # run as that fleet then. Crew deletes only its own members' boxes.
+  if ! roster_names | grep -xF -- "$b" >/dev/null; then
+    other="$(fleet_claiming_box "$b")"
+    if [ -n "$other" ]; then
+      while IFS=$'\t' read -r id dir; do
+        [ "$id" != "$other" ] || break
+      done < <(fleet_dirs)
+      local -a again=(box rm "$b")
+      [ "$yes" -eq 0 ] || again+=(--yes)
+      [ "$logout" -eq 0 ] || again+=(--logout)
+      CREW_CONFIG_DIR="$dir" exec "$CREW_ROOT/cli/crew" "${again[@]}"
+    fi
+    die "box rm refuses $b: it is not on any fleet's roster on this host — crew deletes only its own members' boxes"
+  fi
+  local busy
+  if busy="$(floor_job_running box "$b")"; then
+    die "box rm refuses $b: the floor is running '$busy' on it"
+  fi
+  [ "$yes" -eq 1 ] || confirm_typed "crew box rm" "$b"
+  local rc=0
+  host_job box-rm box_rm_run "$b" "$logout" || rc=$?
+  [ "$rc" -ne "$EXIT_NOTHING_TO_DO" ] || die "box rm: the host maintenance lock is held — nothing was deleted; try again when it is free"
+  return "$rc"
+}
+box_rm_run() { # BOX LOGOUT
+  local b="$1" logout="$2" st
+  if box_exists "$b"; then
+    if [ -f "$CONFIG_DIR/store/staged/$b.bench" ] && { [ "$(intent_of "$b")" != off-duty ] || intent_stopping "$b"; }; then
+      echo "  $b: unhiring it first — its claims go back to the board"
+      local -a uh=("$b")
+      [ "$logout" -eq 0 ] || uh+=(--logout)
+      ( cmd_unhire "${uh[@]}" ) || { echo "  $b: unhire FAILED — nothing was deleted"; return 1; }
+      if intent_stopping "$b"; then
+        echo "  $b: it is in a run — off duty now, and it hands back its claims when the run ends; run 'crew box rm $b' again then. Nothing was deleted."
+        return 1
+      fi
+    fi
+    st="$(box_state "$b")"
+    case "$st" in
+      running|frozen)
+        if box down "$b" </dev/null >/dev/null 2>&1; then echo "  $b: stopped"
+        else
+          member_kill "$b" >/dev/null 2>&1 || { echo "  $b: it would not stop — nothing was deleted"; return 1; }
+          echo "  $b: force-stopped"
+        fi ;;
+    esac
+    if ! box rm --force "$b" </dev/null; then
+      echo "  $b: box rm FAILED — the box is still there; its roster line and records are kept"
+      return 1
+    fi
+    echo "  $b: box and its snapshots deleted"
+  else
+    echo "  $b: no box by that name — clearing what crew holds for it"
+  fi
+  box_rm_forget "$b"
+}
+# box_rm_forget BOX — everything crew holds for a member, but its history.
+box_rm_forget() {
+  local b="$1" tmp f
+  tmp="$(mktemp "$ROSTER.XXXXXX")" || { echo "  $b: the roster could not be rewritten"; return 1; }
+  if ! awk -v n="$b" '/^[[:space:]]*(#|$)/ {print; next} $1 == n {next} {print}' "$ROSTER" >"$tmp"; then
+    rm -f "$tmp"; echo "  $b: its roster line could not be removed"; return 1
+  fi
+  chmod --reference="$ROSTER" "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$ROSTER" || { rm -f "$tmp"; echo "  $b: its roster line could not be removed"; return 1; }
+  printf '%s roster box-rm actor=cli:%s removed=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${USER:-?}" "$b" \
+    >>"$CONFIG_DIR/.roster-journal.log" 2>/dev/null || echo "  $b: NOTE — the roster journal could not be appended to"
+  echo "  $b: its roster line removed"
+  for f in "$CONFIG_DIR/repos.d/$b.txt" "$CONFIG_DIR/notify-repos.d/$b.txt" \
+           "$CONFIG_DIR/store/staged/$b.bench" "$(pool_dir)/delivered/$b" "$(pool_dir)/verdicts/$b"; do
+    rm -f -- "$f"
+  done
+  rm -f -- "$CONFIG_DIR/store/logout/$b".*
+  intent_clear "$b"
+  echo "  $b: its overrides, pool records, intent and staging cleared — its sessions and spend stay in the store"
+}
+
+# crew fleet rm <id> [--chair] [--yes] — demolish (#932, Q6): the fleet's
+# directory deleted — its roster, fleet.conf, registries, store and journals.
+# Refused while its roster names a member (discharge them first), for a host
+# chair without --chair, for a chair while one built after it stands, and
+# while the floor runs a job for it.
+cmd_fleet() {
+  case "${1:-}" in
+    rm) shift; fleet_rm "$@" ;;
+    *) usage_error "usage: crew $(synopsis_of fleet)" ;;
+  esac
+}
+fleet_rm() {
+  local id="" chair=0 yes=0 dir later members busy
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --chair) chair=1; shift ;;
+      --yes) yes=1; shift ;;
+      -*) usage_error "unknown argument '$1' (usage: crew $(synopsis_of fleet))" ;;
+      *) [ -z "$id" ] || usage_error "usage: crew $(synopsis_of fleet)"; id="$1"; shift ;;
+    esac
+  done
+  valid_fleet_id "$id" || usage_error "usage: crew $(synopsis_of fleet)"
+  dir="$(fleets_dir)/$id"
+  [ -f "$dir/fleet.roster" ] || die "no fleet '$id' in $(fleets_dir)"
+  case "$id" in
+    planner|sentinel|mechanic)
+      [ "$chair" -eq 1 ] || die "fleet rm refuses $id: it is a host chair — crew fleet rm $id --chair, if that is meant (no $id until a new one is trained)"
+      case "$id" in planner) later="mechanic sentinel" ;; sentinel) later="mechanic" ;; *) later="" ;; esac
+      for c in $later; do
+        [ ! -f "$(fleets_dir)/$c/fleet.roster" ] || die "fleet rm refuses $id: the $c still stands — host chairs come down in reverse build order (crew fleet rm $c --chair first)"
+      done ;;
+    *) [ "$chair" -eq 0 ] || usage_error "--chair is for a host chair (planner, sentinel, mechanic), and $id is a project fleet" ;;
+  esac
+  members="$(roster_names_in "$dir" | paste -sd' ' -)"
+  [ -z "$members" ] || die "fleet rm refuses $id: its roster still names $members — discharge them first (crew --fleet $id box rm <box>)"
+  if busy="$(floor_job_running fleet "$id")"; then
+    die "fleet rm refuses $id: the floor is running '$busy' for it"
+  fi
+  [ "$yes" -eq 1 ] || confirm_typed "crew fleet rm" "$id"
+  local rc=0
+  host_job fleet-rm fleet_rm_run "$id" "$dir" || rc=$?
+  [ "$rc" -ne "$EXIT_NOTHING_TO_DO" ] || die "fleet rm: the host maintenance lock is held — nothing was deleted; try again when it is free"
+  return "$rc"
+}
+fleet_rm_run() { # ID DIR
+  rm -rf -- "$2" || { echo "fleet $1: $2 could not be deleted whole — what is left is listed by: ls $2"; return 1; }
+  host_job_log "fleet $1 deleted by cli:${USER:-?}"
+  echo "fleet $1: deleted ($2) — its building comes down from the world's layout"
+}
+
+# crew queue [--json] | crew queue reject <source> <ref> [--reason <text>] —
+# Needs you from the command line (#932): the list the floor serves, and the
+# operator's "no" for a planner proposal, a mechanic remedy or a sentinel
+# finding, through the same functions as the floor's button.
+cmd_queue() {
+  command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew queue'"
+  case "${1:-}" in ''|--json|reject) ;; *) usage_error "usage: crew $(synopsis_of queue)" ;; esac
+  CREW_CONFIG_DIR="$CONFIG_DIR" CREW_ACTOR="cli:${USER:-?}" python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from floor import queue
+sys.exit(queue.main(sys.argv[2:]))' "$CREW_ROOT/fleet-floor/server" "$@"
+}
+
 # --- dispatch: driven by the table, not by a hand-written case --------------
 
 cmd="${1:-help}"; shift || true
@@ -7832,7 +8103,7 @@ fi
 # and the rest read nothing fleet-wide.
 if [ -n "$FLEET_AUTO_MANY" ]; then
   case "$cmd" in
-    floor|operator|policy|pressure|flow|planner|sentinel|mechanic|help|profiles|versions|use|uninstall|init|service) : ;;
+    floor|operator|policy|pressure|flow|planner|sentinel|mechanic|help|profiles|versions|use|uninstall|init|service|box|fleet|queue) : ;;
     *) usage_error "$FLEET_AUTO_MANY fleets on this host ($(fleet_dirs | cut -f1 | paste -sd' ' -)): name one with --fleet <id>" ;;
   esac
 fi

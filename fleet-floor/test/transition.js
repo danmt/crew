@@ -12,11 +12,12 @@
  * and the console keeps its running-session timer, its queue and its green
  * vitals. That is the phantom-box bug's sibling — the box still exists, but
  * what is on screen stopped being true about it.
+ *
+ * The page is the world (#932): the console is the working member's, reached
+ * from what its building offers — its droid when it has a seat, its overflow
+ * chip when not — by a real click.
  */
-const { chromium } = require('playwright-core');
-
-const CHROME = process.env.PW_CHROME
-  || process.env.HOME + '/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome';
+const W = require('./worldpage');
 const [, , url, USER, PASS] = process.argv;
 
 let failed = 0;
@@ -26,9 +27,7 @@ const ok = (name, cond, detail = '') => {
 };
 
 (async () => {
-  const browser = await chromium.launch({
-    executablePath: CHROME, args: ['--no-sandbox', '--disable-dev-shm-usage'],
-  });
+  const browser = await W.launch();
   const ctx = await browser.newContext({
     viewport: { width: 1600, height: 1000 },
     httpCredentials: { username: USER, password: PASS },
@@ -38,8 +37,9 @@ const ok = (name, cond, detail = '') => {
   const pageErrors = [];
   page.on('pageerror', (e) => pageErrors.push(e.message));
 
-  await page.goto(url, { waitUntil: 'load' });
-  await page.waitForTimeout(3500);
+  const base = new URL(url).origin;
+  await W.seed(base, USER, PASS);
+  await W.openFleet(page, base, 'default');
   ok('transition: page starts LIVE', (await page.locator('.demo-badge.live').count()) > 0);
 
   // Find a box the collector currently calls "working" — it will have an open
@@ -52,56 +52,21 @@ const ok = (name, cond, detail = '') => {
   ok('transition: found a working box to watch', !!target, target || 'none working');
   if (!target) { await browser.close(); process.exit(failed ? 1 : 0); }
 
-  /* Walk the floor to that box's console — by its GRID index, which since #204
-     is not its /api/fleet index. The payload carries every roster member and
-     the grid draws only the deployed ones, so a box declared after a hidden one
-     sits one cell to the left of where the payload puts it, and clicking
-     `cell[payloadIndex]` opens a neighbour. Filter here exactly as the page
-     does: `hired === 'no'` and nothing else. */
-  const roster = await page.evaluate(async () => {
-    const r = await fetch(location.origin + '/api/fleet');
-    return (await r.json()).units.filter((u) => u.hired !== 'no').map((u) => u.box);
-  });
-  /* Scroll to the target rather than assuming it is on screen. Which box is
-     "working" depends on what ran before this test, so a fixed assumption here
-     makes the test fail for reasons that have nothing to do with the page —
-     it did exactly that once, on cell 8 at x=1668. The layout comes from
-     FLOORDEV.grid(), the floor's own geometry, so this cannot drift when the
-     grid does; the floor scrolls vertically now and the hook reflects that. */
-  /* The cell is the one the PAGE draws the target in, read off its own grid
-     (FLOORDEV.grid names each cell's box). The payload above is read a moment
-     after the page drew from its own snapshot, and with the churn collector
-     polling every few seconds the two can be one poll apart — the race this
-     test kept losing by one cell (ff-idle for ff-working). Wait for the page's
-     snapshot to hold the target, then click where the page put it. */
-  /* Past sixteen seats the Call shows squads (#930): ask for the grid of
-     seats, the way an operator does, so the cells below exist. */
-  if (await page.locator('#gridtog').isVisible().catch(() => false)
-      && (await page.locator('#gridtog').getAttribute('aria-pressed')) !== 'true') {
-    await page.click('#gridtog'); await page.waitForTimeout(400);
-  }
-  let g = await page.evaluate(() => window.FLOORDEV.grid());
-  for (let i = 0; i < 40 && !g.cell.some((cl) => cl.box === target); i++) {
-    await page.waitForTimeout(500);
-    g = await page.evaluate(() => window.FLOORDEV.grid());
-  }
-  const idx = g.cell.findIndex((cl) => cl.box === target);
-  ok('transition: the page draws the target box', idx >= 0,
-     `${target} not among ${g.cell.map((cl) => cl.box).join(',')} (payload: ${roster.join(',')})`);
-  const vh = await page.evaluate(() => window.innerHeight);
-  const centreOf = (gr) => ({ x: gr.cell[idx].x + gr.tw / 2, y: gr.cell[idx].y + gr.th / 2 });
-  let c = centreOf(g);
-  if (c.y > vh - 170) {
-    await page.mouse.move(700, Math.min(vh - 170, 400));
-    await page.mouse.wheel(0, g.totalH + 2000);     // pin the camera to the far end
-    await page.waitForTimeout(1200);
-    g = await page.evaluate(() => window.FLOORDEV.grid());
-    c = centreOf(g);
-  }
-  ok('transition: target cell is reachable', c.y > 80 && c.y < vh - 170,
-     `cell ${idx} at y=${Math.round(c.y)} with cam=${Math.round(g.cam)}`);
-  await page.mouse.click(c.x, c.y);
-  await page.waitForTimeout(900);
+  /* What the building offers for it: a droid at a seat, or a chip on the
+     overflow strip past the ten seats. Wait for the page's own snapshot to
+     hold the target (the collector polls every few seconds here), then click
+     where the page put it. */
+  const offerOf = () => page.evaluate((b) => {
+    if (FLEETWORLD.droids().some((d) => d.box === b)) return { droid: FLEETWORLD.screenOf('droid', b) };
+    return document.querySelector('#wover [data-wover="' + b + '"]') ? { chip: true } : null;
+  }, target);
+  let offer = null;
+  for (let i = 0; i < 60 && !offer; i++) { offer = await offerOf(); if (!offer) await page.waitForTimeout(500); }
+  ok('transition: the building offers the target box', !!offer, target);
+  if (offer && offer.chip) await page.click(`#wover [data-wover="${target}"]`);
+  else if (offer && offer.droid) await page.mouse.click(offer.droid[0], offer.droid[1]);
+  ok('transition: target console is reachable', await W.until(page, (b) => document.body.classList.contains('room')
+     && document.getElementById('c-target').textContent.includes(b), target, 10000), JSON.stringify(offer));
 
   const before = await page.evaluate(() => ({
     box: document.getElementById('c-target').textContent.replace('▸ MESSAGE ', '').trim(),
@@ -129,15 +94,17 @@ const ok = (name, cond, detail = '') => {
   let updated = false;
   for (let i = 0; i < 24; i++) {
     await page.waitForTimeout(2500);
-    const st = await page.evaluate(() =>
-      document.getElementById('modelabel').textContent.trim());
-    if (st !== 'WORKING') { updated = true; break; }
+    /* past WORKING, and past the graceful stop's own interim word (#898:
+       "stopping by operator — finishing its run"), to where it lands */
+    const st = await page.evaluate(() => [document.getElementById('modelabel').textContent.trim(),
+      document.getElementById('w-current').textContent]);
+    if (st[0] !== 'WORKING' && !/STOPPING/.test(st[1])) { updated = true; break; }
   }
   ok('transition: the open console notices the box went down', updated,
      'still WORKING after 60s');
 
   const after = await page.evaluate(() => ({
-    view: document.body.className,
+    view: document.body.classList.contains('room') ? 'room' : 'building',
     box: document.getElementById('c-target').textContent.replace('▸ MESSAGE ', '').trim(),
     state: document.getElementById('modelabel').textContent.trim(),
     current: document.getElementById('w-current').textContent.replace(/\s+/g, ' '),

@@ -9,7 +9,7 @@
 #
 #   setup converges, with no fleet (#831); check is clean; a caller outside the
 #   group is refused naming it; the floor unit answers with no fleet and its
-#   lobby, and New fleet makes the first; the service's own runs write only
+#   page is the world (in its builder, #932), and New fleet makes the first; the service's own runs write only
 #   under its data dir and read its fleets; a box Created from that floor lands
 #   in the service's box project and not the operator's; the tick timer's unit
 #   runs the tick as the service; teardown --purge leaves no unit, rule, account
@@ -107,7 +107,8 @@ for _ in $(seq 1 90); do fapi -o /dev/null "http://127.0.0.1:$PORT/healthz" && b
 t "service: the floor runs as the account" "$U" "$(ps -o user= -p "$(systemctl show -p MainPID --value "$PREFIX-floor.service")" 2>/dev/null | tr -d ' ')"
 t "service: the floor unit answers with no fleet" "" \
   "$(fapi "http://127.0.0.1:$PORT/api/fleets" | python3 -c 'import json,sys;print(" ".join(f["id"] for f in json.load(sys.stdin)["fleets"]))' 2>/dev/null)"
-t "service: ...and its page is the lobby, New fleet" 1 "$(fapi "http://127.0.0.1:$PORT/" | grep -c '>New fleet</button>')"
+t "service: ...and its page is the world, under its CSP" 1 \
+  "$(fapi -o /dev/null -D - "http://127.0.0.1:$PORT/" | tr -d '\r' | grep -ci "^content-security-policy: default-src 'self'")"
 t "service: New fleet makes the first" "/f/drill/" \
   "$(fapi -H 'Content-Type: application/json' -d '{"id":"drill"}' "http://127.0.0.1:$PORT/api/fleets" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("url",""))' 2>/dev/null)"
 t "service: ...owned by the account" "$U:$G" "$(sudo -n stat -c '%U:%G' "$DATA/fleets/drill/fleet.roster" 2>/dev/null)"

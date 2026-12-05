@@ -57,11 +57,13 @@ class Children:
         self.kids = {}      # id -> {"proc", "port", "token", "dir"}
 
     def fleets(self):
-        """[(id, dir)] — the home fleet first, then every other host fleet."""
+        """[(id, dir)] — the home fleet first, then every other host fleet.
+        A home fleet deleted under the floor (`crew fleet rm`, #932) is not
+        listed: its page answers 404 like any fleet that is gone."""
         if self.home_dir is None:
             return list(list_fleets())
         hid = home_id(self.home_dir)
-        out = [(hid, self.home_dir)]
+        out = [(hid, self.home_dir)] if os.path.isfile(os.path.join(self.home_dir, "fleet.roster")) else []
         for fid, d in list_fleets():
             if d != self.home_dir and fid != hid:
                 out.append((fid, d))
@@ -117,7 +119,12 @@ class Children:
         with self.lock:
             k = self.kids.get(fid)
             if k and k["proc"].poll() is None:
-                return k
+                if os.path.isfile(os.path.join(k["dir"], "fleet.roster")):
+                    return k
+                # Deleted under its child (#932): stop serving it.
+                k["proc"].terminate()
+                self.kids.pop(fid, None)
+                return None
             d = self.dir_of(fid)
             if not d or d == self.home_dir:
                 return None
@@ -125,6 +132,17 @@ class Children:
             if k:
                 self.kids[fid] = k
             return k
+
+    def forget(self, fid):
+        """A fleet deleted (`crew fleet rm`, #932): its child stops serving."""
+        with self.lock:
+            k = self.kids.pop(fid, None)
+        if k and k["proc"].poll() is None:
+            k["proc"].terminate()
+            try:
+                k["proc"].wait(5)
+            except subprocess.TimeoutExpired:
+                k["proc"].kill()
 
     def start_all(self):
         for fid, d in self.fleets():
