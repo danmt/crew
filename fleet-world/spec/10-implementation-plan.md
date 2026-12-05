@@ -51,11 +51,11 @@ The order is a dependency order. M2 and M3 MAY overlap with M1 once M1's endpoin
 
 - Open a **Discussion** "Fleet World: implementation plan (spec on `fleet-world-spec`)" that links #932 and this folder. Triage converges it into:
   - an **epic** (child of #932) with M1 to M10 as issues;
-  - **"One fleet, one repository"**: #932's first blocker, which "needs its own issue" (doc 09 G21, Q1);
+  - **"One fleet, one repository"**: #932's first blocker, which "needs its own issue" (doc 09 G21; decided: enforced);
   - **"floor: mutating routes accept cross-site form posts"**: the CSRF finding (doc 09 §8.2, G19), as its own issue, never folded silently into a world PR;
   - **"roles.md: droids are role-based on the world"** (G20), which MAY fold into M10.
 - The `blocked` label on #932 is a human's to lift (CONTRIBUTING, "Labels — who sets what"). It SHOULD come off once the epic exists, since #930 and #931 have landed and the models exist.
-- The product owner answers the doc 09 §11 questions, or accepts their defaults, in the Discussion **before M1 merges**. Q1, Q2, Q4, Q5 and Q15 change data shapes.
+- The product owner answers the doc 09 §11 questions, or accepts their defaults, in the Discussion **before M1 merges**. Q1, Q4, Q6 and Q9 are already decided (doc 09 §11). Q2, Q5 and Q15 change data shapes.
 - The PR that lands this spec folder (docs only) adds the scope row for `fleet-world/**`.
 
 **Files.** `.github/labeler.yml` (or `.github/scope-coverage.allow`) and `fleet-world/spec/*` only.
@@ -69,9 +69,8 @@ The order is a dependency order. M2 and M3 MAY overlap with M1 once M1's endpoin
 **Scope.** Everything the page reads, before any page exists: doc 09 G1, G2, G3, G18, G21 (enforcement), G22, G24 (optional now).
 
 - Unit record: add `roles[]`, `role` and `fleet` (doc 09 §4.7). The droid-role decision lives in `units.py` beside `health_status()` (`units.py:867`) as `droid_role(roles, fleet_kind)`, and `unit_defaults()` (`units.py:674`) gains the keys.
-- `GET /api/world/state` (doc 09 §4.1): a new module `floor/world.py`, routed in `server.py:policy_route` style as host-level, built from the front's `self.fleet.get()` plus the children over `front.proxy` credentials, concurrently, with a per-child timeout and `stale` marking. It adds `host.name`, `repos[]` and `seats` (`FLEET_SEATS`).
+- `GET /api/world/state` (doc 09 §4.1): a new module `floor/world.py`, routed in `server.py:policy_route` style as host-level, built from the front's `self.fleet.get()` plus the children over `front.proxy` credentials, concurrently, with a per-child timeout and `stale` marking. It adds `host.name` and `repos[]` (seats are fixed at 10, so there is no `seats` field).
 - `GET/PUT /api/world` plus `<data dir>/world/world.json`, etag, atomic write, `.world-journal.log` (doc 09 §4.2, §6). Validation is doc 06's schema, implemented server-side in Python (the page re-validates).
-- `FLEET_SEATS` in `fleet.conf`: read like `HOST_SCHEDULE` (`front.py:145-153`). The written default is 10.
 - **One fleet, one repository** (the #932 blocker), as its triage issue rules. The expected shape: `registry-set kind=work` on a project fleet refuses a second entry, `crew init --fleet <id> --repo <owner/repo>` writes it, and `crew status` names a project fleet with zero or several work entries. Chair fleets are exempt.
 - Biome plumbing (doc 09 §6.2): `WORLD_BIOME` read from `service.conf`, default `dust`, copied into a new `world.json`. `crew service setup --biome` MAY wait for the biome feature, but the read path and the PUT refusal of a changed biome land here.
 - Measure child-floor cost: RSS and threads per child with 4 and 10 fleets on the stub. Record the numbers in the PR body and the README.
@@ -156,7 +155,7 @@ The order is a dependency order. M2 and M3 MAY overlap with M1 once M1's endpoin
 
 **Scope.** Doc 04 and doc 05 on live data. This milestone answers #932's open item on jitter.
 
-- Role → droid model, paint and glow. Slot colours on the label, floor ring and cubicle wash only. Triage at the desk, the other roles in cubicles, `FLEET_SEATS` open seats, unlit closed seats, and the overflow strip (doc 09 §3.2).
+- Role → droid model, paint and glow. Slot colours on the label, floor ring and cubicle wash only. Triage at the desk, the other roles in cubicles, all 10 seats (fixed), empty seats visible and clickable, and the overflow strip for a roster longer than 10 (doc 09 §3.2).
 - The state mapping table (doc 09 §3.3) as one function `behaviourOf(unit, job)`, plus the stored, stopping and stale rules.
 - **Poll to motion without jitter** (#932 open item): diff by `box`; a behaviour change becomes a walk (working → idle leaves the bench; idle → asleep walks to its pod; any → silent plays Death in place); no teleport after first load; a state flapping within one poll interval is debounced by one poll.
 - Navigation, collisions and cubicle privacy (station standard: droids never enter another's cubicle or the office). Every Working clip at the 0.90 m bench.
@@ -217,7 +216,7 @@ The order is a dependency order. M2 and M3 MAY overlap with M1 once M1's endpoin
 
 - Member: Pause, Resume, Restart (`mode` from `ping.wedged`), Stop, Start, Message (one at a time). Multi-selection: **Pause, Restart and Wake only** (#932). Room: Start, Stop, Wake. Chair: Restart.
 - Needs you: Approve and Dismiss as crew allows today (doc 09 §3.5). `POST /api/queue/reject` only if Q7 is answered yes.
-- Host: **Start all**, **Stop all** (chairs excluded by default; Q9) via `POST /api/world/command`; **Up** and **Down** via job verbs `up-all`/`down-all` with a plan first; Policy edits through `POST /api/policy`.
+- Host: **Start all**, **Stop all** (includes the three chairs; decided, Q9) via `POST /api/world/command`; **Up** and **Down** via job verbs `up-all`/`down-all` with a plan first; Policy edits through `POST /api/policy`.
 - In-flight claims shown per #766/#900: a held control is disabled with its reason, and the step and seconds are shown.
 - New mutating routes require `Content-Type: application/json` and `X-Crew-Floor: 1`, and reject `Sec-Fetch-Site: cross-site`. Existing routes wait for the M0 CSRF issue.
 
@@ -238,11 +237,11 @@ The order is a dependency order. M2 and M3 MAY overlap with M1 once M1's endpoin
 
 ### M7: Training, New room and the chairs
 
-**Scope.** #932's training ruling (`crew hire` from a room's command card, with a queue, costs and refunds) and founding a fleet. Doc 09 G7, G9, G22, G23.
+**Scope.** #932's training ruling (`crew hire` from a room's command card, with a queue, costs and refunds) and founding a fleet. Doc 09 G7, G9, G23. (G22 is not needed: seats are fixed at 10.)
 
-- `POST/GET/DELETE /api/world/train` with `train-queue.json`: validation (open seat under `FLEET_SEATS`, one triage, droid role, the cost fits), reservation, FIFO running at the job slot, the phases of doc 09 §5.3, and refund while queued.
+- `POST/GET/DELETE /api/world/train` with `train-queue.json`: validation (one of the 10 seats free, one triage, droid role, the cost fits), reservation, FIFO running at the job slot, the phases of doc 09 §5.3, and refund while queued.
 - The training dialog: the role from the button (B/V/T); the agent as a text choice (the vendor, never visual); the model; the size with its cost chip; the box name; a pool entry. The cost is shown against the host room in the resource bar (doc 09 §3.6).
-- **New room**: `POST /api/world/rooms` (`create_fleet` + `registry-set` of the **one** repository + `FLEET_SEATS` from the founding field, 1 to 10, + layout insert).
+- **New room**: `POST /api/world/rooms` (`create_fleet` + `registry-set` of the **one** repository + layout insert; there is no seat-count field, rooms are fixed at 10).
 - **Train a chair**: job verb `chair-init` (`crew <chair> init`), then the chair's `create` job. One per building, in unlock order.
 - A trained droid stands at its seat as **held / LOGIN NEEDED** until `authfail` clears (Q5 default).
 
@@ -262,13 +261,13 @@ The order is a dependency order. M2 and M3 MAY overlap with M1 once M1's endpoin
 - `test/floor/world.sh` (New room, `chair-init`).
 - Engine `shared/test/cli-fleets.sh` if `init --fleet --repo` lands here.
 
-**Changelog.** `### Added`: training a member from a room, queued, with its cost and a refund while queued; founding a room for one repository with its seats; training the host's chairs.
+**Changelog.** `### Added`: training a member from a room, queued, with its cost and a refund while queued; founding a room for one repository (10 fixed seats); training the host's chairs.
 
 ### M8: Discharge and demolish
 
 **Scope.** Doc 09 G6: discharge a member; demolish a crew building or a host building.
 
-- CLI: `crew fleet rm <id>`. It refuses while any member is hired or the fleet holds an action. It archives `fleets/<id>/` to `fleets/.removed/<id>-<stamp>/` (never deleted), stops the child floor, and journals. It is added to the `CMDS` table (`cli/crew:734-776`) with its help row, and `fleet_dirs` and `list_fleets()` MUST skip `.removed`.
+- CLI: `crew fleet rm <id>`. It refuses while any member is hired or the fleet holds an action. It **deletes** `fleets/<id>/` (decided, Q6), stops the child floor, and journals the removal. It is added to the `CMDS` table (`cli/crew:734-776`) with its help row.
 - `POST /api/world/demolish`: unhire each member (`logout` per the dialog) → roster-set empty → `crew fleet rm` → layout removal. It stops at the first failed step with per-step results. Then the demolition animation plays (the brief: discharge first, then the animation).
 - Discharge a single member: unhire + roster-set without its line + free its seat.
 - Host building demolish behind a typed name (Q8).
@@ -276,17 +275,17 @@ The order is a dependency order. M2 and M3 MAY overlap with M1 once M1's endpoin
 **Files.** `cli/crew` (new `cmd_fleet` or an `init`-sibling verb), `fleet-floor/server/floor/{fleets.py,front.py,world.py}`, `fleet-floor/world/src/demolish.js`, `README.md` (the verb), and `shared/docs/` if host maintenance is affected.
 
 **Acceptance.**
-- Demolishing a 3-member fleet on the stub unhires all three, empties the roster, and archives the directory. `GET /api/fleets` no longer lists it. Its boxes remain listed by `crew status` as off-roster and stopped.
+- Demolishing a 3-member fleet on the stub unhires all three, empties the roster, and deletes the fleet directory. `GET /api/fleets` no longer lists it. Its boxes remain listed by `crew status` as off-roster and stopped.
 - A failure at unhire #2 stops the sequence with an accurate report, and the building stays.
 - `crew fleet rm` refuses a fleet with a hired member.
 - Nothing is deleted on disk.
 
 **Tests.**
-- `shared/test/cli-fleets.sh` (`fleet rm` refusals, archive, the index skipping `.removed`).
+- `shared/test/cli-fleets.sh` (`fleet rm` refusals, deletion, the index no longer listing it).
 - `fleet-floor/test/world-demolish.py`.
 - `world-builder.js` (the demolish flow, including the typed confirmation).
 
-**Changelog.** `### Added`: `crew fleet rm` archives an empty fleet; demolishing a building discharges its members first.
+**Changelog.** `### Added`: `crew fleet rm` deletes an empty fleet; demolishing a building discharges its members first.
 
 ### M9: Performance, visual QA and the drill
 
@@ -349,7 +348,7 @@ For each changed subject, at **1920×1080 landscape** (the world is a landscape 
 | World | home view; four compass views at 35° elevation; top-down; the minimap close-up; dusk and day if lighting changed |
 | Each building type | closed exterior at front, ¾, profile, back, top and below-eave; each status (closed, open, operating) at the home zoom; the locked view (roof lifted) framed; construction at 0, 50 and 100%; demolition at 30 and 70% |
 | Each droid role | front, ¾, profile, back, top and below; each behaviour (working at the 0.90 m bench, idle, asleep in its pod, held, silent, training); a close-up of the face and hands at the bench (penetration check); the label and floor ring in each of the 10 slot colours |
-| Crew room | full cutaway with 10 seats occupied in mixed states; the triage at the desk; closed seats past `FLEET_SEATS`; an overflow strip |
+| Crew room | full cutaway with 10 seats occupied in mixed states; the triage at the desk; an overflow strip for a roster longer than 10 |
 | HUD | the console at each selection level; every window open once; Needs you with critical items; the `?` overlay; disabled buttons with tooltips |
 | Portrait | each role in the video-call frame, working and silent |
 
@@ -396,11 +395,11 @@ The prototype's harness (`reference/fleet/mktest.py`: `?stress=1`, `?sub=N&dt=s`
 |---|---|---|
 | **Role versus vendor drift.** Someone ports the prototype's `VC` vendor palette, or "unifies" the world with the Call's vendor units. | Violates the product owner's requirement. | M4's permutation test (identical scene for any `agent`). The README states the difference. Review checklist. |
 | **Multi-role lines and missing roles.** | Wrong droid, or none. | Collector-decided `role`; Q3; fixtures. |
-| **#932's one-repository rule meets existing workspaces.** | Existing fleets look broken (closed). | Report, do not break. Q1. Migration is the operator's choice. |
+| **#932's one-repository rule meets existing workspaces.** | Existing fleets look broken (closed). | Enforced (decided, Q1). Report existing fleets, do not break them. Migration is the operator's choice. |
 | **Child floors per fleet.** The aggregate starts N Python processes. | Host memory. | Measure in M1. Document it. A future in-process aggregate MAY replace the children's polls. |
 | **One job at a time.** Training queues behind any running job, including the scheduled maintenance lock. | Slow training at busy times. | Visible queue with its reason. The phases show "waiting for the host's job slot: <job>". |
 | **Training needs a human login.** | A "trained" droid cannot work. | Q5: held / LOGIN NEEDED; pool assignment offered in the dialog. |
-| **Destructive demolish.** | Lost fleet definition. | Archive, never delete. Typed confirmation. Unhire first. Per-step stop. |
+| **Destructive demolish.** | Lost fleet definition. | Deletion is the decided behaviour (Q6): rebuild by placing the building again. Typed confirmation. Unhire first. Per-step stop. |
 | **CSRF on Basic auth (existing).** | A cross-site post could act. | New routes hardened (M6). The floor-wide fix goes through its own issue (M0). |
 | **Headless WebGL flakiness in CI** (swiftshader speed, driver availability). | Red or skipped page tests. | Deterministic hooks, CPU-time metrics, reduced CI durations, and `FLOOR_TEST_REQUIRE_BROWSER=1` so a missing browser fails rather than skips. |
 | **Asset weight** (~5 MB in the tree and the installer payload; 13 MB of reference). | Repo and installer growth. | `.glb` conversion, the meshopt and WebP already used, measured before and after in M2; remove `reference/` in M10; Q11. |
@@ -417,10 +416,10 @@ Doc 09 §11 holds the full list (Q1 to Q15) with defaults. These block milestone
 
 | Blocks | Question |
 |---|---|
-| M1 | Q1 (one fleet, one repository: enforcement and existing fleets, #932 blocker); Q3 (multi-role display); Q4 (`FLEET_SEATS` against the standard room of 10; where it is enforced) |
-| M6 | Q7 (reject verb for proposals and remedies); Q9 (do Stop all and Down include the chairs?) |
+| M1 | Q3 (multi-role display). Q1 and Q4 are decided: one repository per fleet, fixed 10 seats. |
+| M6 | Q7 (reject verb for proposals and remedies). Q9 is decided: Stop all and Down include the chairs. |
 | M7 | Q5 (login as part of training); Q15 (does the enqueue confirm?) |
-| M8 | Q6 (archive against delete; boxes kept); Q8 (demolishing host buildings) |
+| M8 | Q8 (demolishing host buildings). Q6 is decided: delete the fleet. |
 | M10 | Q2 and Q10 (#932: replace the Call/Cell? keep the 2D art?); Q11 and Q12 (asset shipping; the standalone demo as a release artifact) |
 | Out of scope | Q14 (#932 open item: a fleet on another host); the biome picker UI (only the bootstrap flag is planned); the foreman (0.1.5) |
 
@@ -435,7 +434,7 @@ Fleet World is done when all of the following hold:
 3. **Role-based.** Droids are chosen by role alone, proven by M4's permutation test. The vendor appears only as card text.
 4. **#932 honoured or explicitly superseded.** Every ruling in doc 09 §0.1 is implemented, and every supersession in §0.2 is documented in the README and the PR bodies:
    - one fleet, one repository;
-   - seats 1 to 10;
+   - seats fixed at 10 (superseding #932's 1 to 10);
    - training with a queue, costs and refunds;
    - the state-is-place rule;
    - the bottom console;
@@ -446,7 +445,7 @@ Fleet World is done when all of the following hold:
    - role droids.
 5. **The builder works end to end.**
    - Place Planner HQ → train the planner → Sentinel watch → Mechanic shop → found a room for a repository → train triage, builder and reviewer → the building goes closed → open → operating.
-   - Demolish a room → its members are discharged and the fleet archived, with boxes kept.
+   - Demolish a room → its members are discharged and the fleet deleted, with boxes kept stopped.
    - All of it in LIVE against the stub, and the read-only half on a real host in the drill.
 6. **Operations work.** Needs you approve and dismiss; Scheduler, Policy, Spend, Jobs, Planner, Sentinel, Mechanic and Vault (or its link); Start all, Stop all, Up and Down (chairs excluded by default); member and room actions with claims and confirm tiers.
 7. **Fast and smooth.** Doc 07's budgets and §4.3's thresholds are met. No shader compiles after warm-up. No teleports.
