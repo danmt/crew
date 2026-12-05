@@ -49,7 +49,8 @@ function addDroid(Z,u,spawn,st){
   d.label=document.createElement("div");d.label.className="lab";$("labels").appendChild(d.label);
   d.say=document.createElement("div");d.say.className="lab say";$("labels").appendChild(d.say);
   if(ROLEM)swapBody(d);
-  DROIDS.push(d);return d;
+  /* a droid made after the loader (a building finished, a member hired) warms its shaders too, so selecting it compiles nothing */
+  DROIDS.push(d);if(typeof prePlan==="function")prePlan();return d;
 }
 var FX=[];
 function spawnFx(Z,p){var r=new THREE.Mesh(new THREE.RingGeometry(.2,.35,40),new THREE.MeshBasicMaterial({color:Z.color,transparent:true,depthWrite:false,side:THREE.DoubleSide}));
@@ -303,9 +304,10 @@ function updateDroid(d,dt){if(!d.Z.placed)return;
       if(d.stall>1.6){d.stall=0;d.best=dist;d.tries++;
         if(u.state==="idle"&&d.tries>=2){d.avoid=d.spot&&d.spot.kind==="own"?"own":d.spot;releaseSpot(d);d.wait=rnd(.4,1.2);goal=null;}
         else{shoo(d,[dx/(dist||1),dz/(dist||1)]);
-          /* face-off with another stalled droid: the less urgent one (idle < sleep < work) backs off and waits */
+          /* face-off with another stalled droid: the less urgent one (idle < sleep < work) backs off and waits: aside, or straight
+             back where the aisle has no side (one builder wide), whichever leaves the most floor */
           var me=prio(d),rival=null;DROIDS.forEach(function(o){if(o!==d&&o.Z===d.Z&&!anchored(o)&&o.stall>.4&&Math.hypot(o.root.position.x-r.position.x,o.root.position.z-r.position.z)<droidR(o)+droidR(d)+.8)rival=o;});
-          if(rival&&(prio(rival)>me||prio(rival)===me&&DROIDS.indexOf(rival)<DROIDS.indexOf(d))){var bx=r.position.x-rival.root.position.x,bz=r.position.z-rival.root.position.z,bl=Math.hypot(bx,bz)||1;bx/=bl;bz/=bl;var best=null,bs=-1;[[-bz,bx],[bz,-bx]].forEach(function(pp){var cx=pp[0]+bx*.35,cz=pp[1]+bz*.35,ok=0;for(var k=1;k<=6;k++)if(!wallHit(d,r.position.x+cx*k*.3,r.position.z+cz*k*.3))ok++;else break;if(ok>bs){bs=ok;best=[cx,cz];}});d.yieldT=1.6;d.yieldDir=best;}
+          if(rival&&(prio(rival)>me||prio(rival)===me&&DROIDS.indexOf(rival)<DROIDS.indexOf(d))){var bx=r.position.x-rival.root.position.x,bz=r.position.z-rival.root.position.z,bl=Math.hypot(bx,bz)||1;bx/=bl;bz/=bl;var best=null,bs=-1;[[-bz,bx],[bz,-bx],[bx*.71,bz*.71]].forEach(function(pp){var cx=pp[0]+bx*.35,cz=pp[1]+bz*.35,ok=0;for(var k=1;k<=6;k++)if(!wallHit(d,r.position.x+cx*k*.3,r.position.z+cz*k*.3))ok++;else break;if(ok>bs){bs=ok;best=[cx,cz];}});d.yieldT=1.6;d.yieldDir=best;}
           d.path=navPlan(d,goal,1)||[goal];d.tk="";}}
       if(d.yieldT>0){d.yieldT-=dt;d.stall=0;var yl=Math.hypot(d.yieldDir[0],d.yieldDir[1])||1;if(d.yieldT>.6){var ys=.8*dt,nx=r.position.x+d.yieldDir[0]/yl*ys,nz=r.position.z+d.yieldDir[1]/yl*ys;if(!wallHit(d,nx,nz)&&!offCube(d,nx,nz)){r.position.x=nx;r.position.z=nz;moving=true;}}if(d.yieldT<=0)d.path=null;}
       else if(goal&&dist>.02){d.run=u.state==="working"&&!!SP&&!(d.yieldT>0);var av=steer(d,dx/dist,dz/dist),spd=Math.min(dist,(u.role==="builder"?1.25:1.4)*(d.run?(d.actions&&d.actions.Run?(u.role==="builder"?2.2:3.0/1.4):2.2):1)*dt*av[2]);

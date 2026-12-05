@@ -240,5 +240,12 @@ which way this implementation went. "A" is what was built.
     clear (the one that is not a builder first), and waits. The west aisle is
     one builder wide (3.16 m): a builder (2.5 m with its legs) and anyone else
     side by side there cannot be pushed apart, only into the walls, which push
-    back. Stress after: worst 0.998-1.00 in 6 of 6 runs, stalls <= 3.
-    B: more passes; the walls win every time (CI saw 0.966).
+    back. In a face-off the one that gives way may also back straight out
+    (the aisle has no side to step to), or the two wait on each other for
+    good (8 stalls in one run of 12). Stress after both: worst 0.998-1.00 in
+    13 of 13 runs, stalls <= 3. B: more passes; the walls win every time (CI
+    saw 0.966).
+43. **Warm again when the world grows.** A: a droid made after the loader, or
+    a building that finishes, plans another shader warm-up (debounced 1.2 s),
+    so selecting it compiles nothing (doc 07). B: the fixed warm-ups at load,
+    6 s and 16 s, which a slow runner's construction outlasted (78 -> 80).

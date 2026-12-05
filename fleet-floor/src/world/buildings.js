@@ -77,7 +77,7 @@ function consApply(B){if(B.ext)bldAnimBuild(B.ext,B.parts,B.cons.p,B.fx);else bl
 function consDone(B){var Z=B.Z;consClear(B);if(Z){Z.rise=1;toast(Z.id+"'s building is finished · its crew moves in","ok");}
   else toast("The "+B.name+" is finished"+(HST[B.t].has?"":" · open it and train its "+HNM[B.t])+(B.t==="planner"?" · next: the Sentinel watch":B.t==="sentinel"?" · next: the Mechanic shop":" · next: the crew buildings"),"ok");
   wSave();wbPaint();paintAll();}
-function consClear(B){bldFxDispose(B.fx);B.fx=null;B.cons=null;B.demo=null;bldAnimReset(B.ext,B.parts);if(B.lip)B.lip.material.opacity=.6;B.ka=-1;}
+function consClear(B){bldFxDispose(B.fx);B.fx=null;B.cons=null;B.demo=null;bldAnimReset(B.ext,B.parts);if(B.lip)B.lip.material.opacity=.6;B.ka=-1;prePlan();}
 function consCancel(B){if(!B.cons)return;var nm=B.name;consClear(B);unplaceB(B);if(WB.sel===B)WB.sel=null;wSave();wbPaint();toast("Stopped building "+nm+" · the site is clear","ok");}
 function demoN(B){return B.Z?B.Z.members.length:HST[B.t].has?1:0;}
 function demoAsk(B){var n=demoN(B);return n?"Demolish · discharge "+n+"?":"Demolish?";}
