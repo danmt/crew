@@ -413,10 +413,15 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
   const leave = async () => { await W.toBuilding(page); };
   /* A Cell tab by its key (#930): Live (1) holds the console's widgets and its
      access buttons, Logs (7) its session history. */
+  /* The key toggles its tab, so it is pressed only while the pane is hidden; a
+     loaded runner took more than 4 s to show it, and the walk went on to click
+     inside a hidden pane. */
   const cellTab = async (key, pane) => {
-    if (await page.locator(`#pgpanes .pane[data-pane="${pane}"]`).isVisible().catch(() => false)) return;
-    await page.keyboard.press(key);
-    await settle(async () => await page.locator(`#pgpanes .pane[data-pane="${pane}"]`).isVisible().catch(() => false), 4000);
+    const shown = async () => await page.locator(`#pgpanes .pane[data-pane="${pane}"]`).isVisible().catch(() => false);
+    for (let i = 0; i < 3 && !(await shown()); i++) {
+      await page.keyboard.press(key);
+      await settle(shown, 8000);
+    }
   };
   const conTarget = async () => ((await page.locator('#c-target').textContent()) || '').replace('▸ MESSAGE ', '').trim();
   /* A member's console, opened from what the building offers for it: its
