@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>html,body{margin:0;background:#05090f}canvas{display:block}</style></head>
+<body>
+<script src="lib/three.min.js"></script>
+<script src="lib/GLTFLoader.js"></script>
+<script src="lib/SkeletonUtils.js"></script>
+<script src="lib/meshopt_decoder.js"></script>
+<script src="lib/EffectComposer.js"></script>
+<script src="lib/ShaderPass.js"></script>
+<script src="lib/MaskPass.js"></script>
+<script src="lib/CopyShader.js"></script>
+<script src="lib/RenderPass.js"></script>
+<script src="lib/LuminosityHighPassShader.js"></script>
+<script src="lib/UnrealBloomPass.js"></script>
+<script src="lib/GammaCorrectionShader.js"></script>
+<script>
+/* lineup.html?set=after&mode=full|empty|mask&dist=30&w=1600&h=900&bloom=0&room=crew|bridge&clip=Idle&t=1
+   Same three r146 + renderer settings + lights as fleet/index.html (no tone mapping, sRGB out, legacy lights, PCF shadows).
+   mode=mask: each droid flat in an id colour (glow/emissive materials black) for pixel masks. mode=empty: room only. */
+var q=new URLSearchParams(location.search),W=+(q.get("w")||1600),H=+(q.get("h")||900),MODE=q.get("mode")||"full",SET=q.get("set")||"after";
+var R=new THREE.WebGLRenderer({antialias:MODE!=="mask",preserveDrawingBuffer:true});R.setPixelRatio(1);R.setSize(W,H,false);
+R.shadowMap.enabled=MODE==="full"||MODE==="empty";R.shadowMap.type=THREE.PCFSoftShadowMap;R.outputEncoding=THREE.sRGBEncoding;R.setClearColor(0x05090f,1);
+document.body.appendChild(R.domElement);
+var scene=new THREE.Scene(),cam=new THREE.PerspectiveCamera(+(q.get("fov")||38),W/H,0.1,700);
+scene.add(new THREE.HemisphereLight(0x8fa8c8,0x0a0f18,0.7));
+var sun=new THREE.DirectionalLight(0xcfe2ff,0.85);sun.position.set(22,46,18);sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);
+var sc=sun.shadow.camera;sc.left=-49.65;sc.right=49.65;sc.top=71.55;sc.bottom=-71.55;sc.near=1;sc.far=220;sun.shadow.normalBias=+(q.get("nb")||0);scene.add(sun);scene.add(sun.target);
+var ROOMC=parseInt(q.get("zone")||"27d4ff",16);
+function glbFromJson(url){return fetch(url).then(function(r){if(!r.ok)throw new Error(url+" "+r.status);return r.json();}).then(function(o){
+  var bin=Uint8Array.from(atob(o.bin64),function(c){return c.charCodeAt(0);}),js=new TextEncoder().encode(JSON.stringify(o.gltf));
+  var jl=js.length+((4-js.length%4)%4),bl=bin.length+((4-bin.length%4)%4),tot=28+jl+bl,buf=new ArrayBuffer(tot),dv=new DataView(buf),u8=new Uint8Array(buf);
+  dv.setUint32(0,0x46546C67,true);dv.setUint32(4,2,true);dv.setUint32(8,tot,true);dv.setUint32(12,jl,true);dv.setUint32(16,0x4E4F534A,true);u8.set(js,20);u8.fill(0x20,20+js.length,20+jl);
+  dv.setUint32(20+jl,bl,true);dv.setUint32(24+jl,0x004E4942,true);u8.set(bin,28+jl);
+  var l=new THREE.GLTFLoader();l.setMeshoptDecoder(MeshoptDecoder);
+  return new Promise(function(ok,fail){l.parse(buf,new URL(url.replace(/[^/]*$/,""),location.href).href,ok,fail);});});}
+var SLOTS=["#ff4646","#ff8f1f","#ffd400","#95f53a","#2cf5a6","#27d4ff","#3e6bff","#9a5cff","#ff40c8","#f2f4ff"];
+var files=(q.get("ms")||"c7,grok,codex,leader,mechanic").split(",");
+var tints=(q.get("tints")||"6,0,4,b,3").split(",");          /* slot index per droid, b = brass (planner) */
+var MASKC=[0xff0000,0x00ff00,0x0000ff,0xffff00,0xff00ff,0x00ffff,0xffffff];
+var room=q.get("room")||"crew",DX=+(q.get("dx")||2.4),CX=+(q.get("cx")||0),CZ=+(q.get("cz")||-2.9);
+var dist=+(q.get("dist")||30);
+var tx=+(q.get("tx")||CX),tz=+(q.get("tz")||CZ),off=dist*.1;
+cam.position.set(tx,dist*.8,tz+dist*.6+off);cam.lookAt(tx,0,tz+off-1);
+if(q.get("cam")){var c=q.get("cam").split(",").map(Number);cam.position.set(c[0],c[1],c[2]);cam.lookAt(c[3],c[4],c[5]);if(c[6]){cam.fov=c[6];cam.updateProjectionMatrix();}}
+var jobs=[];
+if(MODE!=="mask")jobs.push(glbFromJson(room==="bridge"?"m/bridge.json":"m/crew_room.json").then(function(K){
+  var k=K.scene,trim=new THREE.MeshStandardMaterial({color:0x050505,emissive:room==="bridge"?0xffb050:ROOMC,emissiveIntensity:room==="bridge"?.8:1.0});
+  var seats=SLOTS.map(function(s){return new THREE.MeshStandardMaterial({color:0x050505,emissive:room==="bridge"?0xffb050:s,emissiveIntensity:1.0});});
+  var holo=new THREE.MeshBasicMaterial({color:ROOMC,transparent:true,opacity:.3,blending:THREE.AdditiveBlending,depthWrite:false,side:THREE.DoubleSide});
+  var V={back:"A",side:"B",front:"A",mid:"B"};
+  k.traverse(function(o){var v=/^v_(back|side|front|mid)_([A-C])/.exec(o.name||"");if(v&&o.parent===k)o.visible=V[v[1]]===v[2];
+    if(o.name==="Holo"&&o.parent===k)o.visible=false;
+    if(!o.isMesh)return;o.castShadow=true;o.receiveShadow=true;
+    o.material=[].concat(o.material).map(function(m){var sm=/^Seat(\d)$/.exec(m.name);if(m.name===(q.get("fmat")||"Floor")&&q.get("floor")){m=m.clone();m.color.set("#"+q.get("floor"));if(q.get("ftex")==="0")m.map=null;m.roughness=+(q.get("frough")||m.roughness);if(q.get("fmetal"))m.metalness=+q.get("fmetal");if(q.get("nbias"))sun.shadow.bias=+q.get("nbias");m.needsUpdate=true;return m;}return m.name==="RoomTint"?trim:sm?seats[+sm[1]]:m.name==="Holo"?holo:m;});if(o.material.length===1)o.material=o.material[0];});
+  if(room==="bridge"){k.position.set(0,0,0);}
+  scene.add(k);}));
+if(MODE!=="empty")files.forEach(function(f,i){jobs.push(glbFromJson((f.indexOf("/")>=0?"":SET+"/")+f+".json").then(function(G){
+  var c=THREE.SkeletonUtils.clone(G.scene),x=CX+(i-(files.length-1)/2)*DX;
+  c.position.set(x,.2,CZ);c.rotation.y=+(q.get("ry")||0);
+  var tv=tints[i%tints.length],tc=tv==="b"?"#ffb050":SLOTS[+tv];
+  c.traverse(function(o){if(!o.isMesh)return;o.castShadow=true;o.receiveShadow=true;o.frustumCulled=false;
+    o.material=[].concat(o.material).map(function(m){
+      var glow=!!(m.userData.slotTint||m.emissiveMap||(m.emissive&&m.emissive.getHex()));
+      if(MODE==="mask")return new THREE.MeshBasicMaterial({color:glow?0x000000:MASKC[i],skinning:true});
+      if(!glow)return m;m=m.clone();if(m.userData.slotTint)m.emissive.set(tc);return m;});
+    if(o.material.length===1)o.material=o.material[0];});
+  scene.add(c);
+  var name=q.get("clip")||"Idle",cl=G.animations.find(function(a){return a.name===name;})||G.animations.find(function(a){return /idle/i.test(a.name);});
+  if(cl){var mx=new THREE.AnimationMixer(c);mx.clipAction(cl).play();mx.setTime(+(q.get("t")||1));}
+}));});
+Promise.all(jobs).then(function(){
+  if(MODE==="mask"){R.setClearColor(0x000000,1);}
+  if(q.get("bloom")==="1"&&MODE!=="mask"){var comp=new THREE.EffectComposer(R);comp.addPass(new THREE.RenderPass(scene,cam));
+    comp.addPass(new THREE.UnrealBloomPass(new THREE.Vector2(W,H),+(q.get("bs")||.55),.4,+(q.get("bt")||.85)));comp.addPass(new THREE.ShaderPass(THREE.GammaCorrectionShader));comp.render();}
+  else R.render(scene,cam);
+  document.body.dataset.ready="1";
+}).catch(function(e){document.body.insertAdjacentHTML("beforeend","<pre style=color:red;position:absolute;top:0>"+e+"</pre>");});
+</script></body></html>

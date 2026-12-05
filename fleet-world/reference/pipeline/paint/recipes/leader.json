@@ -1,0 +1,50 @@
+{
+ "roles": {
+  "Coat": "paint",
+  "CoatLight": "paint",
+  "PlateNew": "steel"
+ },
+ "rules": [
+  {
+   "materials": [
+    "Coat",
+    "CoatLight"
+   ],
+   "joints": [
+    "mixamorig:Head",
+    "mixamorig:Neck",
+    "mixamorig:HeadTop_End"
+   ],
+   "partMinYBelow": 1.69,
+   "role": "steel"
+  }
+ ],
+ "palette": {
+  "paint": {
+   "color": "#5a7350",
+   "metal": 0.06,
+   "rough": 0.62,
+   "wear": 1
+  },
+  "steel": {
+   "color": "#5a5e64",
+   "metal": 0.45,
+   "rough": 0.45,
+   "wear": 0.3
+  }
+ },
+ "edgeWidth": 0.016,
+ "dustY": 0.3,
+ "seed": 3,
+ "flatChip": 0.73,
+ "grimeWidth": 0.03,
+ "curvGrime": [
+  10,
+  0.8
+ ],
+ "scuff": 1.4,
+ "oil": [
+  0.7,
+  0.35
+ ]
+}

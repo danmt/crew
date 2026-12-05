@@ -1,0 +1,52 @@
+{
+ "roles": {
+  "Hull": "paint",
+  "HullLight": "legs"
+ },
+ "rules": [
+  {
+   "materials": [
+    "Hull"
+   ],
+   "joints": [
+    "Body",
+    "Face"
+   ],
+   "role": "sand"
+  },
+  {
+   "materials": [
+    "HullLight"
+   ],
+   "joints": [
+    "Abdomen"
+   ],
+   "role": "sand"
+  }
+ ],
+ "palette": {
+  "paint": {
+   "color": "#8e7a5a",
+   "metal": 0.08,
+   "rough": 0.62,
+   "wear": 1
+  },
+  "legs": {
+   "color": "#75654c",
+   "metal": 0.1,
+   "rough": 0.6,
+   "wear": 1
+  },
+  "sand": {
+   "color": "#9a6238",
+   "metal": 0.08,
+   "rough": 0.62,
+   "wear": 1
+  }
+ },
+ "edgeWidth": 0.015,
+ "dustY": 0.25,
+ "seed": 5,
+ "flatChip": 0.745,
+ "grimeWidth": 0.03
+}

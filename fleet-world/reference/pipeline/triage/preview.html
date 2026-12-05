@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>html,body{margin:0;background:#0d0e14}canvas{display:block;image-rendering:pixelated}</style></head>
+<body>
+<script type="importmap">{"imports":{"three":"./three/build/three.module.js","three/addons/":"./three/examples/jsm/"}}</script>
+<script type="module">
+// preview.html?m=ship/G05.glb&clip=Idle&t=1.2&view=three&px=1&w=520&h=620&bloom=1
+import * as T from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { MeshoptDecoder } from "three/addons/libs/meshopt_decoder.module.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+const q = new URLSearchParams(location.search);
+const W = +(q.get("w") || 520), H = +(q.get("h") || 620), px = +(q.get("px") || 1);
+const renderer = new T.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true });
+renderer.outputColorSpace = T.SRGBColorSpace; renderer.toneMapping = T.ACESFilmicToneMapping; renderer.toneMappingExposure = +(q.get("exp") || 1.0);
+renderer.setPixelRatio(1 / px); renderer.setSize(W, H, false); renderer.domElement.style.width = W + "px"; renderer.domElement.style.height = H + "px";
+document.body.appendChild(renderer.domElement);
+const scene = new T.Scene(); scene.background = new T.Color(0x0d0e14);
+const camera = new T.PerspectiveCamera(30, W / H, 0.05, 50);
+scene.add(new T.HemisphereLight(0x9aa4c8, 0x15121c, 1.0));
+const key = new T.DirectionalLight(0xe8ecff, 2.6); key.position.set(-2, 4, 3); scene.add(key);
+const fill = new T.DirectionalLight(0x8c96c8, 0.5); fill.position.set(3, 1.5, 2); scene.add(fill);
+const rim = new T.DirectionalLight(parseInt(q.get("rim") || "b07cff", 16), 2.4); rim.position.set(2.5, 3, -4); scene.add(rim);
+const floor = new T.Mesh(new T.CircleGeometry(1.4, 8), new T.MeshStandardMaterial({ color: 0x1a1a24, roughness: 0.9 }));
+floor.rotation.x = -Math.PI / 2; scene.add(floor);
+const V = { three: [2.6, 1.6, 3.0], front: [0, 1.15, 4.2], side: [4.2, 1.15, 0.2], back: [0, 1.15, -4.2], head: [0.7, 1.62, 1.5], far: [2.4, 2.4, 3.6], threeL: [-2.6, 1.6, 3.0] };
+const v = V[q.get("view") || "three"]; camera.position.set(...v);
+camera.lookAt(0, q.get("view") === "head" ? 1.5 : q.get("view") === "far" ? 0.4 : 0.95, q.get("view") === "far" ? 0.6 : 0.1);
+if (q.get("view") === "head") camera.fov = 22, camera.updateProjectionMatrix();
+if (q.get("cam")) { const c = q.get("cam").split(",").map(Number); camera.position.set(c[0], c[1], c[2]); camera.lookAt(c[3], c[4], c[5]); camera.fov = c[6] || 30; camera.updateProjectionMatrix(); }
+const comp = new EffectComposer(renderer); comp.setPixelRatio(1 / px); comp.setSize(W, H);
+comp.addPass(new RenderPass(scene, camera)); comp.addPass(new UnrealBloomPass(new T.Vector2(256, 256), +(q.get("bs") || 0.7), 0.45, +(q.get("bt") || 0.8))); comp.addPass(new OutputPass());
+const loader = new GLTFLoader(); loader.setMeshoptDecoder(MeshoptDecoder);
+// standard station: bench top 0.90, 0.60 deep, 1.20 wide; st=<front edge distance in front of the root>
+if (q.get("st")) {
+  const e = +q.get("st"), bm = new T.MeshStandardMaterial({ color: 0x3a3844, roughness: 0.8, metalness: 0.2 });
+  const top = new T.Mesh(new T.BoxGeometry(1.2, 0.05, 0.6), bm); top.position.set(0, 0.875, e + 0.3); scene.add(top);
+  for (const x of [-0.56, 0.56]) for (const z of [e + 0.04, e + 0.56]) { const l = new T.Mesh(new T.BoxGeometry(0.05, 0.85, 0.05), bm); l.position.set(x, 0.425, z); scene.add(l); }
+  const wk = new T.Mesh(new T.BoxGeometry(0.2, 0.02, 0.12), new T.MeshStandardMaterial({ color: 0x6a6f7a, roughness: 0.5, metalness: 0.6 })); wk.position.set(0, 0.91, e + 0.14); scene.add(wk);
+}
+loader.load(q.get("m"), (g) => {
+  scene.add(g.scene);
+  if (q.get("tint")) { const c = new T.Color("#" + q.get("tint")); g.scene.traverse((o) => { if (o.material && o.material.emissiveMap) { o.material = o.material.clone(); o.material.emissive = c; } }); }
+  g.scene.traverse((o) => { if (o.isMesh) for (const m of [].concat(o.material)) m.side = T.DoubleSide; });
+  const clip = g.animations.find((c) => c.name === q.get("clip"));
+  if (clip) { const mx = new T.AnimationMixer(g.scene); mx.clipAction(clip).play(); mx.setTime(+(q.get("t") || 0)); }
+  if (q.get("bloom") === "0") renderer.render(scene, camera); else comp.render();
+  document.title = "READY";
+}, undefined, (e) => { document.body.insertAdjacentHTML("beforeend", "<pre style=color:red>" + e + "</pre>"); });
+</script></body></html>

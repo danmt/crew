@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>html,body{margin:0;background:#0d0e14}canvas{display:block}</style></head>
+<body>
+<script type="importmap">{"imports":{"three":"./three/build/three.module.js","three/addons/":"./three/examples/jsm/"}}</script>
+<script type="module">
+// view.html?m=ship/leader.json&clip=Idle&t=1.2&view=three&w=520&h=620&bloom=1&tint=ffb347&st=0.37&bf=1
+// Loads a ship .json ({gltf, bin64}) the same way the fleet page does (rebuilds a GLB in memory), or a plain .glb.
+import * as T from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { MeshoptDecoder } from "three/addons/libs/meshopt_decoder.module.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+const q = new URLSearchParams(location.search);
+const W = +(q.get("w") || 520), H = +(q.get("h") || 620);
+const renderer = new T.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.outputColorSpace = T.SRGBColorSpace; renderer.toneMapping = T.ACESFilmicToneMapping; renderer.toneMappingExposure = +(q.get("exp") || 1.0);
+renderer.setPixelRatio(1); renderer.setSize(W, H, false);
+document.body.appendChild(renderer.domElement);
+const scene = new T.Scene(); scene.background = new T.Color(0x0d0e14);
+const camera = new T.PerspectiveCamera(30, W / H, 0.05, 50);
+scene.add(new T.HemisphereLight(0x9aa4c8, 0x15121c, 1.0));
+const key = new T.DirectionalLight(0xfff2e0, 2.6); key.position.set(-2, 4, 3); scene.add(key);
+const fill = new T.DirectionalLight(0x8c96c8, 0.6); fill.position.set(3, 1.5, 2); scene.add(fill);
+const rim = new T.DirectionalLight(parseInt(q.get("rim") || "ffc070", 16), 2.0); rim.position.set(2.5, 3, -4); scene.add(rim);
+const floor = new T.Mesh(new T.CircleGeometry(1.6, 24), new T.MeshStandardMaterial({ color: 0x1a1a24, roughness: 0.9 }));
+floor.rotation.x = -Math.PI / 2; scene.add(floor);
+// three.js: +Z is the droid's front (Blender -Y)
+const V = { three: [2.4, 1.5, 3.0], threeL: [-2.4, 1.5, 3.0], front: [0, 1.1, 4.4], side: [4.4, 1.1, 0.0], sideL: [-4.4, 1.1, 0.0], back: [0, 1.15, -4.4],
+  head: [0.75, 1.85, 1.35], headF: [0, 1.8, 1.6], headS: [1.6, 1.8, 0.1], far: [2.6, 2.4, 3.8], top: [0.01, 5.0, 0.6], low: [1.5, 0.25, 2.6], backT: [-2.2, 1.6, -3.0] };
+const vn = q.get("view") || "three"; const v = V[vn]; camera.position.set(...v);
+const ly = vn.startsWith("head") ? 1.72 : vn === "far" ? 0.4 : vn === "low" ? 0.7 : 0.95;
+camera.lookAt(0, ly, vn === "far" ? -0.4 : 0.0);
+if (vn.startsWith("head")) camera.fov = 20, camera.updateProjectionMatrix();
+if (q.get("cam")) { const c = q.get("cam").split(",").map(Number); camera.position.set(c[0], c[1], c[2]); camera.lookAt(c[3], c[4], c[5]); camera.fov = c[6] || 30; camera.updateProjectionMatrix(); }
+const comp = new EffectComposer(renderer); comp.setSize(W, H);
+comp.addPass(new RenderPass(scene, camera)); comp.addPass(new UnrealBloomPass(new T.Vector2(256, 256), +(q.get("bs") || 0.7), 0.45, +(q.get("bt") || 0.8))); comp.addPass(new OutputPass());
+// standard station: bench top 0.90, 1.20 wide, 0.60 deep, front edge st metres in front of the root
+if (q.get("st")) {
+  const e = +q.get("st"), bm = new T.MeshStandardMaterial({ color: 0x3a3844, roughness: 0.8, metalness: 0.2, transparent: q.get("glass") === "1", opacity: 0.45 });
+  const top = new T.Mesh(new T.BoxGeometry(1.2, 0.05, 0.6), bm); top.position.set(0, 0.875, e + 0.3); scene.add(top);
+  for (const x of [-0.56, 0.56]) for (const z of [e + 0.04, e + 0.56]) { const l = new T.Mesh(new T.BoxGeometry(0.05, 0.85, 0.05), bm); l.position.set(x, 0.425, z); scene.add(l); }
+}
+function load(url) {
+  const l = new GLTFLoader(); l.setMeshoptDecoder(MeshoptDecoder);
+  if (url.endsWith(".glb")) return new Promise((ok, fail) => l.load(url, ok, undefined, fail));
+  return fetch(url).then((r) => r.json()).then((o) => {
+    const bin = Uint8Array.from(atob(o.bin64), (c) => c.charCodeAt(0)), js = new TextEncoder().encode(JSON.stringify(o.gltf));
+    const jl = js.length + ((4 - js.length % 4) % 4), bl = bin.length + ((4 - bin.length % 4) % 4), tot = 28 + jl + bl, buf = new ArrayBuffer(tot), dv = new DataView(buf), u8 = new Uint8Array(buf);
+    dv.setUint32(0, 0x46546C67, true); dv.setUint32(4, 2, true); dv.setUint32(8, tot, true); dv.setUint32(12, jl, true); dv.setUint32(16, 0x4E4F534A, true); u8.set(js, 20); u8.fill(0x20, 20 + js.length, 20 + jl);
+    dv.setUint32(20 + jl, bl, true); dv.setUint32(24 + jl, 0x004E4942, true); u8.set(bin, 28 + jl);
+    return new Promise((ok, fail) => l.parse(buf, new URL(url, location.href).href, ok, fail));
+  });
+}
+const files = (q.get("ms") || "gm/c7.json,gm/grok.json,gm/codex.json,gm/leader.json,ship/mechanic.json").split(","), cols = (q.get("tints") || "ff4646,3e6bff,2cf5a6,ffb050,3cff64").split(",");
+const xs = files.map((_, i) => (i - (files.length - 1) / 2) * +(q.get("dx") || 2.0));
+Promise.all(files.map(load)).then((gs) => { gs.forEach((g, i) => {
+  const root = g.scene; root.position.x = xs[i]; scene.add(root);
+  root.traverse((o) => { if (!o.isMesh) return; o.frustumCulled = false; o.material = [].concat(o.material).map((m) => { m = m.clone(); if (m.userData.slotTint || m.emissiveMap) m.emissive = new T.Color("#" + cols[i]); return m; }); if (o.material.length === 1) o.material = o.material[0]; });
+  const clip = g.animations.find((c) => c.name === (q.get("clip") || "Idle")); if (clip) { const mx = new T.AnimationMixer(root); mx.clipAction(clip).play(); mx.setTime(+(q.get("t") || 1)); }
+});
+  floor.scale.setScalar(6);
+  if (q.get("bloom") === "0") renderer.render(scene, camera); else comp.render();
+  document.body.dataset.ready = "1";
+}).catch((e) => { document.body.insertAdjacentHTML("beforeend", "<pre style=color:red>" + e + "</pre>"); });
+</script></body></html>

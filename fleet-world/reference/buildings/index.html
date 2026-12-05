@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Building Gallery</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* VOICE: a workshop contact sheet, a sibling of the Droid Clip Gallery; every building and every animation at once, plain labels.
+   IDEA: a dailies board: one row per building, one live cell per animation (Construct, Open, Close, Demolish) and its status cycle, click to review.
+   PICTURE: the live grid (20 animating cells, one canvas) and the review monitor above it, with play, scrub and loop.
+   COLOUR and TYPE: night workshop graphite; each building's role colour is the only accent. Chakra Petch + IBM Plex.
+   LAYOUT: title, review monitor with its controls, then the board; on phones the board scrolls sideways. */
+:root{color-scheme:dark;--bg:#0f1216;--panel:#161b21;--rule:#2a323c;--ink:#e6ebf1;--soft:#9aa6b4}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "IBM Plex Sans",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(22px,3vw,44px) max(4vw,14px);max-width:1440px;margin:0 auto}
+h1,h2{font-family:"Chakra Petch",sans-serif;line-height:1.05;text-wrap:balance;margin:0 0 10px}
+h1{font-size:clamp(32px,4.2vw,48px)}h2{font-size:clamp(22px,2.4vw,28px)}
+.lede{max-width:78ch;color:var(--soft);margin:0 0 18px}
+.mon{display:grid;grid-template-columns:minmax(0,1fr) 320px;border:1px solid var(--rule);background:var(--panel)}
+@media(max-width:860px){.mon{grid-template-columns:minmax(0,1fr)}}
+.stage{position:relative;min-height:max(380px,min(64vh,640px));background:#0b0e12}
+.stage canvas{position:absolute;inset:0;width:100%!important;height:100%!important;display:block;touch-action:none}
+#hud{position:absolute;left:12px;bottom:10px;font:500 13px "IBM Plex Mono",monospace;color:var(--soft);pointer-events:none}
+#load{position:absolute;inset:0;display:grid;place-items:center;color:var(--soft);font:500 14px "IBM Plex Mono",monospace;pointer-events:none;text-align:center;padding:0 16px}
+#load[hidden]{display:none}
+.side{padding:14px 16px;display:flex;flex-direction:column;gap:12px;border-left:1px solid var(--rule)}
+@media(max-width:860px){.side{border-left:0;border-top:1px solid var(--rule)}}
+.side [hidden]{display:none!important}
+.lab{color:var(--soft);font-size:14px;margin-bottom:6px;display:flex;justify-content:space-between;gap:8px}
+.lab output{font:500 13px "IBM Plex Mono",monospace;color:var(--ink)}
+.row{display:flex;flex-wrap:wrap;gap:6px}
+button{font:500 15px "IBM Plex Sans",sans-serif;color:var(--ink);background:#10141a;border:1px solid var(--rule);min-height:44px;padding:0 12px;cursor:pointer}
+button[aria-pressed=true]{background:var(--ink);color:#0f1216;border-color:var(--ink)}
+button:disabled{opacity:.35;cursor:default}
+button:focus-visible,.cell:focus-visible,input:focus-visible{outline:2px solid #fff;outline-offset:2px}
+#play{min-width:92px}
+.tp{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+input[type=range]{width:100%;accent-color:#e6ebf1;height:28px}
+label.chk{display:inline-flex;gap:8px;align-items:center;min-height:40px;font-size:15px;cursor:pointer}
+input[type=checkbox]{width:20px;height:20px;accent-color:#e6ebf1}
+.facts{font-size:14px;color:var(--soft);margin:0}.facts b{color:var(--ink)}
+.boardwrap{overflow-x:auto;margin-top:8px}
+.board{position:relative;min-width:900px}
+#gl2{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:0}
+.grid{position:relative;z-index:1;display:grid;grid-template-columns:180px repeat(5,minmax(0,1fr));gap:6px}
+.cell .st{position:absolute;left:6px;bottom:4px;font:500 12px/1.2 "IBM Plex Mono",monospace;color:var(--ink);background:rgba(11,14,18,.72);padding:1px 5px}
+.cell .st[data-s=closed]{color:#c3c9d1}.cell .st[data-s=operating]{color:#ffd27a}
+input[type=range]:disabled{opacity:.35}
+.hd{font:500 14px "IBM Plex Mono",monospace;color:var(--soft);padding:4px 2px}
+.rowh{display:flex;flex-direction:column;justify-content:center;gap:2px;padding:8px 10px;background:var(--panel);border-left:4px solid var(--c)}
+.rowh b{font:700 19px "Chakra Petch",sans-serif}.rowh span{font-size:13px;color:var(--soft)}
+.cell{position:relative;aspect-ratio:4/3;border:1px solid var(--rule);background:transparent;cursor:pointer;padding:0;min-height:0}
+.cell[aria-pressed=true]{border-color:#fff;background:transparent;box-shadow:inset 0 0 0 1px #fff}
+.cell .t{position:absolute;left:6px;top:4px;font:500 12px/1.2 "IBM Plex Mono",monospace;color:var(--soft);text-align:left}
+ul.n{padding-left:20px;max-width:84ch;color:var(--soft)}ul.n li{margin:0 0 8px}ul.n b{color:var(--ink)}
+</style>
+</head>
+<body>
+<section class="band">
+  <h1>Every building, built, opened and torn down</h1>
+  <p class="lede">The buildings for the world builder and their animations, live. Construct: a slab, a scaffold with blinking lamps, the walls growing from the ground up and the roof dropping in last. Open and Close: the roof lifts and fades and the upper facade goes, leaving the cutaway you work in. Demolish: the roof caves in, the walls sink into dust and the rubble settles away. Status: how a building tells you from outside whether it is closed, open or operating. They are the world's own code, so what you see here is what Fleet World plays. Click any cell on the board to review it large: play, pause, scrub and orbit. Viewer keeps the free look, with the roof following the zoom and each host building's chair droid at its work mark.</p>
+  <div class="mon">
+    <div class="stage" id="stage"><div id="load">Loading buildings…</div><div id="hud"></div></div>
+    <div class="side">
+      <div><div class="lab">Building</div><div class="row" id="bl"></div></div>
+      <div><div class="lab">Animation</div><div class="row" id="clips"></div></div>
+      <div id="stw" hidden><div class="lab">State</div><div class="row" id="stp"></div></div>
+      <div id="tpw">
+        <div class="lab"><span>Time</span><output id="tv"></output></div>
+        <input id="scrub" type="range" min="0" max="1" step="0.001" value="0" aria-label="Animation time, start to end">
+        <div class="tp"><button id="play" aria-pressed="true">Pause</button><label class="chk"><input type="checkbox" id="loop" checked> Loop</label></div>
+        <div class="lab" style="margin-top:8px">Speed</div><div class="row" id="spd"></div>
+      </div>
+      <div id="vw" hidden>
+        <div class="lab"><span>Open (roof off)</span><output id="ov"></output></div>
+        <input id="open" type="range" min="0" max="1" step="0.01" value="0.6" aria-label="How open the building is">
+        <label class="chk"><input type="checkbox" id="auto" checked> Open with zoom</label>
+      </div>
+      <label class="chk" id="droidw"><input type="checkbox" id="droid" checked> Show its droid</label>
+      <p class="facts" id="facts"></p>
+    </div>
+  </div>
+</section>
+<section class="band" style="padding-top:0">
+  <h2>The board</h2>
+  <div class="boardwrap"><div class="board" id="board"><canvas id="gl2"></canvas><div class="grid" id="grid"></div></div></div>
+  <p class="facts" style="margin-top:10px">Every cell loops and holds its last frame for a moment before it starts again; Status cycles closed, open, operating, 2.5 s each with a 0.6 s blend, and names the state in the corner. Construct and Demolish show the closed exterior only; Open and Close show the exterior over the interior. Open and Close take 0.5 s in the world; the board and the monitor play them over 2 s so you can follow them, and Speed 1× in the monitor plays the board timing.</p>
+</section>
+<section class="band" style="padding-top:0">
+  <h2>Notes</h2>
+  <ul class="n">
+    <li><b>Construct</b> (8 s, as in the world). A concrete slab, then a scaffold that rises ahead of the walls, with amber lamps blinking along its top. The lower facade grows up from the ground, then the upper facade and upper floor; the roof drops into place at the end and the scaffold and slab go. Dust puffs along the walls all the way.</li>
+    <li><b>Demolish</b> (4 s). The roof tips and caves in, fading as it falls. The upper facade sinks first, then the lower facade, in a cloud of dust. A rubble heap is left in the footprint for a moment, then settles away. The cut outline goes last.</li>
+    <li><b>Open and Close.</b> The click-open: the roof lifts 6 m and fades, the upper floor lifts 3 m, the upper facade fades; the lower facade stays. Close is the same played backwards. The interior is shown only while the building is not fully closed, so its walls never poke through the roof.</li>
+    <li><b>Status, read from the street.</b> <b>Closed</b> means understaffed: a host building without its chair droid (or with it out of signal), a crew building missing its triage, builder or reviewer. Windows go dark, the sign, bands and trims turn a dim grey, and shutters roll down over the doors with a red CLOSED plate. <b>Open</b> means staffed but nobody working: warm, steady windows, the sign lit in the role colour, doors open. <b>Operating</b> means at least one droid is working: the sign and bands pulse, each window flickers on its own rhythm, the beacons blink and steam rises from the roof; the Mechanic shop throws sparks at its bay door and the Sentinel watch's radar dish turns. Changes blend over 0.6 s, as in the world. In the monitor, pick a state to watch it settle, or Cycle to scrub the whole loop.</li>
+    <li><b>One piece of code.</b> All five run on bldanim.js, generated from Fleet World's page: pure functions of time, so the same moment always gives the same frame. That is what lets the board loop them and the monitor scrub them, forwards or backwards.</li>
+    <li><b>Shapes.</b> The Planner HQ is a T: a command hall across the back and a war-room wing toward the door. The Sentinel watch is a hexagon whose back three facets carry the instruments. The Mechanic shop is an L with a roll-up bay wing. Scaffold, dust and rubble follow each footprint.</li>
+    <li><b>Sizes follow the job.</b> Planner HQ about 20 × 14 m; Sentinel watch about 13 × 11 m; Mechanic shop 14 × 12 m; the v6 crew building about 37 × 29 m with a stepped front and an entrance pavilion. The v5 crew room is kept in the Viewer for comparison; it has no exterior, so it has no animations.</li>
+    <li><b>Exteriors are cheap</b> (about 1k triangles each), so a whole world of closed buildings costs little; only the building you zoom into needs its interior.</li>
+  </ul>
+</section>
+<script src="bldanim.js"></script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+const T = await import("three");
+const { OrbitControls } = await import("three/addons/controls/OrbitControls.js");
+const { GLTFLoader } = await import("three/addons/loaders/GLTFLoader.js");
+const { MeshoptDecoder } = await import("three/addons/libs/meshopt_decoder.module.js");
+const SkeletonUtils = await import("three/addons/utils/SkeletonUtils.js");
+const BA = window.BldAnim;
+
+const B = [
+  { k: "planner_hq", name: "Planner HQ", ext: true, droid: "leader", tint: "#ffb050", facts: "T plan · command hall + war-room wing · comes with the planner (ADMIRAL LD-01)" },
+  { k: "sentinel_watch", name: "Sentinel watch", ext: true, droid: "sentinel", tint: "#ff3030", facts: "hexagon · instrument apse, hover dock · comes with the sentinel (SN-100)" },
+  { k: "mechanic_shop", name: "Mechanic shop", ext: true, droid: "mechanic", tint: "#3cff64", facts: "L plan · bench, work orders, lift, roll-up bay · comes with the mechanic" },
+  { k: "v6/crew_room", name: "Crew building (v6)", ext: true, droid: null, tint: "#5fd6ff", facts: "crew block · 3-storey exterior, sign tower, glazed atrium · 5 + 4 cubicles, triage office · 904 m² floor, 29% less than v5" },
+  { k: "crew_room", name: "Crew room (v5)", ext: false, droid: null, tint: "#5fd6ff", lazy: true, facts: "landscape 40 × 32 m · 9 cubicles, triage office, console · no exterior, so no animations" },
+];
+const BOARD = B.filter((b) => b.ext);
+// clip lengths in seconds: Construct and Demolish as in the world (CONS_S, DEMO_S); the world opens in 0.5 s, shown here over 2 s
+// Status: closed -> open -> operating, each held 2.5 s with the world's 0.6 s blend between them (operating blends back to closed)
+const ST_HOLD = 2.5, ST_BL = .6, ST_SEG = ST_HOLD + ST_BL, ST_NAMES = ["closed", "open", "operating"], ST_CAP = { closed: "Closed", open: "Open", operating: "Operating" };
+const ST_V = { closed: { lit: 0, act: 0, shut: 1 }, open: { lit: 1, act: 0, shut: 0 }, operating: { lit: 1, act: 1, shut: 0 } };   // as the world's BLD_ST
+const CLIPS = [{ c: "Construct", d: 8 }, { c: "Open", d: 2 }, { c: "Close", d: 2 }, { c: "Demolish", d: 4 }, { c: "Status", d: 3 * ST_SEG }];
+const DUR = Object.fromEntries(CLIPS.map((x) => [x.c, x.d])), HOLD = 1.2, HOLDS = { Status: 0 };   // the status cycle already holds
+// the status cycle as a pure function of its time: the blend values, the caption, and the dish angle (the integral of act,
+// scaled so a full cycle turns the dish a whole number of turns: no snap when the loop wraps)
+const ST_ACTI = ST_BL / 2 + ST_HOLD + ST_BL / 2, ST_SPIN = 2 * Math.PI / ST_ACTI;
+function stCycle(tau) {
+  const T3 = 3 * ST_SEG; tau = ((tau % T3) + T3) % T3; const i = Math.floor(tau / ST_SEG), u = tau - i * ST_SEG, a = ST_NAMES[i], b = ST_NAMES[(i + 1) % 3];
+  const f = u <= ST_HOLD ? 0 : (u - ST_HOLD) / ST_BL, A = ST_V[a], Bv = ST_V[b], v = { lit: A.lit + (Bv.lit - A.lit) * f, act: A.act + (Bv.act - A.act) * f, shut: A.shut + (Bv.shut - A.shut) * f };
+  // ∫act: rises over the open->operating blend (seg 1), full in seg 2's hold, falls over its blend
+  const x = tau - (ST_SEG + ST_HOLD); let I = 0;
+  if (x > 0) I = x < ST_BL ? x * x / (2 * ST_BL) : x < ST_BL + ST_HOLD ? ST_BL / 2 + (x - ST_BL) : (() => { const y = x - ST_BL - ST_HOLD; return ST_BL / 2 + ST_HOLD + y - y * y / (2 * ST_BL); })();
+  v.spin = Math.min(I, ST_ACTI) * ST_SPIN;
+  return { v, s: f > 0 ? null : a, cap: f > 0 ? `${ST_CAP[a]} → ${ST_CAP[b]}` : ST_CAP[a] };
+}
+
+async function fetchGlb(url, onBytes) {
+  const res = await fetch(url); if (!res.ok) throw new Error("fetch " + res.status + " " + url);
+  const reader = res.body.getReader(); const chunks = []; let got = 0;
+  for (;;) { const { done, value } = await reader.read(); if (done) break; chunks.push(value); got += value.length; if (onBytes) onBytes(value.length); }
+  const all = new Uint8Array(got); let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
+  const { gltf, bin64 } = JSON.parse(new TextDecoder().decode(all));
+  const bin = Uint8Array.from(atob(bin64), (c) => c.charCodeAt(0));
+  const js = new TextEncoder().encode(JSON.stringify(gltf));
+  const jl = js.length + ((4 - js.length % 4) % 4), bl = bin.length + ((4 - bin.length % 4) % 4), tot = 28 + jl + bl;
+  const buf = new ArrayBuffer(tot), dv = new DataView(buf), u8 = new Uint8Array(buf);
+  dv.setUint32(0, 0x46546C67, true); dv.setUint32(4, 2, true); dv.setUint32(8, tot, true);
+  dv.setUint32(12, jl, true); dv.setUint32(16, 0x4E4F534A, true); u8.set(js, 20); u8.fill(0x20, 20 + js.length, 20 + jl);
+  dv.setUint32(20 + jl, bl, true); dv.setUint32(24 + jl, 0x004E4942, true); u8.set(bin, 28 + jl);
+  const loader = new GLTFLoader(); loader.setMeshoptDecoder(MeshoptDecoder);
+  return new Promise((ok, fail) => loader.parse(buf, new URL(".", new URL(url, location.href)).href, ok, fail));
+}
+const getJSON = (u) => fetch(u).then((r) => r.json());
+
+// ---------------- shared look: lights, soil, tints
+function lights(scene, span, shadowMap) {
+  scene.add(new T.HemisphereLight(0xc4ccd8, 0x2a2824, 1.5));
+  const sun = new T.DirectionalLight(0xfff4e6, 3.0); sun.position.set(-14, 26, 18).normalize().multiplyScalar(span * 1.6 + 20); sun.castShadow = true; sun.shadow.mapSize.set(shadowMap, shadowMap);
+  const e = span * .85 + 6; Object.assign(sun.shadow.camera, { left: -e, right: e, top: e, bottom: -e, near: 1, far: span * 4 + 60 }); sun.shadow.normalBias = .03; scene.add(sun);
+  const rim = new T.DirectionalLight(0x8fa6d0, 1.2); rim.position.set(12, 10, -16); scene.add(rim);
+}
+const soil = (() => { const c = document.createElement("canvas"); c.width = c.height = 512; const x = c.getContext("2d");
+  x.fillStyle = "#1b1c19"; x.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 9000; i++) { const v = 22 + Math.random() * 16 | 0; x.fillStyle = `rgba(${v + 4},${v + 3},${v},${.25 + Math.random() * .35})`; const s = 1 + Math.random() * 3; x.fillRect(Math.random() * 512, Math.random() * 512, s, s); }
+  for (let i = 0; i < 40; i++) { x.fillStyle = `rgba(${30 + Math.random() * 10 | 0},${28 + Math.random() * 8 | 0},22,.18)`; x.beginPath(); x.ellipse(Math.random() * 512, Math.random() * 512, 20 + Math.random() * 60, 10 + Math.random() * 40, Math.random() * 3, 0, 7); x.fill(); }
+  return c; })();
+function ground(r) { const t = new T.CanvasTexture(soil); t.colorSpace = T.SRGBColorSpace; t.wrapS = t.wrapT = T.RepeatWrapping; t.repeat.set(r / 6.4, r / 6.4); t.anisotropy = 4;
+  const m = new T.Mesh(new T.CircleGeometry(r, 64), new T.MeshStandardMaterial({ map: t, roughness: 1 })); m.rotation.x = -Math.PI / 2; m.receiveShadow = true; return m; }
+// role trims: any material named ...Tint (RoomTint, SentinelTint, MechanicTint) takes the building's colour, as the world page does
+function tintMat(m, hex) {
+  if (m.name === "SignTint") { m.emissive = new T.Color(hex).lerp(new T.Color(0xffffff), .6); m.emissiveIntensity = .9; }
+  else if (m.name === "BandTint") m.color.multiply(new T.Color(hex));
+  else if (/Tint$/.test(m.name)) { m.color = new T.Color(hex).multiplyScalar(.35); m.emissive = new T.Color(hex); m.emissiveIntensity = .45; }
+  return m;
+}
+function tint(root, hex) { root.traverse((o) => { if (!o.isMesh) return; o.material = [].concat(o.material).map((m) => /Tint$/.test(m.name) && m.name !== "SignTint" ? tintMat(m.clone(), hex) : m); if (o.material.length === 1) o.material = o.material[0]; }); }
+function prep(root, cast) { root.traverse((o) => { if (o.isMesh) { o.castShadow = cast; o.receiveShadow = true; } }); }
+function tris(root) { let n = 0; root.traverse((o) => { if (o.isMesh) { const g = o.geometry; n += (g.index ? g.index.count : g.attributes.position.count) / 3; } }); return n; }
+const kTris = (n) => n >= 1000 ? (n / 1000).toFixed(n < 10000 ? 1 : 0) + "k" : String(Math.round(n));
+function bldSeed(s) { let h = 7; for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) >>> 0; return h; }   // as the world seeds its fx
+function fpBox(fp) { let a = [1e9, -1e9, 1e9, -1e9]; for (const p of fp) { a[0] = Math.min(a[0], p[0]); a[1] = Math.max(a[1], p[0]); a[2] = Math.min(a[2], p[1]); a[3] = Math.max(a[3], p[1]); } return a; }
+
+// ---------------- one animatable building: interior + exterior (own material copies) + both fx sets
+const G = {};   // loaded gltf + layout per building key
+function makeBuilding(b, shadowCast) {
+  const C = G[b.k], g = new T.Group();
+  const inn = C.inn.scene.clone(true); prep(inn, shadowCast); tint(inn, b.tint); g.add(inn);
+  const S = { b, g, inn, ext: null, parts: [], mats: [], fxB: null, fxD: null };
+  if (!C.ext) return S;
+  const ext = C.ext.scene.clone(true); prep(ext, true);
+  // each copy owns its exterior materials: the board's four cells and the monitor each set their own fade.
+  // They start transparent so their shaders are built without OPAQUE (three r160 bakes that in at first use), and stay so (see fix()).
+  ext.traverse((o) => { if (!o.isMesh) return; o.material = [].concat(o.material).map((m) => { m = tintMat(m.clone(), b.tint); m.transparent = true; S.mats.push(m); return m; }); if (o.material.length === 1) o.material = o.material[0]; });
+  g.add(ext); S.ext = ext; S.parts = BA.parts(T, ext);
+  // status props (shutters, CLOSED plate, steam, sparks, dish): placed while the exterior is at rest, then hidden until a Status view
+  S.kind = { planner_hq: "planner", sentinel_watch: "sentinel", mechanic_shop: "mechanic" }[b.k] || "crew";
+  S.sfx = BA.statusFx(T, ext, S.kind, { fp: C.L.footprint, seed: bldSeed(b.name) }); g.add(S.sfx.g);
+  BA.status(T, ext, S.parts, "open", 0, S.sfx); S.sfx.g.visible = false; S.stRest = true;   // "open" is the models' rest look
+  const fp = C.L.footprint, bb = new T.Box3().setFromObject(ext), h = Math.max(3, bb.max.y);
+  S.fxB = BA.fxBuild(T, fp, h, bldSeed(b.name), DUR.Construct); g.add(S.fxB.g);
+  S.fxD = BA.fxDemolish(T, fp, h, bldSeed(b.name) + 1, DUR.Demolish); g.add(S.fxD.g);
+  // facts from the footprint; framing from the whole exterior (cranes and stairs reach past the footprint)
+  const bx = fpBox(fp); S.h = h; S.w = bx[1] - bx[0]; S.d = bx[3] - bx[2];
+  S.cx = (bb.min.x + bb.max.x) / 2; S.cz = (bb.min.z + bb.max.z) / 2; S.span = Math.max(bb.max.x - bb.min.x, bb.max.z - bb.min.z);
+  S.rad = Math.hypot(bb.max.x - bb.min.x, bb.max.z - bb.min.z) / 2;   // seen from a corner, the half diagonal is what has to fit
+  return S;
+}
+// adapter: BldAnim flips material.transparent with the fade (fine on r146). Here the renderer only ever sees transparent = true,
+// so no material changes render state between cells; opaque parts keep writing depth.
+function fix(S) { for (const m of S.mats) { const fading = m.transparent; m.depthWrite = !fading; m.transparent = true; } }
+// put a building at clip c, time t01 (0..1). "Viewer" is Open driven by the open slider. Status takes st = {v, t}: a state or blend, and seconds.
+// The cells of one building share its materials, so every other clip puts the status back to rest ("open", nothing working) first.
+function pose(S, c, t01, st) {
+  if (!S.ext) return;
+  if (c === "Status") {
+    S.fxB.g.visible = S.fxD.g.visible = false; S.inn.visible = false; BA.reset(T, S.ext, S.parts); fix(S);
+    S.sfx.g.visible = true; BA.status(T, S.ext, S.parts, st.v, st.t, S.sfx); S.stRest = false; return;
+  }
+  S.sfx.g.visible = false; if (!S.stRest) { BA.status(T, S.ext, S.parts, "open", 0); S.stRest = true; }
+  // the world disposes the fx when a clip ends: hide them at the end, so no dust hangs frozen during the hold
+  S.fxB.g.visible = c === "Construct" && t01 < 1; S.fxD.g.visible = c === "Demolish" && t01 < 1;
+  if (c === "Construct") { S.inn.visible = false; BA.build(T, S.ext, S.parts, t01, S.fxB); }
+  else if (c === "Demolish") { S.inn.visible = false; BA.demolish(T, S.ext, S.parts, t01, S.fxD); }
+  else { const k = c === "Close" ? 1 - t01 : t01; BA.reset(T, S.ext, S.parts); BA.open(T, S.ext, S.parts, k); S.inn.visible = k > 0; }
+  fix(S);
+}
+// a three-quarter view from the front right; open views sit higher to look into the cutaway and keep the lifted roof in frame
+function camFor(S, c, aspect, fov, zoom = 1) {
+  const open = c === "Open" || c === "Close" || c === "Viewer";
+  const el = open ? .78 : .5, az = .62, r = (S.rad || S.span * .7) + S.h * .3;
+  const fit = r / Math.sin(T.MathUtils.degToRad(fov) / 2) * (aspect < 1.2 ? 1.12 : 1) * (open ? 1.0 : .95) * zoom;
+  const ty = open ? S.h * .35 + 1.5 : S.h * .42;
+  const tgt = new T.Vector3(S.cx, ty, S.cz), dir = new T.Vector3(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el));
+  return { pos: tgt.clone().addScaledVector(dir, fit), tgt };
+}
+
+// ---------------- board: one canvas, one scene per building, its four cells set the time before each render
+const grid = document.getElementById("grid"), board = document.getElementById("board");
+grid.innerHTML = `<div></div>` + CLIPS.map((c) => `<div class="hd">${c.c}</div>`).join("") + BOARD.map((b, r) =>
+  `<div class="rowh" style="--c:${b.tint}"><b>${b.name}</b><span id="rf${r}">loading…</span></div>` + CLIPS.map((c) =>
+    `<button class="cell" data-r="${r}" data-c="${c.c}" aria-label="${b.name} ${c.c}"><span class="t">${c.c}</span>${c.c === "Status" ? `<span class="st"></span>` : ""}</button>`).join("")).join("");
+const r2 = new T.WebGLRenderer({ canvas: document.getElementById("gl2"), antialias: true, alpha: true });
+r2.outputColorSpace = T.SRGBColorSpace; r2.toneMapping = T.ACESFilmicToneMapping; r2.toneMappingExposure = 1.25; r2.setScissorTest(true);
+r2.shadowMap.enabled = true; r2.shadowMap.type = T.PCFSoftShadowMap;
+const rows = [], cells = [];
+function sizeBoard() { const r = board.getBoundingClientRect(); r2.setPixelRatio(Math.min(devicePixelRatio, 1.5)); r2.setSize(r.width, r.height, false); }
+new ResizeObserver(sizeBoard).observe(board);
+
+// ---------------- monitor: one large view, orbit, transport
+const stage = document.getElementById("stage"), load = document.getElementById("load"), hud = document.getElementById("hud");
+const r1 = new T.WebGLRenderer({ antialias: true }); r1.outputColorSpace = T.SRGBColorSpace; r1.toneMapping = T.ACESFilmicToneMapping; r1.toneMappingExposure = 1.25;
+r1.shadowMap.enabled = true; r1.shadowMap.type = T.PCFSoftShadowMap; stage.prepend(r1.domElement);
+const mscene = new T.Scene(); mscene.background = new T.Color(0x0a0d12); lights(mscene, 26, 2048); mscene.add(ground(90));
+const mcam = new T.PerspectiveCamera(38, 16 / 10, 0.1, 600);
+const controls = new OrbitControls(mcam, r1.domElement); controls.enableDamping = true; controls.maxPolarAngle = Math.PI * .495; controls.minDistance = 3; controls.maxDistance = 140;
+function sizeMon() { const r = stage.getBoundingClientRect(); r1.setPixelRatio(Math.min(devicePixelRatio, 2)); r1.setSize(r.width, r.height, false); mcam.aspect = r.width / r.height; mcam.updateProjectionMatrix(); }
+new ResizeObserver(sizeMon).observe(stage);
+
+const blEl = document.getElementById("bl"), clipsEl = document.getElementById("clips"), spdEl = document.getElementById("spd"), scrub = document.getElementById("scrub"), tv = document.getElementById("tv");
+const playEl = document.getElementById("play"), loopEl = document.getElementById("loop"), tpw = document.getElementById("tpw"), vw = document.getElementById("vw");
+const openEl = document.getElementById("open"), autoEl = document.getElementById("auto"), droidEl = document.getElementById("droid"), droidW = document.getElementById("droidw"), ovEl = document.getElementById("ov"), factsEl = document.getElementById("facts");
+const SPEEDS = [0.25, 0.5, 1];
+blEl.innerHTML = B.map((b, i) => `<button data-i="${i}">${b.name}</button>`).join("");
+clipsEl.innerHTML = [...CLIPS.map((c) => c.c), "Viewer"].map((c) => `<button data-c="${c}">${c}</button>`).join("");
+spdEl.innerHTML = SPEEDS.map((s) => `<button data-s="${s}">${s === .25 ? "¼" : s === .5 ? "½" : "1"}×</button>`).join("");
+const mon = { i: 0, c: "Construct", tau: 0, hold: 0, playing: true, speed: 1, S: null, droid: null, mixer: null, openK: .6, camKey: "",
+  stSel: "cycle", sv: { lit: 1, act: 0, shut: 0, spin: 0 }, stT: 0 };
+const stpEl = document.getElementById("stp"), stw = document.getElementById("stw");
+stpEl.innerHTML = [["closed", "Closed"], ["open", "Open"], ["operating", "Operating"], ["cycle", "Cycle"]].map(([k, n]) => `<button data-s="${k}">${n}</button>`).join("");
+stpEl.addEventListener("click", (e) => { const x = e.target.closest("button"); if (!x) return; const was = mon.stSel; mon.stSel = x.dataset.s;
+  if (was === "cycle" && mon.stSel !== "cycle") { const c = stCycle(mon.tau); Object.assign(mon.sv, c.v); mon.stT = mon.tau; }   // blend on from where the cycle was
+  if (mon.stSel === "cycle") mon.tau = 0;
+  mon.playing = true; syncUI(); monApply(); });
+
+function syncUI() {
+  const b = B[mon.i], viewer = mon.c === "Viewer";
+  blEl.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", String(+x.dataset.i === mon.i)));
+  clipsEl.querySelectorAll("button").forEach((x) => { x.disabled = !b.ext && x.dataset.c !== "Viewer"; x.setAttribute("aria-pressed", String(x.dataset.c === mon.c)); });
+  spdEl.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", String(+x.dataset.s === mon.speed)));
+  tpw.hidden = viewer; vw.hidden = !viewer; stw.hidden = mon.c !== "Status"; droidW.hidden = !b.droid || mon.c === "Construct" || mon.c === "Demolish" || mon.c === "Status";
+  stpEl.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.s === mon.stSel)));
+  scrub.disabled = mon.c === "Status" && mon.stSel !== "cycle";
+  playEl.textContent = mon.playing ? "Pause" : "Play"; playEl.setAttribute("aria-pressed", String(mon.playing));
+  const S = mon.S, L = G[b.k] && G[b.k].L;
+  factsEl.innerHTML = `<b>${b.name}</b><br>${b.facts}` + (S && S.ext ? `<br>${S.w.toFixed(1)} × ${S.d.toFixed(1)} m footprint · top at ${S.h.toFixed(1)} m` : "") + (L && L.spots ? ` · ${L.spots.length} idle spots` : "");
+  const bi = BOARD.indexOf(b);
+  cells.forEach((c) => c.el.setAttribute("aria-pressed", String(c.r === bi && c.c === mon.c)));
+}
+function frame(S, c) {
+  const f = camFor(S.ext ? S : { span: 30, h: 4, cx: 0, cz: 0 }, c, mcam.aspect, mcam.fov, c === "Construct" || c === "Demolish" ? .8 : .86);
+  // the viewer starts where the old page did (about 1.75 spans out), so "Open with zoom" starts part open
+  if (c === "Viewer" && S.ext) { f.tgt.set(S.cx, S.h * .25, S.cz); f.pos.set(S.cx + S.span * .75, S.span * .95, S.cz + S.span * 1.25); }
+  controls.target.copy(f.tgt); mcam.position.copy(f.pos); controls.update();
+}
+async function ensure(b) {
+  if (G[b.k]) return G[b.k];
+  load.hidden = false; let got = 0; const p = (n) => { got += n; load.textContent = `Loading ${b.name}… ${Math.round(got / 1024)} KB`; };
+  const [inn, ext, L, dr] = await Promise.all([fetchGlb(`m/${b.k}.json`, p), b.ext ? fetchGlb(`m/${b.k}_ext.json`, p) : null, b.ext ? getJSON(`m/${b.k}_layout.json`) : null, b.droid ? fetchGlb(`m/${b.droid}.json`, p) : null]);
+  load.hidden = true; return (G[b.k] = { inn, ext, L, dr });
+}
+async function setMonitor(i, c) {
+  const b = B[i]; if (c) mon.c = c; if (!b.ext) mon.c = "Viewer";
+  const same = mon.S && mon.i === i; mon.i = i; syncUI();
+  if (!same) {
+    await ensure(b); if (mon.i !== i) return;
+    if (mon.S) mscene.remove(mon.S.g);
+    mon.S = makeBuilding(b, true); mscene.add(mon.S.g);
+    mon.droid = null; mon.mixer = null; const C = G[b.k];
+    if (C.dr && C.L && C.L.workMark) {
+      const d = SkeletonUtils.clone(C.dr.scene); prep(d, true); const w = C.L.workMark; d.position.set(w[0], C.L.F || 0.2, w[1]); d.rotation.y = w[2];
+      if (b.droid === "mechanic") d.traverse((o) => { if (o.isMesh) [].concat(o.material).forEach((m) => { if (m.userData && m.userData.slotTint) m.emissive.set(b.tint); }); });
+      mon.mixer = new T.AnimationMixer(d); const clip = C.dr.animations.find((a) => a.name === "Working") || C.dr.animations[0]; if (clip) mon.mixer.clipAction(clip).play();
+      mon.S.inn.add(d); mon.droid = d;   // it lives with the interior: hidden whenever the interior is
+    }
+    mon.camKey = "";
+  }
+  // reframe when the building changes, or when moving between the closed views and the open views
+  const key = b.k + "|" + (mon.c === "Construct" || mon.c === "Demolish" || mon.c === "Status" ? "closed" : mon.c === "Viewer" ? "viewer" : "open");
+  if (key !== mon.camKey) { mon.camKey = key; frame(mon.S, mon.c); }
+  mon.tau = 0; mon.hold = 0; mon.playing = true; syncUI(); monApply();
+}
+function monT01() { return mon.c === "Viewer" ? mon.openK : Math.min(1, mon.tau / DUR[mon.c]); }
+function monApply() {
+  const S = mon.S; if (!S) return; const b = S.b, t = monT01();
+  if (mon.droid) mon.droid.visible = droidEl.checked;
+  if (!S.ext) { hud.textContent = `${b.name} · interior only`; return; }
+  if (mon.c === "Status") {
+    let st, cap;
+    if (mon.stSel === "cycle") { const c = stCycle(mon.tau); st = { v: c.v, t: mon.tau }; cap = c.cap; const d = DUR.Status; scrub.value = mon.tau / d; tv.textContent = `${mon.tau.toFixed(2)} / ${d.toFixed(1)} s`; }
+    else { st = { v: mon.sv, t: mon.stT }; const g = ST_V[mon.stSel], on = mon.sv.lit === g.lit && mon.sv.act === g.act && mon.sv.shut === g.shut; cap = on ? ST_CAP[mon.stSel] : "→ " + ST_CAP[mon.stSel]; tv.textContent = "live"; }
+    pose(S, "Status", 0, st); hud.textContent = `${b.name} · Status · ${cap}${mon.playing ? "" : " · paused"}`; return;
+  }
+  pose(S, mon.c, t);
+  if (mon.c === "Viewer") { ovEl.textContent = Math.round(t * 100) + "%"; hud.textContent = `${b.name} · Viewer · ${t <= 0 ? "closed" : t >= 1 ? "open" : "opening"}`; return; }
+  const d = DUR[mon.c]; scrub.value = t; tv.textContent = `${(t * d).toFixed(2)} / ${d.toFixed(1)} s`;
+  hud.textContent = `${b.name} · ${mon.c} · t ${t.toFixed(2)}${mon.playing ? "" : " · paused"}`;
+}
+blEl.addEventListener("click", (e) => { const x = e.target.closest("button"); if (x) setMonitor(+x.dataset.i).catch(fail); });
+clipsEl.addEventListener("click", (e) => { const x = e.target.closest("button"); if (x && !x.disabled) setMonitor(mon.i, x.dataset.c); });
+spdEl.addEventListener("click", (e) => { const x = e.target.closest("button"); if (x) { mon.speed = +x.dataset.s; syncUI(); } });
+function togglePlay() { if (mon.c === "Viewer") return; if (!mon.playing && mon.tau >= DUR[mon.c]) { mon.tau = 0; mon.hold = 0; } mon.playing = !mon.playing; syncUI(); monApply(); }
+playEl.addEventListener("click", togglePlay);
+scrub.addEventListener("input", () => { mon.playing = false; mon.hold = 0; mon.tau = +scrub.value * DUR[mon.c]; syncUI(); monApply(); });
+openEl.addEventListener("input", () => { autoEl.checked = false; mon.openK = +openEl.value; monApply(); });
+autoEl.addEventListener("change", monApply); droidEl.addEventListener("change", monApply);
+addEventListener("keydown", (e) => { if (e.code === "Space" && !/INPUT|BUTTON/.test(document.activeElement.tagName)) { e.preventDefault(); togglePlay(); } });
+grid.addEventListener("click", (e) => { const x = e.target.closest("button.cell"); if (!x) return; setMonitor(B.indexOf(BOARD[+x.dataset.r]), x.dataset.c); stage.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" }); });
+const fail = (e) => { load.hidden = false; load.textContent = "The buildings failed to load. Reload the page to try again."; console.error(e); };
+
+// ---------------- load everything the board needs (and the host droids), with progress
+let total = 0;
+const prog = (n) => { total += n; load.textContent = `Loading buildings… ${Math.round(total / 1024)} KB of about 2.0 MB`; };
+Promise.all(BOARD.map((b) => Promise.all([fetchGlb(`m/${b.k}.json`, prog), fetchGlb(`m/${b.k}_ext.json`, prog), getJSON(`m/${b.k}_layout.json`), b.droid ? fetchGlb(`m/${b.droid}.json`, prog) : null])
+  .then(([inn, ext, L, dr]) => { G[b.k] = { inn, ext, L, dr }; })))
+.then(() => {
+  BOARD.forEach((b, r) => {
+    const S = makeBuilding(b, false), scene = new T.Scene();
+    lights(scene, S.span, 1024); const gr = ground(S.span * .78 + 3); gr.position.set(S.cx, 0, S.cz); scene.add(gr); scene.add(S.g);
+    rows.push({ S, scene });
+    document.getElementById("rf" + r).textContent = `${S.w.toFixed(1)} × ${S.d.toFixed(1)} m · top ${S.h.toFixed(1)} m · ${kTris(tris(S.ext))} tris out, ${kTris(tris(S.inn))} in`;
+    grid.querySelectorAll(`button.cell[data-r="${r}"]`).forEach((el) => {
+      const c = el.dataset.c, cam = new T.PerspectiveCamera(30, 4 / 3, 0.5, 400), f = camFor(S, c, 4 / 3, 30, .84);
+      cam.position.copy(f.pos); cam.lookAt(f.tgt);
+      cells.push({ el, r, c, cam, S, scene, tau: -r * .45, hold: 0, stEl: el.querySelector(".st"), cap: null });   // rows start a little apart, as the droid board does
+    });
+  });
+  load.hidden = true;
+  const h = location.hash.slice(1).toLowerCase(), m = h.match(/^([a-z0-9_/]+?)(?:-(construct|open|close|demolish|status|viewer))?$/);
+  let bi = m ? B.findIndex((b) => b.k === m[1] || b.k.replace("v6/", "") === m[1]) : -1, clip = m && m[2] ? CLIPS.map((x) => x.c).concat("Viewer").find((c) => c.toLowerCase() === m[2]) : null;
+  if (bi >= 0 && !clip) clip = "Viewer";   // the old links (#planner_hq) open the viewer, as before
+  return setMonitor(bi >= 0 ? bi : 0, clip || "Construct");
+}).catch(fail);
+
+// ---------------- the loop
+const clock = new T.Clock();
+function step(o, dt, d, hold) { if (o.tau < d) { o.tau += dt; if (o.tau >= d) { o.tau = d; o.hold = 0; } } else { o.hold += dt; if (o.hold >= hold) { o.tau = hold ? 0 : o.tau - d; o.hold = 0; } } }
+r1.setAnimationLoop(() => {
+  const dt = Math.min(.05, clock.getDelta());
+  // board
+  if (cells.length) {
+    const br = board.getBoundingClientRect();
+    r2.setScissorTest(false); r2.clear(); r2.setScissorTest(true);
+    for (const c of cells) {
+      const d = DUR[c.c]; if (!window.__FREEZE) step(c, dt, d, HOLDS[c.c] ?? HOLD);
+      const r = c.el.getBoundingClientRect(); if (r.bottom < 0 || r.top > innerHeight || r.width < 2) continue;
+      if (c.c === "Status") { const s = stCycle(Math.max(0, c.tau)); pose(c.S, "Status", 0, { v: s.v, t: Math.max(0, c.tau) }); if (c.cap !== s.cap) { c.cap = s.cap; c.stEl.textContent = s.cap; c.stEl.dataset.s = s.s || ""; } }
+      else pose(c.S, c.c, Math.max(0, Math.min(1, c.tau / d)));
+      const x = r.left - br.left, y = br.bottom - r.bottom, w = r.width, h = r.height;
+      r2.setViewport(x, y, w, h); r2.setScissor(x, y, w, h); c.cam.aspect = w / h; c.cam.updateProjectionMatrix(); r2.render(c.scene, c.cam);
+    }
+  }
+  // monitor
+  if (mon.S) {
+    if (mon.c === "Viewer") {
+      if (autoEl.checked && mon.S.ext) { const d = mcam.position.distanceTo(controls.target) / mon.S.span, k = Math.min(1, Math.max(0, (2.6 - d) / 1.4)); if (Math.abs(k - mon.openK) > .002) { mon.openK = k; openEl.value = k; monApply(); } }
+    } else if (mon.c === "Status" && mon.stSel !== "cycle") {
+      // a fixed state: ease toward it over 0.6 s per channel, as the world does; the clock drives the pulses while playing
+      if (mon.playing) { const g = ST_V[mon.stSel], v = mon.sv, ddt = dt * mon.speed, stp = (a, b) => a < b ? Math.min(b, a + ddt / ST_BL) : Math.max(b, a - ddt / ST_BL);
+        v.lit = stp(v.lit, g.lit); v.act = stp(v.act, g.act); v.shut = stp(v.shut, g.shut); v.spin += ddt * 1.5 * v.act; mon.stT += ddt; monApply(); }
+    } else if (mon.playing) {
+      const d = DUR[mon.c], ddt = dt * mon.speed, hold = HOLDS[mon.c] ?? HOLD;
+      if (mon.tau < d) { mon.tau = Math.min(d, mon.tau + ddt); monApply(); }
+      else if (loopEl.checked) { mon.hold += dt; if (mon.hold >= hold) { mon.tau = 0; mon.hold = 0; monApply(); } }
+      else { mon.playing = false; syncUI(); monApply(); }
+    }
+    if (mon.mixer) mon.mixer.update(dt);
+  }
+  controls.update();
+  r1.render(mscene, mcam);
+});
+window.__OPEN = (k) => { setMonitor(mon.i, "Viewer"); autoEl.checked = false; mon.openK = k; openEl.value = k; monApply(); };
+window.__MON = (i, c, t01) => setMonitor(i, c).then(() => { if (t01 != null) { mon.playing = false; mon.tau = t01 * DUR[c]; syncUI(); monApply(); } });
+// test hooks for the screenshot scripts: __MON(building, clip, t01) pauses the monitor there; __FREEZE = 1 with __CELLS(t01) holds the board
+window.__CELLS = (t01) => { for (const c of cells) c.tau = t01 * DUR[c.c]; };
+</script>
+</body>
+</html>

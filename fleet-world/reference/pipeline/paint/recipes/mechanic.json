@@ -1,0 +1,62 @@
+{
+ "roles": {
+  "Paint": "Paint",
+  "Hazard": "Hazard",
+  "PaintDk": "PaintDk",
+  "TankRed": "TankRed",
+  "TankBlue": "TankBlue"
+ },
+ "rules": [],
+ "palette": {
+  "Paint": {
+   "color": "#bc9535",
+   "metal": 0.30000001192092896,
+   "rough": 0.5199999809265137,
+   "wear": 1
+  },
+  "Hazard": {
+   "color": "#1d1d1e",
+   "metal": 0.20000000298023224,
+   "rough": 0.6000000238418579,
+   "wear": 1,
+   "under": "#bc9535"
+  },
+  "PaintDk": {
+   "color": "#8e6f2c",
+   "metal": 0.30000001192092896,
+   "rough": 0.5799999833106995,
+   "wear": 1
+  },
+  "TankRed": {
+   "color": "#a6352c",
+   "metal": 0.30000001192092896,
+   "rough": 0.44999998807907104,
+   "wear": 1
+  },
+  "TankBlue": {
+   "color": "#45617c",
+   "metal": 0.30000001192092896,
+   "rough": 0.44999998807907104,
+   "wear": 1
+  }
+ },
+ "edgeWidth": 0.019,
+ "flatChip": 0.715,
+ "grimeWidth": 0.04,
+ "dustY": 0.45,
+ "seed": 9,
+ "smoothEdges": 75,
+ "curvChip": [
+  26,
+  0.8
+ ],
+ "curvGrime": [
+  8,
+  1.0
+ ],
+ "scuff": 2.0,
+ "oil": [
+  0.66,
+  0.45
+ ]
+}

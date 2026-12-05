@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Droid Clip Gallery</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* VOICE: a workshop contact sheet; every droid and every clip at once, plain labels, the gaps stated.
+   IDEA: a dailies board from an animation department: one row per character, one live cell per clip, click to review.
+   PICTURE: the live grid itself (14 animating cells) and the review monitor above it.
+   COLOUR and TYPE: night workshop graphite, cool steel ink; the crew slot colors are the only accents. Chakra Petch + IBM Plex.
+   LAYOUT: title, review monitor with its controls, then the board; on phones the board scrolls sideways. */
+:root{color-scheme:dark;--bg:#0f1216;--panel:#161b21;--rule:#2a323c;--ink:#e6ebf1;--soft:#9aa6b4}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "IBM Plex Sans",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(22px,3vw,44px) max(4vw,14px);max-width:1440px;margin:0 auto}
+h1,h2{font-family:"Chakra Petch",sans-serif;line-height:1.05;text-wrap:balance;margin:0 0 10px}
+h1{font-size:clamp(32px,4.2vw,48px)}h2{font-size:clamp(22px,2.4vw,28px)}
+.lede{max-width:78ch;color:var(--soft);margin:0 0 18px}
+.mon{display:grid;grid-template-columns:minmax(0,1fr) 300px;border:1px solid var(--rule);background:var(--panel)}
+@media(max-width:860px){.mon{grid-template-columns:minmax(0,1fr)}}
+.stage{position:relative;min-height:max(360px,min(60vh,620px));background:#0b0e12}
+.stage canvas{position:absolute;inset:0;width:100%!important;height:100%!important;display:block;touch-action:none}
+#hud{position:absolute;left:12px;bottom:10px;font:500 13px "IBM Plex Mono",monospace;color:var(--soft);pointer-events:none}
+#load{position:absolute;inset:0;display:grid;place-items:center;color:var(--soft);font:500 14px "IBM Plex Mono",monospace;pointer-events:none}
+#load[hidden]{display:none}
+.side{padding:14px 16px;display:flex;flex-direction:column;gap:12px;border-left:1px solid var(--rule)}
+@media(max-width:860px){.side{border-left:0;border-top:1px solid var(--rule)}}
+.lab{color:var(--soft);font-size:14px;margin-bottom:6px}
+.row{display:flex;flex-wrap:wrap;gap:6px}
+button{font:500 15px "IBM Plex Sans",sans-serif;color:var(--ink);background:#10141a;border:1px solid var(--rule);min-height:44px;padding:0 12px;cursor:pointer}
+button[aria-pressed=true]{background:var(--ink);color:#0f1216;border-color:var(--ink)}
+button:disabled{opacity:.35;cursor:default}
+button:focus-visible,.cell:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.sws{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}
+.sw{min-height:36px;padding:0;border:2px solid transparent;background:var(--s);color:#0b0e12;font:500 13px "IBM Plex Mono",monospace}
+.sw[aria-pressed=true]{background:var(--s);color:#0b0e12;border-color:#fff;box-shadow:0 0 0 2px #0b0e12 inset}
+label.chk{display:inline-flex;gap:8px;align-items:center;min-height:40px;font-size:15px;cursor:pointer}
+input[type=checkbox]{width:20px;height:20px;accent-color:#e6ebf1}
+.facts{font-size:14px;color:var(--soft);margin:0}
+.boardwrap{overflow-x:auto;margin-top:8px}
+.board{position:relative;min-width:900px}
+#gl2{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:0}
+.grid{position:relative;z-index:1;display:grid;grid-template-columns:150px repeat(8,minmax(0,1fr));gap:6px}
+.hd{font:500 14px "IBM Plex Mono",monospace;color:var(--soft);padding:4px 2px}
+.rowh{display:flex;flex-direction:column;justify-content:center;gap:2px;padding:8px 10px;background:var(--panel);border-left:4px solid var(--c)}
+.rowh b{font:700 19px "Chakra Petch",sans-serif}.rowh span{font-size:13px;color:var(--soft)}
+.cell{position:relative;aspect-ratio:4/3;border:1px solid var(--rule);background:transparent;cursor:pointer;padding:0;min-height:0}
+.cell[aria-pressed=true]{border-color:#fff;background:transparent;box-shadow:inset 0 0 0 1px #fff}
+.cell .t{position:absolute;left:6px;top:4px;font:500 12px/1.2 "IBM Plex Mono",monospace;color:var(--soft);text-align:left}
+.cell.none{cursor:default;display:grid;place-items:center;background:#11151b}
+.cell.none span{font-size:13px;color:var(--soft);padding:10px;text-align:center}
+ul.n{padding-left:20px;max-width:84ch}ul.n li{margin:0 0 8px}
+</style>
+</head>
+<body>
+<section class="band">
+  <h1>Every droid, every clip</h1>
+  <p class="lede">Every droid and all its clips, live at the standard workbench (0.90 m high, 1.20 × 0.60 m), each on its own floor mark. Each droid is told apart by its own paint: the Reviewer, Triage and Builder, the Planner (ADMIRAL LD-01), the Mechanic in yellow and the Sentinel. A crew member's slot colour now shows only on its floor ring and name label, not in the droid's lights. New: a Run clip for every droid, for when a duty starts and they hurry to their station. Click any cell on the board to review it large, with bloom and orbit.</p>
+  <div class="mon">
+    <div class="stage" id="stage"><div id="load">Loading models…</div><div id="hud"></div></div>
+    <div class="side">
+      <div><div class="lab">Droid</div><div class="row" id="droids"></div></div>
+      <div><div class="lab">Clip</div><div class="row" id="clips"></div></div>
+      <div><div class="lab">Station sequence</div><div class="row"><button id="seq" aria-pressed="false">Idle → climb → work → climb down</button></div></div>
+      <div><div class="lab">Crew slot (floor ring and label)</div><div class="sws" id="slots"></div></div>
+      <div class="row"><label class="chk"><input type="checkbox" id="bloom" checked> Bloom</label><label class="chk"><input type="checkbox" id="sparks" checked> Sparks</label><label class="chk"><input type="checkbox" id="slow"> Half speed</label></div>
+      <p class="facts" id="facts"></p>
+    </div>
+  </div>
+</section>
+<section class="band" style="padding-top:0">
+  <h2>The board</h2>
+  <div class="boardwrap"><div class="board" id="board"><canvas id="gl2"></canvas><div class="grid" id="grid"></div></div></div>
+  <p class="facts" style="margin-top:10px">Sleep is a 4 s loop for every droid; the Planner sleeps standing at attention. One-shot clips (Death, ClimbUp, ClimbDown) hold their last frame for a moment, then replay. Benches show in the Working and climb cells. The humanoids have no step-in clip yet.</p>
+</section>
+<section class="band" style="padding-top:0">
+  <h2>The workbench</h2>
+  <ul class="n">
+    <li><b>One asset, one per seat.</b> Every crew seat gets the same bench. Its origin is the centre of its front edge on the floor, so a room places it by one point and a facing. The back stands against a wall: the pegboard and lamp rise to 1.62 m.</li>
+    <li><b>What is on it:</b> a steel top with a hazard-striped front edge and a brass ruler, a rubber work mat, and the work itself: a circuit board on a plate, 0.14 m in from the edge. A vise on the left front corner, a screw tray, a parts shelf with four bins, a pegboard with wrenches, screwdrivers, a hammer, pliers and a cable coil, a terminal and an overhead lamp. Underneath are a drawer unit, a toolbox, parts bins and a cable spool.</li>
+    <li><b>Kept clear for the droids:</b> the middle of the top, where the humanoids' hands work; the two back corners, where the Builder hooks its front feet; and the space above the shelf ends, where its front legs swing over. Every frame of all three Working clips and both climbs was checked against all 66 parts: nothing passes through any of them.</li>
+    <li><b>Cost:</b> 4.3k triangles, 23 KB gzipped, two tiny textures.</li>
+  </ul>
+</section>
+<section class="band" style="padding-top:0">
+  <h2>How the Builder's climb fits the station</h2>
+  <ul class="n">
+    <li><b>Two marks.</b> The work mark puts the bench edge 0.45 m ahead. The approach mark is 0.80 m further back, where the bench edge is 1.25 m ahead and the Builder can idle or walk without its legs touching the bench.</li>
+    <li><b>ClimbUp</b> (3.2 s) is played with the root on the work mark. Its first frame is exactly Idle frame 0 at the approach mark, so the engine moves the root to the work mark and starts the clip with no visible jump. The legs step in two alternating groups. The body rears up while still behind the edge, the front legs go straight up and over and hook onto the far corners of the bench, and the gripper and torch come down onto the work from above. Its last frame is exactly Working frame 0.</li>
+    <li><b>ClimbDown</b> is the same motion reversed and ends on Idle frame 0 at the approach mark. Then the engine moves the root back.</li>
+    <li><b>Checked on every frame:</b> nothing passes through the bench top, its legs or the floor; the toe tips rest on the top within 2 mm. The seams match to within 1 mm. The fastest joint, the front femur lifting, moves about 10° per frame.</li>
+    <li><b>Working fix:</b> the front feet were planted 0.6 m from the hips on a 1.58 m leg, so the legs folded straight up and a 4 cm re-grip swung them 13° in one frame. They now hook onto the far corners of the bench, and the worst leg move is 2.3° per frame.</li>
+    <li><b>Cost:</b> The Builder is 101 KB with six clips. The two climbs add about 20 KB; the other four clips are unchanged in size.</li>
+  </ul>
+</section>
+
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+{
+const SLOTS = [["Red","#ff4646"],["Orange","#ff8f1f"],["Yellow","#ffd400"],["Lime","#95f53a"],["Mint","#2cf5a6"],["Cyan","#27d4ff"],["Blue","#3e6bff"],["Violet","#9a5cff"],["Magenta","#ff40c8"],["White","#f2f4ff"],["Command brass","#ffb050"],["Service green","#3cff64"],["Sentinel red","#ff3030"]];
+const COLS = ["Idle", "Walk", "Run", "Working", "Sleep", "Death", "ClimbUp", "ClimbDown"];
+const ONESHOT = new Set(["Death", "ClimbUp", "ClimbDown"]);
+const BENCHED = new Set(["Working", "ClimbUp", "ClimbDown"]);
+const DROIDS = [
+  { k: "c7", name: "Reviewer", file: "m/c7.json", edge: 0.37, slot: 1, facts: "was C7 · 1.87 m · 18.2k tris · 6 clips", cam: [2.4, 1.55, 3.2], tgt: [0, 0.95, 0.2], tool: "hand" },
+  { k: "grok", name: "Triage", file: "m/grok.json", edge: 0.37, slot: 7, facts: "was Grok · 1.78 m · 16.6k tris · 6 clips", cam: [2.4, 1.55, 3.2], tgt: [0, 0.9, 0.2], tool: "hand" },
+  { k: "codex", name: "Builder", file: "m/codex.json", edge: 0.45, slot: 5, facts: "was Codex · 0.84 m hull · 2.6 m sprawl · 13.1k tris · 8 clips", cam: [3.6, 2.3, 3.9], tgt: [0, 0.45, 0.1], tool: "spark" },
+  { k: "leader", name: "Planner", file: "m/leader.json", edge: 0.37, slot: 10, facts: "ADMIRAL LD-01 · host chair · 1.90 m · 17.8k tris · 6 clips · command brass, no vendor colour · smokes a cigar", cam: [2.5, 1.6, 3.3], tgt: [0, 0.98, 0.2], tool: "hand" },
+  { k: "mechanic", name: "Mechanic", file: "m/mechanic.json", edge: 0.42, slot: 11, facts: "host chair · proposes one remedy per diagnosis · 1.45 m · 14.2k tris · 6 clips", cam: [2.3, 1.4, 3.0], tgt: [0, 0.72, 0.2], tool: "hand" },
+  { k: "sentinel", name: "Sentinel", file: "m/sentinel.json", edge: 1.3, slot: 12, wall: true, facts: "host chair · SN-100 · squid hunter · diagnoses findings, never acts · 10.2k tris · 6 clips", cam: [3.0, 1.9, 3.6], tgt: [0, 1.0, -0.4], tool: "hand" }];
+
+const T = await import("three");
+const { OrbitControls } = await import("three/addons/controls/OrbitControls.js");
+const { GLTFLoader } = await import("three/addons/loaders/GLTFLoader.js");
+const { MeshoptDecoder } = await import("three/addons/libs/meshopt_decoder.module.js");
+const SkeletonUtils = await import("three/addons/utils/SkeletonUtils.js");
+let Comp = null;
+try {
+  const [ec, rp, bp, op] = await Promise.all([import("three/addons/postprocessing/EffectComposer.js"), import("three/addons/postprocessing/RenderPass.js"),
+    import("three/addons/postprocessing/UnrealBloomPass.js"), import("three/addons/postprocessing/OutputPass.js")]);
+  Comp = { ...ec, ...rp, ...bp, ...op };
+} catch (e) { console.warn("bloom unavailable", e); }
+
+function lights(scene) {
+  scene.add(new T.HemisphereLight(0xb8c4d8, 0x1a1c22, 1.0));
+  const k = new T.DirectionalLight(0xf2f4ff, 2.2); k.position.set(-3, 5, 4); scene.add(k);
+  const r = new T.DirectionalLight(0x8fa6d0, 1.4); r.position.set(3, 3, -5); scene.add(r);
+}
+// at the bench, look from the side and a little behind the droid: the pegboard faces the droid and would hide its front
+function benchCam(d) { return d.wall ? [3.0, 1.75, 0.45] : d.k === "codex" ? [4.3, 2.5, -1.6] : [3.3, 1.75, -1.0]; }
+let BENCH = null;   // the standard workbench asset: origin at the centre of its front edge, on the floor; it extends along +Z
+function instWall(dist) { const g = new T.Group(), fr = new T.Mesh(new T.BoxGeometry(2.4, 1.5, .08), new T.MeshStandardMaterial({ color: 0x1a2230, roughness: .6, metalness: .4 }));
+  fr.position.set(0, 1.55, dist + .04); g.add(fr);
+  for (let i = 0; i < 3; i++) { const sc = new T.Mesh(new T.PlaneGeometry(.66, .5), new T.MeshStandardMaterial({ color: 0x050505, emissive: i === 1 ? 0xff3030 : 0x3fa9ff, emissiveIntensity: i === 1 ? .55 : .3 }));
+    sc.position.set(-.76 + i * .76, 1.8, dist - .001); sc.rotation.y = Math.PI; g.add(sc);
+    const ga = new T.Mesh(new T.CircleGeometry(.14, 24), new T.MeshStandardMaterial({ color: 0x050505, emissive: 0xffb050, emissiveIntensity: .22 })); ga.position.set(-.76 + i * .76, 1.2, dist - .001); ga.rotation.y = Math.PI; g.add(ga); }
+  return g; }
+function bench(edge, d) { if (d && d.wall) return instWall(edge); const g = SkeletonUtils.clone(BENCH.scene); g.position.z = edge; return g; }
+function floorDisk(r) { const m = new T.Mesh(new T.CircleGeometry(r, 40), new T.MeshStandardMaterial({ color: 0x1d2128, roughness: 0.95 })); m.rotation.x = -Math.PI / 2; return m; }
+const GLOW = { c7: "#ffd2a0", grok: "#ffd2a0", codex: "#ffd2a0", leader: "#ffb050", mechanic: "#3cff64", sentinel: "#ff3030" };   // a droid's own lights; the crew slot colour lives on its floor ring and name label only
+function instance(g, slot, k) {
+  const d = SkeletonUtils.clone(g.scene), mats = [];
+  d.traverse((o) => {
+    if (!o.isMesh) return;
+    const arr = [].concat(o.material).map((m) => { const c = m.clone(); c.side = T.DoubleSide; if (c.userData.slotTint) mats.push(c); return c; });
+    o.material = arr.length === 1 ? arr[0] : arr;
+  });
+  for (const m of mats) m.emissive.set(GLOW[k] || "#ffd2a0");
+  return { root: d, mats, mixer: new T.AnimationMixer(d) };
+}
+
+async function fetchGlb(url, onBytes) {
+  const res = await fetch(url); if (!res.ok) throw new Error("fetch " + res.status);
+  const reader = res.body.getReader(); const chunks = []; let got = 0;
+  for (;;) { const { done, value } = await reader.read(); if (done) break; chunks.push(value); got += value.length; onBytes(value.length); }
+  const all = new Uint8Array(got); let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
+  const { gltf, bin64 } = JSON.parse(new TextDecoder().decode(all));
+  const bin = Uint8Array.from(atob(bin64), (c) => c.charCodeAt(0));
+  const js = new TextEncoder().encode(JSON.stringify(gltf));
+  const jl = js.length + ((4 - js.length % 4) % 4), bl = bin.length + ((4 - bin.length % 4) % 4), tot = 28 + jl + bl;
+  const buf = new ArrayBuffer(tot), dv = new DataView(buf), u8 = new Uint8Array(buf);
+  dv.setUint32(0, 0x46546C67, true); dv.setUint32(4, 2, true); dv.setUint32(8, tot, true);
+  dv.setUint32(12, jl, true); dv.setUint32(16, 0x4E4F534A, true); u8.set(js, 20); u8.fill(0x20, 20 + js.length, 20 + jl);
+  dv.setUint32(20 + jl, bl, true); dv.setUint32(24 + jl, 0x004E4942, true); u8.set(bin, 28 + jl);
+  const loader = new GLTFLoader(); loader.setMeshoptDecoder(MeshoptDecoder);
+  return new Promise((ok, fail) => loader.parse(buf, new URL("m/", location.href).href, ok, fail));
+}
+
+// ---------------- board: one canvas, one viewport per cell
+const grid = document.getElementById("grid"), board = document.getElementById("board");
+grid.innerHTML = `<div></div>` + COLS.map((c) => `<div class="hd">${c}</div>`).join("") + DROIDS.map((d, r) =>
+  `<div class="rowh" style="--c:${SLOTS[d.slot][1]}"><b>${d.name}</b><span>${d.facts}</span></div>` + COLS.map((c) => {
+    const has = d.k === "codex" || !c.startsWith("Climb");
+    return has ? `<button class="cell" data-r="${r}" data-c="${c}" aria-label="${d.name} ${c}"><span class="t">${c}</span></button>` : `<div class="cell none"><span>No step-in clip yet</span></div>`;
+  }).join("")).join("");
+const r2 = new T.WebGLRenderer({ canvas: document.getElementById("gl2"), antialias: true, alpha: true });
+r2.outputColorSpace = T.SRGBColorSpace; r2.toneMapping = T.ACESFilmicToneMapping; r2.setScissorTest(true);
+const bscene = new T.Scene(); lights(bscene);
+const cells = [];   // {el, d, clip, inst, cam, origin}
+let idx = 0;
+function sizeBoard() { const r = board.getBoundingClientRect(); r2.setPixelRatio(Math.min(devicePixelRatio, 1.5)); r2.setSize(r.width, r.height, false); }
+const ro2 = new ResizeObserver(sizeBoard); ro2.observe(board);
+
+// ---------------- monitor: one large view with bloom
+const stage = document.getElementById("stage"), load = document.getElementById("load"), hud = document.getElementById("hud");
+const r1 = new T.WebGLRenderer({ antialias: true }); r1.outputColorSpace = T.SRGBColorSpace; r1.toneMapping = T.ACESFilmicToneMapping; r1.toneMappingExposure = 1.05;
+stage.prepend(r1.domElement);
+const mscene = new T.Scene(); mscene.background = new T.Color(0x0b0e12); lights(mscene);
+const mfloor = floorDisk(3.2); mscene.add(mfloor);
+const mring = new T.Mesh(new T.RingGeometry(.66, .69, 64), new T.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: .55 })); mring.rotation.x = -Math.PI / 2; mring.position.y = .006; mscene.add(mring);
+const mgrid = new T.GridHelper(6, 12, 0x2c333d, 0x252b33); mgrid.position.y = 0.002; mscene.add(mgrid);
+const mcam = new T.PerspectiveCamera(30, 1, 0.05, 60);
+const controls = new OrbitControls(mcam, r1.domElement); controls.enableDamping = true; controls.minDistance = 1; controls.maxDistance = 14;
+let composer = null;
+if (Comp) { composer = new Comp.EffectComposer(r1); composer.addPass(new Comp.RenderPass(mscene, mcam)); composer.addPass(new Comp.UnrealBloomPass(new T.Vector2(256, 256), 0.65, 0.45, 0.82)); composer.addPass(new Comp.OutputPass()); }
+function sizeMon() { const r = stage.getBoundingClientRect(); const pr = Math.min(devicePixelRatio, 1.5); r1.setPixelRatio(pr); r1.setSize(r.width, r.height, false); if (composer) { composer.setPixelRatio(pr); composer.setSize(r.width, r.height); } mcam.aspect = r.width / r.height; mcam.updateProjectionMatrix(); }
+const ro1 = new ResizeObserver(sizeMon); ro1.observe(stage);
+const bloomBox = document.getElementById("bloom"), sparkBox = document.getElementById("sparks"), slowBox = document.getElementById("slow");
+if (!composer) { bloomBox.checked = false; bloomBox.disabled = true; }
+
+// sparks for the monitor
+const NS = 300, sPos = new Float32Array(NS * 3), sVel = new Float32Array(NS * 3), sLife = new Float32Array(NS);
+const sGeo = new T.BufferGeometry(); sGeo.setAttribute("position", new T.BufferAttribute(sPos, 3));
+const sp = new T.Points(sGeo, new T.PointsMaterial({ color: 0xffc070, size: 0.02, transparent: true, blending: T.AdditiveBlending, depthWrite: false })); sp.frustumCulled = false; mscene.add(sp);
+let sNext = 0;
+function emit(p, n, spd) { for (let i = 0; i < n; i++) { const k = sNext; sNext = (sNext + 1) % NS; sPos.set([p.x, p.y, p.z], k * 3); const a = Math.random() * 6.283, v = spd * (0.4 + Math.random()); sVel.set([Math.cos(a) * v, spd * (0.5 + Math.random() * 1.2), Math.sin(a) * v], k * 3); sLife[k] = 0.3 + Math.random() * 0.4; } }
+function stepSparks(dt, edge) {
+  for (let k = 0; k < NS; k++) { const j = k * 3; if (sLife[k] <= 0) { sPos[j + 1] = -10; continue; }
+    sLife[k] -= dt; sVel[j + 1] -= 4.5 * dt; sPos[j] += sVel[j] * dt; sPos[j + 1] += sVel[j + 1] * dt; sPos[j + 2] += sVel[j + 2] * dt;
+    if (mbench.visible && sPos[j + 1] < 0.9 && sPos[j + 1] > 0.8 && sVel[j + 1] < 0 && Math.abs(sPos[j]) < 0.6 && sPos[j + 2] > edge && sPos[j + 2] < edge + 0.6) { sPos[j + 1] = 0.9; sVel[j + 1] *= -0.3; }
+    if (sPos[j + 1] < 0) { sPos[j + 1] = 0; sVel[j + 1] *= -0.25; } }
+  sGeo.attributes.position.needsUpdate = true;
+}
+let mbench = new T.Group(); mscene.add(mbench);
+// cigar smoke for the leader: soft sprites from its CigarTip, a bigger puff now and then while the ember flares
+const smokeTx = (() => { const c = document.createElement("canvas"); c.width = c.height = 64; const g = c.getContext("2d"), gr = g.createRadialGradient(32, 32, 2, 32, 32, 31);
+  gr.addColorStop(0, "rgba(255,255,255,.9)"); gr.addColorStop(.45, "rgba(255,255,255,.35)"); gr.addColorStop(1, "rgba(255,255,255,0)"); g.fillStyle = gr; g.fillRect(0, 0, 64, 64); const t = new T.CanvasTexture(c); t.colorSpace = T.SRGBColorSpace; return t; })();
+const SMK = []; const smk = { acc: 0, puff: 2, drag: 0, puffed: false };
+function smokeEmit(p, k) { let s = SMK.find((x) => !x.alive); if (!s) { if (SMK.length >= 80) return; s = new T.Sprite(new T.SpriteMaterial({ map: smokeTx, color: 0xc4c8d0, transparent: true, depthWrite: false, opacity: 0 })); mscene.add(s); SMK.push(s); }
+  s.position.copy(p); s.alive = true; s.visible = true; s.age = 0; s.life = 2.6 + Math.random() * 1.6; s.k = k; s.s0 = 0.03 * k; s.seed = Math.random() * 6;
+  s.v = new T.Vector3((Math.random() - .5) * .05 * k, .2 + Math.random() * .08, (Math.random() - .5) * .05 * k); }
+// the cigar drops out on Death: detached into the scene, it falls, bounces, settles flat and goes out; any other clip puts it back
+const CIG = { node: null, parent: null, pos: new T.Vector3(), quat: new T.Quaternion(), free: false, v: new T.Vector3(), w: new T.Vector3(), out: 1, at: 0 };
+function cigarHome() { if (!CIG.node || !CIG.free) return; CIG.parent.add(CIG.node); CIG.node.position.copy(CIG.pos); CIG.node.quaternion.copy(CIG.quat); CIG.free = false; CIG.out = 1; }
+function cigarDrop() { if (!CIG.node || CIG.free) return; mscene.attach(CIG.node); CIG.free = true; CIG.rest = false;
+  const f = new T.Vector3(0, 0, 1).applyQuaternion(mon.inst.root.quaternion); CIG.v.set(f.x * 0.5 + (Math.random() - .5) * .2, 0.6, f.z * 0.5); CIG.w.set(6 + Math.random() * 4, Math.random() * 3, 3 + Math.random() * 3); }
+const _ax = new T.Vector3(), _q = new T.Quaternion(), _h = new T.Vector3(), _c = new T.Vector3();
+function stepCigar(dt) { if (!CIG.free) return; const n = CIG.node, L = 0.07, r = 0.012;
+  CIG.out = Math.max(0, CIG.out - dt / 4);
+  if (CIG.rest) return;
+  CIG.v.y -= 9.8 * dt; n.position.addScaledVector(CIG.v, dt);
+  const wl = CIG.w.length(); if (wl > 1e-4) { _q.setFromAxisAngle(_c.copy(CIG.w).divideScalar(wl), wl * dt); n.quaternion.premultiply(_q); }
+  _ax.set(0, 1, 0).applyQuaternion(n.quaternion); const low = n.position.y - Math.abs(_ax.y) * L - r;
+  if (low < 0) { n.position.y -= low;
+    if (CIG.v.y < 0) CIG.v.y *= -0.28; CIG.v.x *= 0.82; CIG.v.z *= 0.82; CIG.w.multiplyScalar(0.7);
+    // lie down: tip the axis toward the floor plane
+    _h.set(_ax.x, 0, _ax.z); if (_h.lengthSq() < 1e-6) _h.set(1, 0, 0); _h.normalize(); const ang = _ax.angleTo(_h);
+    if (ang > 1e-3) { _c.crossVectors(_ax, _h).normalize(); _q.setFromAxisAngle(_c, Math.min(ang, ang * dt * 8)); n.quaternion.premultiply(_q); }
+    if (Math.abs(CIG.v.y) < 0.05 && CIG.v.length() < 0.05 && ang < 0.02) { CIG.rest = true; CIG.v.set(0, 0, 0); CIG.w.set(0, 0, 0); n.position.y = r; } } }
+function stepSmoke(dt, t) {
+  const tip = mon.inst && mon.tip, asleep = mon.cur === "Sleep";
+  if (mon.inst && mon.inst.glows && mon.cur === "Death" && mon.act) { const k = Math.max(.06, 1 - Math.max(0, mon.act.time - .7) / 1.2); for (const g of mon.inst.glows) g[0].emissiveIntensity = g[1] * k; }
+  if (tip) { tip.getWorldPosition(tmp);
+    if (mon.cur === "Death" && !CIG.free && mon.act && mon.act.time > 0.9) cigarDrop();
+    smk.puff -= dt; smk.drag = Math.max(0, smk.drag - dt); if (smk.puff <= 0 && !asleep && !CIG.free && mon.cur !== "Death") { smk.puff = 5 + Math.random() * 5; smk.drag = 1.2; }
+    if (smk.drag > 0 && smk.drag < .5 && !smk.puffed) { smk.puffed = true; for (let i = 0; i < 12; i++) smokeEmit(tmp, 1.7); } if (smk.drag <= 0) smk.puffed = false;
+    stepCigar(dt);
+    smk.ek = (smk.ek == null ? 1 : smk.ek) + ((asleep ? 0 : 1) - (smk.ek == null ? 1 : smk.ek)) * Math.min(1, dt * 1.5);
+    const live = smk.ek * (CIG.free ? CIG.out : 1);
+    smk.acc += dt * 4.5 * live * (CIG.free ? 0.5 : 1); while (smk.acc > 1) { smk.acc--; smokeEmit(tmp, 1); }
+    const fl = .85 + .18 * Math.sin(t * 11) + .1 * Math.sin(t * 23.7) + (smk.drag > .5 && !CIG.free ? 1.4 : 0); for (const m of mon.ember) m.emissiveIntensity = 4 * Math.max(.15, fl) * live; }
+  for (const s of SMK) { if (!s.alive) continue; s.age += dt; if (s.age >= s.life || !tip) { s.alive = false; s.visible = false; continue; } const u = s.age / s.life;
+    s.v.x += Math.sin(t * .7 + s.seed) * .015 * dt; s.position.addScaledVector(s.v, dt); s.v.y *= 1 - .35 * dt; s.v.x += .03 * dt;
+    const sz = s.s0 + u * .35 * s.k; s.scale.set(sz, sz, 1); s.material.opacity = Math.min(1, s.age * 5) * (1 - u) * (s.k > 1 ? .55 : .4); } }
+
+let G = {};  // loaded gltf per droid
+const mon = { d: 2, clip: "Working", inst: null, seq: false, seqStep: 0, lastY: null, lastDy: 0, hold: 0 };
+const droidsEl = document.getElementById("droids"), clipsEl = document.getElementById("clips"), slotsEl = document.getElementById("slots");
+droidsEl.innerHTML = DROIDS.map((d, i) => `<button data-i="${i}">${d.name}</button>`).join("");
+slotsEl.innerHTML = SLOTS.map((s, k) => `<button class="sw" style="--s:${s[1]}" data-k="${k}" aria-label="Slot ${k + 1} ${s[0]}" title="Slot ${k + 1} · ${s[0]}">${k + 1}</button>`).join("");
+function syncUI() {
+  const d = DROIDS[mon.d], clips = G[d.k] ? G[d.k].animations.map((a) => a.name) : [];
+  droidsEl.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(+b.dataset.i === mon.d)));
+  clipsEl.innerHTML = COLS.map((c) => `<button data-c="${c}" ${clips.includes(c) ? "" : "disabled"} aria-pressed="${!mon.seq && c === mon.clip}">${c}</button>`).join("");
+  slotsEl.querySelectorAll(".sw").forEach((b) => b.setAttribute("aria-pressed", String(+b.dataset.k === d.slot)));
+  const seq = document.getElementById("seq"); seq.disabled = d.k !== "codex"; seq.setAttribute("aria-pressed", String(mon.seq));
+  document.getElementById("facts").textContent = `${d.name}: ${d.facts}. ${d.wall ? "Instrument wall" : "Bench edge"} ${d.edge.toFixed(2)} m ahead of the work mark.`;
+  cells.forEach((c) => c.el.setAttribute("aria-pressed", String(c.r === mon.d && c.clip === mon.clip && !mon.seq)));
+}
+const SEQ = [["Idle", 2, true], ["ClimbUp", 1, false], ["Working", 2, false], ["ClimbDown", 1, false]];   // [clip, repeats, at approach mark]
+function monPlay(clip, approach) {
+  const d = DROIDS[mon.d], inst = mon.inst; if (!inst) return;
+  const a = G[d.k].animations.find((x) => x.name === clip); inst.mixer.stopAllAction();
+  cigarHome();
+  const act = inst.mixer.clipAction(a); act.setLoop(ONESHOT.has(clip) ? T.LoopOnce : T.LoopRepeat, Infinity); act.clampWhenFinished = true; act.reset().play();
+  inst.root.position.z = approach ? -0.8 : 0;   // the approach mark is 0.8 m behind the work mark
+  mbench.visible = BENCHED.has(clip) || mon.seq;
+  mon.clipObj = a; mon.act = act; mon.cur = clip; mon.lastY = null; mon.hold = 0; mon.t = 0;
+  if (!inst.glows) { inst.glows = []; inst.root.traverse((o) => { if (o.isMesh) [].concat(o.material).forEach((m) => { if (m.emissive && m.emissiveIntensity > 0 && !inst.glows.some((g) => g[0] === m) && !(mon.ember || []).includes(m)) inst.glows.push([m, m.emissiveIntensity]); }); }); }
+  for (const g of inst.glows) g[0].emissiveIntensity = g[1];
+  hud.textContent = `${d.name} · ${clip} · ${a.duration.toFixed(2)} s${mon.seq ? " · station sequence" : ""}`;
+}
+function setMonitor(di, clip) {
+  const d = DROIDS[di];
+  if (mon.inst) { mscene.remove(mon.inst.root); }
+  mon.d = di; if (clip) mon.clip = clip;
+  if (!G[d.k].animations.some((a) => a.name === mon.clip)) mon.clip = "Working";
+  mon.inst = instance(G[d.k], d.slot, d.k); mring.material.color.set(SLOTS[d.slot][1]); mscene.add(mon.inst.root);
+  mscene.remove(mbench); mbench = bench(d.edge, d); mscene.add(mbench);
+  const bv = BENCHED.has(mon.clip) || mon.seq, c = bv ? benchCam(d) : d.cam, t = d.tgt; const dk = mon.clip === "Death" ? 1.45 : 1; mcam.position.set(c[0] * 1.15 * dk, c[1] * 1.05 * dk, c[2] * 1.15 * dk + (dk > 1 ? .6 : 0)); controls.target.set(t[0], t[1] * (dk > 1 ? .6 : 1), t[2] + (dk > 1 ? .6 : 0)); controls.update();
+  mon.hand = mon.inst.root.getObjectByName("mixamorigRightHandMiddle1"); mon.spark = mon.inst.root.getObjectByName("Spark");
+  if (CIG.node && CIG.free) mscene.remove(CIG.node);
+  CIG.free = false; CIG.node = mon.inst.root.getObjectByName("Cigar"); if (CIG.node) { CIG.parent = CIG.node.parent; CIG.pos.copy(CIG.node.position); CIG.quat.copy(CIG.node.quaternion); }
+  mon.tip = mon.inst.root.getObjectByName("CigarTip"); mon.ember = []; mon.inst.root.traverse((o) => { if (o.isMesh) for (const m of [].concat(o.material)) if (m.name === "CigarEmber") mon.ember.push(m); });
+  if (mon.seq && d.k !== "codex") mon.seq = false;
+  if (mon.seq) { mon.seqStep = 0; mon.rep = 0; monPlay(SEQ[0][0], SEQ[0][2]); } else monPlay(mon.clip, false);
+  syncUI();
+}
+droidsEl.addEventListener("click", (e) => { const b = e.target.closest("button"); if (b && G[DROIDS[+b.dataset.i].k]) setMonitor(+b.dataset.i); });
+clipsEl.addEventListener("click", (e) => { const b = e.target.closest("button"); if (b && !b.disabled) { mon.seq = false; setMonitor(mon.d, b.dataset.c); } });
+document.getElementById("seq").addEventListener("click", () => { mon.seq = !mon.seq; setMonitor(mon.d); });
+slotsEl.addEventListener("click", (e) => {
+  const b = e.target.closest(".sw"); if (!b) return; const d = DROIDS[mon.d]; d.slot = +b.dataset.k;
+  mring.material.color.set(SLOTS[d.slot][1]);
+  grid.querySelectorAll(".rowh")[mon.d].style.setProperty("--c", SLOTS[d.slot][1]); syncUI();
+});
+grid.addEventListener("click", (e) => { const b = e.target.closest("button.cell"); if (!b) return; mon.seq = false; setMonitor(+b.dataset.r, b.dataset.c); stage.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" }); });
+
+let total = 0;
+const prog = (n) => { total += n; load.textContent = `Loading models… ${Math.round(total / 1024)} KB of about 1.9 MB`; };
+Promise.all([...DROIDS.map((d) => fetchGlb(d.file, prog)), fetchGlb("m/workbench.json", prog)])
+.then((gs) => {
+  BENCH = gs.pop();
+  DROIDS.forEach((d, i) => { G[d.k] = gs[i]; });
+  grid.querySelectorAll("button.cell").forEach((el) => {
+    const r = +el.dataset.r, clip = el.dataset.c, d = DROIDS[r];
+    if (!G[d.k].animations.some((x) => x.name === clip)) { const n = document.createElement("div"); n.className = "cell none"; n.innerHTML = `<span>No ${clip} clip yet</span>`; el.replaceWith(n); return; }
+    const inst = instance(G[d.k], d.slot, d.k);
+    const origin = new T.Vector3((idx % 8) * 14, 0, Math.floor(idx / 8) * 14); idx++;
+    const g = new T.Group(); g.position.copy(origin); g.add(floorDisk(d.k === "codex" ? 2.2 : 1.3)); g.add(inst.root);
+    if (BENCHED.has(clip)) g.add(bench(d.edge, d));
+    bscene.add(g);
+    const a = G[d.k].animations.find((x) => x.name === clip), act = inst.mixer.clipAction(a);
+    if (ONESHOT.has(clip)) { act.setLoop(T.LoopOnce); act.clampWhenFinished = true; }
+    act.play(); inst.mixer.setTime(ONESHOT.has(clip) ? 0 : (idx * 0.29) % a.duration);
+    const cam = new T.PerspectiveCamera(30, 4 / 3, 0.05, 40);
+    const cz = clip.startsWith("Climb") ? 1.25 : 1; cam.position.copy(origin).add(new T.Vector3(...(BENCHED.has(clip) ? benchCam(d) : d.cam)).multiplyScalar(cz));
+    cam.lookAt(origin.clone().add(new T.Vector3(...d.tgt)).add(new T.Vector3(0, clip.startsWith("Climb") ? 0.15 : 0, clip.startsWith("Climb") ? -0.2 : 0)));
+    cells.push({ el, r, clip, inst, cam, act, dur: a.duration, hold: 0 });
+  });
+  load.hidden = true;
+  const h = location.hash.slice(1).toLowerCase(), m = h.match(/^(c7|grok|codex|leader|planner|sentinel|mechanic|reviewer|triage|builder)-(idle|walk|run|working|sleep|death|climbup|climbdown|sequence)$/);
+  if (m) { const di = DROIDS.findIndex((d) => d.k === m[1] || d.name.toLowerCase() === m[1]); const clip = COLS.find((c) => c.toLowerCase() === m[2]); mon.seq = m[2] === "sequence" && DROIDS[di].k === "codex"; setMonitor(di, clip); }
+  else setMonitor(2, "Working");
+}).catch((e) => { load.textContent = "The models failed to load. Reload the page to try again."; console.error(e); });
+
+const clock = new T.Clock(), tmp = new T.Vector3(), tsc = new T.Vector3();
+r1.setAnimationLoop(() => {
+  let dt = Math.min(clock.getDelta(), 0.05); if (slowBox.checked) dt *= 0.5;
+  // board
+  const br = board.getBoundingClientRect();
+  r2.setScissorTest(false); r2.clear(); r2.setScissorTest(true);
+  for (const c of cells) {
+    c.inst.mixer.update(dt);
+    if (ONESHOT.has(c.clip) && c.act.time >= c.dur - 1e-3) { c.hold += dt; if (c.hold > 1.2) { c.hold = 0; c.act.reset().play(); } }
+    const r = c.el.getBoundingClientRect(); if (r.bottom < 0 || r.top > innerHeight) continue;
+    const x = r.left - br.left, y = br.bottom - r.bottom, w = r.width, h = r.height;
+    r2.setViewport(x, y, w, h); r2.setScissor(x, y, w, h); c.cam.aspect = w / h; c.cam.updateProjectionMatrix(); r2.render(bscene, c.cam);
+  }
+  // monitor
+  if (mon.inst) {
+    mon.inst.mixer.update(dt); stepSmoke(dt, clock.elapsedTime);
+    const a = mon.clipObj, done = a && ONESHOT.has(mon.cur) && mon.act.time >= a.duration - 1e-3;
+    if (mon.seq) {
+      const st = SEQ[mon.seqStep]; mon.t += dt;
+      if (mon.t >= a.duration * st[1] - 1e-3) { mon.t = 0; mon.seqStep = (mon.seqStep + 1) % SEQ.length; const n = SEQ[mon.seqStep]; monPlay(n[0], n[2]); }
+    } else if (done) { mon.hold += dt; if (mon.hold > (mon.cur === "Death" && CIG.node ? 4 : 1.2)) monPlay(mon.cur, false); }
+    if (mon.cur === "Working" && sparkBox.checked) {
+      if (mon.hand) { mon.hand.getWorldPosition(tmp); if (mon.lastY != null) { const dy = tmp.y - mon.lastY; if (mon.lastDy < -0.002 && dy >= 0 && tmp.y < 1.08) emit(new T.Vector3(tmp.x, 0.925, tmp.z + 0.02), 26, 1.1); mon.lastDy = dy; } mon.lastY = tmp.y; }
+      else if (mon.spark) { mon.spark.getWorldScale(tsc); if (tsc.x > 0.3) { mon.spark.getWorldPosition(tmp); emit(tmp, 3, 0.8); } }
+    }
+    stepSparks(dt, DROIDS[mon.d].edge);
+  }
+  controls.update();
+  if (composer && bloomBox.checked) composer.render(); else r1.render(mscene, mcam);
+});
+}
+</script>
+</body>
+</html>

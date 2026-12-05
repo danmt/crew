@@ -1,0 +1,26 @@
+{
+ "roles": {
+  "Body": "paint",
+  "BodyLight": "stripe"
+ },
+ "rules": [],
+ "palette": {
+  "paint": {
+   "color": "#8a95a0",
+   "metal": 0.08,
+   "rough": 0.6,
+   "wear": 1
+  },
+  "stripe": {
+   "color": "#bdb6a3",
+   "metal": 0.05,
+   "rough": 0.6,
+   "wear": 1
+  }
+ },
+ "edgeWidth": 0.013,
+ "dustY": 0.35,
+ "seed": 11,
+ "flatChip": 0.745,
+ "grimeWidth": 0.03
+}
