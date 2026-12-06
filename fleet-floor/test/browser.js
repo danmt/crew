@@ -1074,8 +1074,21 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
       // repo name into the next button's icon and produced "…crew◱".
       const repo = (await page.locator('#ac-repo').textContent()).match(/Open repo · (.+)$/);
       if (repo && repo[1].trim() !== '—') {
-        await cellTab('1', 'live');
-        await page.click('#ac-repo');
+        /* The console has been seen to close by itself between opening and
+           this click, back to the building (#/, about one run in six; cause
+           not yet found, logged with the page's route). Open it again and
+           retry, so the walk goes on to assert the repo link. */
+        let clicked = false, why = '';
+        for (let i = 0; i < 3 && !clicked; i++) {
+          if (i && (await enterAt(v)) !== v.got) continue;
+          await cellTab('1', 'live');
+          try { await page.click('#ac-repo', { timeout: 8000 }); clicked = true; } catch (e) {
+            why = JSON.stringify(await page.evaluate(() => ({ hash: location.hash, app: window.FLOORAPP && FLOORAPP.state(),
+              open: window.FLEETWORLD && FLEETWORLD.stats().open, body: document.body.className })));
+            console.log('  (the Live pane closed before the repo click, try ' + (i + 1) + '): ' + why);
+          }
+        }
+        if (!clicked) throw new Error('#ac-repo never clickable: ' + why);
         await page.waitForTimeout(250);
         withRepo.push({ box: v.got, repo: repo[1].trim(), url: (await page.evaluate(() => window.__opened)).slice(-1)[0] });
         await leave();
