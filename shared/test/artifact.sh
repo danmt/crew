@@ -125,7 +125,8 @@ assert_payload() {  # <case-prefix> <installed tree, symlink or version dir>
   # pass every assertion here (claude-bot, round 1).
   for p in cli/crew VERSION install.sh examples/fleet.roster shared/lib/common.sh \
            shared/bin/engine-manifest.sh shared/bin/tick.sh shared/bin/duty.sh \
-           fleet-floor/index.html fleet-floor/server/floor.py \
+           fleet-floor/index.html fleet-floor/phone/index.html fleet-floor/assets/manifest.json \
+           fleet-floor/vendor/three/three.min.js fleet-floor/server/floor.py \
            fleet-floor/server/floor/server.py; do
     [ -e "$tree/$p" ] || absent="$absent $p"
   done
@@ -145,11 +146,17 @@ assert_payload() {  # <case-prefix> <installed tree, symlink or version dir>
   # 4 MiB since #940, at the operator's word (2026-12-04): the scheduler, the
   # planner with its ADMIRAL and FLAG-1 bridge, the sentinel and the mechanic
   # left 8 KiB under 3.5 MiB. Still under every furniture directory above.
+  # 13 MiB since #932: the floor's page is Fleet World, which ships its
+  # models and textures (fleet-floor/assets, 5.8 MiB, decoded: no WASM under
+  # its CSP), three.js (fleet-floor/vendor, 740 KiB) and the phone app beside
+  # it, and the tree came to about 11.2 MiB. The 2D whiteboard left
+  # fleet-floor/dev at the same time, so the furniture the tripwire still
+  # outweighs is shared/test (2.7 MiB) and the sum of any two of the rest.
   kb="$(du -skL "$tree" | cut -f1)"
-  if [ "$kb" -lt 4096 ]; then
-    ok "$prefix-under-4M ($kb KiB)"
+  if [ "$kb" -lt 13312 ]; then
+    ok "$prefix-under-13M ($kb KiB)"
   else
-    bad "$prefix-under-4M (installed tree is $kb KiB)"
+    bad "$prefix-under-13M (installed tree is $kb KiB)"
   fi
 }
 assert_payload artifact-install "$DA/share/current"

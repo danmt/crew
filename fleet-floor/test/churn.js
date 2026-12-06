@@ -11,12 +11,12 @@
  *
  * A console that keeps rendering a box which is no longer in the fleet is the
  * same failure as a frozen fleet that looks calm: plausible, wrong, and silent.
+ *
+ * The page is the world (#932): the console stood in is the first deployed
+ * member's, opened at its address in the fleet's building.
  */
-const { chromium } = require('playwright-core');
 const fs = require('fs');
-
-const CHROME = process.env.PW_CHROME
-  || process.env.HOME + '/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome';
+const W = require('./worldpage');
 const [, , url, rosterFile, USER, PASS] = process.argv;
 
 let failed = 0;
@@ -27,9 +27,7 @@ const ok = (name, cond, detail = '') => {
 
 (async () => {
   const original = fs.readFileSync(rosterFile, 'utf8');
-  const browser = await chromium.launch({
-    executablePath: CHROME, args: ['--no-sandbox', '--disable-dev-shm-usage'],
-  });
+  const browser = await W.launch();
   const ctx = await browser.newContext({
     viewport: { width: 1600, height: 1000 },
     httpCredentials: { username: USER, password: PASS },
@@ -38,26 +36,18 @@ const ok = (name, cond, detail = '') => {
   page.on('dialog', (d) => d.accept());
 
   try {
-    await page.goto(url, { waitUntil: 'load' });
-    await page.waitForTimeout(3500);
+    const base = new URL(url).origin;
+    await W.seed(base, USER, PASS);
+    await W.openFleet(page, base, 'default');
     ok('churn: page starts LIVE', (await page.locator('.demo-badge.live').count()) > 0);
-    /* Past sixteen seats the Call shows squads (#930): ask for the grid of
-       seats, the way an operator does, so the cells below exist. */
-    if (await page.locator('#gridtog').isVisible().catch(() => false)
-        && (await page.locator('#gridtog').getAttribute('aria-pressed')) !== 'true') {
-      await page.click('#gridtog'); await page.waitForTimeout(400);
-    }
 
-    // Stand in the first cell's console — where the first cell IS comes from
-    // the floor's own layout hook, not a re-derivation of its constants.
-    const c0 = await page.evaluate(() => {
-      const g = window.FLOORDEV.grid();
-      return { x: g.cell[0].x + g.tw / 2, y: g.cell[0].y + g.th / 2 };
+    // Stand in the first deployed member's console, at its address.
+    const first = await page.evaluate(async () => {
+      const r = await fetch(location.origin + '/api/fleet');
+      return ((await r.json()).units.find((u) => u.hired !== "no") || {}).box;
     });
-    await page.mouse.click(c0.x, c0.y);
-    await page.waitForTimeout(900);
-    const focused = (await page.locator('#c-target').textContent()).replace('▸ MESSAGE ', '').trim();
-    ok('churn: a console is open', (await page.locator('body.room').count()) === 1, focused);
+    const focused = (await W.openMember(page, first)) || '';
+    ok('churn: a console is open', (await page.locator('body.room').count()) === 1 && focused === first, focused);
 
     // Now delete that box from the roster, exactly as an operator editing
     // fleet.roster would, and let the collector's next poll pick it up.
@@ -80,12 +70,11 @@ const ok = (name, cond, detail = '') => {
        an 18s wait against a 15s poll is a margin that a slow CI runner eats. */
     for (let i = 0; i < 20; i++) {
       await page.waitForTimeout(2000);
-      const v = await page.evaluate(() => document.body.className);
-      if (v === 'floor') break;                 // bounced — the reaction we expect
+      if (!(await page.evaluate(() => document.body.classList.contains('room')))) break;  // bounced
     }
 
     const state = await page.evaluate(() => ({
-      view: document.body.className,
+      view: document.body.classList.contains('room') ? 'room' : 'building',
       target: document.getElementById('c-target').textContent,
       status: (document.getElementById('livestat') || {}).textContent || '',
       current: document.getElementById('w-current').textContent.replace(/\s+/g, ' '),
@@ -95,7 +84,7 @@ const ok = (name, cond, detail = '') => {
     // Either acceptable outcome: bounced back to the floor, or still in the
     // room but SAYING the box is gone. What must not happen is a console that
     // looks like a healthy, quiet box.
-    const bounced = state.view === 'floor';
+    const bounced = state.view === 'building';
     const admits = /no longer in the fleet|removed|not in the roster|gone/i.test(
       state.status + ' ' + state.current + ' ' + state.vitals);
     ok('churn: the page does not show a phantom box', bounced || admits,

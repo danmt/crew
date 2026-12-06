@@ -99,7 +99,10 @@ PAYLOAD_INCLUDED_PATHS=(
   shared/lib             # the engine's libraries
   shared/prompts         # the duty prompts the engine feeds each session
   shared/README.md       # the engine's entry documentation
-  fleet-floor/index.html # the pre-built page `crew floor` serves
+  fleet-floor/index.html # the pre-built page `crew floor` serves: Fleet World
+  fleet-floor/phone      # the pre-built phone app, served at /phone/
+  fleet-floor/assets     # the world's models, textures and manifest.json
+  fleet-floor/vendor     # three.js r146, which the world loads from beside it
   fleet-floor/README.md  # the floor's own documentation
   fleet-floor/server     # the floor's collector and server
 )

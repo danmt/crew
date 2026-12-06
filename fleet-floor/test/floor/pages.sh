@@ -80,14 +80,13 @@ t "pages: cmd() hands a failed request's reason back to the caller" 1 \
 # #875: asleep is its own case in the renderer — calm, never SIGNAL LOST.
 t "asleep: the HUD vocabulary has it, before the offline split" 1 \
   "$(grep -c 'if(u.state==="asleep")return "asleep";' "$APP")"
-t "asleep: it is counted, and a chip filters it" "1 1" \
-  "$(grep -c 'var c={working:0,idle:0,asleep:0,' "$APP") $(grep -c 'data-v="asleep">Asleep<' "$FLOOR/src/body.html")"
-t "asleep: the tile has its own case: dimmed, ASLEEP, no SIGNAL LOST" "1 1" \
-  "$(grep -c 'var held=unit.state==="held",asleep=unit.state==="asleep"||held;' "$APP") $(grep -c 'off?"— BPM":held?"HELD":asleep?"ASLEEP":' "$APP")"
-t "asleep: SIGNAL LOST stays offline's alone" 1 \
-  "$(awk '/^function drawCamCell/{f=1} f&&/if\(off\)\{/{print 1; exit}' "$APP")"
-t "asleep: the room veils it calm and says why" "1 1" \
-  "$(grep -c 'if(STATE==="asleep"||STATE==="held")asleepVeil();' "$APP") $(grep -c '^function asleepVeil(){' "$APP")"
+# The 2D floor's state chips, its cam tile and the room's veil went with the
+# 2D renderer (#932): the count is the HUD's tile, and the calm drawing is the
+# world's — the droid sleeps in its pod, never a SIGNAL LOST.
+t "asleep: it is counted, and the HUD has a tile for it" "1 1" \
+  "$(grep -c 'var c={working:0,idle:0,asleep:0,' "$APP") $(grep -cF '(ct.asleep?tl(ct.asleep,"asleep"' "$APP")"
+t "asleep: the world draws it asleep, with no alarm badge" 1 \
+  "$(grep -cF 'else if(st==="asleep")b={state:"asleep",badge:""};' "$FLOOR/src/world/data.js")"
 t "asleep: the room's card says ASLEEP, not SILENT" 1 \
   "$(grep -c ',sl=heldS?heldWord(unitOf(BOX)):asleep?"ASLEEP":stw||(off?"SILENT":' "$APP")"
 t "asleep: member cards draw it calm" 1 "$(grep -c '^.mst.s-asleep{' "$FLOOR/src/style.css")"
@@ -95,8 +94,10 @@ t "asleep: member cards draw it calm" 1 "$(grep -c '^.mst.s-asleep{' "$FLOOR/src
 # beside asleep, with the hold's own word, and never the SILENT alarm.
 t "held: the HUD vocabulary has it, before the offline split" 1 \
   "$(grep -c 'if(u.state==="held")return "held";' "$APP")"
-t "held: it is counted, and a chip filters it" "1 1" \
-  "$(grep -c 'var c={working:0,idle:0,asleep:0,held:0,' "$APP") $(grep -c 'data-v="held">Held<' "$FLOOR/src/body.html")"
+t "held: it is counted, and the HUD has a tile for it" "1 1" \
+  "$(grep -c 'var c={working:0,idle:0,asleep:0,held:0,' "$APP") $(grep -cF '(ct.held?tl(ct.held,"held"' "$APP")"
+t "held: the world draws it held, with the hold's own badge" 1 \
+  "$(grep -cF 'else if(st==="held"||it==="paused")b={state:"held",badge:it==="paused"?"PAUSED":"HELD"};' "$FLOOR/src/world/data.js")"
 t "held: the room's card says the hold's word, not SILENT" 1 \
   "$(grep -c 'else if(STATE==="held")cs+=' "$APP")"
 t "held: member cards draw it calm" 1 "$(grep -c '^.mst.s-held{' "$FLOOR/src/style.css")"

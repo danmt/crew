@@ -11,7 +11,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from floor import HERE, INDEX
+from floor import INDEX
 from floor.actions import do_command
 from floor.alerts import alert_command_from_config
 from floor.fleet import Fleet
@@ -25,7 +25,8 @@ from floor import operators as floor_operators
 from floor.inflight import INFLIGHT
 from floor import front
 from floor.fleets import valid_id
-from floor.jobs import Jobs
+from floor.jobs import HOST_VERBS, HostJobs, Jobs
+from floor import world
 from floor import engine
 from floor.fleets import list_fleets
 from floor.boxentry import box_exec, require_entry_mode
@@ -45,11 +46,14 @@ class Handler(BaseHTTPRequestHandler):
     # in a fleet's child — the other fleets' children and this fleet's id
     # (#814). `children` is None inside a child: it answers its one fleet.
     jobs = None
+    # The host's own jobs (#932: up-all, down-all, chair-init, and the world's
+    # discharge and demolish) — the front's alone, like `children`.
+    host_jobs = None
     children = None
     home_fid = "default"
     # #831: a host with no fleets yet. The floor serves no fleet itself: `/`
-    # is the lobby (New fleet) until one exists, then the first fleet's page,
-    # and every fleet-scoped API answers 404.
+    # is the world in builder mode (#932: the lobby is gone), and every
+    # fleet-scoped API answers 404.
     empty = False
     # WHO, for the registry journal (#488 D5). The floor authenticates one
     # operator identity, so this is the whole of what the process knows about
@@ -106,12 +110,13 @@ class Handler(BaseHTTPRequestHandler):
     # -- the engine's GitHub App (#864) ---------------------------------------
     # Host-level, like the fleets list: served by whichever process the
     # browser reached (the front, under the service), on every fleet's page
-    # and in the empty lobby alike. No route reads the key back.
+    # and on an empty host alike. No route reads the key back.
     def policy_route(self, method):
         """The host's policy and the scheduler's queue (#935): host-wide,
         like the engine — one host.conf whatever fleet the page is on."""
         path = urlparse(self.path).path
-        if path in ("/api/queue", "/api/queue/approve", "/api/queue/dismiss", "/api/spend", "/api/sentinel",
+        if path in ("/api/queue", "/api/queue/approve", "/api/queue/dismiss", "/api/queue/reject",
+                    "/api/spend", "/api/sentinel",
                     "/api/pressure", "/api/flow"):
             # Needs you, spend, the sentinel and pressure (#941, #943-#948): host-wide.
             from floor import queue as host_queue
@@ -131,6 +136,13 @@ class Handler(BaseHTTPRequestHandler):
                 status, result = host_queue.approve(str(req.get("source", "")), req.get("ref"), self.actor())
             elif path == "/api/queue/dismiss":
                 status, result = host_queue.dismiss(str(req.get("ref", "")), self.actor())
+            elif path == "/api/queue/reject":
+                why = world.csrf_refusal(self)
+                if why:
+                    status, result = 403, {"ok": False, "error": why}
+                else:
+                    status, result = host_queue.reject(str(req.get("source", "")), req.get("ref"), self.actor(),
+                                                       str(req.get("reason", "") or ""))
             else:
                 status, result = 405, {"ok": False, "error": "method not allowed"}
             self.send_json(status, result)
@@ -214,6 +226,100 @@ class Handler(BaseHTTPRequestHandler):
             raise engine.EngineError("the request carried no usable Host header")
         return "http://" + host
 
+    # -- Fleet World (#932) ----------------------------------------------------
+    def redirect(self, status, location):
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def page_route(self, method):
+        """The floor's pages (doc 09 §7.4): the world at `/`, its assets and
+        three.js, the phone app at `/phone/`, and a redirect for every old
+        address. The front's alone; GET and HEAD only (anything else falls
+        through to the routes that answer it, or to 404/405)."""
+        if self.children is None or method not in ("GET", "HEAD"):
+            return False
+        u = urlparse(self.path)
+        path, query = u.path, ("?" + u.query) if u.query else ""
+        head = method == "HEAD"
+        if path in ("/", "/index.html"):
+            world.serve_static(self, "index.html", head=head)
+            return True
+        if path.startswith("/assets/") or path.startswith("/vendor/"):
+            world.serve_static(self, path[1:], head=head)
+            return True
+        if path == "/phone":
+            self.redirect(301, "/phone/" + query)
+            return True
+        if path in ("/phone/", "/phone/index.html"):
+            world.serve_static(self, "phone/index.html", head=head)
+            return True
+        if path == "/world" or path.startswith("/world/"):
+            # The preview's address (M2-M9): the world is at / now.
+            self.redirect(301, "/" + path[len("/world/"):] + query if path != "/world" else "/" + query)
+            return True
+        m = re.match(r"^/f/([^/]+)/(index\.html)?$", path)
+        if m and valid_id(m.group(1)):
+            # A fleet's Call (#814) is the world with that building open. No
+            # fragment here: the browser keeps the old address's #/m/<box>/<tab>
+            # and the page's first script routes it (a phone on to /phone/).
+            self.redirect(302, "/?fleet=" + m.group(1))
+            return True
+        return False
+
+    def world_route(self, method):
+        """The host's /api/world… routes: the front's, behind the same auth as
+        everything else (doc 09 §8.1)."""
+        u = urlparse(self.path)
+        return world.route(self, method, u.path, u.query)
+
+    def jobs_route(self, method):
+        """/api/jobs: this fleet's jobs, and in the front the host's (#932)."""
+        u = urlparse(self.path)
+        if u.path != "/api/jobs":
+            return False
+        if method == "GET":
+            job_id = (parse_qs(u.query).get("id") or [""])[0]
+            if job_id:
+                j = (self.jobs.get(job_id) if self.jobs else None) or \
+                    (self.host_jobs.get(job_id) if self.host_jobs else None)
+                self.send_json(200 if j else 404, j or {"error": "no such job"})
+                return True
+            if self.jobs is None:
+                if self.host_jobs is None:
+                    return False
+                self.send_json(200, self.host_jobs.snapshot())
+                return True
+            snap = self.jobs.snapshot()
+            if self.host_jobs is not None:
+                hs = self.host_jobs.snapshot()
+                snap["host"] = {"recent": hs["recent"], "verbs": hs["verbs"]}
+                if snap["current"] is None:
+                    snap["current"] = hs["current"]
+            self.send_json(200, snap)
+            return True
+        if method != "POST":
+            self.send_bytes(405, "text/plain; charset=utf-8", b"method not allowed\n")
+            return True
+        body = self.read_json_body()
+        if body is None:
+            return True
+        if str(body.get("verb", "")) in HOST_VERBS:
+            if self.host_jobs is None:
+                self.send_json(400, {"ok": False, "error": "%s is a host verb: POST it to the floor's /api/jobs, "
+                                                          "not a fleet's" % body.get("verb")})
+                return True
+            status, result = self.host_jobs.start(body, actor=self.actor())
+            self.send_json(status, result)
+            return True
+        if self.jobs is None:
+            self.no_fleet()
+            return True
+        status, result = self.jobs.start(body, actor=self.actor())
+        self.send_json(status, result)
+        return True
+
     # -- fleets (#814) --------------------------------------------------------
     def fleet_route(self, method):
         """Answer what belongs to the front — the fleets list, a `/f/<id>/`
@@ -248,7 +354,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return True
-        if fid == self.home_fid:
+        if tail == "world" or tail.startswith("world/"):
+            # The world is the host's (#932): one page, whatever fleet's
+            # address it was reached under.
+            self.redirect(302, "/" + tail[len("world/"):] if tail.startswith("world/") else "/")
+            return True
+        # This process's own fleet, by its id: answered here, whether or not
+        # its directory sits in the fleets directory (a single-fleet host's
+        # config dir does not), so the world's building level reaches it.
+        if fid == self.home_fid and not self.empty:
             self.path = "/" + tail + query
             return False
         kid = self.children.get(fid) if valid_id(fid) else None
@@ -310,11 +424,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.authed():
             return self.deny()
+        if self.page_route("GET"):
+            return
         if self.policy_route("GET"):
             return
         if self.engine_route("GET"):
             return
+        if self.world_route("GET"):
+            return
         if self.fleet_route("GET"):
+            return
+        if self.jobs_route("GET"):
             return
         path = urlparse(self.path).path
         qs = parse_qs(urlparse(self.path).query)
@@ -351,16 +471,6 @@ class Handler(BaseHTTPRequestHandler):
             # progress. Cheap — one dict under a lock — so the page polls it
             # every second while anything is in flight, in every tab.
             return self.send_json(200, INFLIGHT.snapshot())
-
-        if path == "/api/jobs":
-            # The floor's jobs (#815): the host's running one, whichever
-            # fleet started it, and this fleet's recent ones with their
-            # output. Polled every second while a job runs.
-            job_id = (qs.get("id") or [""])[0]
-            if job_id:
-                j = self.jobs.get(job_id)
-                return self.send_json(200 if j else 404, j or {"error": "no such job"})
-            return self.send_json(200, self.jobs.snapshot())
 
         if path == "/api/credentials":
             # Which kinds each member's agent takes (#765) — never a
@@ -417,21 +527,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_bytes(404, "text/plain; charset=utf-8", b"not found\n")
 
     def empty_route(self, path):
-        """GET on a floor that serves no fleet (#831)."""
-        if path in ("/", "/index.html"):
-            fleets = self.children.fleets()
-            if fleets:
-                self.send_response(302)
-                self.send_header("Location", "/f/%s/" % fleets[0][0])
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            try:
-                with open(LOBBY, "rb") as f:
-                    return self.send_bytes(200, "text/html; charset=utf-8", f.read())
-            except OSError as e:
-                return self.send_bytes(500, "text/plain; charset=utf-8",
-                                       ("cannot read %s: %s\n" % (LOBBY, e)).encode())
+        """GET on a floor that serves no fleet (#831). `/` is the world, in
+        builder mode (page_route); every fleet-scoped API answers 404."""
         if path == "/healthz":
             return self.send_bytes(200, "text/plain; charset=utf-8", b"ok\n")
         if path == "/favicon.ico":
@@ -467,6 +564,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         if not self.authed():
             return self.deny()
+        if self.command in ("PUT", "DELETE") and self.world_route(self.command):
+            return
         if self.fleet_route(self.command):
             return
         return self.send_bytes(405, "text/plain; charset=utf-8", b"method not allowed\n")
@@ -478,6 +577,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         if not self.authed():
             return self.deny()
+        if self.page_route("HEAD"):
+            return
         if self.fleet_route("HEAD"):
             return
         self.send_bytes(405, "text/plain; charset=utf-8", b"")
@@ -489,17 +590,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.engine_route("POST"):
             return
+        if self.world_route("POST"):
+            return
         if self.fleet_route("POST"):
+            return
+        if self.jobs_route("POST"):
             return
         if self.empty:
             return self.no_fleet()
         path = urlparse(self.path).path
-        if path == "/api/jobs":
-            body = self.read_json_body()
-            if body is None:
-                return
-            status, result = self.jobs.start(body, actor=self.actor())
-            return self.send_json(status, result)
         if path != "/api/command":
             return self.send_bytes(404, "text/plain; charset=utf-8", b"not found\n")
         try:
@@ -511,9 +610,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {"ok": False, "error": "bad JSON: %s" % e})
         status, result = do_command(self.fleet, body, actor=self.actor())
         return self.send_json(status, result)
-
-
-LOBBY = os.path.join(HERE, "floor", "lobby.html")
 
 
 def _registry_repos(config_dir):
@@ -615,7 +711,7 @@ def serve(bind, port, user, password, interval):
     fleet = None
     if empty:
         # #831: no fleet on the host yet — no poller, no jobs of its own; the
-        # first fleet made from the lobby is served as a child, like any other.
+        # first fleet made from the world is served as a child, like any other.
         Handler.empty = True
         Handler.home_fid = None
     else:
@@ -632,6 +728,12 @@ def serve(bind, port, user, password, interval):
         # host (#814); a fleet's child answers its own fleet and nothing else.
         children = front.Children(None if empty else CONFIG_DIR, interval)
         Handler.children = children
+        Handler.host_jobs = HostJobs()
+        # The world's door to every fleet (#932): the home in-process, the
+        # rest through their children; and the training queue's one runner.
+        world.Ctx.children, world.Ctx.fleet, world.Ctx.jobs = children, fleet, Handler.jobs
+        world.Ctx.home_fid, world.Ctx.host_jobs = Handler.home_fid, Handler.host_jobs
+        world.TRAINER.start()
         threading.Thread(target=children.start_all, daemon=True).start()
 
     if os.environ.get("CREW_FLOOR_CHILD"):
@@ -669,7 +771,7 @@ def serve(bind, port, user, password, interval):
             f.write("%d\n" % port)
         os.replace(port_file + ".tmp", port_file)
     if empty:
-        log("serving fleet-floor on http://%s:%d/ with no fleet yet — the page offers New fleet" % (bind, port))
+        log("serving fleet-floor on http://%s:%d/ with no fleet yet — the world opens in its builder" % (bind, port))
     else:
         log("serving fleet-floor on http://%s:%d/ (evidence every %ds, ping every %ds)"
             % (bind, port, interval, PING_INTERVAL_S))

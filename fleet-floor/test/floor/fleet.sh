@@ -142,11 +142,11 @@ else
        "box_unreachable does not ask wedged()"
 fi
 # The page holds NO threshold. Asserted on all three copies — the source and
-# both generated pages — as an absence, because absence is what has to hold:
-# any comparison of the served miss count against a number is the bug this
-# round fixed, whatever it is spelled.
+# both generated pages (the world's and the phone's, #932) — as an absence,
+# because absence is what has to hold: any comparison of the served miss
+# count against a number is the bug this round fixed, whatever it is spelled.
 FF_PAGE_THRESH="$(grep -n 'ping\.fails *>' "$FLOOR/src/app.js" "$FLOOR/index.html" \
-                       "$FLOOR/dev/whiteboard.html" || true)"
+                       "$FLOOR/phone/index.html" || true)"
 t "wedge: no page-side threshold survives anywhere" "" "$FF_PAGE_THRESH"
 
 # --- source invariants for the two fail-open paths ------------------------

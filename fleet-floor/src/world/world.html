@@ -1,0 +1,48 @@
+<!-- Fleet World (#932): the world's own layer, under and around app.js's HUD (src/body.html follows it).
+     The canvas is the world; the labels float over it; the rest is the prototype's world UI: the loader, the
+     building fade, the tooltip, the ghost's tag, the start screen, the World menu and the builder palette. -->
+<canvas id="world" tabindex="0" aria-label="the fleet world: its buildings and their members"></canvas>
+<div id="labels"></div>
+<div id="boxsel"></div>
+<div class="wtop">
+  <span class="wbrand">Fleet World</span>
+  <div class="wmenu" id="wmenu"><button class="wbtn" id="wbtn" aria-haspopup="true" title="The world: builder, home view, demo host, export">World ▾</button><div class="wlist" id="wlist" role="menu"></div></div>
+  <button class="wbtn train" id="wtrain" style="display:none" title="Train this building's member (T)"></button>
+  <button class="wbtn leave" id="wleave" style="display:none" title="Leave the demo sandbox: back to the host's world, unchanged">Leave demo</button>
+  <span class="wstatus" id="wstatus" role="status"></span>
+</div>
+<div id="toasts" aria-live="polite"></div>
+<!-- the overflow strip (doc 09 §3.2): a roster longer than the room's ten seats; those members have no droid, never hidden -->
+<div id="wover" role="region" aria-label="members without a seat"></div>
+<div id="wload"><div class="box"><h1>Fleet World</h1><div class="bar"><i id="wlbar"></i></div><div class="ln"><span id="wlwhat">Loading…</span><b id="wlbytes"></b></div></div></div>
+<div id="wfade"><span id="wfadet"></span></div>
+<div class="wb" id="wb" aria-label="world builder"></div>
+<div id="btip"></div><div id="gtag" class="lab"></div>
+<input type="file" id="wimport" accept=".json,application/json" hidden>
+<div id="wstart" role="dialog" aria-label="start"><div class="box">
+  <h1>Fleet World</h1><p>Build the host: the <b style="color:#ffb050">Planner HQ</b> first (the planner moves in), then the <b style="color:#ff5a4a">Sentinel watch</b>, the <b style="color:#3cff64">Mechanic shop</b>, then a crew building for each fleet, anywhere you like.</p>
+  <div class="row"><button class="btn pri" id="wsown">Build your own<small>the builder, with every fleet of this host</small></button><button class="btn" id="wsdemo">Load demo host<small>a sandbox: nothing you do reaches crew</small></button></div>
+  <a id="wsimp" style="display:none">or import a saved world (JSON)</a>
+</div></div>
+<div id="whelp" role="dialog" aria-label="controls and legend"><div class="box">
+  <div><h3>Mouse</h3><ul>
+    <li>Click a building to open it: its crew is the console's. Click a droid: its console.</li>
+    <li>Drag a box to select several droids; <kbd>Shift</kbd> adds. Double-click: every droid of that role in its room.</li>
+    <li>Click an empty seat (the green ring and +) to train into it.</li>
+    <li>Right-drag pans, the wheel zooms; click a building on the map to open it.</li>
+    <li>World ▾ › Builder: place, move (<kbd>R</kbd> turns, <kbd>Esc</kbd> cancels), demolish.</li></ul></div>
+  <div><h3>Keys</h3><ul>
+    <li><kbd>Esc</kbd> one level up: member, building, world · <kbd>0</kbd> home view</li>
+    <li><kbd>B</kbd> <kbd>V</kbd> <kbd>T</kbd> train a builder, reviewer, triage in an open building; <kbd>T</kbd> in an empty chair building trains its member</li>
+    <li><kbd>.</kbd> next idle · <kbd>,</kbd> next silent · <kbd>Space</kbd> last alert</li>
+    <li><kbd>Alt</kbd> shows every name · arrows pan · <kbd>?</kbd> this help</li>
+    <li>The console's own keys stay: <kbd>1</kbd>–<kbd>7</kbd> tabs, <kbd>S</kbd> <kbd>X</kbd> <kbd>N</kbd> <kbd>P</kbd> <kbd>R</kbd> <kbd>M</kbd>, <kbd>[</kbd> <kbd>]</kbd></li></ul></div>
+  <div><h3>What a droid is doing</h3><ul>
+    <li><span class="dot" style="background:#f7bd4e"></span>Working: at its bench. The builder climbs onto it.</li>
+    <li><span class="dot" style="background:#5fce9b"></span>Idle: nothing claimed; checks the console, charges, watches a teammate.</li>
+    <li><span class="dot" style="background:#7f97b0"></span>Asleep: in its pod, wakes on work (limited, too).</li>
+    <li><span class="dot" style="background:#8aa0b8"></span>Held: paused, stopped, or waiting for a login.</li>
+    <li><span class="dot" style="background:#ff5147"></span>Silent: no signal, red ring. Restart it.</li></ul></div>
+  <button class="btn close" id="whelpclose">Close (Esc)</button>
+</div></div>
+<div id="wnogl" role="alert"><div><b>Fleet World needs WebGL</b>This browser did not give the page a WebGL context, so the world cannot be drawn. The phone app works without it: <a href="/phone/" style="color:var(--cyan)">open the fleets as a list</a>.</div></div>

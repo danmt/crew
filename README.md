@@ -67,10 +67,13 @@ permissions; GitHub sends you back to the floor with the App and its key), and
 repositories. Members keep their own credentials; the App reads, it never acts.
 
 A crew server starts with **no fleets** (#831). Open the floor (the address and
-password are in `/etc/crew/floor.env`): its one action is **New fleet**. Make
-one, add its members in its Roster, and Create each. `crew init --fleet <id>`
-does the same from a shell. Until a fleet exists, a verb that needs one says so
-and names both ways.
+password are in `/etc/crew/floor.env`): it is **Fleet World** (#932), the host
+as one place, a building per fleet. Its builder places the **Planner HQ**, the
+**Sentinel watch** and the **Mechanic shop**, and a **New room** per
+repository: a fleet that works that one repository. Train its members into
+the room's seats. `crew init --fleet <id> --repo <owner/repo>` does the same
+from a shell. On a phone, `/phone/` is the same fleets as a list. Until a
+fleet exists, a verb that needs one says so and names both ways.
 
 Everything a fleet owns belongs to the `crew` account: the definitions, stores
 and credentials under `/var/lib/crew`, the boxes in its own box project, the

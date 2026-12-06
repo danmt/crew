@@ -19,8 +19,9 @@
 #      host-crontab.example, with Persistent= so a run missed while the host
 #      was down runs at boot.
 #
-# NO FLEET (#831): a crew server starts with none. The floor serves its lobby,
-# whose one action is New fleet, and members are added in that fleet's Roster.
+# NO FLEET (#831): a crew server starts with none. The floor serves the world
+# in its builder (#932): the operator places the host's buildings, then a room
+# per fleet, and trains its members there.
 #
 # Every step is idempotent: setup on a set-up host converges it and changes
 # nothing that is already right. `check` reads every step back, read-only, and

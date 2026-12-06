@@ -12,9 +12,11 @@
 #
 #   collector  the Python suites, floor/*.sh (but workspaces.sh) and boxside.sh
 #   cli        cli.sh: `crew floor` itself
-#   page       the walk-count ledger, the browser walk, DEMO and motion
+#   page       the walk-count ledger, the browser walk and DEMO (the sandbox)
 #   page-live  workspaces.sh (its two walks), then stale, churn, transition,
-#              stopped and hired, each on a collector of its own
+#              stopped, hired, the world (world.js, world-stress.js) and the
+#              phone app (phone.js), each
+#              on a collector of its own
 #
 # test/parts.map says which parts a changed path needs; a path it does not
 # name runs every part, so a missing row costs time, never coverage. Each part
@@ -217,7 +219,8 @@ port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && { exec 3<&- 3>&-;
 # Every port this suite binds is its band, FLOOR_TEST_PORT+0 to +25, and every
 # part uses the same band, because the parts of one run go one after another
 # (CI gives each part a runner of its own). The collector part: the main
-# collector at +0, store.sh's at +4, roster.sh's editor at +5. The page part:
+# collector at +0, store.sh's at +4, roster.sh's editor at +5, world.sh's
+# front at +10. The page part:
 # the main collector at +0. The page-live part: the collector-death one at +1,
 # churn's at +2, #204's empty floor at +3, transition's at +6, stopped's at +9
 # and workspaces.sh's at +7 and +8. The cli part: cli.sh's at +5..+25. A
@@ -322,6 +325,11 @@ export CREW_CONFIG_DIR="$TMP/opconfig"
 # The floor's operator logins (#923): a scratch file, absent until a case
 # writes one, so every other case meets the shared login it always has.
 export CREW_FLOOR_OPERATORS="$TMP/floor-operators"
+# The host's data dir (#932): the world's layout lives in it, and the page is
+# the world, so every collector here writes one. A scratch dir, never the
+# real host's /var/lib/crew.
+export CREW_DATA_DIR="$TMP/data"
+mkdir -p "$CREW_DATA_DIR"
 mkdir -p "$CREW_CONFIG_DIR"
 cp "$HERE/fixtures/roster.txt" "$CREW_CONFIG_DIR/fleet.roster"
 printf 'FLEET_HUMAN=fixture\n' >"$CREW_CONFIG_DIR/fleet.conf"
@@ -356,6 +364,7 @@ cleanup() {
   [ -n "${SRV8:-}" ] && kill "$SRV8" 2>/dev/null
   [ -n "${SRV9:-}" ] && kill "$SRV9" 2>/dev/null
   [ -n "${SRV10:-}" ] && kill "$SRV10" 2>/dev/null
+  [ -n "${SRV11:-}" ] && kill "$SRV11" 2>/dev/null
   rm -rf "$TMP"
 }
 trap cleanup EXIT INT TERM
@@ -402,6 +411,14 @@ if [ "$PART" = collector ]; then
     ok "panel: the fleet's review panel is read, flagged and written in place (#879)"
   else
     fail "panel: the fleet's review panel is read, flagged and written in place (#879)" "see output above"
+  fi
+
+  # #932: the world's rules — the role, behaviour and health of a unit, the
+  # layout's validation, seats at first sight, the page's allowlist.
+  if python3 "$HERE/world-rules.py"; then
+    ok "world: a unit's role, behaviour and health, the layout's rules, seats and the page's allowlist (#932)"
+  else
+    fail "world: a unit's role, behaviour and health, the layout's rules, seats and the page's allowlist (#932)" "see output above"
   fi
 
   # #864: the engine's GitHub App — tokens, the manifest flow, the floor's routes.
@@ -565,6 +582,10 @@ if [ "$PART" = collector ]; then
   # both before it returns; the position is the belt to that file's braces.
   # shellcheck source=floor/registry.sh
   source "$HERE/floor/registry.sh"
+  # world.sh boots its own front over its own host on PORT+10 (#932) and reads
+  # nothing the shared collector's suites write, so its position is free.
+  # shellcheck source=floor/world.sh
+  source "$HERE/floor/world.sh"
   # workspaces.sh moved to the page-live part (#902): it boots its own
   # collector over its own host and drives the workspaces and lobby walks.
   # boxentry.sh reads the shared collector's snapshot and drives the module
@@ -784,23 +805,29 @@ if [ "$BROWSER" -eq 1 ] && { [ "$PART" = page ] || [ "$PART" = page-live ]; }; t
       # rename), and a refused Add on #/repositories gains four — said beside
       # it in red, with the collector's reason, the typed value kept, and the
       # list unchanged. All inside `if (LIVE)`; the DEMO floor is unmoved.
-      walk "browser walk" 158 "http://127.0.0.1:$PORT/" "$TMP/shots" "$USER" "$PASSWD"
-      # DEMO is a shipped mode, not a fallback: `open index.html` must still work
-      # with no collector, no network and every control visibly disabled.
-      # 14 -> 21 with #655, the same accumulated drift as the live walk's.
-      walk "browser walk (DEMO mode)" 21 "file://$FLOOR/index.html" "$TMP/shots-demo"
+      #
+      # 158 -> 147 with #932. The page is the world: the walk opens the
+      # fleet's building and reaches each member from what the building offers
+      # (its droid, or the overflow strip past the ten seats). Gone with the 2D
+      # renderer: the canvas byline and its two widths, the god view's seven
+      # headroom rows, the state chips' vocabulary, bounds and operability, and
+      # the scroll-order row. Restated on the HUD rather than dropped: the chip
+      # selections and chip/tile agreements are the shipped state split against
+      # the tiles (FLOORDEV.states), the layout-order row is the overflow
+      # strip's roster order, and a real droid click opening its own console is
+      # new. Everything inside the console is unchanged.
+      walk "browser walk" 147 "http://127.0.0.1:$PORT/" "$TMP/shots" "$USER" "$PASSWD"
+      # DEMO is a shipped mode, not a fallback. It was `open index.html` with no
+      # collector and every control disabled; there is no file:// mode now
+      # (#932), and DEMO is the world's sandbox (?demo=1) on the served page:
+      # its split and tiles agree, and a control sends nothing to a collector.
+      # 21 -> WALK_DEMO with #932.
+      walk "browser walk (DEMO mode)" 20 "http://127.0.0.1:$PORT/?demo=1" "$TMP/shots-demo" "$USER" "$PASSWD"
 
-      # The #226 acceptance criteria: deterministic stills (zero steady-state
-      # builds), bounded portrait motion, reproducible dev renders, reduced
-      # motion. Runs on DEMO because its roster is static — the "stable roster"
-      # the claims are about.
-      echo
-      echo "== portrait motion (#226)"
-      if node "$HERE/motion.js" "file://$FLOOR/index.html"; then
-        ok "portrait motion: #226 acceptance criteria"
-      else
-        fail "portrait motion: #226 acceptance criteria" "see output above"
-      fi
+      # motion.js (#226) held the 2D portrait pipeline to its claims (stable
+      # stills, bounded motion, reproducible dev renders). That pipeline is
+      # retired with the 2D renderer (#932); the world's own frame budget and
+      # warm-up are world-stress.js's and world.js's.
     fi
 
     # ---- part: page-live: each walk on a collector of its own ----------------
@@ -986,6 +1013,54 @@ sys.exit(0 if len(u)==2 and all(x['disarmed'] for x in u) and any(x['paused'] fo
         fail "the empty floor, and the first box hired into it" "see output above"
       fi
       kill "$SRV4" 2>/dev/null
+
+      # Fleet World (#932): the world page on a collector of its own with a
+      # fresh data dir (an empty layout), built the way an operator builds it,
+      # then the navigation stress test (doc 07 §6) on its demo host. The
+      # fixture freshness and the no-CDN rule are static and ride along.
+      echo
+      echo "== Fleet World (#932)"
+      if (cd "$FLOOR/.." && node fleet-floor/test/world-fixture.js --check); then
+        ok "world: the fixture is the demo's (world-fixture.js --check)"
+      else
+        fail "world: the fixture is the demo's (world-fixture.js --check)" "regenerate: node fleet-floor/test/world-fixture.js"
+      fi
+      if grep -Eq '<script[^>]+src="(https?:)?//|<link[^>]+href="(https?:)?//' "$FLOOR/index.html" "$FLOOR/phone/index.html"; then
+        fail "world: no script or stylesheet from another origin" "index.html or phone/index.html names a remote URL"
+      else
+        ok "world: no script or stylesheet from another origin"
+      fi
+      WPORT=$((PORT + 12))
+      mkdir -p "$TMP/world-data"
+      CREW_DATA_DIR="$TMP/world-data" \
+      CREW_FLOOR_PASS="$PASSWD" CREW_FLOOR_USER="$USER" CREW_FLOOR_PORT="$WPORT" \
+      CREW_FLOOR_BIND=127.0.0.1 CREW_FLOOR_INTERVAL=3600 \
+      CREW_FLOOR_PROBE_TIMEOUT="${FLOOR_TEST_PROBE_TIMEOUT:-6}" \
+      CREW_FLOOR_ACTION_TIMEOUT="${FLOOR_TEST_ACTION_TIMEOUT:-8}" \
+        python3 "$FLOOR/server/floor.py" >"$TMP/server-world.log" 2>&1 &
+      SRVW=$!
+      for _ in $(seq 1 120); do
+        curl -fsS -u "$USER:$PASSWD" "http://127.0.0.1:$WPORT/api/world/state" 2>/dev/null | grep '"fleets"' >/dev/null && break
+        sleep 0.5
+      done
+      if SHOT_DIR="$TMP" node "$HERE/world.js" "http://127.0.0.1:$WPORT/" "$USER" "$PASSWD"; then
+        ok "world: build, open, select, and the sandbox sends nothing"
+      else
+        fail "world: build, open, select, and the sandbox sends nothing" "see output above"
+      fi
+      if node "$HERE/world-stress.js" "http://127.0.0.1:$WPORT/" "$USER" "$PASSWD"; then
+        ok "world: navigation stress (0 bay steps, gap >= 1.00, few stalls)"
+      else
+        fail "world: navigation stress (0 bay steps, gap >= 1.00, few stalls)" "see output above"
+      fi
+      # The phone app (#932): every fleet, a fleet's members, a member's
+      # console, and a desktop page on a phone landing there. Held to its
+      # recorded count, as every walk is.
+      PHONE_WALK_COUNT=6
+      node "$HERE/phone.js" "http://127.0.0.1:$WPORT/" "$USER" "$PASSWD" 2>&1 | tee "$TMP/walk-phone.log"
+      t "phone walk: green" 0 "${PIPESTATUS[0]}"
+      t "phone walk: asserted its recorded count" "walk: $PHONE_WALK_COUNT ok, 0 failed" "$(tail -1 "$TMP/walk-phone.log")"
+      kill "$SRVW" 2>/dev/null
     fi
   fi
 fi

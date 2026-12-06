@@ -1,0 +1,12 @@
+/* ===== the phone app (#932): fleets → members → member, at any width =====
+   The same page is a list on a desktop too (the world's no-WebGL notice links
+   here), so the phone's layout is the body class, not a media query. */
+body.phonepage .hudf,body.phonepage .feedtop,body.phonepage .hotbar,body.phonepage .console2,
+body.phonepage #page,body.phonepage .emptyfloor,body.phonepage .sidebar,body.phonepage .console,
+body.phonepage .dock,body.phonepage .hold,body.phonepage .foot{display:none!important}
+body.phonepage{overflow:auto;background:#04070d}
+body.phonepage #stage{position:static;background:none}
+body.phonepage #phone{display:flex;flex-direction:column;min-height:100vh;max-width:620px;margin:0 auto;background:radial-gradient(90% 40% at 50% 0%,#0d2034,#04070d 70%)}
+body.phonepage a.prow{text-decoration:none}
+body.phonepage .pbar2 .demo-badge{margin-left:auto}
+body.phonepage .pnote2 code{color:#dbe6f2}

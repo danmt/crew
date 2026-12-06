@@ -1,91 +1,85 @@
 # Fleet Floor
 
-A live-ops view of the `heavy-duty/crew` fleet. Two levels in one self-contained,
-dependency-free `index.html` — no build tools, no network, no external assets (its three faces, Chakra Petch and IBM Plex Sans and Mono, are inlined by `build.sh` from `src/fonts/`, SIL Open Font License):
+A live-ops view of a `heavy-duty/crew` host. Two pages, both built by
+`build.sh` from `src/`, served by the collector behind the floor's login, with
+no CDN and nothing fetched but the page's own origin:
 
-- **God-view floor** — the fleet as a **conference call**: a vertically
-  scrolling grid, one **webcam tile per box**. Each unit faces the camera in
-  close-up over a static, defocused backdrop in its role's colour (builder /
-  reviewer / triage), under an AR overlay of the facts an operator scans for:
-  state, uptime, **idle time over the last 24h**, queue depth, signal, a
-  **heartbeat trace** that flatlines with the box, the open session's timer and
-  a live **caption** naming the work item being handled, and a **party-frame
-  bar** chosen by its state (a run's progress, its disk, or its signal). The portrait in each
-  tile is a **deterministic still** — built once per (unit, state, size) at a
-  per-unit canonical time, on a supersampled sprite pass so every vendor lands
-  at the same effective resolution — animated at composite time by a sub-pixel
-  bob in the sprite's own rhythm, with a rare **glitch grammar** (displaced
-  slices, chroma splits, block smears) carrying the webcam fiction. Motion is
-  continuous; lag is performed, never rendered by accident (#226).
-- **Agent console** — click any unit to zoom into its full room, framed as the
-  member's own HUD.
+- **Fleet World** (`/`, `index.html`) — the whole host as one place: a building
+  per fleet (one repository each), the **Planner HQ**, **Sentinel watch** and
+  **Mechanic shop** for the host's chairs, and one droid per member, its model,
+  paint and behaviour picked by its **role** alone (triage at the desk,
+  builders and reviewers in the cubicles, ten seats a room). Click a building
+  to open it: the roof lifts, its crew is the console's. Click a droid: its
+  console, with a live 3D portrait as a video call.
+- **The phone app** (`/phone/`, `phone/index.html`) — every fleet, then a
+  fleet's members, then one member's bars, effects, quest log and Pause / Stop
+  / Restart / Logs. The world sends a phone (under 700 px) there by itself.
+
+three.js r146 is vendored in `vendor/three/` (checked against its
+`SHA256SUMS` by the build); the models and textures are `assets/`, listed in
+`assets/manifest.json` with their sizes and sha256s, fetched once behind a
+byte progress bar and kept in the browser's Cache Storage. The HUD's three
+faces (Chakra Petch, IBM Plex Sans and Mono, SIL Open Font License) are
+inlined from `src/fonts/`. Without WebGL the world says so and links the phone
+app.
 
 ### The HUD (#930)
 
-Both levels are an RTS HUD over their canvas: a **console** docked along the
-bottom, and a **dock** on the right. The console is three plates, and it stays
-put whatever is open, so health is always in view:
+The world wears an RTS HUD: a **console** along the bottom and a **dock** on
+the right, at three levels — the **host** (nothing open: every project fleet
+at once), a **building** (that fleet), a **member** (one droid). The console
+is three plates and stays put whatever is open, so health is always in view:
 
-- the **map** (left): on the Call, every seat as a square coloured by state,
-  with the scrolled window outlined, and a click opens a seat; on the Cell,
-  the **party**, every member by role, with `[` `]` to step;
-- the **info plate** (middle): on the Call, the fleet and its switcher, the
-  clock, the fleet's **status effects** (silent, limited, disarmed, resize
-  pending…), the machine's CPU, memory and pool as segmented bars, and the
-  state counters; on the Cell, the member's portrait, name and state, its
-  vitals as bars, what it is on **now** against its usual session length,
-  and its status effects (logins, engine integrity, model, pending resize,
-  paused, stuck…);
+- the **map** (left): the world's minimap, a click opens a building; at the
+  member level the **party**, every member by its role glyph, `[` `]` to step;
+- the **info plate** (middle): the host or the fleet, the clock, the
+  conditions (stuck, resizing, memory tight…), the machine's CPU, memory and
+  pool as segmented bars, the state counters; at the member level its
+  portrait, name and state, its vitals as bars, what it is on **now** against
+  its usual session length, and its status effects (logins, engine integrity,
+  model, pending resize, paused, stuck…);
 - the **command card** (right): the tabs and actions by key, as below.
 
-The dock holds, on the Call, the **board** (who is doing what, then what is
-queued) and the **activity** feed, newest first; on the Cell, the member's
-**quest log** and its **recent** sessions (a click opens the transcript).
-Every Call's dock opens on **Needs you** (#943): the planner's proposals, the
-mechanic's remedies waiting for approval and the sentinel's findings that need
-a person, one list with **Approve** or **Dismiss**, and the planner's latest
-decision under it. The fleet switcher lists the planner first, apart from the project
-fleets; its own page is its Cell, where it wears **ADMIRAL** — the leader
-prototype (`dev/prototypes/leader/`) ported as `buildAdmiral()`, a role droid in
-command brass with no vendor colour, on its FLAG-1 bridge. The fleet switcher
-lists every chair (#941, #942): the sentinel wears **SQUIDDY** in the static
-gallery (`dev/prototypes/sentinel/`), and the mechanic claude's droid until its
-own art lands. The Host tab adds **Sentinel** (the open findings) and **Spend**
-(tokens and cost by fleet, member, role and account, and each account's limit
-history); a member's Cell and the Call's plate carry their own spend.
-
-The seats lay themselves out by count: a gallery, then a grid, then smaller
-tiles that scroll; past sixteen, **squads** by role, with the grid one toggle
-away. An empty seat adds a member. **Focus** puts the working members on stage
-and the rest in a strip. On the Cell, the room's **props** are shortcuts into
-their tabs.
+The dock holds **Needs you** (#943) — the planner's proposals, the mechanic's
+remedies and the sentinel's findings that need a person, with **Approve**,
+**Reject** or **Dismiss**, and the planner's latest decision — then the
+**board** and the **activity** feed; at the member level its **quest log**,
+its day and its **recent** sessions (a click opens the transcript).
 
 A tab opens in the **panel** on the right, in place of the dock, over the
-scene, which stays live.
-Every tab is an address:
+world, which stays live. Every tab is an address:
 
-| Keys | The Call | The Cell |
+| Keys | Host and building | Member (`#/m/<box>`) |
 |------|----------|----------|
-| `1`–`5` / `1`–`7` | Crew `#/members`, Repositories `#/repositories`, Vault `#/credentials`, Host `#/host` (the machine, every box, the host's **Policy**, editable, and **The queue**), Jobs `#/jobs` | Live, Health, Size, Logins, Scope, Settings, Logs — `#/m/<box>/<tab>` |
-| letters | `S` Start all, `X` Stop all, `N` Wake silent, `U` Up, `D` Down | `P` Pause/Resume, `R` Restart, `M` Message |
-| moving | `←` `→` pick a seat, `Enter` opens it, `F` focus, `G` grid or squads | `[` `]` previous / next member |
-| `Esc` | closes the panel | closes the panel, then back to the Call |
+| `1`–`5` / `1`–`7` | Crew `#/members`, Repositories `#/repositories`, Vault `#/credentials`, Host `#/host` (the machine, every box, **Pressure**, **Spend**, the host's **Policy**, editable, and **The queue**), Jobs `#/jobs` | Live, Health, Size, Logins, Scope, Settings, Logs — `#/m/<box>/<tab>` |
+| letters | `S` Start all, `X` Stop all, `N` Wake silent, `U` Up, `D` Down | `P` Pause/Resume, `R` Restart, `M` Message, `K` Discharge |
+| moving | `0` home view, `.` next idle, `,` next silent, `Space` last alert | `[` `]` previous / next member |
+| `Esc` | closes the panel, then one level up | closes the panel, then back to the building |
 
-`#/m/<box>` is the Cell itself, and #870's `#/member/<box>` opens its
-Settings. On a phone (under ~700px) the same page is a simpler list: every
-member with its bar and state, the board, Start all / Stop all, and for one
-member its bars, effects, quest log and Pause / Stop / Restart / Logs. Sizes,
-logins, the vault and repositories stay on the desktop, and the phone says so.
+At the host level Crew and Repositories list every fleet, each opening its
+own building's window; Start, Stop and Wake act on every fleet and the chairs
+(`/api/world/command`), and Up and Down are the host's `up-all` / `down-all`
+jobs, the plan shown first and run when confirmed. In a building they are that
+fleet's, as before. An empty seat trains a member (its building's Crew); an
+empty chair building trains its member (**Train**, `T`: the `chair-init`
+job). A roster longer than the room's ten seats is never hidden: the building
+names the rest in an **overflow** strip, and each opens its console. Members
+are drawn by role only (glyph and colour); the vendor is plain text.
 
-The four vendors render as distinct units — **claude** an armored humanoid,
-**codex** a 6-legged spider, **grok** a floating astronaut, **kimi** a hovering
-screen-face drone — each with idle / working / offline states.
+**World ▾** holds the **builder** (place, move, demolish, **New room**,
+**Arrange**: every fleet not yet on the map, the chairs in front and the crews
+behind), the home view, export and import, and the **demo host**: a sandbox
+with a bundled dataset in which nothing is sent (`?demo=1` opens it).
+
+**Old addresses** keep working (doc 09 §7.4): `/f/<id>/` answers 302
+`/?fleet=<id>` with the hash kept, and the world opens that building, its tab
+(`#/members`, `#/repositories`, `#/credentials`, `#/host`, `#/jobs`) or its
+member (`#/m/<box>[/<tab>]`, `#/member/<box>`); `#/b/<id>` names a building;
+`/world/` moves to `/`. The page does not open from `file://`: it says to run
+`crew floor`. The full checklist of what the 2D floor did and where the world
+does it is [`src/world/PARITY.md`](src/world/PARITY.md).
 
 ## Run it
-
-Two modes, and the page picks between them itself at load.
-
-### LIVE — the real fleet, on `IP:PORT`
 
 ```sh
 crew floor                       # → http://<host-ip>:8420/, prints the password
@@ -94,9 +88,9 @@ crew floor --local               # loopback only
 ```
 
 Run it **on the box host**, over an **operator fleet definition**. It serves the
-page and polls every roster box every 60s, and the badge turns green **LIVE**.
+pages and polls every roster box every 60s, and the badge turns green **LIVE**.
 
-The grid draws what is **deployed**, not what is **declared** (#204). A roster
+The world draws what is **deployed**, not what is **declared** (#204). A roster
 written ahead of provisioning is a full floor of boxes that do not exist, and a
 never-hired console is indistinguishable at a glance from a hired box that has
 gone dark — so a box that has not been created, or that answered and reported no
@@ -132,21 +126,18 @@ selects a roster file rather than a fleet, so it does not lift the refusal.
 Both doors are the same: `crew floor` and `python3 fleet-floor/server/floor.py`
 refuse identically.
 
-### DEMO — no host, no fleet
+### The demo
+
+Load **demo host** from the start screen or **World ▾**, or open `/?demo=1`:
+the world swaps every `/api` read for a bundled dataset and refuses every
+write with a toast, badged **DEMO DATA**; **Leave demo** returns to the live
+world unchanged. Any static server works for a look at it
+(`python3 -m http.server` in `fleet-floor/`, then `/?demo=1`).
+
+The pages are committed pre-built. To regenerate them from `src/`:
 
 ```sh
-open fleet-floor/index.html      # or double-click it
-```
-
-Opened from disk there is no collector to talk to, so the page stays on the
-placeholder fleet, badged **DEMO DATA**, with the operator actions shown but
-disabled. This is what the prototype always was, and it still works with no
-network and no dependencies.
-
-`index.html` is committed pre-built. To regenerate it from `src/`:
-
-```sh
-fleet-floor/build.sh             # concatenates src/{style.css,body.html,app.js}
+fleet-floor/build.sh   # index.html, phone/index.html, assets/manifest.json — deterministic
 ```
 
 ## How live mode works (#38 / #39)
@@ -293,7 +284,6 @@ no build step, no dependencies.
 
 | route | method | purpose |
 |---|---|---|
-| `/` | GET | the page |
 | `/api/fleet` | GET | latest telemetry snapshot |
 | `/api/roster` | GET | the fleet's definition as it is on disk: members, the agent and role profiles a line may name, each agent's offered models and default (#915), the path, and the `etag` a save hands back (#764) |
 | `/api/actions` | GET | what is in flight right now: per box the action holding it, its step and age; for the fleet the action and its progress (#766) |
@@ -302,18 +292,31 @@ no build step, no dependencies.
 | `/api/health` | GET | `?box=<name>`: the member's last 24 hours by status — totals and segments, from the store's one row per change (#899) |
 | `/api/jobs` | GET | the host's running job, whichever fleet started it, and this fleet's recent jobs with their output; `?id=<job>` for one job in full (#815) |
 | `/api/jobs` | POST | `{"verb", "box"?, "plan"?, "confirm"?}` with verb one of `up`, `create`, `hire`, `upgrade`, `down`, `resize`: run one of the CLI's verbs as a job. Up, Create and Resize run only as `plan: true` first, then with `confirm: <plan id>` (#815). Resize also takes `size`, `cpu`, `memory`, `disk` and `restart`, and its confirmation must carry the planned ones (#922) |
+| `/api/jobs` (host verbs) | POST | `{"verb"}` with verb one of `up-all`, `down-all` (both `plan: true` first, then `confirm`: one plan over every fleet, the chairs first; a host that changed since the plan refuses it) and `chair-init` (`chair`, `agent`, `size`?, `name`?, `repo`?, `login`?): the front's alone, a fleet's child answers 400 (#932) |
 | `/api/host` | GET | `crew host --json`: the host's CPUs, memory and pool, the account's grant caps, every box's size beside what its roster line asks, and the presets; cached 20 s, `?fresh=1` reads it again (#922) |
 | `/api/policy` | GET, POST | GET is `crew policy --json`: every `host.conf` key with its value, source and hint, the budget it yields, and the last host pass (`sched`: who is awake and why, the queue in rank order). POST `{"set": {KEY: VALUE}}` runs `crew policy set`, which validates every pair before writing any; host-wide (#935, #936) |
 | `/api/planner` | GET | The host's planner (#938): its home repository, open proposals, approved ones waiting for its wake, its latest decision records — read through the engine's App; cached 60 s, `?fresh=1` reads again |
 | `/api/planner/approve` | POST | `{"number": n}`: labels the planner's proposal `approved` (and says so in a comment) through the engine's App; the planner carries it out on its next wake. An App without issue write answers the issue's link to label it there |
 | `/api/queue` | GET | Needs you (#943): planner proposals, mechanic remedies awaiting approval, findings that need a person, newest first, each with its source |
 | `/api/queue/approve`, `/api/queue/dismiss` | POST | `{"source", "ref"}`: label a proposal or a remedy `approved`; `{"ref"}`: dismiss a finding until it clears and opens again |
+| `/api/queue/reject` | POST | `{"source", "ref", "reason"?}`: reject a proposal or a remedy (labelled `rejected`, commented, closed as not planned) or dismiss a finding; journalled. JSON and `X-Crew-Floor: 1` only; `crew queue reject` is the same (#932) |
 | `/api/spend` | GET | `crew usage --json` (#944): every fleet's spend, 24 h and 7 d, by fleet, member, kind and account, and `daily`: each UTC day of the last 7 by fleet |
 | `/api/sentinel` | GET | `crew sentinel --json` (#941): the instruments' open findings |
 | `/api/pressure` | GET | `crew pressure --json --hours <n>` (#945-#947): the host pass's history by hour — box-time held by cause, time to wake by class, awake and idle memory against the budget, stops for room, boot time — and each login's headroom against the week it last hit its limit |
 | `/api/flow` | GET | `crew flow --json` (#948): merged PRs in 7 days per repository — lead time from `ready`, review rounds, CI wait, cost per merged PR — off the engine's App, cached 15 min |
-| `/api/fleets` | GET | the host's fleets: id, directory, member count, whether the host schedule walks it, and its page `/f/<id>/` (#814) |
+| `/api/fleets` | GET | the host's fleets: id, directory, member count, whether the host schedule walks it, and its API base `/f/<id>/` (#814) |
 | `/api/fleets` | POST | `{"id": "<id>"}`: a new, empty fleet, made with the CLI's `init --fleet` (#814) |
+| `/`, `/index.html` | GET | Fleet World, with its own CSP (no inline script source from elsewhere, no WebAssembly); `/assets/*` (immutable, only what `manifest.json` lists) and `/vendor/three/*` beside it; nothing else of the tree is served (#932) |
+| `/phone/` | GET | the phone app; `/phone` redirects to it (#932) |
+| `/world/`, `/f/<id>/` | GET | the old addresses: `/world/` → 301 `/`; `/f/<id>/` and `/f/<id>/index.html` → 302 `/?fleet=<id>`, the hash kept by the browser, and the world opens that building, tab or member (#932) |
+| `/api/world` | GET, PUT | the host's layout (`<data>/world/world.json`, mode 0640): buildings, seats, seed, biome and its `etag`; PUT `{"etag", "world"}` validates and writes it atomically, journalled; a stale etag is 409 (#932) |
+| `/api/world/state` | GET | every fleet with its units (each with `role`, `behaviour`, `hp`, `seat`), its repository, the chairs, the job slot, the layout, and the HUD's sections (pressure, spend, policy, the host pass, Needs you, the training queue) in one read; `?fresh=1` reads it again (#932) |
+| `/api/world/activity` | GET | the host's journals merged, newest first; `?since=<cursor>` (#932) |
+| `/api/world/train` | GET, POST | the training queue; POST `{"fleet", "role", "agent", "model"?, "size"?, "box"?}` enqueues one member (enqueuing is the confirmation); `DELETE /api/world/train/<id>` refunds a queued item, `POST …/<id>/retry` restarts a stopped queue (#932) |
+| `/api/world/rooms` | POST | `{"repo", "id"?, "at": {x, z}, "rot"?}`: a new project fleet for one repository, its building placed under construction (#932) |
+| `/api/world/discharge` | POST | `{"fleet", "box", "confirm": <box>}`: `crew box rm` (#932) |
+| `/api/world/demolish` | POST | `{"fleet", "confirm": <id>}`: removes its members, then `crew fleet rm`; chairs last-built first (#932) |
+| `/api/world/command` | POST | `{"action": start-all|stop-all|wake-silent, "include_chairs"?}`: the action on every fleet in turn; 207 when some failed (#932) |
 | `/f/<id>/…` | any | fleet `<id>`'s page and API: the same routes as above, for that fleet (#814) |
 | `/api/logs` | GET | tail `duty.log` or one session log |
 | `/healthz` | GET | liveness |
@@ -363,16 +366,17 @@ lands each member's status in the store only when it changes.
 
 ### Several fleets, one floor (#814)
 
-The floor serves every fleet definition on the host. Its own fleet — the one
-the CLI resolves — is at `/`, as it always was, and also at `/f/<its id>/`.
-Every other fleet in the index (`~/.config/crew/fleets/<id>/`) is at
-`/f/<id>/`: the request is proxied to a child floor started for that fleet
-alone, bound to loopback behind a password only the front holds. A child holds
-one fleet's roster, store and registries, so nothing posted to `/f/<id>/` can
-reach another fleet's boxes, whatever it names. The page reads its fleet from
-its own URL, so a reload keeps it and two tabs can sit on two fleets. The
-switcher beside the brand lists the host's fleets and opens one; **+ New
-fleet** runs the CLI's `init --fleet <id>` and opens the empty fleet.
+The floor serves every fleet definition on the host. Its own fleet's API —
+the one the CLI resolves — is at `/api/…`, as it always was, and also at
+`/f/<its id>/api/…`. Every other fleet in the index
+(`~/.config/crew/fleets/<id>/`) is at `/f/<id>/api/…`: the request is proxied
+to a child floor started for that fleet alone, bound to loopback behind a
+password only the front holds. A child holds one fleet's roster, store and
+registries, so nothing posted to `/f/<id>/` can reach another fleet's boxes,
+whatever it names. The world moves the console between fleets as buildings
+open; the phone app reads its fleet from its own URL (`/phone/?f=<id>`), so a
+reload keeps it and two tabs can sit on two fleets. A new fleet is the
+builder's **New room**, which runs the CLI's `init --fleet <id> --repo`.
 
 ### The CLI's verbs, from the floor (#815)
 
@@ -472,8 +476,8 @@ what another left behind:
 |---|---|
 | `collector` | the Python suites (`test/*.py`), `test/floor/*.sh` except `workspaces.sh`, and `test/boxside.sh`, against one collector |
 | `cli` | `test/cli.sh`: `crew floor` itself |
-| `page` | the walk-count ledger rows, then `browser.js` live and in DEMO mode, and `motion.js`, against a collector of its own |
-| `page-live` | `test/floor/workspaces.sh` (the workspaces and lobby walks), then `stale.js`, `churn.js`, `transition.js`, `stopped.js` and `hired.js`, each on a collector of its own |
+| `page` | the walk-count ledger rows, then `browser.js` on the world at `/` and in the demo sandbox (`/?demo=1`), against a collector of its own |
+| `page-live` | `test/floor/workspaces.sh` (the workspaces walk, and `lobby.js`: the world's start screen and builder on an empty host), then `stale.js`, `churn.js`, `transition.js`, `stopped.js`, `hired.js`, `world.js` and `world-stress.js`, each on a collector of its own; the walks share `test/worldpage.js` |
 
 With no `--part`, every part runs, one after another, and the run ends with
 each part's counts and wall time and one summary over all of them. With
@@ -523,7 +527,7 @@ prompt as **one argv element, byte-identical**, metacharacters and all, and
 the two control scripts against a `crontab(1)` stand-in the test controls:
 armed, disarmed, no crontab at all, and a write that is refused.
 
-The page half (`test/browser.js`) needs `playwright-core` and a Chrome —
+The page half (`test/browser.js`, driving the world and its console) needs `playwright-core` and a Chrome —
 `npm i --no-save playwright-core`, and `PW_CHROME` to point at one. It asserts the
 things a screenshot cannot: that a control targeted the box the operator was
 looking at, that hostile log text stayed text, that a down box states its
@@ -547,17 +551,38 @@ real fleet has no such boxes and, when healthy, nothing offline at all — so
 without the flag the walk asserts only what any fleet must satisfy. `cli.sh`
 asserts both halves: `run.sh` sets it, the drill does not.
 
+### Fleet World's own routes (#932)
+
+Every route the world uses mutates nothing the CLI does not: a new room is
+`crew init --fleet <id> --repo`, training is `crew up <box>` planned then
+confirmed (a chair's, `crew <chair> init`), a discharge is `crew box rm`, a
+demolition `crew fleet rm`, host-wide Up and Down the `up-all` / `down-all`
+jobs. The layout is the only thing the world stores of its own. Every
+mutating world route takes JSON with `X-Crew-Floor: 1` and refuses a
+cross-site request. The full contract is
+[`server/floor/WORLD_API.md`](server/floor/WORLD_API.md); the implementer's
+choices are [`src/world/DECISIONS.md`](src/world/DECISIONS.md).
+
 ## Files
 
 ```
 fleet-floor/
-  index.html        # built, self-contained — this is what runs
-  build.sh          # sh concatenator, no deps
-  src/style.css     # command-center + cinematic-room styles
-  src/body.html     # DOM: canvas, the consoles, docks, quest logs, panes
-  src/app.js        # canvas render engine (robots/rooms/states), floor, console,
-                    #   the live/demo switch, and the demo feed
-  server/floor.py   # the collector: serves the page, polls the fleet, applies actions
+  index.html        # built: Fleet World, served at /
+  phone/index.html  # built: the phone app, served at /phone/
+  build.sh          # sh concatenator, no deps, deterministic
+  assets/           # the world's models (.glb) and textures (.webp); manifest.json is built
+  vendor/three/     # three.js r146, GLTFLoader, SkeletonUtils, SHA256SUMS
+  src/style.css     # the HUD's styles
+  src/body.html     # the HUD's DOM: the consoles, docks, quest logs, panes
+  src/app.js        # the HUD: polling, the Call and Cell consoles, tabs, actions, the phone app
+  src/world/        # the world: route.js (old addresses), modules in MODULES order,
+                    #   world.html/world.css, DECISIONS.md, PARITY.md
+  src/phone/        # the phone app's route.js and phone.css
+  src/fonts/        # the HUD's three faces (OFL)
+  dev/world/        # vendor-assets.py (models → assets/), demesh.cjs (meshopt → plain)
+  server/floor.py   # the collector: serves the pages, polls the fleet, applies actions
+  server/floor/world.py  # Fleet World: layout, state, training, rooms (#932)
+  server/floor/WORLD_API.md  # the world's routes, the page's contract
   server/probe.sh   # read-only duty evidence reader, run inside a box via box exec
   test/run.sh       # collector + box-side + CLI + page, against a stub box CLI
   test/parts.map    # which of run.sh's parts a changed path needs
@@ -565,9 +590,6 @@ fleet-floor/
   test/boxside.sh   # runs probe.sh and the message script FOR REAL
   test/cli.sh       # `crew floor` arguments, the auth decision, the #244 refusal
   test/stub-box     # fake `box`, driven by test/fixtures/fleet.txt
-  test/browser.js   # playwright-core walk of the real page
-  test/stale.js     # kills the collector, checks the page says so
-  test/churn.js     # removes a box from the roster under an open console
-  test/transition.js# takes a box down under an open console
-  test/hired.js     # the empty floor, and the first box hired into it (#204)
+  test/world.js     # playwright-core walk of the world on a stub collector
+  test/world-stress.js  # the world's navigation stress run
 ```

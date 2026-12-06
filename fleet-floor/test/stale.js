@@ -9,11 +9,10 @@
  * nobody is watching any of them. This is the page-level twin of the engine's
  * "silence = dead" rule, so it gets its own test rather than riding along in
  * the main walk (which must not have its collector shot halfway through).
+ * The page is the world (#932): the walk opens the fleet's building, where the
+ * HUD polls that fleet's collector.
  */
-const { chromium } = require('playwright-core');
-
-const CHROME = process.env.PW_CHROME
-  || process.env.HOME + '/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome';
+const W = require('./worldpage');
 const [, , url, pidArg, USER, PASS] = process.argv;
 const pid = parseInt(pidArg, 10);
 
@@ -24,9 +23,7 @@ const ok = (name, cond, detail = '') => {
 };
 
 (async () => {
-  const browser = await chromium.launch({
-    executablePath: CHROME, args: ['--no-sandbox', '--disable-dev-shm-usage'],
-  });
+  const browser = await W.launch();
   const ctx = await browser.newContext({
     viewport: { width: 1400, height: 900 },
     httpCredentials: { username: USER, password: PASS },
@@ -37,8 +34,10 @@ const ok = (name, cond, detail = '') => {
      as the wrong cause. */
   const pageErrors = [];
   page.on('pageerror', (e) => pageErrors.push(e.message));
-  await page.goto(url, { waitUntil: 'load' });
-  await page.waitForTimeout(3500);
+  const base = new URL(url).origin;
+  await W.seed(base, USER, PASS);
+  const fleets = await (await fetch(base + '/api/fleets', { headers: { Authorization: W.auth(USER, PASS) } })).json();
+  await W.openFleet(page, base, fleets.home || 'default');
 
   ok('stale: page starts LIVE', (await page.locator('.demo-badge.live').count()) > 0,
      (await page.locator('.demo-badge').first().textContent()).trim());
@@ -57,6 +56,9 @@ const ok = (name, cond, detail = '') => {
      'badge=' + (await page.locator('.demo-badge').first().textContent()).trim());
   if (sawStale) {
     const status = (await page.locator('#livestat').textContent()).trim();
+    ok('stale: the world says it too', await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.demo-badge')).filter((b) => b.getClientRects().length)
+        .every((b) => /STALE/.test(b.textContent))));
     ok('stale: says the collector is unreachable', /collector unreachable/i.test(status), status);
     ok('stale: names the snapshot it is frozen at', /\d{4}-\d{2}-\d{2}T/.test(status), status);
   }

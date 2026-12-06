@@ -297,6 +297,17 @@ def roster_snapshot():
             "members": read_roster()}
 
 
+def _project_fleet():
+    """This process's fleet is one of the host's project fleets: in the
+    service's index (#822) and not a host chair (#938). The world draws
+    exactly those, so the one-role and one-repository rules (#932) hold
+    there; a CREW_CONFIG_DIR outside the index (a developer's or a test's
+    fixture) is not a fleet the world draws, and keeps the older rules."""
+    from floor.fleets import fleet_id_of
+    fid = fleet_id_of(CONFIG_DIR)
+    return fid is not None and fid not in ("planner", "sentinel", "mechanic")
+
+
 def _roster_validate(members, before=None):
     """(clean, error) — every line checked before anything moves, each
     refusal naming the line and what is wrong with it. With `before` (the
@@ -332,6 +343,14 @@ def _roster_validate(members, before=None):
         for r in rr:
             if r not in roles:
                 return None, "box %s: unknown role %r (profiles: %s)" % (box, r, ", ".join(sorted(roles)) or "none")
+        # One role per member in a project fleet (#932, Q3): the role picks
+        # the member's droid. A NEW or CHANGED line with two is refused, naming
+        # it; a legacy line saved unchanged is carried (reported, not broken).
+        if len(rr) > 1 and _project_fleet():
+            was = (before or {}).get(box)
+            if was is None or was.get("room", "") != ",".join(rr):
+                return None, ("box %s: one role per member (%s names %s) — a project fleet's "
+                              "member is one of triage, builder or reviewer" % (box, box, ",".join(rr)))
         if frm and not RE_FROM.match(frm):
             return None, "box %s: from %r is not <box>/<snapshot>" % (box, frm)
         if creds and not RE_CREDS.match(creds):

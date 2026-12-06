@@ -1270,3 +1270,113 @@ def fmt_dur(s):
         return "—"
     h, m = s // 3600, (s % 3600) // 60
     return "%dh %02dm" % (h, m) if h else ("%dm" % m if m else "%ds" % s)
+
+
+# --------------------------------------------------------------------------
+# The world's reading of a unit (#932, doc 09 §3.2, §3.3, §3.7): the role
+# that picks its droid, the behaviour its droid shows, and its health bar.
+# Decided HERE, once, so the world, the phone and every test read the same
+# verdict and the page never re-derives one (the #486 rule).
+# --------------------------------------------------------------------------
+
+CHAIR_FLEETS = ("planner", "sentinel", "mechanic")
+CREW_ROLES = ("triage", "builder", "reviewer")
+
+
+def droid_role(roles_csv, fleet_id):
+    """(role or None, role_error, roles) for one roster line's role column.
+
+    The role picks the droid; the vendor never does. A project fleet's member
+    is one of triage, builder or reviewer; a chair fleet's member is its chair.
+    A line with several roles is a legacy line (one role per member, #932 Q3):
+    reported as `multi-role`, never resolved by picking one of them."""
+    roles = [r for r in (roles_csv or "").replace(" ", "").split(",") if r]
+    if len(roles) > 1:
+        return None, "multi-role", roles
+    allowed = (fleet_id,) if fleet_id in CHAIR_FLEETS else CREW_ROLES
+    if not roles or roles[0] not in allowed:
+        return None, "unknown-role", roles
+    return roles[0], "", roles
+
+
+def apply_role(u, fleet_id):
+    """The world's additions to a unit record (doc 09 §4.7), in place."""
+    role, err, roles = droid_role(u.get("room", ""), fleet_id)
+    u["role"], u["role_error"], u["roles"], u["fleet"] = role, err, roles, fleet_id
+    u["behaviour"], u["plate"] = droid_behaviour(u)
+    u["hp"] = droid_hp(u)
+    return u
+
+
+def droid_behaviour(u, training=False):
+    """(behaviour, plate) by doc 09 §3.3's table, first match wins. Behaviour
+    is one of working, idle, asleep, held, silent, training, or "" for a seat
+    with no droid (a member not created yet)."""
+    status, intent = u.get("status", ""), u.get("intent", "")
+    hired = u.get("hired", "unknown")
+    ping = u.get("ping") or {}
+    if hired == "no":
+        return ("training", "TRAINING") if training else ("", "NOT CREATED")
+    if ping.get("wedged"):
+        return "silent", "UNREACHABLE"
+    if status == "silent":
+        return "silent", "SILENT"
+    if status == "offline":
+        if intent == "stopped":
+            return "held", "STOPPED"
+        if intent == "off-duty":
+            return "held", "OFF DUTY"
+        # Offline because the operator disarmed or paused it (#203): the
+        # operator's calm, never an alarm.
+        if u.get("paused"):
+            return "held", "PAUSED"
+        if u.get("disarmed"):
+            return "held", "DISARMED"
+        return "silent", (u.get("note") or "OFFLINE")[:120]
+    if status == "held" or intent == "paused":
+        return "held", "PAUSED" if intent == "paused" else "HELD"
+    if status == "stuck":
+        return "working", "STUCK"
+    if status == "working":
+        # A stored reading is history, not a live bench (§3.3): never "working".
+        if u.get("source") == "stored":
+            return "idle", "LAST SEEN"
+        return "working", ""
+    if status == "limited":
+        return "asleep", "LIMITED"
+    if status == "auth":
+        return "held", "LOGIN NEEDED"
+    if status == "asleep":
+        return "asleep", ""
+    if status == "waiting":
+        return "idle", "WAITING ON A HUMAN"
+    if status == "suppressed":
+        return "idle", "SUPPRESSED"
+    return "idle", ""
+
+
+_HP_BASE = {"silent": 5, "held": 60, "asleep": 85, "idle": 95, "working": 100}
+_ABORTED_OUTCOMES = ("TERMINAL", "FAILED", "killed")
+
+
+def droid_hp(u):
+    """The health bar, 0..100 (doc 09 §3.7): a base by behaviour, less 5 per
+    aborted session in the last 24 h and 10 for a failing ping not yet
+    wedged, floored at 5. None for a seat with no droid."""
+    behaviour, plate = droid_behaviour(u)
+    if not behaviour or behaviour == "training":
+        return None
+    hp = 50 if plate == "STUCK" else _HP_BASE.get(behaviour, 95)
+    aborted = 0
+    for s in u.get("sessions") or []:
+        ago = s.get("ago")
+        if not isinstance(ago, (int, float)) or ago >= 24 * 60:
+            continue
+        rc = s.get("rc")
+        if s.get("out") in _ABORTED_OUTCOMES or (isinstance(rc, int) and rc != 0):
+            aborted += 1
+    hp -= 5 * aborted
+    ping = u.get("ping") or {}
+    if ping.get("ok") is False and not ping.get("wedged"):
+        hp -= 10
+    return max(5, hp)

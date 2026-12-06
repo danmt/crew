@@ -37,8 +37,9 @@ exit "\$(cat "$WS/rc" 2>/dev/null || echo 0)"
 EOF
 chmod +x "$WS_CLI"
 WS_PORT=$((PORT + 7))
+mkdir -p "$WS/data"  # its own world layout (#932), not the main collector's
 env -u CREW_CONFIG_DIR -u CREW_FLOOR_ROSTER XDG_CONFIG_HOME="$WS_XDG" CREW_FLEETS_DIR="$WS_IDX" \
-  CREW_HOST_STATE_DIR="$WS_STATE" CREW_FLOOR_CREW_CLI="$WS_CLI" \
+  CREW_DATA_DIR="$WS/data" CREW_HOST_STATE_DIR="$WS_STATE" CREW_FLOOR_CREW_CLI="$WS_CLI" \
   CREW_FLOOR_PASS="$PASSWD" CREW_FLOOR_USER="$USER" CREW_FLOOR_PORT="$WS_PORT" \
   CREW_FLOOR_BIND=127.0.0.1 CREW_FLOOR_INTERVAL=3600 CREW_FLOOR_PING_INTERVAL=0 \
   python3 "$FLOOR/server/floor.py" >"$TMP/server-ws.log" 2>&1 &
@@ -70,7 +71,12 @@ t "fleets: each fleet's page is /f/<id>/" "/f/default/ /f/second/" "$(jqf "' '.j
 t "fleets: member counts come from each roster" "$(grep -cvE '^[[:space:]]*(#|$)' "$WS_DEF/fleet.roster") 1" "$(jqf "' '.join(str(f['members']) for f in d['fleets'])" <<<"$WS_F")"
 t "fleets: /f/<id> redirects to /f/<id>/" "301 /f/second/" \
   "$(curl -s -o /dev/null -u "$USER:$PASSWD" -w '%{http_code} %header{location}' "http://127.0.0.1:$WS_PORT/f/second")"
-t "fleets: /f/<id>/ serves the page" 200 "$(wsstatus GET /f/second/)"
+# The Call is retired (#932): a fleet's page is the world with its building
+# open. No fragment in the Location, so an old #/m/<box> rides through.
+t "fleets: /f/<id>/ opens the fleet in the world" "302 /?fleet=second" \
+  "$(curl -s -o /dev/null -u "$USER:$PASSWD" -w '%{http_code} %header{location}' "http://127.0.0.1:$WS_PORT/f/second/")"
+t "fleets: /f/<home>/ too" "302 /?fleet=default" \
+  "$(curl -s -o /dev/null -u "$USER:$PASSWD" -w '%{http_code} %header{location}' "http://127.0.0.1:$WS_PORT/f/default/")"
 t "fleets: the second fleet's roster is its own" "$WS_SECOND ws-two" \
   "$(wsbody GET /f/second/api/roster | jqf "d['config_dir']+' '+' '.join(m['box'] for m in d['members'])")"
 t "fleets: the unscoped API answers the home fleet" "$WS_DEF" "$(wsbody GET /api/roster | jqf "d['config_dir']")"
@@ -87,7 +93,8 @@ t "fleets: the second fleet's snapshot holds only its members" "ws-two" "$WS_UNI
 t "fleets: the home snapshot holds none of the second's" 0 \
   "$(wsbody GET /api/fleet | jqf "len([u for u in d['units'] if u['box']=='ws-two'])")"
 t "fleets: an unknown fleet is 404 on the API" 404 "$(wsstatus GET /f/nope/api/fleet)"
-t "fleets: an unknown fleet is 404 on the page" 404 "$(wsstatus GET /f/nope/)"
+t "fleets: an unknown fleet's page is the world's to say so" "302 /?fleet=nope" \
+  "$(curl -s -o /dev/null -u "$USER:$PASSWD" -w '%{http_code} %header{location}' "http://127.0.0.1:$WS_PORT/f/nope/")"
 t "fleets: a malformed id is 404" 404 "$(wsstatus GET /f/NOPE/api/fleet)"
 t "fleets: the list is the front's, not a fleet's" 404 \
   "$(curl -s -o /dev/null -w '%{http_code}' -u "$USER:$PASSWD" "http://127.0.0.1:$WS_PORT/f/second/api/fleets")"
@@ -221,6 +228,12 @@ t "jobs: a dead floor's record is not a running job" None "$(wsbody GET /api/job
 # own exact count, for the reason the main walk has one (walk_count_verdict).
 # 24 -> 27 with #870: Members at its own address, a member's own page, and
 # the back button returning to Members.
+# 27 -> 27 with #932: the page is the world. The switcher's seven rows (its
+# list, /'s selection, /f/second/'s title and selection, its API calls, the
+# switch, the reload) are the world's seven: a building per fleet, / on the
+# host, /f/second/ opening its building, the HUD's frame naming it, its API
+# calls, another building switching the HUD, and an old bookmark reopening
+# the fleet and its tab.
 WS_WALK_COUNT=27
 if [ "${BROWSER:-0}" -eq 1 ]; then
   WS_CHROME="${PW_CHROME:-$HOME/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome}"
@@ -243,13 +256,15 @@ sleep 1
 t "fleets: the children go with the front" 000 \
   "$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$WS_CHILD_PORT/healthz" || true)"
 
-# --- #831: a host with no fleets — the lobby, then the first fleet -------------
+# --- #831: a host with no fleets — the world in its builder, then the first fleet
 echo
 echo "== the floor with no fleet (#831)"
-WE="$TMP/ws-empty"; WE_IDX="$WE/fleets"; mkdir -p "$WE_IDX" "$WE/etc" "$WE/xdg" "$WE/state"
+WE="$TMP/ws-empty"; WE_IDX="$WE/fleets"; mkdir -p "$WE_IDX" "$WE/etc" "$WE/xdg" "$WE/state" "$WE/data"
 WE_PORT=$((PORT + 8))
+# Its own data dir too (#932): the world's layout lives in <data dir>/world,
+# and an empty host must not read the layout another collector in this run saved.
 env -u CREW_CONFIG_DIR -u CREW_FLOOR_ROSTER XDG_CONFIG_HOME="$WE/xdg" CREW_FLEETS_DIR="$WE_IDX" \
-  CREW_ETC_DIR="$WE/etc" CREW_HOST_STATE_DIR="$WE/state" CREW_FLOOR_PING_INTERVAL=0 \
+  CREW_DATA_DIR="$WE/data" CREW_ETC_DIR="$WE/etc" CREW_HOST_STATE_DIR="$WE/state" CREW_FLOOR_PING_INTERVAL=0 \
   bash "$FLOOR/../cli/crew" floor --port "$WE_PORT" --bind 127.0.0.1 --user "$USER" --pass "$PASSWD" \
   >"$TMP/server-empty.log" 2>&1 &
 SRV8=$!
@@ -265,12 +280,14 @@ for _ in $(seq 1 60); do
   sleep 0.5
 done
 t "no fleet: crew floor says there is none yet" 1 \
-  "$(grep -c "^  fleets    none yet — the page's one action is New fleet" "$TMP/server-empty.log")"
+  "$(grep -c "^  fleets    none yet — the world opens in its builder" "$TMP/server-empty.log")"
 t "no fleet: crew floor watches no roster" 0 "$(grep -c '^  roster ' "$TMP/server-empty.log" || true)"
-WE_OUT="$(weapi GET /)"
-t "no fleet: / is the lobby" 200 "$(tail -1 <<<"$WE_OUT")"
-t "no fleet: the lobby says so" 1 "$(grep -c 'No fleets on this host yet.' <<<"$WE_OUT")"
-t "no fleet: the lobby's one action is New fleet" 1 "$(grep -c '>New fleet</button>' <<<"$WE_OUT")"
+# The lobby is gone (#932): / is the world, which opens in its builder. What
+# the page draws is the browser walk's; the door is this suite's.
+WE_H="$(curl -s -o /dev/null -D - -u "$USER:$PASSWD" "http://127.0.0.1:$WE_PORT/" | tr -d '\r')"
+t "no fleet: / is the world page, under its CSP" "200 yes" \
+  "$(head -1 <<<"$WE_H" | cut -d' ' -f2) $(grep -qi "^content-security-policy: default-src 'self'" <<<"$WE_H" && echo yes || echo no)"
+t "no fleet: the lobby page is gone" no "$([ -e "$FLOOR/server/floor/lobby.html" ] && echo yes || echo no)"
 t "no fleet: the fleets list is empty" "[]" "$(weapi GET /api/fleets | sed '$d' | jqf "json.dumps(d['fleets'])")"
 WE_OUT="$(weapi GET /api/fleet)"
 t "no fleet: the snapshot is a 404" 404 "$(tail -1 <<<"$WE_OUT")"
@@ -279,8 +296,9 @@ t "no fleet: the roster is a 404" 404 "$(weapi GET /api/roster | tail -1)"
 t "no fleet: a command is a 404" 404 "$(weapi POST /api/command '{"action":"pause","box":"x"}' | tail -1)"
 t "no fleet: a job is a 404" 404 "$(weapi POST /api/jobs '{"verb":"up","plan":true}' | tail -1)"
 t "no fleet: the examples are never served" 0 "$(grep -c 'examples' "$TMP/server-empty.log" || true)"
-# New fleet from the lobby: driven in a browser when the suite has one (the
-# lobby's own walk, with its own count), else posted as the lobby posts it.
+# The first fleet on an empty host: driven in a browser when the suite has one
+# (lobby.js: the world in its builder, with its own count), else posted as the
+# floor's /api/fleets takes it.
 WE_WALK_COUNT=9
 WE_WALKED=0
 if [ "${BROWSER:-0}" -eq 1 ]; then
@@ -288,19 +306,21 @@ if [ "${BROWSER:-0}" -eq 1 ]; then
   if command -v node >/dev/null && (cd "$HERE" && node -e "require('playwright-core')") >/dev/null 2>&1 && [ -x "$WE_CHROME" ]; then
     WE_WALK_LOG="$TMP/walk-lobby.log"
     (cd "$HERE" && PW_CHROME="$WE_CHROME" node "$HERE/lobby.js" "http://127.0.0.1:$WE_PORT" "$USER" "$PASSWD") 2>&1 | tee "$WE_WALK_LOG"
-    t "lobby walk: green" 0 "${PIPESTATUS[0]}"
-    t "lobby walk: asserted its recorded count" "walk: $WE_WALK_COUNT ok, 0 failed" "$(tail -1 "$WE_WALK_LOG")"
+    t "empty-host walk: green" 0 "${PIPESTATUS[0]}"
+    t "empty-host walk: asserted its recorded count" "walk: $WE_WALK_COUNT ok, 0 failed" "$(tail -1 "$WE_WALK_LOG")"
     WE_WALKED=1
   fi
 fi
 if [ "$WE_WALKED" -eq 0 ]; then
   WE_OUT="$(weapi POST /api/fleets '{"id":"first"}')"
   t "no fleet: New fleet makes the first" 200 "$(tail -1 <<<"$WE_OUT")"
-  t "no fleet: ...and opens it" "/f/first/" "$(sed '$d' <<<"$WE_OUT" | jqf "d['url']")"
+  t "no fleet: ...and names its address" "/f/first/" "$(sed '$d' <<<"$WE_OUT" | jqf "d['url']")"
 fi
 t "no fleet: ...in the index" 1 "$([ -f "$WE_IDX/first/fleet.roster" ] && echo 1 || echo 0)"
-t "first fleet: / now opens it" "302 /f/first/" \
-  "$(curl -s -o /dev/null -u "$USER:$PASSWD" -w '%{http_code} %header{location}' "http://127.0.0.1:$WE_PORT/")"
+t "first fleet: / is still the world" 200 \
+  "$(curl -s -o /dev/null -u "$USER:$PASSWD" -w '%{http_code}' "http://127.0.0.1:$WE_PORT/")"
+t "first fleet: its old address opens it in the world" "302 /?fleet=first" \
+  "$(curl -s -o /dev/null -u "$USER:$PASSWD" -w '%{http_code} %header{location}' "http://127.0.0.1:$WE_PORT/f/first/")"
 WE_ROSTER=""
 for _ in $(seq 1 60); do
   WE_ROSTER="$(weapi GET /f/first/api/roster)"

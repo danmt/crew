@@ -359,7 +359,8 @@ assert_payload() {  # <case-prefix> <installed tree, symlink or version dir>
            shared/install.sh shared/lib/common.sh shared/conf/roles \
            shared/conf/agents shared/prompts \
            shared/bin/engine-manifest.sh shared/bin/tick.sh shared/bin/duty.sh \
-           fleet-floor/index.html fleet-floor/server/floor.py \
+           fleet-floor/index.html fleet-floor/phone/index.html fleet-floor/assets/manifest.json \
+           fleet-floor/vendor/three/three.min.js fleet-floor/server/floor.py \
            fleet-floor/server/floor/server.py; do
     [ -e "$tree/$p" ] || absent="$absent $p"
   done
@@ -384,11 +385,17 @@ assert_payload() {  # <case-prefix> <installed tree, symlink or version dir>
   # 4 MiB since #940, at the operator's word (2026-12-04): the scheduler, the
   # planner with its ADMIRAL and FLAG-1 bridge, the sentinel and the mechanic
   # left 8 KiB under 3.5 MiB. Still under every furniture directory above.
+  # 13 MiB since #932: the floor's page is Fleet World, which ships its
+  # models and textures (fleet-floor/assets, 5.8 MiB, decoded: no WASM under
+  # its CSP), three.js (fleet-floor/vendor, 740 KiB) and the phone app beside
+  # it, and the tree came to about 11 MiB. The 2D whiteboard left
+  # fleet-floor/dev at the same time, so the furniture the tripwire still
+  # outweighs is shared/test (2.7 MiB) and the sum of any two of the rest.
   kb="$(du -skL "$tree" | cut -f1)"
-  if [ "$kb" -lt 4096 ]; then
-    ok "$prefix-under-4M ($kb KiB)"
+  if [ "$kb" -lt 13312 ]; then
+    ok "$prefix-under-13M ($kb KiB)"
   else
-    bad "$prefix-under-4M (installed tree is $kb KiB)"
+    bad "$prefix-under-13M (installed tree is $kb KiB)"
   fi
 }
 
@@ -506,7 +513,7 @@ import base64, sys, urllib.request
 req = urllib.request.Request("http://127.0.0.1:%s/" % sys.argv[1])
 req.add_header("Authorization", "Basic " + base64.b64encode(b"operator:lifecycle").decode())
 body = urllib.request.urlopen(req, timeout=3).read().decode("utf-8", "replace")
-sys.exit(0 if "<title>Fleet Floor</title>" in body else 1)
+sys.exit(0 if "<title>Fleet World</title>" in body else 1)  # the floor's page is the world (#932)
 PY
     then served=1; break; fi
     sleep 0.5

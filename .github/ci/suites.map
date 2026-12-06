@@ -74,7 +74,7 @@ shared/lib/host/policy.sh	host-sched,host-tick,cli-fleets
 shared/lib/host/wake.sh	host-tick,host-sched,cli-lifecycle
 shared/lib/host/*	host-tick,cli-lifecycle
 fleet-floor/server/probe.sh	floor-no-browser,cli-store,host-tick,release
-cli/crew	cli-lifecycle,cli-reset,cli-store,cli-fleets,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool
+cli/crew	cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool
 drill/*	drill,install-drill,drill-teardown,box-entry,drill-provision,drill-creds,rehearsal-legs,rehearsal-notify,drill-install,host-engine
 install.sh	install-lifecycle,artifact,install-drill,service,install-manifest
 shared/install.sh	install-lifecycle,artifact,install-drill,boot-gate,host-engine,install-manifest,drill-install
@@ -83,5 +83,7 @@ fleet-floor/server/floor/boxentry.py	floor-no-browser,box-entry
 fleet-floor/server/floor/sentinel.py	host-sched,floor-no-browser
 fleet-floor/server/floor/pressure.py	host-sched,floor-no-browser
 fleet-floor/server/floor/store.py	floor-no-browser,host-tick,host-sched,cli-reset,cli-store,cli-lifecycle
+fleet-floor/test/stub-box	floor-no-browser,cli-world
+fleet-floor/server/floor/queue.py	floor-no-browser,cli-world
 fleet-floor/*	floor-no-browser
 examples/*	conf,cli-lifecycle,cli-reset

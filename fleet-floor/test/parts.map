@@ -36,7 +36,7 @@ fleet-floor/test/floor/*	collector,cli
 fleet-floor/test/boxside.sh	collector,cli
 fleet-floor/test/*.py	collector
 fleet-floor/test/browser.js	page,cli
-fleet-floor/test/motion.js	page,cli
+fleet-floor/test/worldpage.js	page,page-live,cli
 fleet-floor/test/stale.js	page-live,cli
 fleet-floor/test/churn.js	page-live,cli
 fleet-floor/test/transition.js	page-live,cli
@@ -44,12 +44,19 @@ fleet-floor/test/stopped.js	page-live,cli
 fleet-floor/test/hired.js	page-live,cli
 fleet-floor/test/workspaces.js	page-live,cli
 fleet-floor/test/lobby.js	page-live,cli
+fleet-floor/test/world.js	page-live,cli
+fleet-floor/test/world-stress.js	page-live,cli
+fleet-floor/test/phone.js	page-live,cli
+fleet-floor/test/world-fixture.js	page-live,cli
 
 # The product: the collector, the page and its build, the CLI and the host
 # library the floor's member actions run through.
 fleet-floor/server/*	all
 fleet-floor/src/*	all
 fleet-floor/index.html	all
+fleet-floor/phone/*	all
+fleet-floor/assets/*	all
+fleet-floor/vendor/*	all
 fleet-floor/build.sh	all
 cli/crew	all
 shared/lib/host/*	all
@@ -61,8 +68,9 @@ shared/lib/host/*	all
 VERSION	collector,cli
 drills/*	none
 
-# Outside the code. floor/fleet.sh greps dev/whiteboard.html and cli.sh's
-# docs check reads the README; nothing reads the rest of dev/.
-fleet-floor/dev/whiteboard.html	collector
+# Outside the code. dev/world/ makes the world's assets (#932): its output is
+# assets/*, which every part serves, so it runs them all. cli.sh's docs check
+# reads the README; nothing reads the rest of dev/.
+fleet-floor/dev/world/*	all
 fleet-floor/dev/*	none
 fleet-floor/README.md	cli
