@@ -34,6 +34,13 @@ const [, , URL_ARG, OUT_ARG, USER, PASS] = process.argv;
    box and start stopped ones, so the drill runs us in this mode unless the
    operator explicitly opted into control. */
 const READONLY = process.env.FLOOR_TEST_READONLY === '1';
+/* FLOOR_TEST_SEED_WORLD=1 — place the home fleet's building in the world's
+   layout when it has none, read-only or not. The layout is the collector's
+   data dir, not the fleet: drill/rehearsal-app.sh points CREW_DATA_DIR at its
+   own scratch dir and sets this, so a read-only walk on a real host still
+   finds its fleet's building (a fresh layout has none). Never set it against a
+   collector whose data dir is the host's. */
+const SEED_WORLD = process.env.FLOOR_TEST_SEED_WORLD === '1';
 /* Re-run the frame-sensitive byline check without redoing the whole collector
    suite. The default remains one assertion per browser-walk width; #489's
    loaded-machine verification sets this to 20. */
@@ -116,7 +123,7 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
   if (!DEMO_URL) {
     const fl = await (await fetch(base + '/api/fleets', { headers: USER ? { Authorization: W.auth(USER, PASS) } : {} })).json();
     FID = fl.home || ((fl.fleets || [])[0] || {}).id || '';
-    if (!READONLY || FIXTURE) await W.seed(base, USER, PASS);
+    if (!READONLY || FIXTURE || SEED_WORLD) await W.seed(base, USER, PASS);
     await W.openFleet(page, base, FID, { live: false });
   } else {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 180000 });
@@ -1067,8 +1074,21 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
       // repo name into the next button's icon and produced "…crew◱".
       const repo = (await page.locator('#ac-repo').textContent()).match(/Open repo · (.+)$/);
       if (repo && repo[1].trim() !== '—') {
-        await cellTab('1', 'live');
-        await page.click('#ac-repo');
+        /* The console has been seen to close by itself between opening and
+           this click, back to the building (#/, about one run in six; cause
+           not yet found, logged with the page's route). Open it again and
+           retry, so the walk goes on to assert the repo link. */
+        let clicked = false, why = '';
+        for (let i = 0; i < 3 && !clicked; i++) {
+          if (i && (await enterAt(v)) !== v.got) continue;
+          await cellTab('1', 'live');
+          try { await page.click('#ac-repo', { timeout: 8000 }); clicked = true; } catch (e) {
+            why = JSON.stringify(await page.evaluate(() => ({ hash: location.hash, app: window.FLOORAPP && FLOORAPP.state(),
+              open: window.FLEETWORLD && FLEETWORLD.stats().open, body: document.body.className })));
+            console.log('  (the Live pane closed before the repo click, try ' + (i + 1) + '): ' + why);
+          }
+        }
+        if (!clicked) throw new Error('#ac-repo never clickable: ' + why);
         await page.waitForTimeout(250);
         withRepo.push({ box: v.got, repo: repo[1].trim(), url: (await page.evaluate(() => window.__opened)).slice(-1)[0] });
         await leave();

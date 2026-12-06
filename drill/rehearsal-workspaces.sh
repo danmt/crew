@@ -114,6 +114,13 @@ api() {  # api METHOD PATH [BODY-FILE] -> "<body>\n<status>"
   fi
 }
 post() { printf '%s' "$3" >"$TMP/body.json"; api "$1" "$2" "$TMP/body.json"; }
+# A world mutation (#932): JSON, and the floor's own header, or the door is 403.
+wpost() {
+  printf '%s' "$3" >"$TMP/body.json"
+  curl -s -u "operator:$PASS_W" -X "$1" -H 'Content-Type: application/json' -H 'X-Crew-Floor: 1' \
+    --data-binary "@$TMP/body.json" -w '\n%{http_code}' "http://127.0.0.1:$PORT$2"
+}
+hdr() { curl -s -o /dev/null -D - -u "operator:$PASS_W" "http://127.0.0.1:$PORT$1" | tr -d '\r'; }
 bodyof() { sed '$d'; }
 codeof() { tail -1; }
 jf() { python3 -c "import json,sys;d=json.load(sys.stdin);print($1)" 2>/dev/null; }
@@ -133,6 +140,12 @@ grep -qvE '^[[:space:]]*(#|$)' "$DEF/repos.txt" 2>/dev/null || printf 'heavy-dut
 "$CREW" init --fleet second >"$TMP/init2.out" 2>&1 || { echo "crew init --fleet second failed: $(cat "$TMP/init2.out")" >&2; exit 1; }
 ok "two fleets on the host: the round's ($(wc -w <<<"$BOXES") boxes) and an empty one, both made by the CLI"
 
+# The world's data dir (#932) — its layout, the seats the collector assigns,
+# the training queue — a scratch one: unset, the collector falls back to the
+# HOST's (service.conf's, then /var/lib/crew), and the rows below write a layout
+# and demolish a fleet.
+mkdir -p "$TMP/data"
+CREW_DATA_DIR="$TMP/data" \
 CREW_FLOOR_PASS="$PASS_W" CREW_FLOOR_USER=operator CREW_FLOOR_PORT="$PORT" CREW_FLOOR_BIND=127.0.0.1 \
 CREW_FLOOR_INTERVAL=10 CREW_FLOOR_VERSION="$("$CREW" --version 2>/dev/null | head -1)" \
   python3 "$ROOT/fleet-floor/server/floor.py" >"$TMP/floor.log" 2>&1 &
@@ -163,7 +176,10 @@ if want workspaces; then
     "$(api GET /f/default/api/fleet | bodyof | jf "' '.join(sorted(u['box'] for u in d['units']))")" \
     "$(api GET /api/fleet | bodyof | jf "' '.join(sorted(u['box'] for u in d['units']))")"
   t "workspaces: an unknown fleet is 404 on the API" 404 "$(api GET /f/nope/api/fleet | codeof)"
-  t "workspaces: an unknown fleet is 404 on the page" 404 "$(api GET /f/nope/ | codeof)"
+  # The page is the world's (#932): every fleet's old address is sent to the
+  # world, and the world page says there is no such fleet.
+  t "workspaces: an unknown fleet's old address goes to the world, which names it (#932)" "302 /?fleet=nope" \
+    "$(hdr /f/nope/ | sed -n 's/^HTTP\/[0-9.]* \([0-9]*\).*/\1/p' | head -1) $(hdr /f/nope/ | sed -n 's/^[Ll]ocation: //p')"
   first_box="${BOXES%% *}"
   before_cron="$(box_in "$first_box" -- bash -lc 'crontab -l 2>/dev/null | md5sum' </dev/null 2>/dev/null)"
   R="$(post POST /f/second/api/command "{\"action\":\"pause\",\"box\":\"$first_box\"}")"
@@ -238,7 +254,11 @@ if want workspaces; then
   # reply reads back over /api/logs, the way the page reads it. Only a real box
   # runs the session, which is why these rows are the drill's: the suite's stub
   # can say the message started and nothing after.
-  PAGE_HTML="$(api GET /f/default/ | bodyof)"
+  # The page is the world (#932): a fleet's old address sends the browser to
+  # its building, and the world page carries the HUD.
+  t "workspaces: a fleet's old address sends the browser to its building in the world (#932)" "302 /?fleet=default" \
+    "$(hdr /f/default/ | sed -n 's/^HTTP\/[0-9.]* \([0-9]*\).*/\1/p' | head -1) $(hdr /f/default/ | sed -n 's/^[Ll]ocation: //p')"
+  PAGE_HTML="$(api GET '/?fleet=default' | bodyof)"
   t "workspaces: the served page is the HUD — the Call's and the Cell's hotbars (#930)" "1 1" \
     "$(grep -c 'id="callbar"' <<<"$PAGE_HTML") $(grep -c 'id="cellbar"' <<<"$PAGE_HTML")"
   MSG_BOX="$(api GET /f/default/api/fleet | bodyof | jf "next((u['box'] for u in d['units'] if u.get('hired')=='yes' and u.get('state') in ('idle','working')), '')")"
@@ -262,6 +282,75 @@ if want workspaces; then
     t "workspaces: ...and its reply reads back from the floor" 1 "$(grep -ci 'pong' <<<"$MSG_REPLY" | awk '{print ($1>0)}')"
     [ "$MSG_OUT" = ok ] || printf '%s\n' "$MSG_REPLY" | tail -8 | sed 's/^/  reply: /'
   fi
+
+  # --- Fleet World (#932) on real boxes ------------------------------------
+  # The world over this host's two fleets: its pages and assets, the state the
+  # page draws from (the round's real boxes, seated by the collector), the
+  # layout's round trip and its door, the training queue and Needs you's reject
+  # (their refusals: a real training mints a box, a real reject writes to
+  # GitHub), and a demolish, for real, of the empty scratch fleet. The layout
+  # is the scratch data dir's; nothing here touches a round box.
+  echo "== workspaces — Fleet World (#932)"
+  t "world: / is the world page, under its CSP" "200 1" \
+    "$(hdr / | sed -n 's/^HTTP\/[0-9.]* \([0-9]*\).*/\1/p' | head -1) $(hdr / | grep -ci "^content-security-policy: default-src 'self'")"
+  t "world: /phone/ is the phone app, under the same CSP" "200 1" \
+    "$(hdr /phone/ | sed -n 's/^HTTP\/[0-9.]* \([0-9]*\).*/\1/p' | head -1) $(hdr /phone/ | grep -ci "^content-security-policy: default-src 'self'")"
+  MAN="$(api GET /assets/manifest.json | bodyof)"
+  n_assets="$(jf "len(d['assets'])" <<<"$MAN")"
+  bad_assets=""
+  for a in $(jf "' '.join(x['name'] for x in d['assets'])" <<<"$MAN"); do
+    c="$(curl -s -o /dev/null -w '%{http_code}' -I -u "operator:$PASS_W" "http://127.0.0.1:$PORT/$a")"
+    [ "$c" = 200 ] || bad_assets="$bad_assets $a=$c"
+  done
+  if [ "${n_assets:-0}" -gt 0 ] && [ -z "$bad_assets" ]; then
+    ok "world: every asset the asset manifest lists is served ($n_assets)"
+  else
+    fail "world: every asset the asset manifest lists is served" "${n_assets:-no} listed;${bad_assets:- none missing}"
+  fi
+  t "world: the source tree is not served" 404 "$(api GET /server/floor.py | codeof)"
+  WS="$(api GET '/api/world/state?fresh=1' | bodyof)"
+  t "world: the state is live and holds both fleets" "True default second" \
+    "$(jf "str(d['live']) + ' ' + ' '.join(sorted(f['id'] for f in d['fleets'] if not f['chair']))" <<<"$WS")"
+  t "world: the round's fleet holds its boxes" "$(tr ' ' '\n' <<<"$BOXES" | sort | paste -sd' ' -)" \
+    "$(jf "' '.join(sorted(u['box'] for f in d['fleets'] if f['id']=='default' for u in f['units']))" <<<"$WS")"
+  t "world: each round box carries its roster line's role" "" \
+    "$(jf "' '.join(u['box'] for f in d['fleets'] if f['id']=='default' for u in f['units'] if u.get('role') != u['box'].replace('crew-drill-',''))" <<<"$WS")"
+  t "world: each hired round box has a behaviour and a plate the page can draw" "" \
+    "$(jf "' '.join(u['box'] for f in d['fleets'] if f['id']=='default' for u in f['units'] if u.get('hired')=='yes' and (u.get('behaviour') not in ('working','idle','asleep','held','silent','training') or u.get('hp') is None))" <<<"$WS")"
+  t "world: the collector seated every round box, no two on one seat" "$(wc -w <<<"$BOXES") $(wc -w <<<"$BOXES")" \
+    "$(jf "(lambda s: str(len(s)) + ' ' + str(len(set(map(str, s)))))([u['seat'] for f in d['fleets'] if f['id']=='default' for u in f['units'] if u.get('seat') is not None])" <<<"$WS")"
+  # The layout: placed the way the builder places it (the planner first, then
+  # the sentinel and the mechanic, then the crews), read back, and its door.
+  W0="$(api GET /api/world | bodyof)"
+  etag0="$(jf "d['etag']" <<<"$W0")"
+  LAYOUT="$(python3 -c "import json,sys;d=json.load(sys.stdin);B=[('planner','planner',0,32),('sentinel','sentinel',-33,32),('mechanic','mechanic',34,32),('crew','default',-26,-8),('crew','second',26,-8)];print(json.dumps(dict(d['world'],buildings=[{'type':t,'fleet':f,'x':x,'z':z,'rot':0} for t,f,x,z in B])))" <<<"$W0")"
+  R="$(post PUT /api/world "{\"etag\":\"$etag0\",\"world\":$LAYOUT}")"
+  t "world: a layout write without the floor's header is refused" 403 "$(codeof <<<"$R")"
+  R="$(wpost PUT /api/world "{\"etag\":\"$etag0\",\"world\":$LAYOUT}")"
+  t "world: the layout places the host's buildings and both fleets' (#932)" 200 "$(codeof <<<"$R")"
+  t "world: ...and reads back in build order" "planner sentinel mechanic default second" \
+    "$(api GET /api/world | bodyof | jf "' '.join(b['fleet'] for b in d['world']['buildings'])")"
+  R="$(wpost PUT /api/world "{\"etag\":\"$etag0\",\"world\":$LAYOUT}")"
+  t "world: a write over a stale etag is refused" 409 "$(codeof <<<"$R")"
+  t "world: the state marks both fleets placed" "True True" \
+    "$(api GET '/api/world/state?fresh=1' | bodyof | jf "' '.join(str(f['placed']) for f in sorted(d['fleets'], key=lambda f: f['id']) if f['id'] in ('default','second'))")"
+  # Training and Needs you: read, and a refusal each.
+  t "world: the training queue answers" "200 True" \
+    "$(api GET /api/world/train | codeof) $(api GET /api/world/train | bodyof | jf "str(isinstance(d['queue'], list))")"
+  t "world: a room refuses to train a chair's role" 400 \
+    "$(wpost POST /api/world/train "{\"fleet\":\"default\",\"role\":\"planner\",\"agent\":\"$AGENT\"}" | codeof)"
+  t "world: Needs you's reject refuses an unknown source" 400 \
+    "$(wpost POST /api/queue/reject '{"source":"nope","ref":1}' | codeof)"
+  # Demolish, for real, on the empty scratch fleet: a wrong name is refused,
+  # the right one removes the fleet, its building and its definition.
+  t "world: demolish refuses a confirmation that is not the fleet's name" 400 \
+    "$(wpost POST /api/world/demolish '{"fleet":"second","confirm":"secnod"}' | codeof)"
+  R="$(wpost POST /api/world/demolish '{"fleet":"second","confirm":"second"}')"
+  t "world: demolish removes the empty scratch fleet (#932)" 200 "$(codeof <<<"$R")"
+  t "world: ...it is gone from the floor, the layout and the disk" "default|default|absent" \
+    "$(api GET /api/fleets | bodyof | jf "' '.join(f['id'] for f in d['fleets'] if not f.get('chair'))")|$(api GET /api/world | bodyof | jf "' '.join(b['fleet'] for b in d['world']['buildings'] if b['type']=='crew')")|$([ -e "$FLEETS/second" ] && echo present || echo absent)"
+  t "world: ...and the round's boxes are untouched" "$(tr ' ' '\n' <<<"$BOXES" | sort | paste -sd' ' -)" \
+    "$(api GET /f/default/api/fleet | bodyof | jf "' '.join(sorted(u['box'] for u in d['units']))")"
 fi
 
 if want floor-provision; then

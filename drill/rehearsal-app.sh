@@ -304,10 +304,19 @@ export PATH="$TMP/bin:$PATH"
 # for. A drill comparing a value it exported to itself asserts its own fixture,
 # which is #50's defect in one line.
 HOST_VERSION="$("$ROOT/cli/crew" --version)"
+# The world's data dir (#932): its layout and the seats the collector assigns
+# live there. Unset, the collector falls back to service.conf's and then
+# /var/lib/crew: the HOST's world, which this drill must neither read nor write
+# (and its fleets index, which would put the operator's fleets on this page).
+# A scratch one, as fleet-floor/test/run.sh gives every collector it starts,
+# handed to the collector alone: the CLI calls below keep the host's own.
+FLOOR_DATA="$TMP/data"
+mkdir -p "$FLOOR_DATA"
 CREW_VERSION_FILE="$(head -1 "$ROOT/VERSION" 2>/dev/null | tr -d '\r\n')"
 CREW_FLOOR_PASS="$PASSWD" CREW_FLOOR_USER="$USER" CREW_FLOOR_PORT="$PORT" \
 CREW_FLOOR_BIND=127.0.0.1 CREW_FLOOR_INTERVAL=3600 \
 CREW_FLOOR_VERSION="$HOST_VERSION" \
+CREW_DATA_DIR="$FLOOR_DATA" \
   python3 "$ROOT/fleet-floor/server/floor.py" >"$TMP/floor.log" 2>&1 &
 SRV=$!
 
@@ -887,7 +896,10 @@ if [ "$BROWSER" -eq 1 ]; then
     # #347's rendered half has been unreachable from this leg. It is not
     # circular — the drill's own assertion above pins the same string to this
     # tree's VERSION file, so a wrong version fails there.
-    if FLOOR_TEST_READONLY=1 FLOOR_TEST_VERSION="$HOST_VERSION" \
+    # FLOOR_TEST_SEED_WORLD: the walk places the fleet's building in the
+    # world's layout, which is the collector's scratch data dir above (a fresh layout
+    # has no building to open). The fleet itself stays read-only.
+    if FLOOR_TEST_READONLY=1 FLOOR_TEST_SEED_WORLD=1 FLOOR_TEST_VERSION="$HOST_VERSION" \
        node "$ROOT/fleet-floor/test/browser.js" "http://127.0.0.1:$PORT/" "$SHOTS" "$USER" "$PASSWD" \
        2>&1 | tee "$TMP/walk.out"; then
       ok "browser walk against the real fleet (read-only)"
