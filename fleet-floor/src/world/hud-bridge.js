@@ -32,6 +32,12 @@ function hudSync(){var A=window.FLOORAPP;if(!A)return;var L=hudLevel(),key=L.lv+
   if(L.fleet!==null&&L.fleet!==prev.fleet)A.setFleet(L.fleet,L.fleet?fleetSnap(L.fleet):window.FLEETWORLD.hostSnapshot());
   var st=A.state();
   if(L.lv==="member"){if(st.view!=="room"||st.box!==L.box)A.nav("#/m/"+encodeURIComponent(L.box));}
+  /* The world left a member, but the console is on ANOTHER box: the HUD moved on its own (an address, Crew, [ and ]),
+     and hudTick follows it on the next frame. Closing it here would close a console the world never stood in. The
+     world keeps a member level it reached through an overflow member past that console's close (Esc there does not
+     select anything), so a state poll landing between a new console and that next frame (every 15 s; a slow
+     software-GL frame, a tab that draws nothing) read it as "back to the building" and closed the new console. */
+  else if(st.view==="room"&&prev.lv==="member"&&prev.box&&st.box&&st.box!==prev.box){}
   else if(st.view==="room"){
     /* the member stood on left the world's state before the HUD's own poll saw it: hand the HUD that snapshot, so it
        says WHICH box went away and drops it from the board (applyFleet), rather than leaving the console in silence */
