@@ -249,3 +249,10 @@ which way this implementation went. "A" is what was built.
     a building that finishes, plans another shader warm-up (debounced 1.2 s),
     so selecting it compiles nothing (doc 07). B: the fixed warm-ups at load,
     6 s and 16 s, which a slow runner's construction outlasted (78 -> 80).
+44. **The world closes only the console it stood in (#969).** A: when the
+    world's level drops from a member to the building while a console of
+    ANOTHER box is open, the HUD moved on its own and the world follows it on
+    its next frame; the console stays. B: any member -> building drop closes
+    the open console, which closed a new console whenever a state poll landed
+    before that frame, right after an overflow member's (the world kept that
+    member as its level past its console's close).

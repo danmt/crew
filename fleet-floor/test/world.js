@@ -127,6 +127,32 @@ const ok = (name, cond, detail = '') => {
   ok('world: selecting compiles no shader (doc 07: warmed up front)', (await S()).programs === p0, p0 + ' → ' + (await S()).programs);
   await page.keyboard.press('Escape');
   ok('world: Esc goes back to the building', await until(() => FLEETWORLD.stats().sel === 'zone' && !location.hash.startsWith('#/m/'), null, 10000));
+
+  /* A console opened while the world has drawn no frame since (a state poll lands first: every 15 s; a slow
+     software-GL frame; a tab that draws nothing) stays open, even right after an overflow member's console. The
+     world kept the overflow member as its level past that console's close, and the poll's paint read the new
+     console's box as "back to the building" and closed it (CI's #ac-repo timeouts, about one walk in six). */
+  const gen = () => page.evaluate(() => (FLEETWORLD.hostSnapshot() || {}).generated || '');
+  const nextPoll = async () => { const g = await gen(); return until((g0) => ((FLEETWORLD.hostSnapshot() || {}).generated || '') !== g0, g, 40000); };
+  const ov = (fleet.overflow || [])[0], seatedBox = (droids.find((d) => d.box !== target.box) || droids[0]).box;
+  if (!ov) ok('world: a console opened before the world draws a frame stays open (after an overflow member\'s)', false, 'the fixture has no overflow member');
+  else {
+    await page.click(`#wover [data-wover="${ov}"]`);
+    await until((b) => document.body.classList.contains('room') && window.FLOORAPP.state().box === b, ov, 15000);
+    await nextPoll();                                     // a state poll paints while the overflow member's console is open
+    await page.evaluate(() => FLEETWORLD.hold(true));     // and from here no frame: the world cannot follow the HUD
+    await page.keyboard.press('Escape');
+    await until(() => !document.body.classList.contains('room'), null, 10000);
+    await page.evaluate((b) => window.FLOORAPP.nav('#/m/' + encodeURIComponent(b)), seatedBox);
+    await nextPoll();                                     // a state poll lands before the world's next frame
+    const st = await page.evaluate(() => ({ room: document.body.classList.contains('room'), box: window.FLOORAPP.state().box, hash: location.hash }));
+    await page.evaluate(() => FLEETWORLD.hold(false));
+    ok('world: a console opened before the world draws a frame stays open (after an overflow member\'s)',
+      st.room && st.box === seatedBox, JSON.stringify(st));
+    ok('world: ...and the world follows it once it draws', await until((b) => FLEETWORLD.stats().sel === 'droids' && window.FLOORAPP.state().box === b, seatedBox, 15000));
+    await page.keyboard.press('Escape');
+    await until(() => FLEETWORLD.stats().sel === 'zone' && !location.hash.startsWith('#/m/'), null, 10000);
+  }
   await page.keyboard.press('Escape');
   ok('world: Esc again goes back to the world, the HUD on every fleet', await until(() => FLEETWORLD.stats().sel === 'none' && window.FLOORAPP.state().fleet === '', null, 10000));
 
