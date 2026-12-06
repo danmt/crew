@@ -34,6 +34,13 @@ const [, , URL_ARG, OUT_ARG, USER, PASS] = process.argv;
    box and start stopped ones, so the drill runs us in this mode unless the
    operator explicitly opted into control. */
 const READONLY = process.env.FLOOR_TEST_READONLY === '1';
+/* FLOOR_TEST_SEED_WORLD=1 — place the home fleet's building in the world's
+   layout when it has none, read-only or not. The layout is the collector's
+   data dir, not the fleet: drill/rehearsal-app.sh points CREW_DATA_DIR at its
+   own scratch dir and sets this, so a read-only walk on a real host still
+   finds its fleet's building (a fresh layout has none). Never set it against a
+   collector whose data dir is the host's. */
+const SEED_WORLD = process.env.FLOOR_TEST_SEED_WORLD === '1';
 /* Re-run the frame-sensitive byline check without redoing the whole collector
    suite. The default remains one assertion per browser-walk width; #489's
    loaded-machine verification sets this to 20. */
@@ -116,7 +123,7 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
   if (!DEMO_URL) {
     const fl = await (await fetch(base + '/api/fleets', { headers: USER ? { Authorization: W.auth(USER, PASS) } : {} })).json();
     FID = fl.home || ((fl.fleets || [])[0] || {}).id || '';
-    if (!READONLY || FIXTURE) await W.seed(base, USER, PASS);
+    if (!READONLY || FIXTURE || SEED_WORLD) await W.seed(base, USER, PASS);
     await W.openFleet(page, base, FID, { live: false });
   } else {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 180000 });

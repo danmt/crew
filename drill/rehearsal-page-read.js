@@ -15,39 +15,38 @@
  * browser.js — the other node script the drill runs — makes resolution the
  * ordinary chain and needs no NODE_PATH.
  *
- * READ-ONLY. It clicks the two state filter chips, which repaint a canvas
- * scrim, and issues no /api/command request. Its calls appear in the receipt
- * slice rehearsal-app.sh checks after the walk.
+ * READ-ONLY on the fleet. The page is the world (#932): it opens the host's
+ * home fleet's building (/?fleet=<home>), placing it first in the layout when
+ * the layout has none. That layout is the drill's SCRATCH one: rehearsal-app.sh
+ * points the collector's CREW_DATA_DIR at its own temp dir, never the host's.
+ * The disarmed and silent groups are read from the page's own state split
+ * (FLOORDEV.states, the split the HUD's tiles count); the 2D floor's filter
+ * chips are retired. It issues no /api/command request. Its calls appear in the
+ * receipt slice rehearsal-app.sh checks after the walk.
  *
  * usage: node drill/rehearsal-page-read.js <url> [user] [pass]
  */
-const { chromium } = require('playwright-core');
+const W = require('../fleet-floor/test/worldpage');
 const [, , url, user, pass] = process.argv;
 (async () => {
-  const browser = await chromium.launch({
-    executablePath: process.env.PW_CHROME, headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage'],
-  });
+  const browser = await W.launch({ headless: true });
   const ctx = await browser.newContext({
     viewport: { width: 1600, height: 1000 },
     httpCredentials: user ? { username: user, password: pass } : undefined,
   });
   const page = await ctx.newPage();
-  await page.goto(url, { waitUntil: 'load' });
+  const base = new URL(url).origin;
+  const H = user ? { Authorization: W.auth(user, pass) } : {};
+  const fl = await (await fetch(base + '/api/fleets', { headers: H })).json();
+  const fid = fl.home || ((fl.fleets || [])[0] || {}).id || '';
+  await W.seed(base, user, pass);
   // Poll for the LIVE flip rather than guessing how long the first poll takes,
-  // the same way the walk does: a fixed wait that expires early reads the demo
+  // the same way the walk does: a page read before it describes the demo
   // payload and every comparison below is then about the wrong fleet.
-  for (let w = 0; w < 12000; w += 250) {
-    if ((await page.locator('.demo-badge.live').count()) > 0) break;
-    await page.waitForTimeout(250);
-  }
+  await W.openFleet(page, base, fid, { live: true });
   const live = (await page.locator('.demo-badge.live').count()) > 0;
   const tiles = (await page.locator('#tiles').textContent()).replace(/\s+/g, '');
-  // #204's empty floor, read BEFORE the chips are touched. syncEmptyFloor keys
-  // off ROSTER.length — the drawn set, not the filtered one — so a chip click
-  // cannot move it; reading it first means the assertion never has to know
-  // that. `on` is the class syncEmptyFloor toggles, and it is the difference
-  // between "the panel is there but hidden" and "the operator sees it".
+  // #204's empty floor: `on` is the class syncEmptyFloor toggles.
   const empty = await page.evaluate(() => {
     const el = document.getElementById('emptyfloor');
     if (!el) return { present: false, shown: false, text: '' };
@@ -57,20 +56,12 @@ const [, , url, user, pass] = process.argv;
       text: (el.textContent || '').replace(/\s+/g, ' ').trim(),
     };
   });
-  // Since the HUD (#930) the chips sit behind the console's filter toggle:
-  // open it first, or every click waits on a hidden chip (rc31's round).
-  const chip = page.locator('.fchip[data-f="state"][data-v="all"]');
-  if (!(await chip.isVisible()) && (await page.locator('#ftog').count()) > 0) {
-    await page.locator('#ftog').click();
-    await chip.waitFor({ state: 'visible', timeout: 10000 });
-  }
-  const group = async (v) => {
-    await page.locator(`.fchip[data-f="state"][data-v="${v}"]`).click();
-    return (await page.evaluate(() => window.FLOORDEV.matched().slice())).sort();
-  };
-  const disarmed = await group('disarmed');
-  const silent = await group('silent');
-  await page.locator('.fchip[data-f="state"][data-v="all"]').click();
+  // The state split (#312): each drawn member's state as the HUD's tiles count
+  // it, from the page's own fleetState. The two groups the retired chips named.
+  const states = await page.evaluate(() => window.FLOORDEV.states());
+  const group = (v) => Object.keys(states).filter((b) => states[b] === v).sort();
+  const disarmed = group('disarmed');
+  const silent = group('silent');
   // The pages (#874), on the real floor: each route renders its body from the
   // collector's real answers, with no script or console error on the way. A
   // page that could not read says so in its body ("could not read this page").
