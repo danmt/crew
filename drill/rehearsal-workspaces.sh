@@ -245,8 +245,13 @@ if want workspaces; then
     "$("$CREW" pressure --json 2>/dev/null | jf "int(d['passes'] >= 0 and len(d['hourly']) == 24 and 'accounts' in d)")"
   t "workspaces: the floor's pressure answers (#945)" 200 "$(api GET /api/pressure | codeof)"
   # Flow (#948) through the engine's App: an answer, even with no PR merged.
-  t "workspaces: crew flow --json answers for the round's repository (#948)" 1 \
-    "$("$CREW" flow --json 2>/dev/null | jf "int(any(r['repo'] == '$(registry_entries_first "$DEF/repos.txt")' for r in d['repos']))")"
+  # rc32's red row dropped crew flow's stderr, which named GitHub's refusal
+  # (#963): a red row prints it.
+  FLOW_REPO="$(registry_entries_first "$DEF/repos.txt")"
+  FLOW_OUT="$("$CREW" flow --json --refresh 2>"$TMP/flow.err")"
+  FLOW_READ="$(jf "int(any(r['repo'] == '$FLOW_REPO' for r in d['repos']))" <<<"$FLOW_OUT")"
+  t "workspaces: crew flow --json answers for the round's repository (#948)" 1 "$FLOW_READ"
+  [ "$FLOW_READ" = 1 ] || echo "  read: crew flow's stderr: $(tail -n 3 "$TMP/flow.err" | paste -sd' ' -)"
   rm -rf -- "$FLEETS/planner" "$FLEETS/sentinel" "$FLEETS/mechanic"
   # The floor is the HUD (#930), and a member's Messages tab reads a reply back:
   # a message from the floor runs one session of the box's own CLI, the poll

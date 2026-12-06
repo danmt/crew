@@ -36,15 +36,20 @@ _planner_items() {
       --json number,updatedAt,title --jq '.[] | "\(.number)\t\(.updatedAt)\t\(.title)"' 2>/dev/null)" \
       || { warn "planner: $r unreadable — its escalations wait for the next tick"; continue; }
     while IFS=$'\t' read -r n ts title; do
-      [ -n "$n" ] && printf '%s#%s %s escalation %s\n' "$r" "$n" "$ts" "$title"
+      if [ -n "$n" ]; then printf '%s#%s %s escalation %s\n' "$r" "$n" "$ts" "$title"; fi
     done <<<"$out"
   done
   out="$(gh issue list -R "$home" --state open --limit 100 \
     --json number,updatedAt,title,labels --jq '.[] | select([.labels[].name] | index("decision") | not) | "\(.number)\t\(.updatedAt)\t\(.title)"' 2>/dev/null)" \
     || { warn "planner: $home unreadable — its own items wait for the next tick"; return 0; }
+  # `if`, never `[ … ] && printf`: an empty list still reads one empty line,
+  # and a false test as the loop's last status returned 1 here, which ended
+  # duty.sh under `set -e` with no message on every tick of a planner whose
+  # home had no open issue (#962).
   while IFS=$'\t' read -r n ts title; do
-    [ -n "$n" ] && printf '%s#%s %s home %s\n' "$home" "$n" "$ts" "$title"
+    if [ -n "$n" ]; then printf '%s#%s %s home %s\n' "$home" "$n" "$ts" "$title"; fi
   done <<<"$out"
+  return 0
 }
 
 _planner_plan_due() {

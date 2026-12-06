@@ -4098,12 +4098,14 @@ cmd_flow() {
       cache="$(sched_dir)/flow/${repo//\//__}.json"
       mt="$(stat -c %Y "$cache" 2>/dev/null || echo 0)"
       if [ "$refresh" -eq 1 ] || [ $((now - mt)) -ge 900 ] || [ ! -s "$cache" ]; then
-        if engine_gh api graphql -f query="$q" -F owner="${repo%%/*}" -F name="${repo#*/}" >"$cache.tmp" 2>/dev/null; then
+        if engine_gh api graphql -f query="$q" -F owner="${repo%%/*}" -F name="${repo#*/}" >"$cache.tmp" 2>"$cache.err"; then
           mv -f "$cache.tmp" "$cache"
         else
+          # Say why: gh's first line is GitHub's own reason (#963).
+          echo "flow: $repo unreadable ($(sed -n '1{s/^gh: //;p}' "$cache.err")) — its last answer stands" >&2
           rm -f "$cache.tmp"
-          echo "flow: $repo unreadable — its last answer stands" >&2
         fi
+        rm -f "$cache.err"
       fi
       [ -s "$cache" ] && pages+=(--page "$repo=$id=$cache")
     done < <(registry_entries "$dir/repos.txt" 2>/dev/null)

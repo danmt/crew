@@ -409,20 +409,28 @@ page = {"data": {"repository": {"pullRequests": {"nodes": [
   {"number": 1, "createdAt": "2026-12-03T10:00:00Z", "mergedAt": "2026-12-03T14:00:00Z",
    "reviews": {"nodes": [{"state": "CHANGES_REQUESTED"}, {"state": "APPROVED"}]},
    "closingIssuesReferences": {"nodes": [{"timelineItems": {"nodes": [{"createdAt": "2026-12-03T08:00:00Z", "label": {"name": "ready"}}]}}]},
-   "commits": {"nodes": [{"commit": {"checkSuites": {"nodes": [{"checkRuns": {"nodes": [
+   "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
      {"startedAt": "2026-12-03T13:00:00Z", "completedAt": "2026-12-03T13:10:00Z"},
-     {"startedAt": "2026-12-03T13:02:00Z", "completedAt": "2026-12-03T13:20:00Z"}]}}]}}}]}},
+     {}, {"startedAt": "2026-12-03T13:02:00Z", "completedAt": "2026-12-03T13:20:00Z"}]}}}}]}},
   {"number": 2, "createdAt": "2026-11-01T10:00:00Z", "mergedAt": "2026-11-02T10:00:00Z"}]}}}, "fleet": "a"}
 f = P.fold_flow({"o/a": page}, {"by_fleet": [{"fleet": "a", "7d": {"cost_usd": 12.5}}]}, now=P._epoch("2026-12-04T09:00:00Z"))
 r = f["repos"][0]
 print("flow", r["merged"], r["lead_p50_s"], r["open_p50_s"], r["rounds_avg"], r["ci_p50_s"], r["cost_per_merged_usd"])
+# A page cached before #963 (suites x runs) still folds; the query asks the rollup.
+old = {"data": {"repository": {"pullRequests": {"nodes": [
+  {"number": 3, "createdAt": "2026-12-03T10:00:00Z", "mergedAt": "2026-12-03T14:00:00Z",
+   "commits": {"nodes": [{"commit": {"checkSuites": {"nodes": [{"checkRuns": {"nodes": [
+     {"startedAt": "2026-12-03T13:00:00Z", "completedAt": "2026-12-03T13:05:00Z"}]}}]}}}]}}]}}}}
+print("flowcache", P.fold_flow({"o/a": old}, now=P._epoch("2026-12-04T09:00:00Z"))["repos"][0]["ci_p50_s"],
+      int("statusCheckRollup" in P.FLOW_QUERY), int("checkSuites" in P.FLOW_QUERY))
 a = P.accounts({"by_account": [{"account": "acct", "7d": {"tokens": 90}, "limit_hits": 1, "last_limit": {"at": "x", "tokens_7d_before": 100}}],
                 "dying_at_launch": [{"account": "acct", "n": 3}]}, {"acct": 7200})
 print("acct", a[0]["headroom"], a[0]["limited_hours_7d"], a[0]["wasted_24h"])
 PYEOF
 )"
 t pressure-causes "cause memory cpu caps caps spend limited memory" "$(grep '^cause' <<<"$PURE_PY")"
-t pressure-flow-from-ready-to-merged "flow 1 21600 14400 2.0 1200 12.5" "$(grep '^flow' <<<"$PURE_PY")"
+t pressure-flow-from-ready-to-merged "flow 1 21600 14400 2.0 1200 12.5" "$(grep '^flow ' <<<"$PURE_PY")"
+t pressure-flow-rollup-not-suites-x-runs "flowcache 300 1 0" "$(grep '^flowcache' <<<"$PURE_PY")"
 t pressure-account-headroom "acct 0.1 2.0 3" "$(grep '^acct' <<<"$PURE_PY")"
 sed -i '/^FLEET_MAX_RUNNING=1$/d' "$FLEETS/b/fleet.conf"
 sed -i '/FLEET_FLOOR_ALERT_CHANNEL/d' "$FLEETS/a/fleet.conf"
@@ -567,6 +575,23 @@ FAIL=$((FAIL + $(sed -n 's/^passed \([0-9]*\), failed \([0-9]*\)$/\2/p' <<<"$CHA
   t planner-duty-plan-pass "SESSION plan o/log" "$(cat "$DUTY_DIR/sessions")"
   t planner-duty-direct-autonomy-acts 1 "$(grep -c 'Act directly on plans' "$DUTY_DIR/prompt.plan")"
   t planner-duty-plan-stamped "$(date +%F)" "$(cat "$DUTY_DIR/.plan-last")"
+  # (#962) A home with no open issue, under duty.sh's own `set -euo pipefail`:
+  # the escalation elsewhere still buys its session and the tick lives. Not in
+  # an `||` list, where bash would switch `set -e` off and hide the exit.
+  DUTY_DIR="$TMP/lead-duty-empty"; mkdir -p "$DUTY_DIR"; REPOS_FILE="$DUTY_DIR/repos.txt"
+  printf 'o/log\n' >"$REPOS_FILE"; printf 'o/a\no/b\n' >"$DUTY_DIR/planner-repos.txt"
+  gh() {
+    case "$*" in
+      *"-R o/a "*"--label cross-repo"*) printf '3\t2026-12-04T08:00:00Z\tneeds the box first\n' ;;
+    esac
+  }
+  (
+    set -euo pipefail
+    PLANNER_PLAN_HOUR=23 WAKE_REASON=escalation#o/a#3 duty_planner >/dev/null
+    echo lived >"$DUTY_DIR/lived"
+  )
+  t planner-duty-empty-home-tick-lives lived "$(cat "$DUTY_DIR/lived" 2>/dev/null)"
+  t planner-duty-empty-home-still-wakes "SESSION planner o/log" "$(cat "$DUTY_DIR/sessions" 2>/dev/null)"
   suite_finish >"$TMP/lead.result"
 )
 LEAD_RESULT="$(cat "$TMP/lead.result" 2>/dev/null)"
