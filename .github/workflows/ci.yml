@@ -75,15 +75,9 @@ jobs:
           AFTER: ${{ github.event.after }}
           FORCED: ${{ github.event.forced }}
         run: |
-          # A force push rewrites the range: a compare from the old head can
-          # list nothing the walk needs while a floor commit left or came back.
-          if [ "$EVENT" = push ] && [ "$FORCED" = true ]; then
-            .github/ci/floor-wake.sh --all
-            exit 0
-          fi
           case "$EVENT" in
             pull_request) .github/ci/floor-wake.sh --pr "$GITHUB_REPOSITORY" "$PR" ;;
-            push) .github/ci/floor-wake.sh --push "$GITHUB_REPOSITORY" "$BEFORE" "$AFTER" ;;
+            push) .github/ci/floor-wake.sh --push "$GITHUB_REPOSITORY" "$BEFORE" "$AFTER" "$FORCED" ;;
             *) .github/ci/floor-wake.sh --all ;;
           esac
 

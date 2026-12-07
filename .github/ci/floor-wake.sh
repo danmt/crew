@@ -2,7 +2,8 @@
 # .github/ci/floor-wake.sh — does a change wake the floor's browser walk (#979)?
 #
 #   floor-wake.sh --pr <owner/repo> <number>          the PR's files, through `gh`
-#   floor-wake.sh --push <owner/repo> <before> <after> the pushed range, through `gh`
+#   floor-wake.sh --push <owner/repo> <before> <after> [forced]
+#                                                     the pushed range, through `gh`
 #   floor-wake.sh --all                                yes (schedule, dispatch)
 #   floor-wake.sh --classify <pr|push>                 paths on stdin, one per line
 #
@@ -13,7 +14,8 @@
 # floor path, so a change that reaches ci.yml at all may still be one the walk
 # never ran for: these are ci-floor.yml's filters, path for path, read by the
 # shell loop's `plan` job — no job of its own (#138). Any doubt — the API
-# failing, more files than one page lists, a push with no base — wakes the
+# failing, more files than one page lists, a push with no base, a force push
+# (the compare from the old head no longer lists what the range dropped) — wakes the
 # walk, as a native filter that cannot see runs the workflow: a skipped walk
 # must never stand in for one nobody evaluated.
 set -uo pipefail
@@ -74,7 +76,10 @@ case "${1:-}" in
       emit true
     fi ;;
   --push)
-    [ $# -eq 4 ] || { echo "floor-wake.sh: --push <owner/repo> <before> <after>" >&2; exit 2; }
+    [ $# -eq 4 ] || [ $# -eq 5 ] || { echo "floor-wake.sh: --push <owner/repo> <before> <after> [forced]" >&2; exit 2; }
+    if [ "${5:-}" = true ]; then
+      echo "floor-wake.sh: a force push; waking the walk" >&2; emit true; exit 0
+    fi
     case "$3" in
       "" | *[!0]*) ;;
       *) echo "floor-wake.sh: a push with no base; waking the walk" >&2; emit true; exit 0 ;;
@@ -87,6 +92,6 @@ case "${1:-}" in
       emit true
     fi ;;
   *)
-    echo "usage: floor-wake.sh --all | --classify <pr|push> | --pr <repo> <n> | --push <repo> <before> <after>" >&2
+    echo "usage: floor-wake.sh --all | --classify <pr|push> | --pr <repo> <n> | --push <repo> <before> <after> [forced]" >&2
     exit 2 ;;
 esac

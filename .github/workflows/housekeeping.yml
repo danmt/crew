@@ -34,9 +34,11 @@ on:
 permissions: {}
 # A burst of events on one PR or issue collapses to its newest run of the
 # same kind, and never across kinds: a push or open (which derives scope:*),
-# a label or review event (the handoff wake), and a body edit (the guard
-# alone) each queue apart, so no event cancels work its own run would not
-# redo. A rerun-owed label gets a group of its own and is never cancelled:
+# and a label or review event (the handoff wake) queue apart, so no event
+# cancels work its own run would not redo. (The `edited` arms here and in the
+# labels job's `if:` are the guide's stub verbatim, kept so a later rung
+# finds its own text; with no `edited` trigger above they never match —
+# ceremony#650.) A rerun-owed label gets a group of its own and is never cancelled:
 # its servicing acts once, and a cancelled one leaves the label forever.
 # Sweeps never cancel here; they serialize in the sweep's own queue.
 concurrency:

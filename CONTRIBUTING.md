@@ -22,8 +22,8 @@ genuinely crew's.
    `claude-bot-andresmgsl`, `codex-bot-andresmgsl`,  `kimi-bot-andresmgsl`.
    The required verdicts are the resolved panel minus the author.
    The maintainer (`danmt`) takes the last word and merges.
-4. **Checks must be green.** crew runs three workflows, each opening with
-   its `# category:` line (#979):
+4. **Checks must be green.** crew runs four workflows, each opening with
+   its `# category:` line (#979); the three on a pull request are:
    - `ci.yml` (`test`) — two loops, each with one verdict:
      - `ci-shell` — shell syntax and lint, the engine suites, and the
        fleet-floor suite without its browser walk. It runs for `shared/`,
@@ -52,6 +52,8 @@ genuinely crew's.
      jobs, the hourly sweep, and the privileged, label-triggered rerun service
      for evidenced red checks that fork PR authors cannot rerun themselves. It
      checks out only the default branch and runs no PR-authored code.
+   The fourth, `release.yml` (`release`), runs only on a push to `main` or of a
+   tag: the ceremony's two release doors.
 5. **Feature PRs land their changelog entry as part of the PR**: write
    `changelog.d/<issue>.md` — the release PR assembles those fragments into
    the release notes verbatim.

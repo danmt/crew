@@ -1325,6 +1325,29 @@ t ci-floor-wake-rides-the-plan-job 1 "$(grep -c '\.github/ci/floor-wake\.sh --pr
 t ci-plan-exports-the-wake 1 "$(grep -Fc 'floor: ${{ steps.floor.outputs.floor }}' <<<"$ci_plan_job")"
 # shellcheck disable=SC2016  # Match the literal GitHub expression in YAML.
 t ci-a-forced-push-wakes-the-walk 1 "$(grep -Fc 'FORCED: ${{ github.event.forced }}' <<<"$ci_plan_job")"
+# ...and reaches floor-wake.sh, whose own tests wake on it (push-forced-wakes).
+# shellcheck disable=SC2016  # Match the literal shell text in YAML.
+t ci-the-push-wake-reads-forced 1 "$(grep -Fc 'floor-wake.sh --push "$GITHUB_REPOSITORY" "$BEFORE" "$AFTER" "$FORCED"' <<<"$ci_plan_job")"
+# Every workflow opens with its `# category:` line, from the guide's
+# vocabulary (#979).
+for wf in "$ROOT"/.github/workflows/*.yml; do
+  case "$(head -1 "$wf")" in
+    "# category: "build | "# category: "test | "# category: "release | "# category: "deploy | "# category: "housekeeping | "# category: "guard) r1=ok ;;
+    *) r1="NO-CATEGORY: $(head -1 "$wf")" ;;
+  esac
+  t "workflow-$(basename "$wf" .yml)-has-a-category" ok "$r1"
+done
+# checks.yml: one `guards` job on every PR — no paths filter, no draft gate —
+# and the scope half runs after a red release gate, the shellcheck it needs too.
+CHECKS_YML="$ROOT/.github/workflows/checks.yml"
+t checks-has-one-job-named-guards "guards" "$(awk '/^jobs:/{j=1;next} j && /^  [a-z-]+:$/{sub(/^  /,"");sub(/:$/,"");print}' "$CHECKS_YML" | paste -sd, -)"
+t checks-has-no-paths-filter 0 "$(grep -v '^ *#' "$CHECKS_YML" | grep -c 'paths')"
+t checks-has-no-draft-gate 0 "$(grep -v '^ *#' "$CHECKS_YML" | grep -c 'draft')"
+# Each scope-coverage step, and each of the three shellcheck steps (cache,
+# fetch, PATH), carries `!cancelled()` on its next line.
+t checks-scope-steps-survive-a-red-gate "5 0" "$(awk '/^      - name: (.*scope-coverage|every tracked path)/{n++; getline l; if (l !~ /if: .*!cancelled\(\)/) bad++} END{print n+0, bad+0}' "$CHECKS_YML")"
+# shellcheck disable=SC2016  # Match the literal GitHub expressions in YAML.
+t checks-shellcheck-survives-a-red-gate 3 "$(grep -Ec '^ +(- )?if: \$\{\{ !cancelled\(\)( && steps\.shellcheck-cache\.outputs\.cache-hit != .true.)? \}\}$' <<<"$(sed -n '/actions\/cache@/,/name: shellcheck (stamps-only suite)/p' "$CHECKS_YML")")"
 for ci_job in floor-plan static; do
   ci_if="$(awk -v j="  $ci_job:" '$0 == j {p=1; next} p && /^  [a-z-]+:$/ {exit} p && /^    if:/ {print; exit}' "$CI_YML")"
   case "$ci_if" in *"needs.plan.outputs.floor == 'true'"*) r1=woken ;; *) r1=UNGATED ;; esac
