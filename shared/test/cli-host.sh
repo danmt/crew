@@ -1231,8 +1231,11 @@ t cli-operator-incompleteness-is-fatal refused "$r1"
 # Repo furniture, in the same family as valid_version-parity above: assertions
 # about a file the engine never executes, kept here because the property is
 # anti-drift and every way of losing it is silent.
-CI_SHELL="$ROOT/.github/workflows/ci-shell.yml"
-CI_FLOOR="$ROOT/.github/workflows/ci-floor.yml"
+# Since #979 the two loops are one workflow, ci.yml: ci-shell's native
+# filter is its trigger, and the walk's own filter is floor-wake.sh, read by
+# the shell loop's plan job. The verdicts keep their names.
+CI_YML="$ROOT/.github/workflows/ci.yml"
+CI_WAKE="$ROOT/.github/ci/floor-wake.sh"
 
 ci_paths() {
   trigger="$1"
@@ -1259,96 +1262,113 @@ ci_paths_line() {
   ' "$workflow"
 }
 
-# The old filter's product paths survive across the union. Its deleted
-# self-path is replaced by both new workflows' paths. ci-floor.yml also routes
-# to ci-shell so edits to that workflow run the assertions below; it is the one
-# intentional overlap. Explicitly naming .ceremony/** prevents two
-# mutually-agreeing filters from dropping the path that caught #363.
-# Since #756 the shell side also routes its own planner and map (.github/ci/**),
-# and the floor side's push filter is the floor's own paths: the browser walk
-# runs when the floor moves, weekly, and by hand on a candidate — not on every
-# engine merge. The union a pull request sees is unchanged.
+# The old filter's product paths survive. Naming .ceremony/** prevents the
+# filter from dropping the path that caught #363; since #756 it also routes
+# the loops' own planner and map (.github/ci/**). The workflow's own file is
+# its self-edit.
 CI_EXPECTED="$(printf '%s\n' \
-  '.ceremony/**' '.github/ci/**' '.github/workflows/ci-floor.yml' '.github/workflows/ci-shell.yml' \
+  '.ceremony/**' '.github/ci/**' '.github/workflows/ci.yml' \
   'cli/**' 'dist/**' 'drill/**' 'examples/**' 'fleet-floor/**' 'install.sh' 'shared/**' | sort)"
-# Since #902 the floor's pull-request filter also names cli/crew and
-# shared/lib/host/**, which the floor's member actions run through (#898).
-# Both sit inside ci-shell's cli/** and shared/** already, so what a pull
-# request routes is unchanged; the union of filter strings gains the two.
-CI_UNION_EXPECTED="$(printf '%s\n' "$CI_EXPECTED" 'cli/crew' 'shared/lib/host/**' | sort)"
-CI_FLOOR_PUSH_EXPECTED="$(printf '%s\n' '.github/workflows/ci-floor.yml' 'fleet-floor/**' | sort)"
-CI_SHELL_PR_PATHS="$(ci_paths pull_request "$CI_SHELL")"
-CI_FLOOR_PR_PATHS="$(ci_paths pull_request "$CI_FLOOR")"
-CI_SHELL_PR_PATH_LINE="$(ci_paths_line pull_request "$CI_SHELL")"
-CI_SHELL_PUSH_PATH_LINE="$(ci_paths_line push "$CI_SHELL")"
-t ci-shell-pull-push-paths-are-identical "$CI_SHELL_PUSH_PATH_LINE" "$CI_SHELL_PR_PATH_LINE"
-CI_UNION="$(printf '%s\n%s\n' "$CI_SHELL_PR_PATHS" "$CI_FLOOR_PR_PATHS")"
-t ci-path-union-preserves-coverage "$CI_UNION_EXPECTED" "$(printf '%s\n' "$CI_UNION" | sort -u)"
-CI_OVERLAP="$(LC_ALL=C comm -12 \
-  <(printf '%s\n' "$CI_SHELL_PR_PATHS" | LC_ALL=C sort -u) \
-  <(printf '%s\n' "$CI_FLOOR_PR_PATHS" | LC_ALL=C sort -u))"
-t ci-path-overlap-covers-floor-and-its-self-edit \
-  $'.github/workflows/ci-floor.yml\nfleet-floor/**' "$CI_OVERLAP"
-case "$CI_SHELL_PR_PATHS" in *'.ceremony/**'*) r1=present ;; *) r1=MISSING ;; esac
-t ci-shell-keeps-ceremony-fixtures present "$r1"
-case "$CI_SHELL_PR_PATHS" in *'.github/workflows/ci-floor.yml'*) r1=present ;; *) r1=MISSING ;; esac
-t ci-floor-self-edit-routes-to-shell present "$r1"
+CI_PR_PATHS="$(ci_paths pull_request "$CI_YML")"
+t ci-pull-push-paths-are-identical "$(ci_paths_line push "$CI_YML")" "$(ci_paths_line pull_request "$CI_YML")"
+t ci-path-filter-preserves-coverage "$CI_EXPECTED" "$CI_PR_PATHS"
+case "$CI_PR_PATHS" in *'.ceremony/**'*) r1=present ;; *) r1=MISSING ;; esac
+t ci-keeps-ceremony-fixtures present "$r1"
 
-# The three routing cases, plus the load-bearing CLI coverage on the cheap
-# side. Native paths do the routing; a billed filter job is forbidden.
-ci_shell_paths="$CI_SHELL_PR_PATHS"
-case "$ci_shell_paths" in *'shared/**'*) r1=present ;; *) r1=MISSING ;; esac
+# The walk wakes on ci-floor.yml's old filters, path for path: on a pull
+# request for the floor, the workflow, cli/crew and shared/lib/host/** (#902);
+# on a push to main for the floor and the workflow only. Each of those paths
+# also passes ci.yml's own filter, or the walk could never wake for it.
+ci_wake() { printf '%s\n' "$2" | "$CI_WAKE" --classify "$1" 2>/dev/null; }
+for ci_p in fleet-floor/src/app.js .github/workflows/ci.yml cli/crew shared/lib/host/run.sh; do
+  t "ci-floor-wakes-on-a-pr-for[$ci_p]" floor=true "$(ci_wake pr "$ci_p")"
+done
+for ci_p in fleet-floor/src/app.js .github/workflows/ci.yml; do
+  t "ci-floor-wakes-on-a-push-for[$ci_p]" floor=true "$(ci_wake push "$ci_p")"
+done
+for ci_p in cli/crew shared/lib/host/run.sh; do
+  t "ci-floor-sleeps-on-a-push-for[$ci_p]" floor=false "$(ci_wake push "$ci_p")"
+done
+t ci-floor-sleeps-for-the-engine floor=false "$(ci_wake pr shared/lib/common/ledger.sh)"
+t ci-floor-sleeps-for-a-docs-change floor=false "$(ci_wake pr README.md)"
+ci_unfiltered=""
+for ci_p in fleet-floor/src/app.js .github/workflows/ci.yml cli/crew shared/lib/host/run.sh; do
+  ci_hit=0
+  while IFS= read -r ci_glob; do
+    # shellcheck disable=SC2053  # the filter's glob, matched as a pattern
+    [[ "$ci_p" == ${ci_glob//\*\*/*} ]] && ci_hit=1
+  done <<<"$CI_PR_PATHS"
+  [ "$ci_hit" -eq 1 ] || ci_unfiltered="$ci_unfiltered $ci_p"
+done
+t ci-every-floor-path-reaches-the-workflow "" "$ci_unfiltered"
+
+# The routing cases, plus the load-bearing CLI coverage on the cheap side.
+case "$CI_PR_PATHS" in *'shared/**'*) r1=present ;; *) r1=MISSING ;; esac
 t ci-shared-routes-to-shell present "$r1"
-case "$ci_shell_paths" in *'cli/**'*) r1=present ;; *) r1=MISSING ;; esac
+case "$CI_PR_PATHS" in *'cli/**'*) r1=present ;; *) r1=MISSING ;; esac
 t ci-cli-routes-to-shell present "$r1"
-case "$CI_FLOOR_PR_PATHS" in *'fleet-floor/**'*) r1=floor ;; *) r1=MISSING ;; esac
-t ci-fleet-floor-routes-to-floor floor "$r1"
-case "$CI_SHELL_PR_PATHS" in *'fleet-floor/**'*) r1=whole-tree ;; *) r1=MISSING ;; esac
+case "$CI_PR_PATHS" in *'fleet-floor/**'*) r1=whole-tree ;; *) r1=MISSING ;; esac
 t ci-fleet-floor-whole-tree-routes-to-shell whole-tree "$r1"
 # The headless floor suite is a matrix leg since #756: the planner names it
 # and the runner executes it.
 if grep -q 'fleet-floor/test/run.sh" --no-browser' "$ROOT/.github/ci/run-suite.sh" \
    && grep -q 'floor-no-browser' <<<"$("$ROOT/.github/ci/plan.sh" --all)"; then r1=covered; else r1=DROPPED; fi
 t ci-shell-runs-floor-cli-fixtures covered "$r1"
-if grep -Eq 'paths-filter|filter-changes|changes:' "$CI_SHELL" "$CI_FLOOR"; then r1=BILLED; else r1=native; fi
+# Native paths do the workflow's routing; a billed filter job is forbidden
+# (#138). The walk's wake rides the plan job the shell loop runs anyway.
+if grep -Eq 'paths-filter|filter-changes|^  changes:' "$CI_YML"; then r1=BILLED; else r1=native; fi
 t ci-routing-uses-native-paths native "$r1"
-
-# Both workflows inherit the draft wake/gate, per-ref cancellation and the
-# push-to-main post-merge run. A missing half is a checkless current head.
-for ci_yml in "$CI_SHELL" "$CI_FLOOR"; do
-  ci_name="$(sed -n 's/^name: //p' "$ci_yml")"
-  ci_types=",$(sed -n 's/^ *types: *\[\(.*\)\].*$/\1/p' "$ci_yml" | tr -d ' '),"
-  for ev in opened synchronize reopened ready_for_review; do
-    case "$ci_types" in *",$ev,"*) r1=present ;; *) r1=MISSING ;; esac
-    t "$ci_name-trigger-fires-on[$ev]" present "$r1"
-  done
-  # The draft gate sits on the first job of each workflow — `plan` on the
-  # shell side since #756, and on the floor's since #902.
-  ci_if="$(awk '/^  [a-z-]+:$/{p=1} p && /^    if:/{print; exit}' "$ci_yml")"
-  case "$ci_if" in *github.event.pull_request.draft*) r1=payload ;; *) r1=MISSING ;; esac
-  t "$ci_name-gates-on-draft-payload" payload "$r1"
-  case "$ci_if" in *state:*|*label*) r1=LABEL ;; *) r1="payload-only" ;; esac
-  t "$ci_name-gate-is-not-label" payload-only "$r1"
-  case "$ci_if" in *github.event_name*) r1=explicit ;; *) r1=COERCION ;; esac
-  t "$ci_name-push-exemption-is-explicit" explicit "$r1"
-  t "$ci_name-pushes-run-on-main" 1 "$(grep -c '^    branches: \[main\]$' "$ci_yml")"
-  if [ "$ci_name" = ci-shell ]; then
-    t "$ci_name-push-preserves-union-filter" "$CI_EXPECTED" "$(ci_paths push "$ci_yml")"
-  else
-    t "$ci_name-push-is-the-floors-own-paths" "$CI_FLOOR_PUSH_EXPECTED" "$(ci_paths push "$ci_yml")"
-  fi
-  ci_group="$(sed -n 's/^  group: *//p' "$ci_yml")"
-  # shellcheck disable=SC2016  # Match the literal GitHub expression in YAML.
-  case "$ci_group" in *'${{ github.ref }}'*) r1=per-ref ;; *) r1=TOO-COARSE ;; esac
-  t "$ci_name-concurrency-is-per-ref" per-ref "$r1"
-  t "$ci_name-cancels-superseded-runs" 1 "$(grep -c '^  cancel-in-progress: true$' "$ci_yml")"
+t ci-floor-wake-rides-the-plan-job 1 "$(grep -c '\.github/ci/floor-wake\.sh --pr' "$CI_YML")"
+for ci_job in floor-plan static; do
+  ci_if="$(awk -v j="  $ci_job:" '$0 == j {p=1; next} p && /^  [a-z-]+:$/ {exit} p && /^    if:/ {print; exit}' "$CI_YML")"
+  case "$ci_if" in *"needs.plan.outputs.floor == 'true'"*) r1=woken ;; *) r1=UNGATED ;; esac
+  t "ci-floor-$ci_job-waits-for-the-wake" woken "$r1"
 done
+# A walk nobody evaluated must not read as one with nothing to do: ci-floor
+# skips on a sleeping wake only when plan succeeded.
+ci_if="$(awk '$0 == "  ci-floor:" {p=1; next} p && /^  [a-z-]+:$/ {exit} p && /^    if:/ {print; exit}' "$CI_YML")"
+case "$ci_if" in *"needs.plan.result != 'success' || needs.plan.outputs.floor == 'true'"*) r1=fail-closed ;; *) r1=OPEN ;; esac
+t ci-floor-verdict-runs-when-plan-failed fail-closed "$r1"
+
+# The workflow keeps the draft wake/gate, per-ref cancellation and the
+# push-to-main post-merge run. A missing half is a checkless current head.
+ci_yml="$CI_YML"
+ci_name=ci
+ci_types=",$(sed -n 's/^ *types: *\[\(.*\)\].*$/\1/p' "$ci_yml" | tr -d ' '),"
+for ev in opened synchronize reopened ready_for_review; do
+  case "$ci_types" in *",$ev,"*) r1=present ;; *) r1=MISSING ;; esac
+  t "$ci_name-trigger-fires-on[$ev]" present "$r1"
+done
+# The draft gate sits on the first job — `plan`, which every other job
+# reaches through, directly or by its wake.
+ci_if="$(awk '/^  [a-z-]+:$/{p=1} p && /^    if:/{print; exit}' "$ci_yml")"
+case "$ci_if" in *github.event.pull_request.draft*) r1=payload ;; *) r1=MISSING ;; esac
+t "$ci_name-gates-on-draft-payload" payload "$r1"
+case "$ci_if" in *state:*|*label*) r1=LABEL ;; *) r1="payload-only" ;; esac
+t "$ci_name-gate-is-not-label" payload-only "$r1"
+case "$ci_if" in *github.event_name*) r1=explicit ;; *) r1=COERCION ;; esac
+t "$ci_name-push-exemption-is-explicit" explicit "$r1"
+ci_if="$(awk '$0 == "  lint:" {p=1; next} p && /^  [a-z-]+:$/ {exit} p && /^    if:/ {print; exit}' "$ci_yml")"
+case "$ci_if" in *github.event.pull_request.draft*) r1=payload ;; *) r1=MISSING ;; esac
+t "$ci_name-lint-gates-on-draft-payload" payload "$r1"
+t "$ci_name-pushes-run-on-main" 1 "$(grep -c '^    branches: \[main\]$' "$ci_yml")"
+t "$ci_name-push-preserves-the-filter" "$CI_EXPECTED" "$(ci_paths push "$ci_yml")"
+ci_group="$(sed -n 's/^  group: *//p' "$ci_yml")"
+# shellcheck disable=SC2016  # Match the literal GitHub expression in YAML.
+case "$ci_group" in *'${{ github.ref }}'*) r1=per-ref ;; *) r1=TOO-COARSE ;; esac
+t "$ci_name-concurrency-is-per-ref" per-ref "$r1"
+t "$ci_name-cancels-superseded-runs" 1 "$(grep -c '^  cancel-in-progress: true$' "$ci_yml")"
 
 # Every old step is routed. The expensive browser invocation exists only on
 # the floor side; the cheap side runs every suite as a matrix leg (#756): the
 # planner's full plan names each one, and the runner maps the id to its file.
-t ci-check-names-are-distinct 2 \
-  "$(sed -n 's/^    name: \(ci-.*\)$/\1/p' "$CI_SHELL" "$CI_FLOOR" | sort -u | wc -l | tr -d ' ')"
+t ci-verdict-names-are-kept "ci-floor ci-shell" \
+  "$(sed -n 's/^    name: \(ci-.*\)$/\1/p' "$CI_YML" | sort -u | paste -sd' ' -)"
+# Every job's check name is distinct within the workflow: the engine groups
+# a head's checks by name and workflow, so two jobs sharing one would let
+# either stand in for the other.
+t ci-job-names-are-distinct "" \
+  "$(sed -n 's/^    name: //p' "$CI_YML" | sort | uniq -d)"
 CI_PLAN_ALL="$("$ROOT/.github/ci/plan.sh" --all | sed -n 's/^suites=//p' | jq -r '.[]')"
 for suite_id in install-lifecycle artifact install-drill drill-teardown floor-no-browser; do
   t "ci-shell-keeps[$suite_id]" 1 "$(grep -cx "$suite_id" <<<"$CI_PLAN_ALL")"
@@ -1359,13 +1379,13 @@ while IFS= read -r suite_id; do
   grep -qx "$suite_id" <<<"$CI_PLAN_ALL" || ci_suites_missing="$ci_suites_missing $suite_id"
 done < <(sed -n '/^SUITES=(/,/)/p' "$ROOT/shared/test/lib.sh" | tr -d '()' | sed 's/^SUITES=//' | tr -s ' \n' '\n' | sed '/^$/d')
 t ci-shell-matrix-covers-every-run-sh-suite "" "$ci_suites_missing"
-t ci-shell-runs-the-matrix-through-the-runner 1 "$(grep -Fc 'run: .github/ci/run-suite.sh' "$CI_SHELL")"
-t ci-floor-keeps-python-syntax 1 "$(grep -Fc 'python3 -m py_compile fleet-floor/server/floor.py' "$CI_FLOOR")"
-t ci-floor-keeps-browser-gate 1 "$(grep -Fc 'FLOOR_TEST_REQUIRE_BROWSER=1 fleet-floor/test/run.sh' "$CI_FLOOR")"
-t ci-floor-keeps-built-page-check 1 "$(grep -Fc 'git diff --exit-code -- fleet-floor/index.html' "$CI_FLOOR")"
+t ci-shell-runs-the-matrix-through-the-runner 1 "$(grep -Fc 'run: .github/ci/run-suite.sh' "$CI_YML")"
+t ci-floor-keeps-python-syntax 1 "$(grep -Fc 'python3 -m py_compile fleet-floor/server/floor.py' "$CI_YML")"
+t ci-floor-keeps-browser-gate 1 "$(grep -Fc 'FLOOR_TEST_REQUIRE_BROWSER=1 fleet-floor/test/run.sh' "$CI_YML")"
+t ci-floor-keeps-built-page-check 1 "$(grep -Fc 'git diff --exit-code -- fleet-floor/index.html' "$CI_YML")"
 # shellcheck disable=SC2016  # Match the literal loop variable in workflow YAML.
-t ci-floor-keeps-bash-syntax 1 "$(grep -Fc 'bash -n "$f"' "$CI_FLOOR")"
-t ci-floor-keeps-shellcheck 1 "$(grep -c '^      - name: shellcheck (floor)$' "$CI_FLOOR")"
+t ci-floor-keeps-bash-syntax 2 "$(grep -Fc 'bash -n "$f"' "$CI_YML")"
+t ci-floor-keeps-shellcheck 1 "$(grep -c '^      - name: shellcheck (floor)$' "$CI_YML")"
 
 # The cheap cross-layer contracts that make a browser skip safe (#138 edges 1
 # and 6). cmd_floor must keep the server/build/env bridge, and every operator

@@ -9,11 +9,11 @@
 *.roster.local
 
 # npm install --no-save playwright-core, run from the repository root by
-# ci-floor.yml and by the drill, writes this dependency tree. It is rebuilt
+# ci.yml's floor walk and by the drill, writes this dependency tree. It is rebuilt
 # for each run and never committed.
 node_modules/
 
-# `python3 -m py_compile` writes these — ci-floor.yml on the collector,
-# scope-coverage.yml on the scope-map guard, and a builder running either by
+# `python3 -m py_compile` writes these — ci.yml on the collector, checks.yml
+# on the scope-map and stamps-only guards, and a builder running either by
 # hand. Build artifacts of a check, never committed.
 __pycache__/

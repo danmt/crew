@@ -1,3 +1,4 @@
+# category: release
 name: release
 # The release ceremony lives upstream (heavy-duty/ceremony — the doctrine is
 # its README; this adoption is crew#84). Both doors — merging the

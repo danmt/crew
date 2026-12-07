@@ -4404,10 +4404,9 @@ redraft_round_trip() (
   _mark_addressing owner/repo 7
   _redraft_authored_pr owner/repo 7 '["rev-a","rev-b"]'
   [ "$AR_IS_DRAFT" = true ] || { printf 'NOT-DRAFT'; return; }
-  for ar_ci in "$ROOT/.github/workflows/ci-shell.yml" "$ROOT/.github/workflows/ci-floor.yml"; do
-    grep -q 'github.event.pull_request.draft == false' "$ar_ci" || { printf 'DRAFT-CI'; return; }
-    grep -q 'ready_for_review' "$ar_ci" || { printf 'NO-READY-WAKE'; return; }
-  done
+  ar_ci="$ROOT/.github/workflows/ci.yml"
+  grep -q 'github.event.pull_request.draft == false' "$ar_ci" || { printf 'DRAFT-CI'; return; }
+  grep -q 'ready_for_review' "$ar_ci" || { printf 'NO-READY-WAKE'; return; }
   AR_ACTIONS="$AR_ACTIONS,draft-push:no-ci"
   # SIGNAL THEN READY is the builder-owned edge. This no-push answer retains
   # the standing current-head reviews. The next real author sweep must consume
@@ -4432,7 +4431,7 @@ t redraft-full-round-trip \
 # the release that shipped round-over-draft precedence, and the vendored state
 # table must still state that a standing non-approval makes a draft addressing.
 AR_LABELS_REF="$(sed -n 's|.*heavy-duty/ceremony/.github/workflows/labels.yml@||p' \
-  "$ROOT/.github/workflows/labels.yml")"
+  "$ROOT/.github/workflows/housekeeping.yml")"
 AR_OLDEST="$(printf '%s\n%s\n' 0.5.0 "$AR_LABELS_REF" | sort -V | head -n1)"
 # shellcheck disable=SC2016  # literal doctrine text contains backticks
 labels_doctrine_flat="$(tr -s '[:space:]' ' ' <"$ROOT/.ceremony/LABELS.md")"
