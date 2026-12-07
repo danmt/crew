@@ -33,6 +33,14 @@ t all-wakes floor=true "$("$WAKE" --all)"
 STUB="$(mktemp -d)"; trap 'rm -rf "$STUB"' EXIT
 cat >"$STUB/gh" <<'EOF'
 #!/usr/bin/env bash
+# Answer only the calls floor-wake.sh must make: the PR's files paginated,
+# the push's before...after range, each through a jq that keeps a rename's
+# old name. Anything else is an empty listing, which sleeps.
+case "$*" in
+  "api --paginate repos/o/r/pulls/1/files?per_page=100 --jq "*previous_filename*) ;;
+  "api repos/o/r/compare/abc...def --jq "*previous_filename*) ;;
+  *) exit 0 ;;
+esac
 case "${GH_STUB:-}" in
   fail) exit 1 ;;
   engine) printf 'shared/lib/x.sh\n' ;;

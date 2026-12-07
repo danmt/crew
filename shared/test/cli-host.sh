@@ -1401,8 +1401,16 @@ t ci-verdict-names-are-kept "ci-floor ci-shell" \
 # Every job's check name is distinct within the workflow: the engine groups
 # a head's checks by name and workflow, so two jobs sharing one would let
 # either stand in for the other.
-t ci-job-names-are-distinct "" \
-  "$(sed -n 's/^    name: //p' "$CI_YML" | sort | uniq -d)"
+# The matrix names expand at run time — every suite id, and `floor <part>`
+# for every floor part — so the check sees them expanded beside the literals.
+ci_check_names="$(
+  # shellcheck disable=SC2016  # The literal GitHub expression marker.
+  sed -n 's/^    name: //p' "$CI_YML" | grep -v '\${{'
+  "$ROOT/.github/ci/plan.sh" --all | sed -n 's/^suites=//p' | jq -r '.[]'
+  "$ROOT/fleet-floor/test/run.sh" --print-parts | sed 's/^/floor /'
+)"
+t ci-job-names-are-distinct "" "$(sort <<<"$ci_check_names" | uniq -d)"
+t ci-job-names-see-the-matrices 1 "$(grep -cx 'floor cli' <<<"$ci_check_names")"
 CI_PLAN_ALL="$("$ROOT/.github/ci/plan.sh" --all | sed -n 's/^suites=//p' | jq -r '.[]')"
 for suite_id in install-lifecycle artifact install-drill drill-teardown floor-no-browser; do
   t "ci-shell-keeps[$suite_id]" 1 "$(grep -cx "$suite_id" <<<"$CI_PLAN_ALL")"
