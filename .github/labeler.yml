@@ -34,7 +34,7 @@
 "scope:ci":
   - changed-files:
       - any-glob-to-any-file:
-          # The one CI workflow since #979: both loops and the guards.
+          # The one CI workflow since #979: the engine loop and the floor walk.
           - ".github/workflows/ci.yml"
           # The plan, the loop filters, the suite runner, the path map and the
           # pinned shellcheck fetch ci.yml runs (#756, #979): the loops' own
@@ -84,11 +84,13 @@
           - ".github/scope-coverage.py"
           - ".github/scope-coverage.allow"
           - ".github/scope-coverage.test.sh"
+          - ".github/workflows/checks.yml"
 "scope:release":
   - changed-files:
       - any-glob-to-any-file:
           - ".github/workflows/release.yml"
-          # The release gates and the scope guard, one job since #979.
+          # The release gates and the scope guard, one job since #979; it is
+          # mapped under scope:labels too, for the scope guard's half.
           - ".github/workflows/checks.yml"
           # The ceremony artifact hook both release doors invoke. It is release
           # wiring, not the install channel: the build it calls is

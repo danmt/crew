@@ -10,9 +10,9 @@ on:
     # Fork PRs: the head/draft/review facts state:* derives from. labeled and
     # unlabeled are the handoff wake; synchronize re-derives on every push;
     # review_requested/review_request_removed clear blocker:unrequested;
-    # edited wakes the refs guard alone, because a closing keyword can arrive
-    # in a body edit with no push (#218).
-    types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, labeled, unlabeled, review_requested, review_request_removed, edited]
+    # No `edited`: in the guide's stub it wakes the refs guard alone, and crew
+    # carries no refs guard, so a body edit would start a run of nothing (#979).
+    types: [opened, reopened, ready_for_review, converted_to_draft, synchronize, labeled, unlabeled, review_requested, review_request_removed]
   issues:
     # The actions carrying a queue-state change the hourly cron cannot wait
     # one cadence for (#199).

@@ -147,7 +147,7 @@ the next pass:
 
 | Labels | Set by |
 |---|---|
-| `state:*` | the labels jobs of the housekeeping workflow ([.github/workflows/housekeeping.yml](.github/workflows/housekeeping.yml)) — recomputed from GitHub's own facts on PR events and every 15 minutes. Machine-owned, with one exception: the author sets `state:needs-human` at handoff and the workflow reconciles it. Exactly one per PR: *whose ball is it.* |
+| `state:*` | the labels jobs of the housekeeping workflow ([.github/workflows/housekeeping.yml](.github/workflows/housekeeping.yml)) — recomputed from GitHub's own facts on PR events and every hour. Machine-owned, with one exception: the author sets `state:needs-human` at handoff and the workflow reconciles it. Exactly one per PR: *whose ball is it.* |
 | `blocker:*` | the same workflow, from the same facts — *what is in the way.* Any number per PR, or none. Never by hand: fix the thing and the next sweep drops the label. |
 | `stale` | the same workflow — 48h without commits, comments, or reviews. `blocked` PRs are exempt. |
 | `scope:*` on PRs | actions/labeler, from the changed paths ([.github/labeler.yml](.github/labeler.yml)). Additive — you may add more, the machine won't remove them. |

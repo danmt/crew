@@ -26,8 +26,13 @@ on:
   # recorded in the candidate's drill record.
   workflow_dispatch:
 
+# A newer push to a PR cancels its older run. A push to main, the schedule and
+# a dispatch never cancel one another: before the fold an engine push could not
+# reach a running floor walk (ci-floor had its own group, and a push to main
+# woke it only for the floor's own paths), and each such run reads only its
+# own range, so a cancelled walk would not be owed again until the weekly run.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -68,7 +73,14 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.after }}
+          FORCED: ${{ github.event.forced }}
         run: |
+          # A force push rewrites the range: a compare from the old head can
+          # list nothing the walk needs while a floor commit left or came back.
+          if [ "$EVENT" = push ] && [ "$FORCED" = true ]; then
+            .github/ci/floor-wake.sh --all
+            exit 0
+          fi
           case "$EVENT" in
             pull_request) .github/ci/floor-wake.sh --pr "$GITHUB_REPOSITORY" "$PR" ;;
             push) .github/ci/floor-wake.sh --push "$GITHUB_REPOSITORY" "$BEFORE" "$AFTER" ;;

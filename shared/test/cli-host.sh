@@ -1318,7 +1318,13 @@ t ci-shell-runs-floor-cli-fixtures covered "$r1"
 # (#138). The walk's wake rides the plan job the shell loop runs anyway.
 if grep -Eq 'paths-filter|filter-changes|^  changes:' "$CI_YML"; then r1=BILLED; else r1=native; fi
 t ci-routing-uses-native-paths native "$r1"
-t ci-floor-wake-rides-the-plan-job 1 "$(grep -c '\.github/ci/floor-wake\.sh --pr' "$CI_YML")"
+# The wake is a step of plan, and plan exports it.
+ci_plan_job="$(awk '$0 == "  plan:" {p=1; next} p && /^  [a-z-]+:$/ {exit} p' "$CI_YML")"
+t ci-floor-wake-rides-the-plan-job 1 "$(grep -c '\.github/ci/floor-wake\.sh --pr' <<<"$ci_plan_job")"
+# shellcheck disable=SC2016  # Match the literal GitHub expression in YAML.
+t ci-plan-exports-the-wake 1 "$(grep -Fc 'floor: ${{ steps.floor.outputs.floor }}' <<<"$ci_plan_job")"
+# shellcheck disable=SC2016  # Match the literal GitHub expression in YAML.
+t ci-a-forced-push-wakes-the-walk 1 "$(grep -Fc 'FORCED: ${{ github.event.forced }}' <<<"$ci_plan_job")"
 for ci_job in floor-plan static; do
   ci_if="$(awk -v j="  $ci_job:" '$0 == j {p=1; next} p && /^  [a-z-]+:$/ {exit} p && /^    if:/ {print; exit}' "$CI_YML")"
   case "$ci_if" in *"needs.plan.outputs.floor == 'true'"*) r1=woken ;; *) r1=UNGATED ;; esac
@@ -1354,9 +1360,12 @@ t "$ci_name-lint-gates-on-draft-payload" payload "$r1"
 t "$ci_name-pushes-run-on-main" 1 "$(grep -c '^    branches: \[main\]$' "$ci_yml")"
 t "$ci_name-push-preserves-the-filter" "$CI_EXPECTED" "$(ci_paths push "$ci_yml")"
 ci_group="$(sed -n 's/^  group: *//p' "$ci_yml")"
+# A newer push to a PR cancels its older run, per ref; a push to main, the
+# schedule and a dispatch never cancel one another (#979): an engine push to
+# main must not cancel a floor walk its own range does not owe again.
 # shellcheck disable=SC2016  # Match the literal GitHub expression in YAML.
-case "$ci_group" in *'${{ github.ref }}'*) r1=per-ref ;; *) r1=TOO-COARSE ;; esac
-t "$ci_name-concurrency-is-per-ref" per-ref "$r1"
+case "$ci_group" in *"github.event_name == 'pull_request' && github.ref || github.run_id"*) r1=per-pr-ref ;; *) r1=WRONG ;; esac
+t "$ci_name-concurrency-cancels-only-within-a-pr" per-pr-ref "$r1"
 t "$ci_name-cancels-superseded-runs" 1 "$(grep -c '^  cancel-in-progress: true$' "$ci_yml")"
 
 # Every old step is routed. The expensive browser invocation exists only on

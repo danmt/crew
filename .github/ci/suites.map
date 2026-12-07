@@ -15,7 +15,7 @@
 # A cut (#926): VERSION moves from -dev to the bare version, and only the suites
 # that read it are owed a run; everything else in the cut is main, which ran
 # the full matrix on its own push. A drill record is prose: drill-recorded, in
-# ci.yml's guards job, is its check, and it runs on every PR.
+# checks.yml's guards job, is its check, and it runs on every PR.
 VERSION	artifact,install-lifecycle,install-manifest,cli-lifecycle,cli-reset,cli-host,host-engine,boot-gate,release,drill,drill-install,common/identity
 drills/*	none
 shared/test/lib.sh	full
