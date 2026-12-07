@@ -1341,6 +1341,8 @@ done
 # and the scope half runs after a red release gate, the shellcheck it needs too.
 CHECKS_YML="$ROOT/.github/workflows/checks.yml"
 t checks-has-one-job-named-guards "guards" "$(awk '/^jobs:/{j=1;next} j && /^  [a-z-]+:$/{sub(/^  /,"");sub(/:$/,"");print}' "$CHECKS_YML" | paste -sd, -)"
+# The check's NAME, the one a reader of the PR sees, is the job's `name:`.
+t checks-check-name-is-guards guards "$(sed -n 's/^    name: //p' "$CHECKS_YML")"
 t checks-has-no-paths-filter 0 "$(grep -v '^ *#' "$CHECKS_YML" | grep -c 'paths')"
 t checks-has-no-draft-gate 0 "$(grep -v '^ *#' "$CHECKS_YML" | grep -c 'draft')"
 # Each scope-coverage step, and each of the three shellcheck steps (cache,
