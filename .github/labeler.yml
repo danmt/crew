@@ -6,7 +6,7 @@
 #
 # Every tracked path must match at least one row here, or be declared in
 # .github/scope-coverage.allow with a reason. `.github/scope-coverage.py`
-# enforces that on every PR (.github/workflows/scope-coverage.yml) and names
+# enforces that on every PR (the guards job, .github/workflows/checks.yml) and names
 # what it found, so the next new directory is loud at CI time instead of after
 # a PR that got labelled with nothing (#500).
 "scope:cli":
@@ -34,11 +34,11 @@
 "scope:ci":
   - changed-files:
       - any-glob-to-any-file:
-          - ".github/workflows/ci-shell.yml"
-          - ".github/workflows/ci-floor.yml"
-          - ".github/workflows/ci-rerun.yml"
-          # The plan, the suite runner, the path map and the pinned shellcheck
-          # fetch ci-shell runs (#756): the loop's own tooling, owned here.
+          # The one CI workflow since #979: the engine loop and the floor walk.
+          - ".github/workflows/ci.yml"
+          # The plan, the loop filters, the suite runner, the path map and the
+          # pinned shellcheck fetch ci.yml runs (#756, #979): the loops' own
+          # tooling, owned here.
           - ".github/ci/**"
 "scope:fleet-floor":
   - changed-files:
@@ -76,20 +76,22 @@
       - any-glob-to-any-file:
           - ".github/labels.conf"
           - ".github/labeler.yml"
-          - ".github/workflows/labels.yml"
-          # The sweep caller: relocated out of labels.yml at ceremony 0.4.1
-          # (#259) and unmapped ever since — same subject, same owner.
-          - ".github/workflows/labels-sweep.yml"
+          # The housekeeping caller (#979, ceremony 0.7.14): the labels jobs,
+          # the sweep and the rerun service, which were labels.yml,
+          # labels-sweep.yml and ci-rerun.yml.
+          - ".github/workflows/housekeeping.yml"
           # The guard on this file, its suite and its gate.
           - ".github/scope-coverage.py"
           - ".github/scope-coverage.allow"
           - ".github/scope-coverage.test.sh"
-          - ".github/workflows/scope-coverage.yml"
+          - ".github/workflows/checks.yml"
 "scope:release":
   - changed-files:
       - any-glob-to-any-file:
           - ".github/workflows/release.yml"
-          - ".github/workflows/release-guards.yml"
+          # The release gates and the scope guard, one job since #979; it is
+          # mapped under scope:labels too, for the scope guard's half.
+          - ".github/workflows/checks.yml"
           # The ceremony artifact hook both release doors invoke. It is release
           # wiring, not the install channel: the build it calls is
           # dist/release-artifact.sh, which scope:installer already owns, and

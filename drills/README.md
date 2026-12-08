@@ -151,7 +151,7 @@ ships a final whose evidence describes a tree nobody ran. A guard that is
 looser than its claim is the claim wearing a green check.
 
 `.github/stamps-only.py` is that guard, run on every PR from
-[`.github/workflows/release-guards.yml`](../.github/workflows/release-guards.yml)
+[`.github/workflows/checks.yml`](../.github/workflows/checks.yml)
 beside the ceremony gates. It is vacuous on a `-dev` tree, on an rc tree — an
 `rc2` exists precisely *because* something changed, so there is nothing for it
 to assert — and on a final whose window cut no candidate. Its contract tests
@@ -282,10 +282,10 @@ short (crew#756):
   run by the operator against a published tag and its readings are appended
   to that candidate's record. It does not run on pull requests, and nothing
   in CI pretends to be it.
-- **The floor's browser walk** (`ci-floor.yml`) sits between: on every pull
-  request that moves `fleet-floor/`, weekly on `main`, and by hand on a
-  candidate — `gh workflow run ci-floor.yml --ref X.Y.Z-rcN` — with the run
-  named in the candidate's record. The floor's no-browser half runs in
+- **The floor's browser walk** (`ci-floor`, in `ci.yml`) sits between: on
+  every pull request that moves `fleet-floor/`, weekly on `main`, and by hand
+  on a candidate — `gh workflow run ci.yml --ref X.Y.Z-rcN`, which runs both
+  loops — with the run named in the candidate's record. The floor's no-browser half runs in
   `ci-shell`'s matrix on every engine change, because `cli.sh` lives there.
 
 Every row the host's round grades with a budget takes it from the box's own

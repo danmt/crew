@@ -22,32 +22,38 @@ genuinely crew's.
    `claude-bot-andresmgsl`, `codex-bot-andresmgsl`,  `kimi-bot-andresmgsl`.
    The required verdicts are the resolved panel minus the author.
    The maintainer (`danmt`) takes the last word and merges.
-4. **Checks must be green.** crew runs five CI workflows:
-   - `ci-shell.yml` — shell syntax and lint, the engine suites, and the
-     fleet-floor suite without its browser walk. It runs for `shared/`, `cli/`
-     and other engine paths.
-   - `ci-floor.yml` — floor shell/Python checks, the full collector + page
-     suite, and the built-page freshness check. It runs for `fleet-floor/`.
-   Both CI workflows carry native paths filters and **do not run while the PR
-   is a draft** — your WIP saves are free. Marking the PR ready for review runs
-   the applicable workflows at that head, with no further push needed, so the
-   round's green-check precondition is met by the act of marking ready (#136).
-   - `release-guards.yml` — the ceremony guards (`changelog-armed`,
-     `changelog-monotonic`, `changelog-assembled`, `drill-recorded`,
-     `runner-isolated`, `docs-sync`), run as ceremony's pinned actions on
-     **every** PR with no paths filter, so a furniture PR still carries a real
-     green check.
-   - `scope-coverage.yml` — every tracked path matches a `scope:*` row in
-     `.github/labeler.yml`, or is declared in `.github/scope-coverage.allow`
-     with a reason. Also on **every** PR with no paths filter, drafts included,
-     and for the same reason as the guards above: what it checks is the whole
-     tree, so a filter would silence it on exactly the PR that adds an unmapped
-     directory (#500). Add the row in the same PR as the directory — the scope
-     job reads the map at the **base** branch, never the head, so the row you
-     add labels the PRs that come after it, not the one adding it.
-   - `ci-rerun.yml` — a privileged, label-triggered service for evidenced red
-     checks that fork PR authors cannot rerun themselves. It checks out only
-     the default branch and runs no PR-authored code.
+4. **Checks must be green.** crew runs four workflows, each opening with
+   its `# category:` line (#979); the three on a pull request are:
+   - `ci.yml` (`test`) — two loops, each with one verdict:
+     - `ci-shell` — shell syntax and lint, the engine suites, and the
+       fleet-floor suite without its browser walk. It runs for `shared/`,
+       `cli/` and other engine paths.
+     - `ci-floor` — floor shell/Python checks, the full collector + page
+       suite, and the built-page freshness check. It runs for `fleet-floor/`
+       (on a PR also for `cli/crew` and `shared/lib/host/`), and shows as
+       skipped on a change that does not need it.
+     The workflow carries a native paths filter and **does not run while the
+     PR is a draft** — your WIP saves are free. Marking the PR ready for review
+     runs it at that head, with no further push needed, so the round's
+     green-check precondition is met by the act of marking ready (#136).
+   - `checks.yml` (`guard`) — one job, `guards`: the ceremony guards
+     (`changelog-armed`, `changelog-monotonic`, `changelog-assembled`,
+     `drill-recorded`, `runner-isolated`, `docs-sync`, `sha-pinned`), run as
+     ceremony's pinned actions, crew's `stamps-only` gate, and the scope map —
+     every tracked path matches a `scope:*` row in `.github/labeler.yml`, or is
+     declared in `.github/scope-coverage.allow` with a reason. On **every** PR
+     with no paths filter, drafts included: what it checks is release furniture
+     and the whole tree, so a filter would silence it on exactly the PR that
+     adds an unmapped directory (#500). Add the row in the same PR as the
+     directory — the scope job reads the map at the **base** branch, never the
+     head, so the row you add labels the PRs that come after it, not the one
+     adding it.
+   - `housekeeping.yml` (`housekeeping`) — ceremony's caller for the labels
+     jobs, the hourly sweep, and the privileged, label-triggered rerun service
+     for evidenced red checks that fork PR authors cannot rerun themselves. It
+     checks out only the default branch and runs no PR-authored code.
+   The fourth, `release.yml` (`release`), runs only on a push to `main` or of a
+   tag: the ceremony's two release doors.
 5. **Feature PRs land their changelog entry as part of the PR**: write
    `changelog.d/<issue>.md` — the release PR assembles those fragments into
    the release notes verbatim.
@@ -112,7 +118,7 @@ doors, the decide table, the stamps, the post-release re-arm — is
 heavy-duty/ceremony's machinery, consumed by reference:
 [its README](https://github.com/heavy-duty/ceremony/blob/main/README.md) is
 the doctrine, `.github/workflows/release.yml` here is the caller pinning it,
-and the guards run in `release-guards.yml` from the same pin. Bare `X.Y.Z`
+and the guards run in `checks.yml` from the same pin. Bare `X.Y.Z`
 tags, no `v`; the tag's source tarball is the package. `VERSION` bootstraps at
 `X.Y.Z-dev` and the ceremony stamps it bare to ship, then re-arms to the next
 `-dev`.
@@ -143,7 +149,7 @@ the next pass:
 
 | Labels | Set by |
 |---|---|
-| `state:*` | the labels workflow ([.github/workflows/labels.yml](.github/workflows/labels.yml)) — recomputed from GitHub's own facts on PR events and every 15 minutes. Machine-owned, with one exception: the author sets `state:needs-human` at handoff and the workflow reconciles it. Exactly one per PR: *whose ball is it.* |
+| `state:*` | the labels jobs of the housekeeping workflow ([.github/workflows/housekeeping.yml](.github/workflows/housekeeping.yml)) — recomputed from GitHub's own facts on PR events and every hour. Machine-owned, with one exception: the author sets `state:needs-human` at handoff and the workflow reconciles it. Exactly one per PR: *whose ball is it.* |
 | `blocker:*` | the same workflow, from the same facts — *what is in the way.* Any number per PR, or none. Never by hand: fix the thing and the next sweep drops the label. |
 | `stale` | the same workflow — 48h without commits, comments, or reviews. `blocked` PRs are exempt. |
 | `scope:*` on PRs | actions/labeler, from the changed paths ([.github/labeler.yml](.github/labeler.yml)). Additive — you may add more, the machine won't remove them. |

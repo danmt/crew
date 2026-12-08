@@ -9,7 +9,7 @@
 # path, so a missing row costs time, never coverage. A part name the map
 # misspells stops the run (run.sh exits 2) rather than dropping a part.
 #
-# Read by `run.sh --changed <ref>` and by ci-floor's plan job. A push to main,
+# Read by `run.sh --changed <ref>` and by ci.yml's floor plan job. A push to main,
 # the weekly schedule and a dispatch run every part, which is what bounds a
 # wrong row here to one week.
 #
@@ -60,7 +60,7 @@ fleet-floor/vendor/*	all
 fleet-floor/build.sh	all
 cli/crew	all
 shared/lib/host/*	all
-.github/workflows/ci-floor.yml	all
+.github/workflows/ci.yml	all
 
 # A cut (#926): the collector (boxside.sh, floor/store.sh) and cli.sh read
 # VERSION; the walks run against a fixture version and do not. A drill record

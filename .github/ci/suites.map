@@ -10,19 +10,18 @@
 # are not listed here: shared/test/<id>.sh → <id>, shared/test/common/<x>.sh →
 # common/<x>; a test file with no suite id runs everything.
 #
-# The full matrix also runs on every push to main and weekly (ci-shell.yml),
+# The full matrix also runs on every push to main and weekly (ci.yml),
 # which is what bounds a wrong rule here to one week.
 # A cut (#926): VERSION moves from -dev to the bare version, and only the suites
 # that read it are owed a run; everything else in the cut is main, which ran
 # the full matrix on its own push. A drill record is prose: drill-recorded, in
-# release-guards, is its check, and it runs on every PR.
+# checks.yml's guards job, is its check, and it runs on every PR.
 VERSION	artifact,install-lifecycle,install-manifest,cli-lifecycle,cli-reset,cli-host,host-engine,boot-gate,release,drill,drill-install,common/identity
 drills/*	none
 shared/test/lib.sh	full
 shared/test/run.sh	full
 .github/ci/*	full
-.github/workflows/ci-shell.yml	full
-.github/workflows/ci-floor.yml	full
+.github/workflows/ci.yml	full
 .ceremony/*	full
 shared/lib/common.sh	full
 shared/lib/duty-attention.sh	full
