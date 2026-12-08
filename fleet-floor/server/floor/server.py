@@ -28,6 +28,7 @@ from floor.fleets import valid_id
 from floor.jobs import HOST_VERBS, HostJobs, Jobs
 from floor import world
 from floor import engine
+from floor import bus
 from floor.fleets import list_fleets
 from floor.boxentry import box_exec, require_entry_mode
 
@@ -759,6 +760,10 @@ def serve(bind, port, user, password, interval):
         threading.Thread(target=fleet.loop, daemon=True).start()
         if PING_INTERVAL_S > 0:
             threading.Thread(target=fleet.ping_loop, daemon=True).start()
+        # The outbox bus (#984): one watcher per member of THIS fleet, so each
+        # fleet's child collects its own members and nobody else's.
+        if bus.enabled():
+            bus.Bus().start()
 
     httpd = ThreadingHTTPServer((bind, port), Handler)
     httpd.daemon_threads = True

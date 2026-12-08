@@ -21,6 +21,8 @@ shared/
   bin/submit-verdict.sh  one-shot verdict gate (sessions may not gh pr review directly)
   bin/post-once.sh       idempotent exact-body comment (the 🔎 announce, etc.)
   bin/notify.sh          operator merge queue over Telegram (fleet singleton, triage box)
+  bin/crew-post.sh       `crew post`: an agent's one way to ask the host (the outbox bus)
+  bin/crew-outbox-watch.sh  the box's half of the bus, run by the host over `box exec`
   lib/common.sh          the entry point: path constants, then every common/ module
   lib/common/*.sh        one module per subject: logging / conf / checkout / session
                          / breaker / ledger / identity
@@ -116,6 +118,52 @@ show — a session climbing until the OOM killer fires — is exactly what an
 interval cannot lose; a sub-interval spike in a process that then exits is
 what it can. `peak_rss=` is a floor under what the session used, not a ceiling
 over it.
+
+## The outbox bus
+
+Agents ask the host by posting messages from inside their own box. The host
+collects them, stores them and answers within seconds (#984). The design is
+the maintainer doc's "The outbox bus" section. This is how it is built.
+
+```
+box                                       host (the floor, fleet-floor/server/floor/bus.py)
+~/duty/bin/crew-post.sh <type> …
+  → ~/duty/outbox/tmp/<id> → rename → outbox/new/<id>
+~/duty/bin/crew-outbox-watch.sh   ◀── box exec <member> (one per member, restarted on exit)
+  MSG <id> <b64>  ───────────────────▶  judge · append to events · owe a reply   (one transaction)
+  outbox/new/<id> → cur/<id>      ◀────  ACK <id>
+  inbox/tmp/<r> → rename → new/<r> ◀───  REPLY <r> <b64>
+  REPLIED <r>     ───────────────────▶  bus_replies.delivered_at
+```
+
+- **Maildirs.** `~/duty/outbox/` and `~/duty/inbox/`, each with `tmp/`,
+  `new/` and `cur/`. `install.sh` makes them at mint and on every upgrade,
+  and the watcher makes them when it starts.
+- **Posting.** `crew-post.sh <type> [--repo R] [--ref REF] [--body TEXT |
+  --body-file F] [--set key=value]…` writes one JSON object (`id`, `type`,
+  `posted_at`, plus the given fields) to `outbox/tmp/`, then renames it into
+  `outbox/new/`. The rename is the delivery. The id is the file name, and the
+  message never names its sender.
+- **The sender** is the box whose stream the message came up. Fields such as
+  `sender`, `from` or `box` stay in the stored payload and are never read.
+- **Judging.** The engine's type registry (`TYPES` in `floor/bus.py`) lists,
+  for each type, the roles that may send it and the fields it requires. An
+  unknown type, a role that may not send it, a missing field, or a body that
+  is not a JSON object is **rejected**. A rejected message is still stored and
+  acked, and the box gets a reply in `inbox/new/<id>.reply` saying why. Phase
+  1 ships the registry empty: the bus delivers, and no message acts yet.
+- **The event log** is the `events` table in the fleet's
+  `store/fleet.sqlite`. The engine is its only writer. Triggers refuse every
+  UPDATE and DELETE, so the log is append-only. A row is unique on
+  `(kind, box, msg_id)`.
+- **Nothing is lost, nothing is doubled.** Each watcher pass rescans
+  `outbox/new/` from the top. That covers a message posted while the box
+  slept, while no watcher ran, or while the host was down. It also covers a
+  message the host stored but never acked. A message sent twice is stored
+  once and acked again. The watcher waits on `inotifywait` when
+  inotify-tools is installed, and polls every second when it is not.
+- **Off switch.** `CREW_BUS=0` in the floor's environment turns the
+  collector off.
 
 ## One repo, one fleet
 

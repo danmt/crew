@@ -85,6 +85,12 @@ SCHEMA (version 1):
         `.duty.lock.since`. A full pull is authoritative about presence: a
         file the box no longer has (a cleared breaker) is removed here.
   pulls(box, at, ok, note)
+  events(seq PK, at, kind, box, roles, msg_id, type, verdict, reason, payload,
+         UNIQUE(kind, box, msg_id))
+      — the append-only event log (#984): UPDATE and DELETE are refused by
+        trigger. Written by floor/bus.py, the outbox bus's collector.
+  bus_replies(box, name, body, created_at, delivered_at, PRIMARY KEY(box, name))
+      — replies owed to a member's inbox, and whether they arrived.
   rates(vendor, model, in_rate, out_rate, cache_write_rate, cache_read_rate,
         PRIMARY KEY(vendor, model))  — rendered from model-prices.conf
   VIEW session_costs(session_rowid, box, ts_end, kind, key, pool, model,
@@ -247,6 +253,31 @@ CREATE TABLE IF NOT EXISTS rates (
 CREATE TABLE IF NOT EXISTS status_log (
   box TEXT NOT NULL, ts INTEGER NOT NULL, status TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS status_log_by_box ON status_log(box, ts);
+-- The event log (#984): append-only, the engine its only writer. One row per
+-- thing that happened, oldest first by `seq`; a bus message is kind
+-- 'bus-message', its sender the box the host read it from (never a field of
+-- the message), its verdict 'accepted' or 'rejected' with the reason, and its
+-- payload the message exactly as it arrived. UNIQUE(kind, box, msg_id) is the
+-- idempotency: a message read twice (the host died between storing and
+-- acking) is one row. The triggers make append-only a property of the store,
+-- not of its callers: an UPDATE or a DELETE is refused.
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, kind TEXT NOT NULL,
+  box TEXT, roles TEXT, msg_id TEXT, type TEXT, verdict TEXT, reason TEXT,
+  payload TEXT,
+  UNIQUE(kind, box, msg_id));
+CREATE TRIGGER IF NOT EXISTS events_append_only_update BEFORE UPDATE ON events
+  BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_append_only_delete BEFORE DELETE ON events
+  BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
+-- Replies owed to a member's inbox (#984): written in the same transaction as
+-- the event that owes them, delivered by the box's watcher, and stamped
+-- `delivered_at` once the box says it is in inbox/new/. Delivery state, so
+-- not the event log: the log says what was decided, this says what is owed.
+CREATE TABLE IF NOT EXISTS bus_replies (
+  box TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL,
+  created_at TEXT NOT NULL, delivered_at TEXT,
+  PRIMARY KEY(box, name));
 CREATE INDEX IF NOT EXISTS sessions_by_end ON sessions(ts_end);
 CREATE INDEX IF NOT EXISTS duty_log_by_box ON duty_log(box, n);
 CREATE INDEX IF NOT EXISTS pulls_by_box ON pulls(box, at);

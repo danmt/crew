@@ -326,6 +326,13 @@ mkdir -p "$DUTY_DIR/bin" "$DUTY_DIR/lib/jq" "$DUTY_DIR/lib/common" \
          "$DUTY_DIR/conf/agents" \
          "$DUTY_DIR/conf/roles" "$DUTY_DIR/prompts" \
          "$DUTY_DIR/work" "$DUTY_DIR/trees" "$DUTY_DIR/logs"
+# The outbox bus's maildirs (#984): an agent posts into outbox/ (bin/crew-post.sh)
+# and the host replies into inbox/. Made at every install, so a minted box has
+# them before its first session and an upgraded one gets them; the watcher
+# also makes them when it starts, for a box that has not been re-installed.
+for _bus in outbox inbox; do
+  mkdir -p "$DUTY_DIR/$_bus/tmp" "$DUTY_DIR/$_bus/new" "$DUTY_DIR/$_bus/cur"
+done
 
 # Every path this install writes, relative to DUTY_DIR. The sweep below is the
 # only reader: what the incoming tree put stays, and nothing else does (#159).

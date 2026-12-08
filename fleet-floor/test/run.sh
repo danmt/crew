@@ -275,6 +275,11 @@ export FLOOR_FIXTURE="$HERE/fixtures/fleet.txt"
 # every host forever. cli.sh asserts both halves of that split.
 export FLOOR_TEST_FIXTURE=1
 export FLOOR_CALLS="$TMP/box-calls.log"
+# The outbox bus (#984) keeps one long-lived `box exec` per member; the stub
+# box is not a guest that can run its watcher, and the call log the suites
+# count would carry a restart every few seconds. The bus has its own suite,
+# shared/test/bus.sh, against a real watcher; the collectors here run without.
+export CREW_BUS=0
 export FLOOR_STATE="$TMP/state"
 # The main collector's stub state under its own name: test/cli.sh, sourced
 # later, re-exports FLOOR_STATE for its own stub and removes that directory,
