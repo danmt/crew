@@ -1404,10 +1404,18 @@ t ci-verdict-names-are-kept "ci-floor ci-shell" \
 # The matrix names expand at run time — every suite id, and `floor <part>`
 # for every floor part — so the check sees them expanded beside the literals.
 ci_check_names="$(
-  # shellcheck disable=SC2016  # The literal GitHub expression marker.
-  sed -n 's/^    name: //p' "$CI_YML" | grep -v '\${{'
-  "$ROOT/.github/ci/plan.sh" --all | sed -n 's/^suites=//p' | jq -r '.[]'
-  "$ROOT/fleet-floor/test/run.sh" --print-parts | sed 's/^/floor /'
+  # shellcheck disable=SC2016  # The literal GitHub expression markers.
+  ci_suites="$("$ROOT/.github/ci/plan.sh" --all | sed -n 's/^suites=//p' | jq -r '.[]')"
+  ci_parts="$("$ROOT/fleet-floor/test/run.sh" --print-parts)"
+  # shellcheck disable=SC2016  # The literal GitHub expression markers.
+  while IFS= read -r n; do
+    case "$n" in
+      *'${{ matrix.suite }}'*) while IFS= read -r v; do printf '%s\n' "${n//'${{ matrix.suite }}'/$v}"; done <<<"$ci_suites" ;;
+      *'${{ matrix.part }}'*) while IFS= read -r v; do printf '%s\n' "${n//'${{ matrix.part }}'/$v}"; done <<<"$ci_parts" ;;
+      *'${{'*) printf 'UNEXPANDED %s\n%s\n' "$n" "UNEXPANDED $n" ;;
+      *) printf '%s\n' "$n" ;;
+    esac
+  done < <(sed -n 's/^    name: //p' "$CI_YML")
 )"
 t ci-job-names-are-distinct "" "$(sort <<<"$ci_check_names" | uniq -d)"
 t ci-job-names-see-the-matrices 1 "$(grep -cx 'floor cli' <<<"$ci_check_names")"

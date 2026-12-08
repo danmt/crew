@@ -36,23 +36,30 @@ cat >"$STUB/gh" <<'EOF'
 # Answer only the calls floor-wake.sh must make: the PR's files paginated,
 # the push's before...after range, each through a jq that keeps a rename's
 # old name. Anything else is an empty listing, which sleeps.
-case "$*" in
-  "api --paginate repos/o/r/pulls/1/files?per_page=100 --jq "*previous_filename*) ;;
-  "api repos/o/r/compare/abc...def --jq "*previous_filename*) ;;
-  *) exit 0 ;;
-esac
+# Serve canned API JSON through the caller's own --jq, so the filter is
+# under test too. Anything but the two calls floor-wake.sh must make is an
+# empty listing, which sleeps.
+if [ $# -eq 5 ] && [ "$1 $2 $3 $4" = "api --paginate repos/o/r/pulls/1/files?per_page=100 --jq" ]; then jqx="$5"; shape=pr
+elif [ $# -eq 4 ] && [ "$1 $2 $3" = "api repos/o/r/compare/abc...def --jq" ]; then jqx="$4"; shape=push
+else exit 0; fi
+[ "${GH_STUB:-}" = fail ] && exit 1
 case "${GH_STUB:-}" in
-  fail) exit 1 ;;
-  engine) printf 'shared/lib/x.sh\n' ;;
-  rename) printf 'docs/floor.md\nfleet-floor/floor.md\n' ;;
-  page) for i in $(seq 1 300); do printf 'shared/%s.sh\n' "$i"; done ;;
+  engine) list='[{"filename":"shared/lib/x.sh"}]' ;;
+  rename) list='[{"filename":"fleet-floor/floor.md","previous_filename":"docs/floor.md"},{"filename":"README.md"}]' ;;
+  rename-out) list='[{"filename":"docs/floor.md","previous_filename":"fleet-floor/floor.md"}]' ;;
+  page) list="$(seq 1 300 | jq -R '{filename:("shared/"+.+".sh")}' | jq -cs .)" ;;
+  *) list='[]' ;;
 esac
+if [ "$shape" = push ]; then jq -r "$jqx" <<<"{\"files\":$list}"; else jq -r "$jqx" <<<"$list"; fi
 EOF
 chmod +x "$STUB/gh"
 api() { PATH="$STUB:$PATH" GH_STUB="$1" "$WAKE" "${@:2}" 2>/dev/null; }
 t pr-engine-sleeps floor=false "$(api engine --pr o/r 1)"
 t pr-a-rename-counts-by-both-names floor=true "$(api rename --pr o/r 1)"
 t pr-an-unreadable-listing-wakes floor=true "$(api fail --pr o/r 1)"
+t pr-a-rename-out-counts-by-old-name floor=true "$(api rename-out --pr o/r 1)"
+t push-a-rename-counts-by-both-names floor=true "$(api rename --push o/r abc def)"
+t push-a-rename-out-counts floor=true "$(api rename-out --push o/r abc def)"
 t pr-a-full-page-wakes floor=true "$(api page --pr o/r 1)"
 t push-engine-sleeps floor=false "$(api engine --push o/r abc def)"
 t push-an-unreadable-range-wakes floor=true "$(api fail --push o/r abc def)"
