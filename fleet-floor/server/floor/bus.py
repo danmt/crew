@@ -90,6 +90,12 @@ BACKOFF_MAX_S = _env_float("CREW_BUS_BACKOFF_MAX_S", 30)
 # that is not coming back on its own.
 READ_DEADLINE_S = _env_float("CREW_BUS_READ_DEADLINE_S", 15)
 POKE_STALE_S = _env_float("CREW_BUS_POKE_STALE_S", 7)
+# Replies offered and not yet answered REPLIED, at most, on one stream.
+REPLIES_IN_FLIGHT = 16
+# A reply's most bytes. With the in-flight cap this bounds what the host can
+# have written and the box not yet read (16 × ~2.9 KB of base64 < the 64 KiB
+# a pipe holds), so a write never waits on a box that is waiting on us.
+REPLY_MAX_BYTES = 2048
 ROSTER_EVERY_S = 10
 LIVED_S = 60
 WATCH_SCRIPT = "exec ${DUTY_DIR:-$HOME/duty}/bin/crew-outbox-watch.sh"
@@ -168,9 +174,15 @@ def judge(raw, roles, big_size=None):
 # the store side: append, owe a reply, deliver
 # --------------------------------------------------------------------------
 
+def _clip(text, n):
+    return text if text is None or len(text) <= n else text[:n] + "…"
+
+
 def reply_body(msg_id, mtype, outcome, reason):
-    return json.dumps({"re": msg_id, "type": mtype, "outcome": outcome,
-                       "reason": reason, "at": fleet_store.now_iso()},
+    """The JSON a reply carries. A type or reason a message made long (an
+    unknown type is quoted back) is clipped, so a reply stays a small one."""
+    return json.dumps({"re": msg_id, "type": _clip(mtype, 128), "outcome": outcome,
+                       "reason": _clip(reason, 512), "at": fleet_store.now_iso()},
                       sort_keys=True)
 
 
@@ -241,6 +253,8 @@ def reply(box, name, body, path=None, now=None, conn=None):
     next time its watcher is up. Idempotent on (box, name)."""
     if not NAME_RE.match(name or ""):
         raise ValueError("bad reply name %r" % (name,))
+    if len(body.encode("utf-8")) > REPLY_MAX_BYTES:
+        raise ValueError("a reply is at most %d bytes" % REPLY_MAX_BYTES)
     with _Conn(conn, path) as c:
         c.execute("INSERT OR IGNORE INTO bus_replies(box, name, body, created_at) VALUES(?,?,?,?)",
                   (box, name, body, fleet_store.now_iso(now)))
@@ -306,6 +320,7 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None):
     A store or roster error propagates: the supervisor logs it and restarts."""
     stored = 0
     offered = set()
+    inflight = {}
     deadline_s = READ_DEADLINE_S if deadline_s is None else deadline_s
 
     wfd = proc.stdin.fileno()
@@ -332,11 +347,25 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None):
     conn = fleet_store.connect(path)
     try:
         def offer():
+            # At most REPLIES_IN_FLIGHT unanswered at once, more only as
+            # REPLIED lines come back: a backlog written in one burst fills the
+            # box's stdin while the box waits to say REPLIED on a stdout this
+            # thread is not reading, and neither side ever moves again. One
+            # that is never answered (its write failed in the box) stops
+            # counting after the deadline, and waits for the next stream.
+            now = time.time()
+            for name in [n for n, at in inflight.items() if now - at > deadline_s]:
+                del inflight[name]
+            if len(inflight) >= REPLIES_IN_FLIGHT:
+                return
             for name, body in owed_replies(box, conn=conn):
                 if name in offered:
                     continue
                 send("REPLY %s %s" % (name, base64.b64encode(body.encode("utf-8")).decode("ascii")))
                 offered.add(name)
+                inflight[name] = time.time()
+                if len(inflight) >= REPLIES_IN_FLIGHT:
+                    return
 
         offer()
         proc.bus_last_line = time.time()
@@ -366,6 +395,7 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None):
                 name = line[len("REPLIED "):]
                 if NAME_RE.match(name):
                     mark_delivered(box, name, conn=conn)
+                    inflight.pop(name, None)
                 offer()
                 continue
             else:

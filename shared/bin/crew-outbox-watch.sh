@@ -47,7 +47,17 @@ done
 # Two writers share stdout (the scanner below and the reply handler), and a
 # MSG line is longer than a pipe writes atomically: each line is written under
 # one lock so lines never interleave.
-LOCK="$OUTBOX/.watch.lock"
+# The lock is THIS watcher's own (`.watch.lock.<pid>`): a watcher left over
+# from a connection a sleep half-closed may sit blocked in printf holding its
+# lock until it dies, and a shared lock would keep the new watcher from saying
+# even HELLO. Locks of watchers no longer running are swept at start.
+LOCK="$OUTBOX/.watch.lock.$$"
+for old_lock in "$OUTBOX"/.watch.lock.*; do
+  [ -e "$old_lock" ] || continue
+  old_pid="${old_lock##*.}"
+  case "$old_pid" in *[!0-9]*|'') continue ;; esac
+  kill -0 "$old_pid" 2>/dev/null || rm -f -- "$old_lock"
+done
 say() { { flock 9; printf '%s\n' "$*"; } 9>>"$LOCK"; }
 
 # An id is the file name crew-post.sh gives: nothing else in new/ is a message
@@ -96,7 +106,7 @@ scan_loop() {
 say "HELLO crew-outbox-watch 1"
 scan_loop &
 scanner=$!
-trap 'kill "$scanner" 2>/dev/null' EXIT
+trap 'kill "$scanner" 2>/dev/null; rm -f -- "$LOCK"' EXIT
 
 while IFS= read -r line; do
   case "$line" in

@@ -368,12 +368,13 @@ elif scenario == "deaf":
     import threading
     script = ("i=0; while [ $i -lt 3000 ]; do i=$((i+1)); printf 'MSG deaf%0100d e30K\\n' $i; done; "
               "exec sleep 300")
-    b = bus.Bus(members=lambda: ["b1"], command=lambda box: counted(["bash", "-c", script]),
+    # Its own box: the 3000 rejections it earns owe 3000 replies, not b1's.
+    b = bus.Bus(members=lambda: ["deaf1"], command=lambda box: counted(["bash", "-c", script]),
                 roles_for=lambda box: ["builder"]).start()
     until(lambda: starts() >= 1, 5)
     time.sleep(0.5)
     done = threading.Event()
-    threading.Thread(target=lambda: (b.poke("b1"), done.set()), daemon=True).start()
+    threading.Thread(target=lambda: (b.poke("deaf1"), done.set()), daemon=True).start()
     poked = done.wait(2)
     free = b._lock.acquire(timeout=1)
     if free:
@@ -447,6 +448,70 @@ wait_bus b1 "$D/outbox/cur/$after"
 t nested-json-is-rejected-as-not-json "rejected|not JSON" "$(q "SELECT verdict, reason FROM events WHERE msg_id='aaa-nested.1'")"
 t nested-json-is-acked yes "$([ -f "$D/outbox/cur/aaa-nested.1" ] && echo yes || echo no)"
 t message-after-the-poison-is-collected 1 "$(q "SELECT COUNT(*) FROM events WHERE msg_id='$after'")"
+
+# --- review round 3: a reply backlog beside large waiting messages ----------
+# Hundreds of owed replies (a box asleep while they queued) and large messages
+# waiting in outbox/new/: the replies go out a few at a time as REPLIED comes
+# back, so neither side ever waits on the other for good.
+DB="$TMP/duty-bk"
+mkdir -p "$DB/outbox/new"
+python3 -c '
+from floor import bus
+for i in range(400):
+    bus.reply("bk", "backlog.%03d" % i, "{\"outcome\":\"done\",\"n\":%d}" % i)'
+for i in 1 2 3; do
+  printf '{"type":"nope","body":"%s"}\n' "$(head -c 60000 /dev/zero | tr '\0' z)" >"$DB/outbox/new/bk-big.$i"
+done
+cat >"$TMP/backlog.py" <<'PY'
+import os, sqlite3, sys, time
+from floor import bus
+tmp, watch = sys.argv[1], sys.argv[2]
+b = bus.Bus(members=lambda: ["bk"], command=lambda box: ["env", "DUTY_DIR=%s/duty-bk" % tmp, "bash", watch],
+            roles_for=lambda box: ["builder"]).start()
+db = sqlite3.connect(os.environ["CREW_FLOOR_STORE"])
+def counts():
+    return (db.execute("SELECT COUNT(*) FROM bus_replies WHERE box='bk' AND delivered_at IS NULL").fetchone()[0],
+            db.execute("SELECT COUNT(*) FROM events WHERE box='bk'").fetchone()[0])
+end = time.time() + 60
+while time.time() < end and counts() != (0, 3):
+    time.sleep(0.2)
+b.stop()
+print("owed=%d stored=%d" % counts())
+PY
+t reply-backlog-and-large-messages-both-drain "owed=0 stored=3" \
+  "$(python3 "$TMP/backlog.py" "$TMP" "$WATCH" 2>/dev/null | tail -1)"
+t reply-backlog-lands-every-reply-in-inbox 403 "$(files_in "$DB/inbox/new")"
+t engine-reply-is-capped-in-size refused "$(python3 -c '
+from floor import bus
+try:
+    bus.reply("bk", "too.big", "x" * 5000); print("owed")
+except ValueError:
+    print("refused")')"
+t rejection-reply-of-a-long-type-stays-small yes "$(python3 -c '
+from floor import bus
+print("yes" if len(bus.reply_body("m", "t" * 60000, "rejected", "unknown type " + "t" * 60000)) <= bus.REPLY_MAX_BYTES else "no")')"
+
+# --- review round 3: a leftover watcher does not hold up a new one -----------
+# The old watcher sits in printf holding ITS lock (a stdout nobody reads); the
+# new one, on the same box, still says HELLO at once.
+DL="$TMP/duty-lk"
+mkdir -p "$DL/outbox/new"
+printf '{"type":"nope","body":"%s"}\n' "$(head -c 60000 /dev/zero | tr '\0' y)" >"$DL/outbox/new/lk.1"
+mkfifo "$TMP/lk.out"
+( sleep 30 | DUTY_DIR="$DL" bash "$WATCH" >"$TMP/lk.out" ) &
+lk_old=$!
+exec 7<"$TMP/lk.out"            # opened, never read: the old watcher blocks writing
+sleep 1
+hello="$(sleep 2 | DUTY_DIR="$DL" timeout 5 bash "$WATCH" 2>/dev/null | head -1)"
+t leftover-watcher-does-not-block-a-new-ones-hello "HELLO crew-outbox-watch 1" "$hello"
+exec 7<&-
+kill "$lk_old" 2>/dev/null; wait "$lk_old" 2>/dev/null
+sleep 0.5
+# A watcher killed outright leaves its lock; the next one sweeps every lock
+# whose watcher is gone, and removes its own when it exits.
+: >"$DL/outbox/.watch.lock.999999999"
+sleep 1 | DUTY_DIR="$DL" timeout 5 bash "$WATCH" >/dev/null 2>&1
+t dead-watchers-locks-are-swept-and-its-own-removed 0 "$(find "$DL/outbox" -maxdepth 1 -name '.watch.lock.*' | while read -r l; do kill -0 "${l##*.}" 2>/dev/null || echo "$l"; done | n)"
 
 # --- review round 1: id length -------------------------------------------------
 id121="$(printf 'i%.0s' $(seq 121))"
