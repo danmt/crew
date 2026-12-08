@@ -30,6 +30,10 @@
 # next arrival in new/, at most CREW_BUS_RESCAN_S (5 s); a box without
 # inotify-tools polls every CREW_BUS_POLL_S (1 s) instead.
 set -uo pipefail
+# The C locale, so [A-Za-z0-9] in id_ok/name_ok means ASCII and nothing else:
+# under a UTF-8 locale `é1` would match, be sent, be refused by the host as
+# malformed, and be sent again forever.
+export LC_ALL=C
 DUTY_DIR="${DUTY_DIR:-$HOME/duty}"
 OUTBOX="$DUTY_DIR/outbox"
 INBOX="$DUTY_DIR/inbox"

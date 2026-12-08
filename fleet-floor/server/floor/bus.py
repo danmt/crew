@@ -69,8 +69,11 @@ from floor import store as fleet_store
 
 # A name in a maildir: at most 128 characters. A message id leaves room for
 # the `.reply` its answer is named with, so every reply name is a name.
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-MSG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
+NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+MSG_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,120}\Z")
+# A BIG line's size: ASCII digits only, bounded (str.isdigit takes '²', and an
+# int() of thousands of digits raises).
+SIZE_RE = re.compile(r"\A[0-9]{1,20}\Z")
 MAX_BYTES = 65536
 # The longest line a stream may carry: a MAX_BYTES message in base64, plus
 # its verb and id. A longer one is a broken stream, dropped and restarted.
@@ -430,7 +433,7 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None):
                 # The watcher's word for a file past the cap: its size, not
                 # its bytes. Rejected, stored without a payload, acked.
                 parts = line.split(" ")
-                if len(parts) != 3 or not MSG_ID_RE.match(parts[1]) or not parts[2].isdigit():
+                if len(parts) != 3 or not MSG_ID_RE.match(parts[1]) or not SIZE_RE.match(parts[2]):
                     _log("%s: a malformed BIG line was ignored" % box)
                     continue
                 msg_id, raw, big = parts[1], b"", int(parts[2])

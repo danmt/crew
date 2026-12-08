@@ -382,6 +382,21 @@ elif scenario == "deaf":
     restarted = until(lambda: starts() >= 2, 15)
     b.stop()
     print("poke=%s lock=%s restarted=%s" % (poked, free, restarted))
+elif scenario == "badbig":
+    # BIG lines whose size is not plain ASCII digits are malformed and ignored;
+    # the stream lives on and the next message is collected.
+    lines = os.path.join(tmp, "badbig")
+    with open(lines, "w") as f:
+        f.write("BIG big.sup \u00b2\n")
+        f.write("BIG big.long " + "9" * 5000 + "\n")
+        f.write("MSG badbig.ok e30K\n")      # "{}\n": rejected, no type
+    b = bus.Bus(members=lambda: ["b1"],
+                command=lambda box: counted(["sh", "-c", 'cat "$0"; exec sleep 300', lines]),
+                roles_for=lambda box: ["builder"]).start()
+    ok = until(lambda: stored("badbig.ok") == 1, 10)
+    time.sleep(0.5)
+    b.stop()
+    print("ok=%s starts=%d sup=%d long=%d" % (ok, starts(), stored("big.sup"), stored("big.long")))
 elif scenario == "poke-stale":
     # A poke drops a stream silent past POKE_STALE_S (a pre-sleep leftover).
     b = bus.Bus(members=lambda: ["b1"],
@@ -558,6 +573,16 @@ c = sqlite3.connect(os.environ["CREW_FLOOR_STORE"])
 v, r = c.execute("SELECT verdict, reason FROM events WHERE msg_id=\"unstorable.1\"").fetchone()
 n = c.execute("SELECT COUNT(*) FROM bus_replies WHERE name=\"unstorable.1.reply\"").fetchone()[0]
 print("%s|%s|%d" % (v, r, n))')"
+
+# --- review round 6: a BIG size is ASCII digits, an id is ASCII -------------
+t malformed-big-sizes-are-ignored-and-the-stream-lives "ok=True starts=1 sup=0 long=0" "$(sup badbig)"
+UL="$(locale -a 2>/dev/null | grep -iE '^(en_US|C)\.utf-?8$' | head -1)"
+DU="$TMP/duty-loc"
+mkdir -p "$DU/outbox/new"
+printf '{"type":"nope"}\n' >"$DU/outbox/new/$(printf '\303\251')1"
+printf '{"type":"nope"}\n' >"$DU/outbox/new/loc.ok"
+out="$(sleep 2 | LC_ALL="${UL:-C.UTF-8}" DUTY_DIR="$DU" timeout 5 bash "$WATCH" 2>/dev/null | awk '{print $1, $2}')"
+t non-ascii-id-is-not-sent-under-a-utf8-locale "MSG loc.ok" "$(grep '^MSG' <<<"$out" | paste -sd'|')"
 
 # --- review round 1: id length -------------------------------------------------
 id121="$(printf 'i%.0s' $(seq 121))"
