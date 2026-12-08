@@ -490,6 +490,32 @@ except ValueError:
 t rejection-reply-of-a-long-type-stays-small yes "$(python3 -c '
 from floor import bus
 print("yes" if len(bus.reply_body("m", "t" * 60000, "rejected", "unknown type " + "t" * 60000)) <= bus.REPLY_MAX_BYTES else "no")')"
+# Bytes, not characters: JSON spells an emoji as 12 bytes, and the stored
+# reply is what the stream carries. A message whose type is emoji gets a reply
+# within the cap, written by collect itself (not through reply()'s check).
+t rejection-reply-of-a-non-ascii-type-fits-in-bytes yes "$(python3 -c '
+import os, sqlite3
+from floor import bus
+bus.collect("emo", "emo.1", ("{\"type\":\"" + "\U0001F600" * 3000 + "\"}").encode(), roles=["builder"])
+c = sqlite3.connect(os.environ["CREW_FLOOR_STORE"])
+body = c.execute("SELECT body FROM bus_replies WHERE name=\"emo.1.reply\"").fetchone()[0]
+print("yes" if len(body.encode("utf-8")) <= bus.REPLY_MAX_BYTES and bus.reply_fits(body) else "no %d" % len(body.encode()))')"
+t engine-reply-of-non-ascii-is-capped-in-bytes refused "$(python3 -c '
+from floor import bus
+try:
+    bus.reply("emo", "emo.big", "\u00e9" * 1500); print("owed")
+except ValueError:
+    print("refused")')"
+# And end to end: emoji-typed rejections beside 60 KB messages drain, which
+# they did not when a reply could be 7.7 KB.
+DE="$TMP/duty-emo2"
+mkdir -p "$DE/outbox/new"
+emo="$(python3 -c 'print("\U0001F600" * 2000)')"
+for i in $(seq 20); do printf '{"type":"%s"}\n' "$emo" >"$DE/outbox/new/emo2-s.$i"; done
+for i in 1 2; do printf '{"type":"nope","body":"%s"}\n' "$(head -c 60000 /dev/zero | tr '\0' e)" >"$DE/outbox/new/emo2-b.$i"; done
+sed 's/bk/emo2/g; s/!= (0, 3)/!= (0, 22)/' "$TMP/backlog.py" >"$TMP/emo2.py"
+t non-ascii-rejections-beside-large-messages-drain "owed=0 stored=22" \
+  "$(python3 "$TMP/emo2.py" "$TMP" "$WATCH" 2>/dev/null | tail -1)"
 
 # --- review round 3: a leftover watcher does not hold up a new one -----------
 # The old watcher sits in printf holding ITS lock (a stdout nobody reads); the

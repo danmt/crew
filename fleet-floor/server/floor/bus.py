@@ -160,13 +160,13 @@ def judge(raw, roles, big_size=None):
             return mtype, "rejected", "%s must be a string" % f
     spec = TYPES.get(mtype)
     if spec is None:
-        return mtype, "rejected", "unknown type %r" % mtype
+        return mtype, "rejected", "unknown type %a" % mtype
     if not set(roles) & spec["roles"]:
-        return mtype, "rejected", "role %s may not send %r (allowed: %s)" % (
+        return mtype, "rejected", "role %s may not send %a (allowed: %s)" % (
             ",".join(roles) or "(none)", mtype, ",".join(sorted(spec["roles"])) or "nobody")
     missing = [f for f in spec["required"] if f not in msg]
     if missing:
-        return mtype, "rejected", "%r requires %s" % (mtype, ", ".join(missing))
+        return mtype, "rejected", "%a requires %s" % (mtype, ", ".join(missing))
     return mtype, "accepted", ""
 
 
@@ -175,15 +175,29 @@ def judge(raw, roles, big_size=None):
 # --------------------------------------------------------------------------
 
 def _clip(text, n):
-    return text if text is None or len(text) <= n else text[:n] + "…"
+    return text if text is None or len(text) <= n else text[:n] + "..."
+
+
+def reply_fits(body):
+    """THE size guard on a reply, in bytes of the encoded body — what the
+    stream carries (base64 of these bytes), so what the in-flight bound is
+    computed over. reply() refuses past it; reply_body() clips to it."""
+    return len(body.encode("utf-8")) <= REPLY_MAX_BYTES
 
 
 def reply_body(msg_id, mtype, outcome, reason):
-    """The JSON a reply carries. A type or reason a message made long (an
-    unknown type is quoted back) is clipped, so a reply stays a small one."""
-    return json.dumps({"re": msg_id, "type": _clip(mtype, 128), "outcome": outcome,
-                       "reason": _clip(reason, 512), "at": fleet_store.now_iso()},
-                      sort_keys=True)
+    """The JSON a rejection's reply carries, always within reply_fits: a type
+    or reason a message made long (an unknown type is quoted back, and JSON
+    spells a non-ASCII character as up to 12 bytes) is clipped until it fits."""
+    t, r = mtype, reason
+    n_t, n_r = 128, 512
+    while True:
+        body = json.dumps({"re": msg_id, "type": _clip(t, n_t), "outcome": outcome,
+                           "reason": _clip(r, n_r), "at": fleet_store.now_iso()},
+                          sort_keys=True)
+        if reply_fits(body) or (n_t == 0 and n_r == 0):
+            return body
+        n_t, n_r = n_t // 2, n_r // 2
 
 
 class _Conn:
@@ -253,7 +267,7 @@ def reply(box, name, body, path=None, now=None, conn=None):
     next time its watcher is up. Idempotent on (box, name)."""
     if not NAME_RE.match(name or ""):
         raise ValueError("bad reply name %r" % (name,))
-    if len(body.encode("utf-8")) > REPLY_MAX_BYTES:
+    if not reply_fits(body):
         raise ValueError("a reply is at most %d bytes" % REPLY_MAX_BYTES)
     with _Conn(conn, path) as c:
         c.execute("INSERT OR IGNORE INTO bus_replies(box, name, body, created_at) VALUES(?,?,?,?)",

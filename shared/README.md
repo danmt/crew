@@ -169,7 +169,9 @@ box                                       host (the floor, fleet-floor/server/fl
   a line longer than a full message. A message whose content the judge cannot
   read, such as deeply nested JSON, is rejected and acked. It never kills
   the stream.
-  At most 16 replies are in flight at once, each at most 2 KiB, and more are
+  At most 16 replies are in flight at once, each at most 2 KiB of encoded
+  bytes (one guard for engine replies and rejections; a rejection clips its
+  quoted type and reason to fit), and more are
   offered only as `REPLIED` comes back. A reply backlog therefore never
   wedges the stream against the box's own output. Each watcher locks its own
   output (`.watch.lock.<pid>`), so a leftover watcher can't hold up a new one.
