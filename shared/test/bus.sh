@@ -23,6 +23,9 @@ WATCH="$SHARED/bin/crew-outbox-watch.sh"
 SERVER="$ROOT/fleet-floor/server"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+# Ambient operator configuration stays out of fixture resolution.
+unset CREW_CONFIG_DIR CREW_EXPECT_OPERATOR_CONFIG
+export XDG_CONFIG_HOME="$TMP/xdg-empty"
 
 # A fleet definition, so `import floor` resolves one: b1 is a builder, r1 a
 # reviewer. The collector reads a member's roles from this roster line.
