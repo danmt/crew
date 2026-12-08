@@ -361,6 +361,26 @@ elif scenario == "poke":
     ok = until(lambda: starts() >= 2, 5)
     b.stop()
     print("prompt" if ok and time.time() - t0 < 2 else "waited")
+elif scenario == "deaf":
+    # A "watcher" that floods MSG lines and never reads its stdin: the host's
+    # ACKs fill the pipe. The write deadline drops the stream; a poke meanwhile
+    # returns at once and leaves the bus's lock free (the ping tier calls it).
+    import threading
+    script = ("i=0; while [ $i -lt 3000 ]; do i=$((i+1)); printf 'MSG deaf%0100d e30K\\n' $i; done; "
+              "exec sleep 300")
+    b = bus.Bus(members=lambda: ["b1"], command=lambda box: counted(["bash", "-c", script]),
+                roles_for=lambda box: ["builder"]).start()
+    until(lambda: starts() >= 1, 5)
+    time.sleep(0.5)
+    done = threading.Event()
+    threading.Thread(target=lambda: (b.poke("b1"), done.set()), daemon=True).start()
+    poked = done.wait(2)
+    free = b._lock.acquire(timeout=1)
+    if free:
+        b._lock.release()
+    restarted = until(lambda: starts() >= 2, 15)
+    b.stop()
+    print("poke=%s lock=%s restarted=%s" % (poked, free, restarted))
 elif scenario == "poke-stale":
     # A poke drops a stream silent past POKE_STALE_S (a pre-sleep leftover).
     b = bus.Bus(members=lambda: ["b1"],
@@ -386,6 +406,7 @@ t overlong-line-drops-the-stream-and-stores-nothing "dropped 0" "$(sup longline)
 t failing-exec-is-retried-with-backoff bounded "$(BMIN=0.5 BMAX=1 sup backoff)"
 t poke-ends-the-backoff-at-once prompt "$(BMIN=30 BMAX=30 sup poke)"
 t poke-drops-a-stream-silent-since-before-the-sleep restarted "$(BMIN=0.2 sup poke-stale)"
+t deaf-box-costs-a-write-deadline-and-never-blocks-a-poke "poke=True lock=True restarted=True" "$(DL=2 BMIN=0.2 sup deaf)"
 
 # The floor's ping tier calls the bus for a box that answers after it did not.
 t ping-tier-pokes-a-box-that-came-up "b1" "$(python3 -c '
@@ -408,6 +429,24 @@ from floor import bus
 bus.collect("b1", "huge.2", b"{\"type\":\"x\",\"body\":\"" + b"a" * 2000000 + b"\"}", roles=["builder"])
 c = sqlite3.connect(os.environ["CREW_FLOOR_STORE"])
 print("|".join("" if v is None else str(v) for v in c.execute("SELECT verdict, payload FROM events WHERE msg_id=\"huge.2\"").fetchone()))')"
+
+t big-at-or-under-the-cap-is-still-oversize "rejected|too large: 100 bytes, the bus takes at most 65536|" "$(python3 -c '
+import sqlite3, os
+from floor import bus
+bus.collect("b1", "big.small", b"", roles=["builder"], big_size=100)
+c = sqlite3.connect(os.environ["CREW_FLOOR_STORE"])
+print("|".join("" if v is None else str(v) for v in c.execute("SELECT verdict, reason, payload FROM events WHERE msg_id=\"big.small\"").fetchone()))')"
+# One cap, three places: the box cannot be configured apart from the host.
+t the-cap-is-one-number-in-post-watcher-and-host "65536 65536 65536" \
+  "$(sed -n 's/^BUS_MAX_BYTES=//p' "$POST") $(sed -n 's/^MAX_BYTES=//p' "$WATCH") $(python3 -c 'from floor import bus; print(bus.MAX_BYTES)')"
+
+# --- review round 2: deeply nested JSON is a rejection, not a poison ---------
+head -c 60000 /dev/zero | tr '\0' '[' >"$D/outbox/new/aaa-nested.1"
+after="$(post_as b1 nope --body after-the-poison)"
+wait_bus b1 "$D/outbox/cur/$after"
+t nested-json-is-rejected-as-not-json "rejected|not JSON" "$(q "SELECT verdict, reason FROM events WHERE msg_id='aaa-nested.1'")"
+t nested-json-is-acked yes "$([ -f "$D/outbox/cur/aaa-nested.1" ] && echo yes || echo no)"
+t message-after-the-poison-is-collected 1 "$(q "SELECT COUNT(*) FROM events WHERE msg_id='$after'")"
 
 # --- review round 1: id length -------------------------------------------------
 id121="$(printf 'i%.0s' $(seq 121))"

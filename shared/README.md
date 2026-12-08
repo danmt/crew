@@ -165,10 +165,15 @@ box                                       host (the floor, fleet-floor/server/fl
 - **Supervision.** Anything that ends a stream costs only that stream, never
   the member's collector, and the watcher is restarted with backoff (2 s up
   to 30 s). That includes the exec exiting, a store error, 15 s without a
-  line (the watcher TICKs every 5 s), or a line longer than a full message.
+  line (the watcher TICKs every 5 s), a box that stops reading for 15 s, or
+  a line longer than a full message. A message whose content the judge cannot
+  read, such as deeply nested JSON, is rejected and acked. It never kills
+  the stream.
   When the floor's ping tier sees a box come up, it pokes that box's
   collector, so a woken box is drained first.
 - **Size.** A message is at most 64 KiB, and its id at most 121 characters.
+  The cap is one fixed number in `crew-post.sh`, the watcher and the host,
+  with no knob.
   The watcher reports a larger file as `BIG <id> <bytes>`. That message is
   rejected and stored without its payload, because the log keeps what lands
   in it forever.

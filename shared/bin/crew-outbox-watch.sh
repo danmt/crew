@@ -10,7 +10,8 @@
 #   HELLO crew-outbox-watch 1        once, first
 #   MSG <id> <base64 of the file>    a message in outbox/new/
 #   BIG <id> <bytes>                 a file in outbox/new/ past the bus's cap
-#                                    (CREW_BUS_MAX_BYTES): its size, not its bytes
+#                                    (64 KiB, the host's own number): its size,
+#                                    not its bytes
 #   REPLIED <id>                     a reply the host sent is in inbox/new/
 #   TICK                             the stream is alive (every few seconds)
 #
@@ -35,7 +36,9 @@ INBOX="$DUTY_DIR/inbox"
 RESCAN_S="${CREW_BUS_RESCAN_S:-5}"
 REEMIT_S="${CREW_BUS_REEMIT_S:-30}"
 POLL_S="${CREW_BUS_POLL_S:-1}"
-MAX_BYTES="${CREW_BUS_MAX_BYTES:-65536}"
+# Fixed, and the same number as floor/bus.py's MAX_BYTES: a box-side knob
+# could only disagree with the host that judges.
+MAX_BYTES=65536
 
 for box_dir in "$OUTBOX" "$INBOX"; do
   for d in tmp new cur; do mkdir -p "$box_dir/$d" || exit 1; done

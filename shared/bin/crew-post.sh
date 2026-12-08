@@ -19,7 +19,9 @@
 # failed (nothing reached new/).
 set -uo pipefail
 DUTY_DIR="${DUTY_DIR:-$HOME/duty}"
-BUS_MAX_BYTES="${CREW_BUS_MAX_BYTES:-65536}"
+# The bus's cap, fixed: the host (floor/bus.py MAX_BYTES) judges by the same
+# number, so it is not a knob a box could set apart from it.
+BUS_MAX_BYTES=65536
 
 usage() {
   echo "usage: crew-post.sh <type> [--repo OWNER/REPO] [--ref REF] [--body TEXT | --body-file FILE|-] [--set KEY=VALUE]..." >&2
@@ -63,8 +65,9 @@ done
 # host's idempotency key together with the box it came from.
 id="$(date -u '+%Y%m%dT%H%M%S').$(date -u '+%N' | cut -c1-6).$$.$(od -An -N4 -tx4 /dev/urandom | tr -d ' \n')"
 msg="$(jq -c --arg id "$id" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '. + {id: $id, posted_at: $at}' <<<"$msg")"
-if [ "${#msg}" -gt "$BUS_MAX_BYTES" ]; then
-  echo "crew-post.sh: the message is ${#msg} bytes; the bus takes at most $BUS_MAX_BYTES" >&2; exit 2
+bytes="$(printf '%s\n' "$msg" | wc -c)"
+if [ "$bytes" -gt "$BUS_MAX_BYTES" ]; then
+  echo "crew-post.sh: the message is $bytes bytes; the bus takes at most $BUS_MAX_BYTES" >&2; exit 2
 fi
 
 for d in tmp new cur; do mkdir -p "$DUTY_DIR/outbox/$d" || exit 1; done

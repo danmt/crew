@@ -59,6 +59,7 @@ import base64
 import json
 import os
 import re
+import select
 import selectors
 import subprocess
 import threading
@@ -128,16 +129,20 @@ def roles_of(box):
 # judging
 # --------------------------------------------------------------------------
 
-def judge(raw, roles, size=None):
+def judge(raw, roles, big_size=None):
     """(type, verdict, reason) for one message's bytes from a member with
     `roles`. The sender is not an input: it is never read from the message.
-    `size` is a file's size when the watcher sent only that (past the cap)."""
-    size = len(raw) if size is None else size
-    if size > MAX_BYTES:
-        return None, "rejected", "too large: %d bytes, the bus takes at most %d" % (size, MAX_BYTES)
+    `big_size` is set when the watcher sent only a file's size (`BIG`): that
+    is oversize whatever the number, since the box's word is that it would
+    not fit. Never raises on what the message holds: a body this cannot read
+    is a rejection, or one poisoned file would be re-sent first forever."""
+    if big_size is not None or len(raw) > MAX_BYTES:
+        return None, "rejected", "too large: %d bytes, the bus takes at most %d" % (
+            len(raw) if big_size is None else big_size, MAX_BYTES)
     try:
         msg = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except Exception:                                   # noqa: BLE001
+        # UnicodeDecodeError, ValueError, and RecursionError on deep nesting.
         return None, "rejected", "not JSON"
     if not isinstance(msg, dict):
         return None, "rejected", "not a JSON object"
@@ -186,7 +191,7 @@ class _Conn:
             self.conn.close()
 
 
-def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None, size=None):
+def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None, big_size=None):
     """Judge one message and append it to the event log, with the reply it
     owes, in one transaction. Returns (verdict, reason, new) — `new` False
     when (box, msg_id) was already stored, which is a duplicate to ack, not
@@ -196,8 +201,15 @@ def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None, size=N
     if not MSG_ID_RE.match(msg_id or ""):
         raise ValueError("bad message id %r" % (msg_id,))
     roles = roles_of(box) if roles is None else list(roles)
-    mtype, verdict, reason = judge(raw, roles, size)
-    oversize = (len(raw) if size is None else size) > MAX_BYTES
+    try:
+        mtype, verdict, reason = judge(raw, roles, big_size)
+    except Exception as e:                              # noqa: BLE001
+        # Whatever a message's content does to the judge is that message's
+        # rejection, stored and acked — never a stream that dies on it and
+        # re-sends it first, forever. Store and roster errors are not here:
+        # they are the host's, and cost the stream (it is retried).
+        mtype, verdict, reason = None, "rejected", "unreadable: %s" % type(e).__name__
+    oversize = big_size is not None or len(raw) > MAX_BYTES
     at = fleet_store.now_iso(now)
     with _Conn(conn, path) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -296,9 +308,26 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None):
     offered = set()
     deadline_s = READ_DEADLINE_S if deadline_s is None else deadline_s
 
+    wfd = proc.stdin.fileno()
+    os.set_blocking(wfd, False)
+
     def send(line):
-        proc.stdin.write((line + "\n").encode("ascii"))
-        proc.stdin.flush()
+        # Straight to the fd, never through proc.stdin's buffer: a box that
+        # stops reading must cost this stream a deadline, not a thread stuck
+        # in flush() holding the lock _kill's close() would then wait on.
+        data = (line + "\n").encode("ascii")
+        end = time.time() + deadline_s
+        while data:
+            left = end - time.time()
+            if left <= 0:
+                raise StreamDead("the box stopped reading for %ss" % deadline_s)
+            _, ready, _ = select.select([], [wfd], [], left)
+            if not ready:
+                continue
+            try:
+                data = data[os.write(wfd, data):]
+            except BlockingIOError:
+                continue
 
     conn = fleet_store.connect(path)
     try:
@@ -324,7 +353,7 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None):
                 except ValueError:
                     _log("%s: %s did not decode; not acked, it will be sent again" % (box, msg_id))
                     continue
-                size = None
+                big = None
             elif line.startswith("BIG "):
                 # The watcher's word for a file past the cap: its size, not
                 # its bytes. Rejected, stored without a payload, acked.
@@ -332,7 +361,7 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None):
                 if len(parts) != 3 or not MSG_ID_RE.match(parts[1]) or not parts[2].isdigit():
                     _log("%s: a malformed BIG line was ignored" % box)
                     continue
-                msg_id, raw, size = parts[1], b"", int(parts[2])
+                msg_id, raw, big = parts[1], b"", int(parts[2])
             elif line.startswith("REPLIED "):
                 name = line[len("REPLIED "):]
                 if NAME_RE.match(name):
@@ -343,7 +372,7 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None):
                 offer()
                 continue
             roles = roles_for(box) if roles_for else None
-            verdict, reason, new = collect(box, msg_id, raw, roles=roles, conn=conn, size=size)
+            verdict, reason, new = collect(box, msg_id, raw, roles=roles, conn=conn, big_size=big)
             if new:
                 stored += 1
                 _log("%s: %s %s%s" % (box, msg_id, verdict, (" — " + reason) if reason else ""))
@@ -442,13 +471,16 @@ class Bus:
                                      name="bus-%s" % box)
                 self._threads[box], self._stop[box], self._nudge[box] = t, stop, nudge
                 t.start()
+            retired = []
             for box in set(self._threads) - want:
                 self._stop.pop(box).set()
                 self._nudge.pop(box).set()
                 self._threads.pop(box)
                 proc = self._procs.get(box)
                 if proc is not None:
-                    _kill(proc, wait=False)
+                    retired.append(proc)
+        for proc in retired:
+            _kill(proc, wait=False)
 
     def loop(self):
         while not self._halt.is_set():
@@ -467,25 +499,28 @@ class Bus:
         with self._lock:
             for ev in list(self._stop.values()) + list(self._nudge.values()):
                 ev.set()
-            for p in list(self._procs.values()):
-                _kill(p, wait=False)
+            procs = list(self._procs.values())
+        for p in procs:
+            _kill(p, wait=False)
 
 
 def _kill(proc, wait=True):
-    """End a watcher's exec: close its stdin (the watcher exits on EOF), and
-    signal its process group if it lingers. wait=False signals at once, for
-    a caller that must not block (a poke, a retired member)."""
-    try:
-        if proc.stdin:
-            proc.stdin.close()
-    except OSError:
-        pass
+    """End a watcher's exec. wait=True (the stream's own thread, which is the
+    only writer) closes stdin first — the watcher exits on EOF — and signals
+    the process group if it lingers. wait=False (a poke, a retired member: a
+    caller that must never block) signals FIRST and touches nothing that the
+    stream's thread could be holding."""
     if not wait:
         try:
             os.killpg(proc.pid, 15)
         except OSError:
             pass
         return
+    try:
+        if proc.stdin:
+            proc.stdin.close()
+    except OSError:
+        pass
     try:
         proc.wait(1)
     except subprocess.TimeoutExpired:
