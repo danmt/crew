@@ -238,7 +238,7 @@ backup_snapshots() {
 
 # backup_restore DIR [SNAPSHOT] [HOST] — into a dir of the operator's choosing,
 # never over the live stores; then every database is verified against the
-# manifest. The restored tree is the store in clear: it is made 0700 under
+# snapshot's MANIFEST.json. The restored tree is the store in clear: it is made 0700 under
 # umask 077. --to must not be a symlink (one planted at a guessable path would
 # redirect the restore, the chmod and the ownership check alike), its parent
 # must exist, and an existing dir someone else owns is refused.
