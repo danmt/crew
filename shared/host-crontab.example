@@ -1,7 +1,8 @@
 # REFERENCE ONLY since #822: `crew service setup` installs these three jobs as
-# systemd timers (crew-tick, crew-restart, crew-reset), run as the crew account.
-# The lines below are what each timer runs, kept as the readable statement of
-# the schedule.
+# systemd timers (crew-tick, crew-restart, crew-reset), run as the crew account,
+# and the two backup jobs at the end (crew-backup, crew-backup-check), run as
+# root once /etc/crew/backup.env exists (#984). The lines below are what each
+# timer runs, kept as the readable statement of the schedule.
 #
 # The HOST crontab: ONE line per job. All locking, logging and evidence lines
 # live inside the verb — the cron line carries no flock and no redirect, so it
@@ -58,6 +59,16 @@
 # lost with the disk — the store now holds; shared/docs/host-maintenance.md
 # keeps that history and the ordering rule.
 10 5 * * 0 $HOME/.local/bin/crew reset --all
+
+# Backups (#984) — ROOT's crontab, not the operator's: /etc/crew/backup.env
+# and its password file are root's alone. Daily, the host's stores and config
+# to the restic repository; Sunday, thinned to 7 daily, 4 weekly and 6 monthly
+# snapshots, then the repository checked. A failure, or no success in 26 h,
+# opens a sentinel finding: alerted once, and listed in Needs you.
+# shared/docs/host-maintenance.md, Backups, has the setup and the restore drill.
+# Commented out because they belong in `sudo crontab -e`, not in this file:
+#   30 3 * * * /usr/local/bin/crew backup run
+#   50 3 * * 0 /usr/local/bin/crew backup prune && /usr/local/bin/crew backup check
 
 # The real-host drill is operator-attended by construction and is
 # deliberately not scheduled here.

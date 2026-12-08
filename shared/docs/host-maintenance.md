@@ -21,6 +21,8 @@ that keeps the reset useful.
 | every 5 min | `crew tick` | reads each board once, starts members for their work, stops idle boxes (#759) |
 | daily, 04:10 | `crew restart --all` | drains and cycles every roster box that is running; a stopped or paused box is left as it is |
 | Sunday, 05:10 | `crew reset --all` | every box back to its `armed` checkpoint, its memory drained first and written back under the duty lock (#761) |
+| daily, 03:30 | `crew backup run` | as root, once backups are set up: the host's stores and config to the restic repository ([Backups](#backups-984)) |
+| Sunday, 03:50 | `crew backup prune`, then `crew backup check` | as root: thins the snapshots to 7 daily, 4 weekly and 6 monthly, then checks the repository |
 
 `sudo crew service setup` writes and starts them: `crew-tick.timer`,
 `crew-restart.timer` and `crew-reset.timer`, each firing a oneshot
@@ -671,8 +673,8 @@ touches a box, a credential or the policy.
 The planner's two siblings, chairs like it (`crew sentinel init`, `crew
 mechanic init`; `shared/docs/roles.md` has the whole cast). After every host
 pass the tick runs the sentinel's **instruments** (`fleet-floor/server/floor/
-sentinel.py`): ten detectors over every fleet's store and the scheduler, no
-session. A finding opens once, alerts once through the fleet's
+sentinel.py`): eleven detectors over every fleet's store, the scheduler and
+the backups, no session. A finding opens once, alerts once through the fleet's
 `FLEET_FLOOR_ALERT_CHANNEL`, and clears once; `crew sentinel` lists what is
 open. A new finding wakes the **sentinel** chair, which is staged the finding's
 evidence and writes a read-only **diagnosis**; one labelled `needs-action`
@@ -727,3 +729,101 @@ hold's own sentence. A member paused before #898 (the old
 `crew resume` on it lifts it as `crew start` does. `crew up` and `crew
 hire-all` leave every held member alone. `crew tick --dry-run` prints every
 decision and changes nothing.
+
+## Backups (#984)
+
+`crew backup` copies the host's stores and config to a restic repository in a
+Hetzner Object Storage bucket, encrypted, daily, keeping 7 daily, 4 weekly and
+6 monthly snapshots. Plans are not published anywhere; this is the only copy of
+crew's store that leaves the host.
+
+**What a snapshot holds.** One snapshot covers the whole host:
+
+| path in the snapshot | from | what |
+| --- | --- | --- |
+| `fleets/<id>/` | `$CREW_DATA_DIR/fleets/<id>/` | each fleet's definition and its `store/`: `fleet.sqlite` (sessions, duty log, event log, collected outbox messages), wake digests, intent |
+| `state/` | the host state dir | the scheduler's `sched/history.sqlite`, the sentinel's findings, the host job log |
+| `host/` | `host.conf`, `/etc/crew/service.conf` | the host's policy and the service's own settings |
+| `MANIFEST.json` | written by the run | each database's row count per table at the moment of the copy |
+
+Every SQLite database is copied with SQLite's online backup, the same as the
+`sqlite3` shell's `.backup`, into a staging dir first. The copy is one
+consistent state even while the tick or the floor writes, and it includes
+rows still in the `-wal`. A live file copy is never taken. Secrets are left
+out: each fleet's `credentials/`, the engine's App key (`state/engine/`), any
+`*.pem`, `floor.env` and `backup.env`. After a restore the operator sets them
+again (Credentials on the floor, `crew engine set`).
+
+**Setting it up**, once per host, as root:
+
+1. Make a bucket in Hetzner Object Storage and an S3 access key for it.
+2. Write the repository's password to a file only root reads:
+   `install -m 600 /dev/null /etc/crew/backup.password`, then put a long
+   random password in it. Keep a copy off the host too: without it no snapshot
+   can be read.
+3. Write `/etc/crew/backup.env`, mode 600, owned by root. It holds restic's
+   own environment and nothing else:
+
+   ```
+   RESTIC_REPOSITORY=s3:https://fsn1.your-objectstorage.com/<bucket>/crew
+   RESTIC_PASSWORD_FILE=/etc/crew/backup.password
+   AWS_ACCESS_KEY_ID=<access key>
+   AWS_SECRET_ACCESS_KEY=<secret key>
+   ```
+
+   Use your bucket's region endpoint (`fsn1`, `nbg1` or `hel1`). The file is
+   read, never sourced. Any other key is refused, and so is a file or
+   password file that group or others can read.
+4. `sudo crew backup run`. The first run creates the repository.
+5. `sudo crew service setup` again. It enables `crew-backup.timer` (daily,
+   03:30) and `crew-backup-check.timer` (Sunday 03:50: prune, then check), both
+   running as root. Until `backup.env` exists, setup leaves them off and says
+   so, and `crew service check` notes it.
+
+The credentials live only on the crew host. They reach restic's environment
+and nowhere else: never argv, `status.json`, the backup log or the journal, and
+restic output that echoes one is masked.
+
+**The verbs.** All run as root on a service host, except `status`.
+
+| verb | what it does |
+| --- | --- |
+| `crew backup run` | stage, then `restic backup`; records the outcome |
+| `crew backup prune` | `restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6`, then `restic prune` |
+| `crew backup check` | `restic check` |
+| `crew backup restore --to <dir> [--snapshot <id>]` | restores into a new or empty dir outside the live data, then verifies it |
+| `crew backup status [--json]` | the last success and its age, and each operation's last outcome |
+
+One backup operation runs at a time (`state/backup/.lock`). A second one
+exits 4 and records nothing. The backup never takes the host maintenance
+lock, so a long upload does not make the tick skip.
+
+**When it fails.** Each outcome lands in `state/backup/status.json`, which the
+sentinel reads after every host pass. A failed run or check, or no successful
+run in 26 hours, opens a critical `backup:*` finding. A failed prune opens a
+warning that needs a person. The finding alerts once through the fleet's alert
+channel, sits in Needs you until it clears, and clears on the next success.
+`crew backup status` exits 1 in the same cases, and the log is
+`state/backup/backup.log`.
+
+**The restore drill.** Run it after setting backups up, and at every release
+drill:
+
+```
+sudo crew backup restore --to /var/tmp/crew-restore-$(date +%F)
+```
+
+It restores the latest snapshot and checks every database in it. Each one must
+pass `PRAGMA integrity_check` and hold exactly the rows `MANIFEST.json`
+recorded at backup time. The live store's row count is printed beside each,
+since the live store has grown since the backup. Any failure exits 1 and opens
+nothing, so read the `FAIL` line. Delete the scratch dir afterwards.
+`shared/test/cli-backup.sh` runs the same drill against a local repository in
+CI.
+
+**Restoring a host for real.** Stop the service first: `systemctl stop
+'crew-*.timer' crew-floor.service`. Restore to a scratch dir as above and move
+`fleets/` into `$CREW_DATA_DIR/fleets/` and `state/` into the state dir, owned
+by the `crew` account (`chown -R crew:crew`). Put `host/host.conf` back as
+`$CREW_DATA_DIR/host.conf`. Set the credentials again, then `sudo crew service
+setup`.
