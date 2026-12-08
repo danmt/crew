@@ -793,7 +793,8 @@ restic output that echoes one is masked.
 | `crew backup run` | stage, then `restic backup`; records the outcome |
 | `crew backup prune` | `restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6`, then `restic prune` |
 | `crew backup check` | `restic check` |
-| `crew backup restore --to <dir> [--snapshot <id>]` | restores this host's latest snapshot (or the one named) into a new or empty dir of the caller's, outside the live data, then verifies it |
+| `crew backup snapshots` | lists the repository's snapshots: id, time and host |
+| `crew backup restore --to <dir> [--snapshot <id> \| --host <name>]` | restores this host's latest snapshot, another host's latest (`--host`), or one snapshot (`--snapshot`) into a new or empty dir of the caller's, then verifies it. The dir must not be a symlink, its parent must exist, and it must be outside the live data |
 | `crew backup status [--json]` | the last success and its age, and each operation's last outcome |
 
 One backup operation runs at a time (`state/backup/.lock`). A second one
@@ -826,8 +827,18 @@ nothing, so read the `FAIL` line. Delete the scratch dir afterwards.
 `shared/test/cli-backup.sh` runs the same drill against a local repository in
 CI.
 
-**Restoring a host for real.** Stop the service first: `systemctl stop
-'crew-*.timer' crew-floor.service`. Restore to a scratch dir as above and move
+**Restoring a host for real.** Set up `/etc/crew/backup.env` and the password
+file on the new host as above. Stop the service: `systemctl stop 'crew-*.timer' crew-floor.service`. A replacement
+machine usually has a new hostname, and `restore` takes this host's latest
+snapshot by default. So `sudo crew backup snapshots` first: it lists every
+snapshot with the host that took it. Then restore the old machine's latest:
+
+```
+sudo crew backup restore --to "$(sudo mktemp -d /var/tmp/crew-restore.XXXXXX)" --host <old-hostname>
+```
+
+A restore that finds no snapshot for the host prints the same list and
+exits 1. When the restore verifies, move
 `fleets/` into `$CREW_DATA_DIR/fleets/` and `state/` into the state dir, owned
 by the `crew` account (`chown -R crew:crew`). Put `host/host.conf` back as
 `$CREW_DATA_DIR/host.conf`. Set the credentials again, then `sudo crew service

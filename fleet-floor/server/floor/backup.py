@@ -199,7 +199,7 @@ def verify(root, live):
             good = False
             continue
         try:
-            conn = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+            conn = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(path), uri=True)
             integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
             got = table_counts(conn)
             conn.close()
@@ -224,7 +224,7 @@ def verify(root, live):
             lp = os.path.join(live[tree], *rest.split("/"))
             if os.path.isfile(lp):
                 try:
-                    lc = sqlite3.connect("file:%s?mode=ro" % lp, uri=True, timeout=10)
+                    lc = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(lp), uri=True, timeout=10)
                     lrows = sum(table_counts(lc).values())
                     lc.close()
                     note = "; live has %d" % lrows

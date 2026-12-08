@@ -6,6 +6,7 @@
 #   crew backup prune                forget past 7 daily, 4 weekly, 6 monthly; prune
 #   crew backup check                restic check of the repository
 #   crew backup restore --to <dir>   restore a snapshot to <dir> and verify it
+#   crew backup snapshots            list the repository's snapshots and hosts
 #   crew backup status [--json]      the last success, its age, each op's outcome
 #
 # WHAT IS BACKED UP: every fleet's definition and store ($CREW_DATA_DIR/fleets),
@@ -142,7 +143,7 @@ backup_begin() {
   local why
   backup_lock
   if ! why="$(backup_load_env)"; then
-    backup_record "$1" 0 "$why"
+    [ "$1" = snapshots ] || backup_record "$1" 0 "$why"
     backup_log "$1 FAILED: $why"
     die "backup $1: $why"
   fi
@@ -214,15 +215,40 @@ backup_check() {
   echo "backup: the repository checks clean"
 }
 
-# backup_restore DIR [SNAPSHOT] — into a dir of the operator's choosing, never
-# over the live stores; then every database is verified against the manifest.
-# The restored tree is the store in clear: it is made 0700 under umask 077, and
-# an existing dir someone else owns is refused (a predictable path under
-# /var/tmp could have been made by anyone).
+# backup_snapshot_lines — the repository's crew snapshots, oldest first: id,
+# time, host. Configuration already loaded; restic's output already masked.
+backup_snapshot_lines() {
+  if ! backup_restic snapshots --tag "$BACKUP_TAG" --json; then
+    echo "  (restic snapshots failed: $(backup_tail))"
+    return 1
+  fi
+  local rows
+  rows="$(printf '%s\n' "$BACKUP_OUT" | jq -r '.[]? | "  \(.short_id // .id[0:8])  \(.time[0:19] | sub("T"; " "))  \(.hostname)"' 2>/dev/null)"
+  if [ -n "$rows" ]; then printf '%s\n' "$rows"; else echo "  (no snapshot)"; fi
+}
+
+backup_snapshots() {
+  backup_begin snapshots
+  echo "backup: snapshots in the repository (id, time UTC, host)"
+  backup_snapshot_lines || die "backup snapshots: restic snapshots failed"
+}
+
+# backup_restore DIR [SNAPSHOT] [HOST] — into a dir of the operator's choosing,
+# never over the live stores; then every database is verified against the
+# manifest. The restored tree is the store in clear: it is made 0700 under
+# umask 077. --to must not be a symlink (one planted at a guessable path would
+# redirect the restore, the chmod and the ownership check alike), its parent
+# must exist, and an existing dir someone else owns is refused.
 backup_restore() {
-  local to="$1" snap="${2:-}" abs live out rc=0 owner
+  local to="$1" snap="${2:-}" host="${3:-}" abs parent live out rc=0 owner
   umask 077
-  abs="$(realpath -m -- "$to")" || usage_error "backup restore --to $to: not a path"
+  while [ "${#to}" -gt 1 ] && [ "${to%/}" != "$to" ]; do to="${to%/}"; done
+  [ -n "$to" ] || usage_error "backup restore --to: empty"
+  [ ! -L "$to" ] || die "backup restore --to $to: a symlink — restore into a real dir of your own (mktemp -d)"
+  parent="$(dirname -- "$to")"
+  [ -d "$parent" ] || die "backup restore --to $to: $parent does not exist — make the dir first (mktemp -d)"
+  abs="$(cd -- "$parent" && pwd -P)" || die "backup restore --to $to: cannot enter $parent"
+  abs="${abs%/}/$(basename -- "$to")"
   if [ -e "$abs" ]; then
     [ -d "$abs" ] || die "backup restore --to $abs: not a directory"
     owner="$(stat -c %u "$abs")"
@@ -239,19 +265,30 @@ backup_restore() {
     esac
   done
   backup_begin restore
-  if [ -d "$abs" ]; then
+  # mkdir refuses what exists, so nothing can be swapped in between the checks
+  # above and this; an existing dir is ours, checked above, and not a link.
+  if [ -d "$abs" ] && [ ! -L "$abs" ]; then
     chmod 0700 "$abs" || backup_fail restore "cannot chmod $abs"
   else
-    mkdir -p "$(dirname "$abs")" || backup_fail restore "cannot create $(dirname "$abs")"
     mkdir -m 0700 "$abs" || backup_fail restore "cannot create $abs"
   fi
-  # The latest snapshot is THIS host's (run tags it --host "$(hostname)"): a
-  # repository other hosts share must never hand the drill their snapshot.
-  local -a pick=(latest --host "$(hostname)")
+  # The latest snapshot is THIS host's by default (run tags it --host
+  # "$(hostname)"), so a repository other hosts share never hands the drill
+  # theirs; --host names another, the old machine when restoring onto a new one.
+  [ -n "$host" ] || host="$(hostname)"
+  local -a pick=(latest --host "$host")
   [ -z "$snap" ] || pick=("$snap")
-  backup_restic restore "${pick[@]}" --tag "$BACKUP_TAG" --target "$abs" ||
-    backup_fail restore "restic restore failed: $(backup_tail)"
-  echo "backup: restored snapshot ${snap:-latest} of $(hostname) into $abs"
+  if ! backup_restic restore "${pick[@]}" --tag "$BACKUP_TAG" --target "$abs"; then
+    local why
+    why="$(backup_tail)"
+    if [ -z "$snap" ]; then
+      echo "backup: no snapshot of host '$host' restored ($why). The repository holds:"
+      backup_snapshot_lines
+      echo "backup: restore another host's latest with --host <name>, or one snapshot with --snapshot <id>"
+    fi
+    backup_fail restore "restic restore failed: $why"
+  fi
+  echo "backup: restored snapshot ${snap:-latest of $host} into $abs"
   out="$(backup_py verify --root "$abs" --live "fleets=$(fleets_dir)" --live "state=$HOST_STATE_DIR")" || rc=$?
   printf '%s\n' "$out"
   if [ "$rc" -ne 0 ]; then backup_fail restore "the restored tree did not verify: $(grep -m1 '^FAIL' <<<"$out")"; fi

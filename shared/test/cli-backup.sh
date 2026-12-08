@@ -50,16 +50,30 @@ case "$sub" in
   init) mkdir -p "$repo/snapshots" && echo stub >"$repo/config" && echo "created restic repository" ;;
   backup)
     [ -f "$repo/config" ] || exit 10
+    host=""
+    while [ "$#" -gt 0 ]; do case "$1" in --host) host="$2"; shift 2 ;; *) shift ;; esac; done
     id="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-    n="$(find "$repo/snapshots" -mindepth 1 -maxdepth 1 | wc -l)"
-    mkdir -p "$repo/snapshots/$(printf '%04d' "$n")-$id"
-    cp -a . "$repo/snapshots/$(printf '%04d' "$n")-$id/"
+    n="$(find "$repo/snapshots" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+    d="$repo/snapshots/$(printf '%04d' "$n")-$id"
+    mkdir -p "$d" && cp -a . "$d/" && printf '%s\n' "$host" >"$d.host"
     printf '{"message_type":"summary","snapshot_id":"%s"}\n' "$id" ;;
+  snapshots)
+    printf '['; sep=""
+    for d in $(find "$repo/snapshots" -mindepth 1 -maxdepth 1 -type d | sort); do
+      id="${d##*-}"
+      printf '%s{"id":"%s","short_id":"%s","time":"2026-12-08T03:32:00.0Z","hostname":"%s","tags":["crew"]}' \
+        "$sep" "$id" "${id:0:8}" "$(cat "$d.host")"; sep=,
+    done
+    printf ']\n' ;;
   restore)
-    snap="$1"; shift; target=""
-    while [ "$#" -gt 0 ]; do case "$1" in --target) target="$2"; shift 2 ;; *) shift ;; esac; done
-    if [ "$snap" = latest ]; then d="$(find "$repo/snapshots" -mindepth 1 -maxdepth 1 | sort | tail -1)"
-    else d="$(find "$repo/snapshots" -mindepth 1 -maxdepth 1 -name "*-$snap*" | head -1)"; fi
+    snap="$1"; shift; target=""; host=""
+    while [ "$#" -gt 0 ]; do case "$1" in --target) target="$2"; shift 2 ;; --host) host="$2"; shift 2 ;; *) shift ;; esac; done
+    d=""
+    if [ "$snap" = latest ]; then
+      for c in $(find "$repo/snapshots" -mindepth 1 -maxdepth 1 -type d | sort); do
+        [ -z "$host" ] || [ "$(cat "$c.host")" = "$host" ] && d="$c"
+      done
+    else d="$(find "$repo/snapshots" -mindepth 1 -maxdepth 1 -type d -name "*-$snap*" | head -1)"; fi
     [ -n "$d" ] || { echo "Fatal: no snapshot" >&2; exit 1; }
     mkdir -p "$target" && cp -a "$d/." "$target/" ;;
   forget|prune|check) echo "$sub ok" ;;
@@ -74,6 +88,13 @@ if [ -n "\${STUB_FAIL:-}" ] || [ -z "$REAL_RESTIC" ]; then exec "$BIN/restic-stu
 exec "$REAL_RESTIC" "\$@"
 EOF
 chmod +x "$BIN/restic"
+# hostname, so a run can be taken on one machine and restored on "another".
+REAL_HOSTNAME="$(command -v hostname)"
+cat >"$BIN/hostname" <<EOF
+#!/usr/bin/env bash
+if [ -n "\${FAKE_HOST:-}" ]; then echo "\$FAKE_HOST"; else exec "$REAL_HOSTNAME" "\$@"; fi
+EOF
+chmod +x "$BIN/hostname"
 if [ -n "$REAL_RESTIC" ]; then echo "cli-backup: restic is $("$REAL_RESTIC" version | head -1) — a real local repository"
 else echo "cli-backup: restic is not installed — the stub restic (CREW_TEST_RESTIC=stub, or no restic on PATH)"; fi
 
@@ -135,6 +156,10 @@ capture backup restore --to
 t backup-restore-to-without-value-is-2 2 "$RC"
 capture backup status --bogus
 t backup-status-unknown-flag-is-2 2 "$RC"
+capture backup restore --to "$TMP/x" --snapshot abc --host other
+t backup-restore-snapshot-and-host-is-2 2 "$RC"
+capture backup restore --to "$TMP/x" --host
+t backup-restore-host-without-value-is-2 2 "$RC"
 
 # --- before any backup: never run, and no sentinel finding ------------------------
 capture backup status
@@ -277,6 +302,29 @@ if [ -n "$FOREIGN" ]; then
 else
   echo "cli-backup: no empty dir owned by another user here — the foreign-owner refusal is not exercised"
 fi
+# A symlink at --to is refused, with or without a trailing slash, whatever it
+# points at; a dangling one never creates the dir it names (#990 review).
+mkdir -p "$TMP/victim"; chmod 755 "$TMP/victim"; ln -s "$TMP/victim" "$TMP/link"
+capture backup restore --to "$TMP/link"
+t backup-restore-into-a-symlink-is-1 1 "$RC"
+t backup-restore-into-a-symlink-says-so 1 "$(grep -c "backup restore --to $TMP/link: a symlink" <<<"$OUT")"
+capture backup restore --to "$TMP/link/"
+t backup-restore-into-a-symlink-slash-is-1 1 "$RC"
+t backup-restore-symlink-target-untouched "755 0" "$(stat -c %a "$TMP/victim") $(find "$TMP/victim" -mindepth 1 | grep -c . || true)"
+ln -s "$TMP/chosen-by-someone" "$TMP/dangling"
+capture backup restore --to "$TMP/dangling"
+t backup-restore-into-a-dangling-symlink-is-1 1 "$RC"
+t backup-restore-dangling-symlink-creates-nothing no "$([ -e "$TMP/chosen-by-someone" ] && echo yes || echo no)"
+capture backup restore --to "$TMP/no/such/parent"
+t backup-restore-needs-the-parent-to-exist 1 "$(grep -c "$TMP/no/such does not exist" <<<"$OUT")"
+
+# A '#' (or '?', '%') in the path does not cut verify's read-only URI short:
+# no stray database is created beside it.
+capture backup restore --to "$TMP/drill #2"
+t backup-restore-into-a-hash-path-is-0 0 "$RC"
+t backup-restore-hash-path-verifies 1 "$(grep -c '^ok    fleets/alpha/store/fleet.sqlite: integrity ok' <<<"$OUT")"
+t backup-restore-hash-path-leaves-no-stray-file 0 "$(find "$TMP" -maxdepth 1 -name 'drill *' ! -name 'drill #2' | grep -c . || true)"
+
 capture backup restore --to "$FLEETS/alpha/restored"
 t backup-restore-into-the-live-data-is-2 2 "$RC"
 t backup-restore-into-the-live-data-makes-nothing no "$([ -e "$FLEETS/alpha/restored" ] && echo yes || echo no)"
@@ -307,6 +355,21 @@ PY
 )"
 t stage-skips-what-vanished "fleets/beta/fleet.roster fleets/beta/store/fleet.sqlite 1" "$(head -1 <<<"$OUT")"
 t stage-never-creates-a-vanished-database "missing-raised False" "$(sed -n 2p <<<"$OUT")"
+# ...and when it vanishes between the isfile check and the connect.
+OUT="$(PYTHONPATH="$ROOT/fleet-floor/server" python3 - "$TMP/race" <<'PY'
+import os, sys
+from floor import backup
+os.makedirs(sys.argv[1], exist_ok=True)
+src, dst = os.path.join(sys.argv[1], "gone.sqlite"), os.path.join(sys.argv[1], "copy.sqlite")
+backup.os.path.isfile = lambda p: True
+try:
+    backup.copy_db(src, dst)
+    print("copied")
+except FileNotFoundError:
+    print("missing-raised", os.path.exists(src))
+PY
+)"
+t stage-never-creates-a-database-that-vanished-after-the-check "missing-raised False" "$OUT"
 
 # --- prune and check --------------------------------------------------------------
 : >"$TMP/restic-argv"
@@ -321,6 +384,26 @@ t backup-check-is-recorded true "$(status_field .check.ok)"
 capture backup run
 t backup-second-run-is-0 0 "$RC"
 t backup-second-run-does-not-reinitialise 0 "$(grep -c 'initialised' <<<"$OUT" || true)"
+
+# A replacement machine has another hostname. Its default restore finds no
+# snapshot of its own and lists what the repository holds; --host names the
+# old machine (#990 review).
+FAKE_HOST=oldhost capture backup run
+t backup-run-as-another-host-is-0 0 "$RC"
+capture backup snapshots
+t backup-snapshots-is-0 0 "$RC"
+t backup-snapshots-lists-the-old-host 1 "$(grep -cE '^  [0-9a-f]{8}  [0-9-]+ [0-9:]+  oldhost$' <<<"$OUT")"
+t backup-snapshots-lists-this-host 1 "$(grep -cE "^  [0-9a-f]{8}  [0-9-]+ [0-9:]+  $(hostname)$" <<<"$OUT" | sed 's/^[2-9]$/1/')"
+FAKE_HOST=newhost capture backup restore --to "$TMP/new-1"
+t backup-restore-on-a-new-host-is-1 1 "$RC"
+t backup-restore-on-a-new-host-names-it 1 "$(grep -c "^backup: no snapshot of host 'newhost' restored" <<<"$OUT")"
+t backup-restore-on-a-new-host-lists-the-old 1 "$(grep -cE '^  [0-9a-f]{8}  .*  oldhost$' <<<"$OUT")"
+t backup-restore-on-a-new-host-says-host-flag 1 "$(grep -c 'with --host <name>' <<<"$OUT")"
+: >"$TMP/restic-argv"
+FAKE_HOST=newhost capture backup restore --to "$TMP/new-2" --host oldhost
+t backup-restore-host-flag-is-0 0 "$RC"
+t backup-restore-host-flag-picks-that-host 1 "$(grep -c "^restore latest --host oldhost --tag crew --target $TMP/new-2$" "$TMP/restic-argv")"
+t backup-restore-host-flag-verifies 1 "$(grep -c '^backup: verified' <<<"$OUT")"
 
 # --- failures alert, and secrets never show ----------------------------------------
 STUB_FAIL=check capture backup check
