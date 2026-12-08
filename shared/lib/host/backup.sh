@@ -283,7 +283,9 @@ backup_restore() {
     why="$(backup_tail)"
     if [ -z "$snap" ]; then
       echo "backup: no snapshot of host '$host' restored ($why). The repository holds:"
-      backup_snapshot_lines
+      # A repository that cannot list either (down, bad password) must still
+      # reach backup_fail below: set -e would otherwise end the run unrecorded.
+      backup_snapshot_lines || true
       echo "backup: restore another host's latest with --host <name>, or one snapshot with --snapshot <id>"
     fi
     backup_fail restore "restic restore failed: $why"

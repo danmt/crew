@@ -44,7 +44,7 @@ set -u
 repo="$RESTIC_REPOSITORY"
 [ -r "${RESTIC_PASSWORD_FILE:-/nonexistent}" ] || { echo "Fatal: no password" >&2; exit 1; }
 sub="$1"; shift
-case "${STUB_FAIL:-}" in "$sub") echo "Fatal: $sub refused for access key ${AWS_SECRET_ACCESS_KEY:-}" >&2; exit 1 ;; esac
+case " ${STUB_FAIL:-} " in *" $sub "*) echo "Fatal: $sub refused for access key ${AWS_SECRET_ACCESS_KEY:-}" >&2; exit 1 ;; esac
 case "$sub" in
   cat) [ -f "$repo/config" ] || { echo "Fatal: repository does not exist" >&2; exit 10; } ;;
   init) mkdir -p "$repo/snapshots" && echo stub >"$repo/config" && echo "created restic repository" ;;
@@ -404,6 +404,15 @@ FAKE_HOST=newhost capture backup restore --to "$TMP/new-2" --host oldhost
 t backup-restore-host-flag-is-0 0 "$RC"
 t backup-restore-host-flag-picks-that-host 1 "$(grep -c "^restore latest --host oldhost --tag crew --target $TMP/new-2$" "$TMP/restic-argv")"
 t backup-restore-host-flag-verifies 1 "$(grep -c '^backup: verified' <<<"$OUT")"
+# A repository that can neither restore nor list (down, a bad password) is a
+# RECORDED failed restore, not an exit before the record (#990 review).
+t backup-restore-before-unreachable-was-ok true "$(status_field .restore.ok)"
+LOGGED="$(grep -c 'restore FAILED: restic restore failed' "$STATE/backup/backup.log")"
+STUB_FAIL="restore snapshots" capture backup restore --to "$TMP/unreachable"
+t backup-restore-unreachable-is-1 1 "$RC"
+t backup-restore-unreachable-says-snapshots-failed 1 "$(grep -c '^  (restic snapshots failed: ' <<<"$OUT")"
+t backup-restore-unreachable-is-recorded false "$(status_field .restore.ok)"
+t backup-restore-unreachable-is-logged $((LOGGED + 1)) "$(grep -c 'restore FAILED: restic restore failed' "$STATE/backup/backup.log")"
 
 # --- failures alert, and secrets never show ----------------------------------------
 STUB_FAIL=check capture backup check
