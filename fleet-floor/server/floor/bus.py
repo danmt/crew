@@ -155,6 +155,12 @@ def judge(raw, roles, big_size=None):
     mtype = msg.get("type")
     if not isinstance(mtype, str) or not mtype:
         return None, "rejected", "no type"
+    try:
+        mtype.encode("utf-8")
+    except UnicodeEncodeError:
+        # A lone surrogate (`"\ud800"`, what a truncated emoji from JS's
+        # JSON.stringify gives) is a str that no store or reply can encode.
+        return None, "rejected", "type is not valid Unicode"
     for f in ("repo", "ref", "body"):
         if f in msg and not isinstance(msg[f], str):
             return mtype, "rejected", "%s must be a string" % f
@@ -217,6 +223,17 @@ class _Conn:
             self.conn.close()
 
 
+def _storable(*values):
+    """Every str among `values` encodes as UTF-8 (sqlite's own requirement)."""
+    for v in values:
+        if isinstance(v, str):
+            try:
+                v.encode("utf-8")
+            except UnicodeEncodeError:
+                return False
+    return True
+
+
 def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None, big_size=None):
     """Judge one message and append it to the event log, with the reply it
     owes, in one transaction. Returns (verdict, reason, new) — `new` False
@@ -237,6 +254,19 @@ def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None, big_si
         mtype, verdict, reason = None, "rejected", "unreadable: %s" % type(e).__name__
     oversize = big_size is not None or len(raw) > MAX_BYTES
     at = fleet_store.now_iso(now)
+    payload = None if oversize else raw.decode("utf-8", errors="replace")
+    row = (mtype, verdict, reason or None, payload)
+    reply_text = reply_body(msg_id, mtype, "rejected", reason) if verdict == "rejected" else None
+    # THE LINE between a message's fault and the host's: everything a message
+    # puts in the row is checked HERE, before the store is touched. A value no
+    # store can encode is that message's rejection (stored, acked, answered);
+    # an error from the store itself (locked, full, newer) still raises, and
+    # costs the stream, which retries. The payload is decoded with replacement
+    # and the reply is ASCII JSON, so the type and reason are what can fail.
+    if not _storable(*row):
+        mtype, verdict, reason = None, "rejected", "not storable: a field is not valid Unicode"
+        row = (None, verdict, reason, payload)
+        reply_text = reply_body(msg_id, None, "rejected", reason)
     with _Conn(conn, path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -249,12 +279,11 @@ def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None, big_si
             conn.execute(
                 "INSERT INTO events(at, kind, box, roles, msg_id, type, verdict, reason, payload)"
                 " VALUES(?, 'bus-message', ?, ?, ?, ?, ?, ?, ?)",
-                (at, box, ",".join(roles), msg_id, mtype, verdict, reason or None,
-                 None if oversize else raw.decode("utf-8", errors="replace")))
-            if verdict == "rejected":
+                (at, box, ",".join(roles), msg_id) + row)
+            if reply_text is not None:
                 conn.execute(
                     "INSERT OR IGNORE INTO bus_replies(box, name, body, created_at) VALUES(?,?,?,?)",
-                    (box, msg_id + ".reply", reply_body(msg_id, mtype, "rejected", reason), at))
+                    (box, msg_id + ".reply", reply_text, at))
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")

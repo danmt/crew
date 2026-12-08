@@ -539,6 +539,26 @@ sleep 0.5
 sleep 1 | DUTY_DIR="$DL" timeout 5 bash "$WATCH" >/dev/null 2>&1
 t dead-watchers-locks-are-swept-and-its-own-removed 0 "$(find "$DL/outbox" -maxdepth 1 -name '.watch.lock.*' | while read -r l; do kill -0 "${l##*.}" 2>/dev/null || echo "$l"; done | n)"
 
+# --- review round 5: a lone surrogate in a type is a rejection, not a poison
+printf '{"type":"\\ud800"}\n' >"$D/outbox/new/aaa-surrogate.1"
+after2="$(post_as b1 nope --body after-the-surrogate)"
+wait_bus b1 "$D/outbox/cur/$after2"
+t lone-surrogate-type-is-rejected "rejected|type is not valid Unicode" \
+  "$(q "SELECT verdict, reason FROM events WHERE msg_id='aaa-surrogate.1'")"
+t lone-surrogate-type-is-acked yes "$([ -f "$D/outbox/cur/aaa-surrogate.1" ] && echo yes || echo no)"
+t message-after-the-surrogate-is-collected 1 "$(q "SELECT COUNT(*) FROM events WHERE msg_id='$after2'")"
+# The line itself: whatever a message makes unstorable is rejected before the
+# store is touched (here a judge that returns a surrogate reason).
+t unstorable-row-is-a-rejection-not-a-dead-stream "rejected|not storable: a field is not valid Unicode|1" "$(python3 -c '
+import os, sqlite3
+from floor import bus
+bus.judge = lambda raw, roles, big_size=None: ("x", "rejected", "bad \ud800 reason")
+bus.collect("b1", "unstorable.1", b"{}", roles=["builder"])
+c = sqlite3.connect(os.environ["CREW_FLOOR_STORE"])
+v, r = c.execute("SELECT verdict, reason FROM events WHERE msg_id=\"unstorable.1\"").fetchone()
+n = c.execute("SELECT COUNT(*) FROM bus_replies WHERE name=\"unstorable.1.reply\"").fetchone()[0]
+print("%s|%s|%d" % (v, r, n))')"
+
 # --- review round 1: id length -------------------------------------------------
 id121="$(printf 'i%.0s' $(seq 121))"
 id125="$(printf 'j%.0s' $(seq 125))"
