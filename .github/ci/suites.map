@@ -83,6 +83,7 @@ fleet-floor/server/floor/sentinel.py	host-sched,floor-no-browser
 fleet-floor/server/floor/pressure.py	host-sched,floor-no-browser
 fleet-floor/server/floor/store.py	floor-no-browser,host-tick,host-sched,cli-reset,cli-store,cli-lifecycle,bus
 fleet-floor/server/floor/bus.py	bus,floor-no-browser
+fleet-floor/server/floor/fleet.py	floor-no-browser,bus
 fleet-floor/test/stub-box	floor-no-browser,cli-world
 fleet-floor/server/floor/queue.py	floor-no-browser,cli-world
 fleet-floor/*	floor-no-browser

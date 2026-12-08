@@ -8,6 +8,7 @@ outbox/new/). This module keeps one long-lived watcher per member,
 (boxentry.box_exec, as the agent), and reads its stream:
 
     box --MSG <id> <b64>-->  host   judge, append to the event log, then ACK
+    box --BIG <id> <n>---->  host   past the cap: rejected, stored sizeless, ACK
     host --ACK <id>------->  box    the message moves outbox/new/ -> cur/
     host --REPLY <id> <b64>> box    written to inbox/tmp/, renamed into new/
     box --REPLIED <id>---->  host   the reply is marked delivered
@@ -36,10 +37,20 @@ row already there, inserts nothing, and the host acks. A rejected message is
 acked too — it is stored, with the reason, and the reply says why.
 
 SUPERVISION. `Bus.start()` runs one thread per roster member, each running
-the watcher and restarting it whenever it exits (a box asleep fails at once;
-the retry backs off to BACKOFF_MAX_S and resets after a stream that lived).
-The roster is re-read every ROSTER_EVERY_S, so a hired member gets a watcher
-and a retired one loses it. CREW_BUS=0 turns the whole collector off.
+the watcher and restarting it whenever it ends (a box asleep fails at once;
+the retry backs off from BACKOFF_MIN_S to BACKOFF_MAX_S and resets after a
+stream that lived). Whatever ends a stream — the exec exiting, a store error,
+no line for READ_DEADLINE_S (the watcher TICKs every 5 s, so silence is a
+wedged exec or a connection a sleep left half-open), a line past MAX_LINE —
+costs that stream and never the member's collector. The roster is re-read
+every ROSTER_EVERY_S: a hired member gets a watcher, a retired one loses it,
+and a thread that died anyway is started again. `poke(box)` — called when
+the floor's ping tier sees a box come up — ends the backoff at once, so a
+woken box is drained before anything else. CREW_BUS=0 turns it all off.
+
+SIZE. A file past MAX_BYTES comes up as `BIG <id> <bytes>`, never its bytes;
+it is rejected and stored without a payload, because the log keeps forever
+what lands in it.
 
 Stdlib only, like the rest of the floor.
 """
@@ -48,16 +59,36 @@ import base64
 import json
 import os
 import re
+import selectors
 import subprocess
 import threading
 import time
 
 from floor import store as fleet_store
 
+# A name in a maildir: at most 128 characters. A message id leaves room for
+# the `.reply` its answer is named with, so every reply name is a name.
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+MSG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
 MAX_BYTES = 65536
-BACKOFF_MIN_S = 2
-BACKOFF_MAX_S = int(os.environ.get("CREW_BUS_BACKOFF_MAX_S", "30") or 30)
+# The longest line a stream may carry: a MAX_BYTES message in base64, plus
+# its verb and id. A longer one is a broken stream, dropped and restarted.
+MAX_LINE = (MAX_BYTES * 4) // 3 + 512
+
+
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return float(default)
+
+
+BACKOFF_MIN_S = _env_float("CREW_BUS_BACKOFF_MIN_S", 2)
+BACKOFF_MAX_S = _env_float("CREW_BUS_BACKOFF_MAX_S", 30)
+# The watcher TICKs every 5 s (CREW_BUS_RESCAN_S); three missed is a stream
+# that is not coming back on its own.
+READ_DEADLINE_S = _env_float("CREW_BUS_READ_DEADLINE_S", 15)
+POKE_STALE_S = _env_float("CREW_BUS_POKE_STALE_S", 7)
 ROSTER_EVERY_S = 10
 LIVED_S = 60
 WATCH_SCRIPT = "exec ${DUTY_DIR:-$HOME/duty}/bin/crew-outbox-watch.sh"
@@ -97,11 +128,13 @@ def roles_of(box):
 # judging
 # --------------------------------------------------------------------------
 
-def judge(raw, roles):
+def judge(raw, roles, size=None):
     """(type, verdict, reason) for one message's bytes from a member with
-    `roles`. The sender is not an input: it is never read from the message."""
-    if len(raw) > MAX_BYTES:
-        return None, "rejected", "too large: %d bytes, the bus takes at most %d" % (len(raw), MAX_BYTES)
+    `roles`. The sender is not an input: it is never read from the message.
+    `size` is a file's size when the watcher sent only that (past the cap)."""
+    size = len(raw) if size is None else size
+    if size > MAX_BYTES:
+        return None, "rejected", "too large: %d bytes, the bus takes at most %d" % (size, MAX_BYTES)
     try:
         msg = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -153,15 +186,18 @@ class _Conn:
             self.conn.close()
 
 
-def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None):
+def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None, size=None):
     """Judge one message and append it to the event log, with the reply it
     owes, in one transaction. Returns (verdict, reason, new) — `new` False
     when (box, msg_id) was already stored, which is a duplicate to ack, not
-    a second event. Raises on a bad id: nothing is stored or acked for it."""
-    if not NAME_RE.match(msg_id or ""):
+    a second event. Raises on a bad id: nothing is stored or acked for it.
+    A message past MAX_BYTES is stored WITHOUT its payload: the log is
+    append-only, so what lands in it is what it keeps forever."""
+    if not MSG_ID_RE.match(msg_id or ""):
         raise ValueError("bad message id %r" % (msg_id,))
     roles = roles_of(box) if roles is None else list(roles)
-    mtype, verdict, reason = judge(raw, roles)
+    mtype, verdict, reason = judge(raw, roles, size)
+    oversize = (len(raw) if size is None else size) > MAX_BYTES
     at = fleet_store.now_iso(now)
     with _Conn(conn, path) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -176,7 +212,7 @@ def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None):
                 "INSERT INTO events(at, kind, box, roles, msg_id, type, verdict, reason, payload)"
                 " VALUES(?, 'bus-message', ?, ?, ?, ?, ?, ?, ?)",
                 (at, box, ",".join(roles), msg_id, mtype, verdict, reason or None,
-                 raw.decode("utf-8", errors="replace")))
+                 None if oversize else raw.decode("utf-8", errors="replace")))
             if verdict == "rejected":
                 conn.execute(
                     "INSERT OR IGNORE INTO bus_replies(box, name, body, created_at) VALUES(?,?,?,?)",
@@ -221,32 +257,65 @@ def watch_command(box):
     return box_exec(box, "bash", "-lc", WATCH_SCRIPT)
 
 
-def serve_stream(box, proc, roles_for=None, path=None):
+def _readlines(proc, deadline_s, max_line):
+    """Yield the stream's lines (str, no newline). Raises StreamDead when no
+    line arrives for `deadline_s` — the watcher TICKs every RESCAN_S, so a
+    silent stream is a wedged exec, a frozen box or a connection left half-open
+    by a sleep — or when a line outgrows `max_line` bytes. Either way the
+    caller drops the stream and starts another."""
+    fd = proc.stdout.fileno()
+    buf = b""
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_READ)
+        while True:
+            if not sel.select(deadline_s):
+                raise StreamDead("silent for %ss" % deadline_s)
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if len(line) > max_line:
+                    raise StreamDead("a line of %d bytes" % len(line))
+                yield line.decode("utf-8", errors="replace")
+            if len(buf) > max_line:
+                raise StreamDead("a line past %d bytes" % max_line)
+
+
+class StreamDead(Exception):
+    pass
+
+
+def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None):
     """Read one watcher's stream until it ends. Returns the number of
     messages stored. Every line is answered before the next is read, and the
-    owed replies are offered after each, so a reply waits at most one TICK."""
+    owed replies are offered after each, so a reply waits at most one TICK.
+    A store or roster error propagates: the supervisor logs it and restarts."""
     stored = 0
     offered = set()
-    conn = fleet_store.connect(path)
+    deadline_s = READ_DEADLINE_S if deadline_s is None else deadline_s
 
     def send(line):
-        proc.stdin.write(line + "\n")
+        proc.stdin.write((line + "\n").encode("ascii"))
         proc.stdin.flush()
 
-    def offer():
-        for name, body in owed_replies(box, conn=conn):
-            if name in offered:
-                continue
-            send("REPLY %s %s" % (name, base64.b64encode(body.encode("utf-8")).decode("ascii")))
-            offered.add(name)
-
+    conn = fleet_store.connect(path)
     try:
+        def offer():
+            for name, body in owed_replies(box, conn=conn):
+                if name in offered:
+                    continue
+                send("REPLY %s %s" % (name, base64.b64encode(body.encode("utf-8")).decode("ascii")))
+                offered.add(name)
+
         offer()
-        for line in proc.stdout:
-            line = line.rstrip("\n")
+        proc.bus_last_line = time.time()
+        for line in _readlines(proc, deadline_s, MAX_LINE):
+            proc.bus_last_line = time.time()
             if line.startswith("MSG "):
                 parts = line.split(" ", 2)
-                if len(parts) != 3 or not NAME_RE.match(parts[1]):
+                if len(parts) != 3 or not MSG_ID_RE.match(parts[1]):
                     _log("%s: a malformed MSG line was ignored" % box)
                     continue
                 msg_id = parts[1]
@@ -255,19 +324,33 @@ def serve_stream(box, proc, roles_for=None, path=None):
                 except ValueError:
                     _log("%s: %s did not decode; not acked, it will be sent again" % (box, msg_id))
                     continue
-                roles = roles_for(box) if roles_for else None
-                verdict, reason, new = collect(box, msg_id, raw, roles=roles, conn=conn)
-                if new:
-                    stored += 1
-                    _log("%s: %s %s%s" % (box, msg_id, verdict, (" — " + reason) if reason else ""))
-                send("ACK %s" % msg_id)
+                size = None
+            elif line.startswith("BIG "):
+                # The watcher's word for a file past the cap: its size, not
+                # its bytes. Rejected, stored without a payload, acked.
+                parts = line.split(" ")
+                if len(parts) != 3 or not MSG_ID_RE.match(parts[1]) or not parts[2].isdigit():
+                    _log("%s: a malformed BIG line was ignored" % box)
+                    continue
+                msg_id, raw, size = parts[1], b"", int(parts[2])
             elif line.startswith("REPLIED "):
                 name = line[len("REPLIED "):]
                 if NAME_RE.match(name):
                     mark_delivered(box, name, conn=conn)
+                offer()
+                continue
+            else:
+                offer()
+                continue
+            roles = roles_for(box) if roles_for else None
+            verdict, reason, new = collect(box, msg_id, raw, roles=roles, conn=conn, size=size)
+            if new:
+                stored += 1
+                _log("%s: %s %s%s" % (box, msg_id, verdict, (" — " + reason) if reason else ""))
+            send("ACK %s" % msg_id)
             offer()
-    except (BrokenPipeError, OSError, ValueError) as e:
-        _log("%s: stream ended: %s" % (box, e))
+    except (BrokenPipeError, StreamDead) as e:
+        _log("%s: stream dropped: %s" % (box, e))
     finally:
         conn.close()
     return stored
@@ -287,6 +370,7 @@ class Bus:
         self._path = path
         self._threads = {}
         self._stop = {}
+        self._nudge = {}
         self._procs = {}
         self._lock = threading.Lock()
         self._halt = threading.Event()
@@ -297,47 +381,74 @@ class Bus:
         from floor.roster import read_roster
         return [u["box"] for u in read_roster() if u.get("box")]
 
-    def _run(self, box, stop):
+    def _run(self, box, stop, nudge):
         backoff = BACKOFF_MIN_S
         while not stop.is_set() and not self._halt.is_set():
             t0 = time.time()
+            nudge.clear()
+            proc = None
             try:
                 proc = subprocess.Popen(self._command(box), stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        text=True, bufsize=1, start_new_session=True)
-            except OSError as e:
-                _log("%s: watcher did not start: %s" % (box, e))
-                proc = None
-            if proc is not None:
+                                        start_new_session=True)
                 with self._lock:
                     self._procs[box] = proc
-                try:
-                    serve_stream(box, proc, self._roles_for, self._path)
-                finally:
+                serve_stream(box, proc, self._roles_for, self._path)
+            except (Exception, SystemExit) as e:            # noqa: BLE001
+                # Anything — a locked or full store, a store newer than this
+                # crew (connect's SystemExit), a roster that would not read —
+                # costs this stream, never the member's collector.
+                _log("%s: watcher stream failed: %s: %s" % (box, type(e).__name__, e))
+            finally:
+                if proc is not None:
                     with self._lock:
-                        self._procs.pop(box, None)
+                        if self._procs.get(box) is proc:
+                            self._procs.pop(box, None)
                     _kill(proc)
             if time.time() - t0 >= LIVED_S:
                 backoff = BACKOFF_MIN_S
-            if stop.wait(backoff) or self._halt.is_set():
+            # A nudge (the box was just seen to come up) ends the wait early,
+            # so a woken box is drained first, not after the backoff.
+            nudge.wait(backoff)
+            if stop.is_set() or self._halt.is_set():
                 break
-            backoff = min(backoff * 2, BACKOFF_MAX_S)
+            backoff = BACKOFF_MIN_S if nudge.is_set() else min(backoff * 2, BACKOFF_MAX_S)
+
+    def poke(self, box):
+        """The box is up (the floor saw it answer after it did not): start its
+        watcher now. A stream already running but silent past RESCAN-ish is a
+        leftover from before the sleep, so it is dropped and started again."""
+        with self._lock:
+            nudge = self._nudge.get(box)
+            proc = self._procs.get(box)
+        if nudge is not None:
+            nudge.set()
+        if proc is not None and nudge is not None:
+            last = getattr(proc, "bus_last_line", None)
+            if last is not None and time.time() - last > POKE_STALE_S:
+                _kill(proc, wait=False)
 
     def reconcile(self):
         want = set(self.members())
         with self._lock:
-            for box in want - set(self._threads):
-                stop = threading.Event()
-                t = threading.Thread(target=self._run, args=(box, stop), daemon=True,
+            for box in want:
+                t = self._threads.get(box)
+                if t is not None and t.is_alive():
+                    continue
+                if t is not None:
+                    _log("%s: collector thread had died; started again" % box)
+                stop, nudge = threading.Event(), threading.Event()
+                t = threading.Thread(target=self._run, args=(box, stop, nudge), daemon=True,
                                      name="bus-%s" % box)
-                self._threads[box], self._stop[box] = t, stop
+                self._threads[box], self._stop[box], self._nudge[box] = t, stop, nudge
                 t.start()
             for box in set(self._threads) - want:
                 self._stop.pop(box).set()
+                self._nudge.pop(box).set()
                 self._threads.pop(box)
                 proc = self._procs.get(box)
                 if proc is not None:
-                    _kill(proc)
+                    _kill(proc, wait=False)
 
     def loop(self):
         while not self._halt.is_set():
@@ -354,20 +465,29 @@ class Bus:
     def stop(self):
         self._halt.set()
         with self._lock:
-            for s in self._stop.values():
-                s.set()
+            for ev in list(self._stop.values()) + list(self._nudge.values()):
+                ev.set()
             for p in list(self._procs.values()):
-                _kill(p)
+                _kill(p, wait=False)
 
 
-def _kill(proc):
+def _kill(proc, wait=True):
+    """End a watcher's exec: close its stdin (the watcher exits on EOF), and
+    signal its process group if it lingers. wait=False signals at once, for
+    a caller that must not block (a poke, a retired member)."""
     try:
         if proc.stdin:
             proc.stdin.close()
     except OSError:
         pass
+    if not wait:
+        try:
+            os.killpg(proc.pid, 15)
+        except OSError:
+            pass
+        return
     try:
-        proc.wait(5)
+        proc.wait(1)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, 15)

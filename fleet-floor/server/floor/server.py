@@ -762,8 +762,10 @@ def serve(bind, port, user, password, interval):
             threading.Thread(target=fleet.ping_loop, daemon=True).start()
         # The outbox bus (#984): one watcher per member of THIS fleet, so each
         # fleet's child collects its own members and nobody else's.
+        # A box the ping tier sees come up is drained first, not after the
+        # watcher's retry backoff.
         if bus.enabled():
-            bus.Bus().start()
+            fleet.on_box_up.append(bus.Bus().start().poke)
 
     httpd = ThreadingHTTPServer((bind, port), Handler)
     httpd.daemon_threads = True

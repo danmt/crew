@@ -162,6 +162,16 @@ box                                       host (the floor, fleet-floor/server/fl
   message the host stored but never acked. A message sent twice is stored
   once and acked again. The watcher waits on `inotifywait` when
   inotify-tools is installed, and polls every second when it is not.
+- **Supervision.** Anything that ends a stream costs only that stream, never
+  the member's collector, and the watcher is restarted with backoff (2 s up
+  to 30 s). That includes the exec exiting, a store error, 15 s without a
+  line (the watcher TICKs every 5 s), or a line longer than a full message.
+  When the floor's ping tier sees a box come up, it pokes that box's
+  collector, so a woken box is drained first.
+- **Size.** A message is at most 64 KiB, and its id at most 121 characters.
+  The watcher reports a larger file as `BIG <id> <bytes>`. That message is
+  rejected and stored without its payload, because the log keeps what lands
+  in it forever.
 - **Off switch.** `CREW_BUS=0` in the floor's environment turns the
   collector off.
 

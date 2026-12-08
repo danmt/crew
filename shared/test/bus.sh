@@ -78,8 +78,19 @@ t post-writes-one-json-object 'test-ping heavy-duty/crew #1 hello x' \
   "$(jq -r '[.type, .repo, .ref, .body, .extra] | join(" ")' "$D/outbox/new/$id")"
 t post-stamps-id-and-time "$id 1" "$(jq -r '"\(.id) \(.posted_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T"))" | sub("true";"1")' "$D/outbox/new/$id")"
 t post-carries-no-sender 0 "$(jq '[keys[] | select(. == "sender" or . == "from" or . == "box" or . == "member")] | length' "$D/outbox/new/$id")"
-t post-writes-tmp-then-renames-into-new 1 \
-  "$(awk '/>"\$tmp"/ {w=NR} /mv -- "\$tmp" "\$DUTY_DIR\/outbox\/new\// {if (w && NR > w) r=1} END {print r+0}' "$POST")"
+# Observed, not read off the source: a probe `mv` on PATH records the one
+# rename crew post makes, from outbox/tmp/ into outbox/new/, and that new/ held
+# nothing under that name before it.
+mkdir -p "$TMP/mvprobe"
+cat >"$TMP/mvprobe/mv" <<'SH'
+#!/usr/bin/env bash
+src="${*: -2:1}"; dst="${*: -1}"
+printf '%s %s %s\n' "$src" "$dst" "$([ -e "$dst" ] && echo dst-existed || echo dst-new)" >>"$MV_LOG"
+exec /bin/mv "$@"
+SH
+chmod +x "$TMP/mvprobe/mv"
+pid="$(MV_LOG="$TMP/mv.log" PATH="$TMP/mvprobe:$PATH" post_as b1 test-ping)"
+t post-renames-from-tmp-into-new "$D/outbox/tmp/$pid $D/outbox/new/$pid dst-new" "$(cat "$TMP/mv.log")"
 t post-refuses-to-set-its-own-id 2 "$(post_as b1 test-ping --set id=x >/dev/null 2>&1; echo $?)"
 t post-refuses-a-bad-type 2 "$(post_as b1 'Bad Type' >/dev/null 2>&1; echo $?)"
 big="$(head -c 70000 /dev/zero | tr '\0' a)"
@@ -240,7 +251,188 @@ t watcher-refuses-a-path-in-a-reply-name no "$([ -e "$TMP/duty-w/inbox/escape" ]
 t watcher-makes-its-maildirs 6 "$(find "$TMP/duty-w/outbox" "$TMP/duty-w/inbox" -mindepth 1 -maxdepth 1 -type d | n)"
 
 # --- the door: the host enters the box only through box_exec -----------------
-t collector-uses-the-one-door 1 "$(grep -c 'return box_exec(box, "bash", "-lc", WATCH_SCRIPT)' "$SERVER/floor/bus.py")"
-t collector-spells-no-raw-box-exec 0 "$(grep -cE '"box", *"exec"' "$SERVER/floor/bus.py")"
+# shellcheck disable=SC2016  # the watcher's command line, literal: the box expands it
+WS='exec ${DUTY_DIR:-$HOME/duty}/bin/crew-outbox-watch.sh'
+t collector-enters-as-the-agent-on-box-0.11 "box exec --user claude b1 -- bash -lc $WS" \
+  "$(CREW_BOX_ENTRY_MODE=user python3 -c 'from floor import bus; print(" ".join(bus.watch_command("b1")))')"
+t collector-enters-by-stamp-below-box-0.11 "box exec b1 -- bash -lc $WS" \
+  "$(CREW_BOX_ENTRY_MODE=stamp python3 -c 'from floor import bus; print(" ".join(bus.watch_command("b1")))')"
+
+# --- review round 1: supervision ---------------------------------------------
+# sup.py SCENARIO — a Bus over a scripted command, printing what it measured.
+cat >"$TMP/sup.py" <<'PY'
+import os, sqlite3, subprocess, sys, time
+from floor import bus
+scenario, tmp, watch = sys.argv[1], sys.argv[2], sys.argv[3]
+count = os.path.join(tmp, "starts-" + scenario)
+open(count, "w").close()
+
+def starts():
+    return sum(1 for _ in open(count))
+
+def counted(argv):
+    # Each start of the stream leaves a line in `count`, then runs argv.
+    return ["sh", "-c", 'echo x >>"$0"; exec "$@"', count] + argv
+
+def watcher(box):
+    return counted(["env", "DUTY_DIR=%s/duty-%s" % (tmp, box), "bash", watch])
+
+def until(pred, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return pred()
+
+def stored(mid):
+    c = sqlite3.connect(os.environ["CREW_FLOOR_STORE"])
+    return c.execute("SELECT COUNT(*) FROM events WHERE msg_id=?", (mid,)).fetchone()[0]
+
+if scenario == "store-error":
+    # The first stream's roster read fails; the member is still collected.
+    calls = []
+    def roles(box):
+        calls.append(box)
+        if len(calls) == 1:
+            raise RuntimeError("roster unreadable")
+        return ["builder"]
+    mid = sys.argv[4]
+    b = bus.Bus(members=lambda: ["b1"], command=watcher, roles_for=roles).start()
+    ok = until(lambda: stored(mid) == 1, 15)
+    b.stop()
+    print("collected" if ok else "lost", "restarted" if starts() >= 2 else "once")
+elif scenario == "systemexit":
+    # connect() refusing a newer store is a SystemExit; the thread survives it.
+    real = bus.fleet_store.connect
+    n = [0]
+    def connect(path=None, readonly=False):
+        n[0] += 1
+        if n[0] == 1:
+            raise SystemExit("store.py: the store is schema 99")
+        return real(path, readonly)
+    bus.fleet_store.connect = connect
+    mid = sys.argv[4]
+    b = bus.Bus(members=lambda: ["b1"], command=watcher).start()
+    ok = until(lambda: stored(mid) == 1, 15)
+    b.stop()
+    print("collected" if ok else "lost")
+elif scenario == "dead-thread":
+    # A thread that died anyway is replaced by the next reconcile.
+    b = bus.Bus(members=lambda: ["b1"], command=lambda box: counted(["sleep", "30"]))
+    b._run = lambda box, stop, nudge: None      # dies at once
+    b.reconcile(); time.sleep(0.2)
+    first = b._threads["b1"]
+    del b._run
+    b.reconcile()
+    print("replaced" if b._threads["b1"] is not first and until(lambda: starts() >= 1, 5) else "kept")
+    b.stop()
+elif scenario == "silent":
+    # HELLO, then nothing: dropped at the deadline and started again.
+    b = bus.Bus(members=lambda: ["b1"],
+                command=lambda box: counted(["sh", "-c", "echo 'HELLO crew-outbox-watch 1'; exec sleep 300"])).start()
+    ok = until(lambda: starts() >= 3, 15)
+    b.stop()
+    print("restarted" if ok else "hung at %d" % starts())
+elif scenario == "longline":
+    # A line past MAX_LINE drops the stream and stores nothing.
+    big = os.path.join(tmp, "longline")
+    with open(big, "w") as f:
+        f.write("MSG longline.1 " + "A" * (bus.MAX_LINE + 10) + "\n")
+    b = bus.Bus(members=lambda: ["b1"],
+                command=lambda box: counted(["sh", "-c", 'cat "$0"; exec sleep 300', big])).start()
+    ok = until(lambda: starts() >= 2, 15)
+    b.stop()
+    print(("dropped" if ok else "kept"), stored("longline.1"))
+elif scenario == "backoff":
+    # An exec that fails at once is retried, and backs off rather than spins.
+    b = bus.Bus(members=lambda: ["b1"], command=lambda box: counted(["false"])).start()
+    time.sleep(3)
+    b.stop()
+    n = starts()
+    print("bounded" if 3 <= n <= 8 else "starts=%d" % n)
+elif scenario == "poke":
+    # A long backoff, ended by a poke: the box is drained at once.
+    b = bus.Bus(members=lambda: ["b1"], command=lambda box: counted(["false"])).start()
+    until(lambda: starts() >= 1, 5)
+    time.sleep(0.5)
+    t0 = time.time()
+    b.poke("b1")
+    ok = until(lambda: starts() >= 2, 5)
+    b.stop()
+    print("prompt" if ok and time.time() - t0 < 2 else "waited")
+elif scenario == "poke-stale":
+    # A poke drops a stream silent past POKE_STALE_S (a pre-sleep leftover).
+    b = bus.Bus(members=lambda: ["b1"],
+                command=lambda box: counted(["sh", "-c", "echo 'HELLO crew-outbox-watch 1'; exec sleep 300"])).start()
+    until(lambda: starts() >= 1, 5)
+    time.sleep(1.5)
+    b.poke("b1")
+    ok = until(lambda: starts() >= 2, 5)
+    b.stop()
+    print("restarted" if ok else "kept")
+PY
+sup() { CREW_BUS_BACKOFF_MIN_S="${BMIN:-0.3}" CREW_BUS_BACKOFF_MAX_S="${BMAX:-1}" \
+  CREW_BUS_READ_DEADLINE_S="${DL:-15}" CREW_BUS_POKE_STALE_S=1 \
+  python3 "$TMP/sup.py" "$1" "$TMP" "$WATCH" "${2:-}" 2>/dev/null | tail -1; }
+
+m="$(post_as b1 nope --body store-error)"
+t store-error-costs-a-stream-not-the-collector "collected restarted" "$(sup store-error "$m")"
+m="$(post_as b1 nope --body systemexit)"
+t newer-store-systemexit-costs-a-stream-not-the-collector collected "$(sup systemexit "$m")"
+t reconcile-replaces-a-dead-thread replaced "$(sup dead-thread)"
+t silent-stream-is-dropped-at-the-deadline restarted "$(DL=1 sup silent)"
+t overlong-line-drops-the-stream-and-stores-nothing "dropped 0" "$(sup longline)"
+t failing-exec-is-retried-with-backoff bounded "$(BMIN=0.5 BMAX=1 sup backoff)"
+t poke-ends-the-backoff-at-once prompt "$(BMIN=30 BMAX=30 sup poke)"
+t poke-drops-a-stream-silent-since-before-the-sleep restarted "$(BMIN=0.2 sup poke-stale)"
+
+# The floor's ping tier calls the bus for a box that answers after it did not.
+t ping-tier-pokes-a-box-that-came-up "b1" "$(python3 -c '
+from floor.fleet import Fleet
+f = Fleet(60); seen = []
+f.on_box_up.append(seen.append)
+f.notify_up({"b1": {"ok": True}, "r1": {"ok": False}})
+f.notify_up({"b1": {"ok": True}, "r1": {"ok": False}})
+print(" ".join(seen))')"
+
+# --- review round 1: size ----------------------------------------------------
+head -c 70000 /dev/zero | tr '\0' c >"$D/outbox/new/huge.1"
+wait_bus b1 "$D/outbox/cur/huge.1"
+t oversize-file-is-rejected-and-acked "rejected|too large: 70000 bytes, the bus takes at most 65536|" \
+  "$(q "SELECT verdict, reason, payload FROM events WHERE msg_id='huge.1'")"
+t oversize-file-is-answered yes "$([ -f "$D/inbox/new/huge.1.reply" ] && echo yes || echo no)"
+t oversize-collect-stores-no-payload "rejected|" "$(python3 -c '
+import sqlite3, os
+from floor import bus
+bus.collect("b1", "huge.2", b"{\"type\":\"x\",\"body\":\"" + b"a" * 2000000 + b"\"}", roles=["builder"])
+c = sqlite3.connect(os.environ["CREW_FLOOR_STORE"])
+print("|".join("" if v is None else str(v) for v in c.execute("SELECT verdict, payload FROM events WHERE msg_id=\"huge.2\"").fetchone()))')"
+
+# --- review round 1: id length -------------------------------------------------
+id121="$(printf 'i%.0s' $(seq 121))"
+id125="$(printf 'j%.0s' $(seq 125))"
+printf '{"type":"nope"}\n' >"$D/outbox/new/$id121"
+printf '{"type":"nope"}\n' >"$D/outbox/new/$id125"
+wait_bus b1 "$D/inbox/new/$id121.reply"
+t id-of-121-chars-gets-its-reply-delivered 0 "$(q "SELECT COUNT(*) FROM bus_replies WHERE name='$id121.reply' AND delivered_at IS NULL")"
+t id-over-121-chars-is-not-sent 0 "$(q "SELECT COUNT(*) FROM events WHERE msg_id='$id125'")"
+t id-over-121-chars-is-refused-by-collect refused "$(python3 -c '
+from floor import bus
+try:
+    bus.collect("b1", "'"$id125"'", b"{}", roles=["builder"]); print("stored")
+except ValueError:
+    print("refused")')"
+rm -f "$D/outbox/new/$id125"
+
+# --- review round 1: a failing inotifywait does not spin ---------------------
+mkdir -p "$TMP/inostub"
+printf '#!/bin/sh\necho x >>"%s"\nexit 1\n' "$TMP/ino.calls" >"$TMP/inostub/inotifywait"
+chmod +x "$TMP/inostub/inotifywait"
+: >"$TMP/ino.calls"
+sleep 3 | PATH="$TMP/inostub:$PATH" CREW_BUS_POLL_S=0.5 DUTY_DIR="$TMP/duty-ino" \
+  timeout 5 bash "$WATCH" >/dev/null 2>&1
+calls="$(n <"$TMP/ino.calls")"
+t failing-inotifywait-falls-back-to-polling yes "$([ "$calls" -ge 2 ] && [ "$calls" -le 10 ] && echo yes || echo "no ($calls calls in 3s)")"
 
 suite_finish

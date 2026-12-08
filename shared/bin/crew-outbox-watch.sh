@@ -9,6 +9,8 @@
 # OUT (stdout), one line each:
 #   HELLO crew-outbox-watch 1        once, first
 #   MSG <id> <base64 of the file>    a message in outbox/new/
+#   BIG <id> <bytes>                 a file in outbox/new/ past the bus's cap
+#                                    (CREW_BUS_MAX_BYTES): its size, not its bytes
 #   REPLIED <id>                     a reply the host sent is in inbox/new/
 #   TICK                             the stream is alive (every few seconds)
 #
@@ -33,6 +35,7 @@ INBOX="$DUTY_DIR/inbox"
 RESCAN_S="${CREW_BUS_RESCAN_S:-5}"
 REEMIT_S="${CREW_BUS_REEMIT_S:-30}"
 POLL_S="${CREW_BUS_POLL_S:-1}"
+MAX_BYTES="${CREW_BUS_MAX_BYTES:-65536}"
 
 for box_dir in "$OUTBOX" "$INBOX"; do
   for d in tmp new cur; do mkdir -p "$box_dir/$d" || exit 1; done
@@ -46,22 +49,29 @@ say() { { flock 9; printf '%s\n' "$*"; } 9>>"$LOCK"; }
 
 # An id is the file name crew-post.sh gives: nothing else in new/ is a message
 # (a dotfile, an editor's leftover), and nothing the host sends back may name
-# a path outside the maildir.
+# a path outside the maildir. A message id is at most 121 characters, so the
+# `<id>.reply` its answer is named with is still a name (128).
+id_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$ ]]; }
 name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; }
 
 scan_loop() {
-  local f n b64 now last_tick=0 k
+  local f n b64 size now last_tick=0 k
   local -A sent=()
   while :; do
     now="$(date +%s)"
     for f in "$OUTBOX/new"/*; do
       [ -f "$f" ] || continue
       n="${f##*/}"
-      name_ok "$n" || continue
+      id_ok "$n" || continue
       if [ -n "${sent[$n]:-}" ] && [ $((now - sent[$n])) -lt "$REEMIT_S" ]; then continue; fi
       # Moved to cur/ by an ack between the glob and this read: skip it.
-      b64="$(base64 -w0 <"$f" 2>/dev/null)" || continue
-      say "MSG $n $b64" || exit 0       # the host is gone
+      size="$(stat -c %s -- "$f" 2>/dev/null)" || continue
+      if [ "$size" -gt "$MAX_BYTES" ]; then
+        say "BIG $n $size" || exit 0
+      else
+        b64="$(base64 -w0 <"$f" 2>/dev/null)" || continue
+        say "MSG $n $b64" || exit 0     # the host is gone
+      fi
       sent[$n]="$now"
     done
     for k in "${!sent[@]}"; do [ -e "$OUTBOX/new/$k" ] || unset "sent[$k]"; done
@@ -70,7 +80,10 @@ scan_loop() {
       last_tick="$now"
     fi
     if command -v inotifywait >/dev/null 2>&1; then
-      inotifywait -qq -t "$RESCAN_S" -e moved_to -e close_write "$OUTBOX/new" >/dev/null 2>&1 || true
+      # 0 is an arrival and 2 the timeout; anything else (the watch limit
+      # reached, the directory gone) is a wait that did not happen, so poll.
+      inotifywait -qq -t "$RESCAN_S" -e moved_to -e close_write "$OUTBOX/new" >/dev/null 2>&1
+      case $? in 0|2) ;; *) sleep "$POLL_S" ;; esac
     else
       sleep "$POLL_S"
     fi
@@ -86,7 +99,7 @@ while IFS= read -r line; do
   case "$line" in
     "ACK "*)
       n="${line#ACK }"
-      name_ok "$n" || continue
+      id_ok "$n" || continue
       [ -f "$OUTBOX/new/$n" ] && mv -f -- "$OUTBOX/new/$n" "$OUTBOX/cur/$n"
       ;;
     "REPLY "*)
