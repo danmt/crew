@@ -189,7 +189,10 @@ backup_run() {
   cd / || true
   rm -rf -- "$stage"
   [ "$rc" -eq 0 ] || backup_fail run "restic backup failed (exit $rc): $(backup_tail)"
-  snap="$(printf '%s\n' "$BACKUP_OUT" | jq -r 'select(.message_type == "summary") | .snapshot_id // empty' 2>/dev/null | tail -n1)"
+  # BACKUP_OUT carries restic's stderr too (a "retrying after … 503" warning
+  # is plain text): read it line by line and skip what is not JSON, so a
+  # stray line can neither fail jq nor end the run before it is recorded.
+  snap="$(printf '%s\n' "$BACKUP_OUT" | jq -rR 'fromjson? | select(.message_type? == "summary") | .snapshot_id // empty' 2>/dev/null | tail -n1)" || true
   [ -n "$snap" ] || backup_fail run "restic backup named no snapshot"
   backup_record run 1 "" "$snap"
   backup_log "run ok: snapshot ${snap:0:8} ($summary)"
@@ -223,7 +226,7 @@ backup_snapshot_lines() {
     return 1
   fi
   local rows
-  rows="$(printf '%s\n' "$BACKUP_OUT" | jq -r '.[]? | "  \(.short_id // .id[0:8])  \(.time[0:19] | sub("T"; " "))  \(.hostname)"' 2>/dev/null)"
+  rows="$(printf '%s\n' "$BACKUP_OUT" | jq -rR 'fromjson? | .[]? | "  \(.short_id // .id[0:8])  \(.time[0:19] | sub("T"; " "))  \(.hostname)"' 2>/dev/null)" || true
   if [ -n "$rows" ]; then printf '%s\n' "$rows"; else echo "  (no snapshot)"; fi
 }
 

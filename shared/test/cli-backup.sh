@@ -84,6 +84,9 @@ chmod +x "$BIN/restic-stub"
 cat >"$BIN/restic" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"$TMP/restic-argv"
+# STUB_NOISE: a plain-text stderr line beside the JSON, as restic's own
+# "retrying" warning is, in front of the real binary or the stub alike.
+case "\${STUB_NOISE:-}:\${1:-}" in 1:backup|1:snapshots) echo "Save(<data/1a2b3c>) returned error, retrying after 1.2s: 503 SlowDown" >&2 ;; esac
 if [ -n "\${STUB_FAIL:-}" ] || [ -z "$REAL_RESTIC" ]; then exec "$BIN/restic-stub" "\$@"; fi
 exec "$REAL_RESTIC" "\$@"
 EOF
@@ -404,6 +407,14 @@ FAKE_HOST=newhost capture backup restore --to "$TMP/new-2" --host oldhost
 t backup-restore-host-flag-is-0 0 "$RC"
 t backup-restore-host-flag-picks-that-host 1 "$(grep -c "^restore latest --host oldhost --tag crew --target $TMP/new-2$" "$TMP/restic-argv")"
 t backup-restore-host-flag-verifies 1 "$(grep -c '^backup: verified' <<<"$OUT")"
+# restic's plain-text warnings on stderr ride in the same output as its JSON:
+# a run still records its snapshot, and snapshots still lists (#990 review).
+STUB_NOISE=1 capture backup run
+t backup-run-with-a-stderr-warning-is-0 0 "$RC"
+t backup-run-with-a-stderr-warning-names-the-snapshot 1 "$(grep -cE '^backup: snapshot [0-9a-f]{8} — ' <<<"$OUT")"
+t backup-run-with-a-stderr-warning-records-it "$(sed -nE 's/^backup: snapshot ([0-9a-f]{8}) — .*/\1/p' <<<"$OUT")" "$(status_field .last_snapshot | cut -c1-8)"
+STUB_NOISE=1 capture backup snapshots
+t backup-snapshots-with-a-stderr-warning-lists 1 "$(grep -cE '^  [0-9a-f]{8}  .*  oldhost$' <<<"$OUT")"
 # A repository that can neither restore nor list (down, a bad password) is a
 # RECORDED failed restore, not an exit before the record (#990 review).
 t backup-restore-before-unreachable-was-ok true "$(status_field .restore.ok)"
