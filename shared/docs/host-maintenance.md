@@ -21,7 +21,7 @@ that keeps the reset useful.
 | every 5 min | `crew tick` | reads each board once, starts members for their work, stops idle boxes (#759) |
 | daily, 04:10 | `crew restart --all` | drains and cycles every roster box that is running; a stopped or paused box is left as it is |
 | Sunday, 05:10 | `crew reset --all` | every box back to its `armed` checkpoint, its memory drained first and written back under the duty lock (#761) |
-| daily, 03:30 | `crew backup run` | as root, once backups are set up: the host's stores and config to the restic repository ([Backups](#backups-984)) |
+| daily, 03:32 | `crew backup run` | as root, once backups are set up: the host's stores and config to the restic repository ([Backups](#backups-984)) |
 | Sunday, 03:50 | `crew backup prune`, then `crew backup check` | as root: thins the snapshots to 7 daily, 4 weekly and 6 monthly, then checks the repository |
 
 `sudo crew service setup` writes and starts them: `crew-tick.timer`,
@@ -751,7 +751,9 @@ Every SQLite database is copied with SQLite's online backup, the same as the
 consistent state even while the tick or the floor writes, and it includes
 rows still in the `-wal`. A live file copy is never taken. Secrets are left
 out: each fleet's `credentials/`, the engine's App key (`state/engine/`), any
-`*.pem`, `floor.env` and `backup.env`. After a restore the operator sets them
+`*.pem`, `floor.env` and `backup.env`. The tick's per-run scratch dirs
+(`state/sched/run.*`) are skipped, and so is any file that vanishes while the
+run walks the tree. A run that finds no fleets tree, or no database, fails. After a restore the operator sets them
 again (Credentials on the floor, `crew engine set`).
 
 **Setting it up**, once per host, as root:
@@ -776,7 +778,7 @@ again (Credentials on the floor, `crew engine set`).
    password file that group or others can read.
 4. `sudo crew backup run`. The first run creates the repository.
 5. `sudo crew service setup` again. It enables `crew-backup.timer` (daily,
-   03:30) and `crew-backup-check.timer` (Sunday 03:50: prune, then check), both
+   03:32) and `crew-backup-check.timer` (Sunday 03:50: prune, then check), both
    running as root. Until `backup.env` exists, setup leaves them off and says
    so, and `crew service check` notes it.
 
@@ -791,7 +793,7 @@ restic output that echoes one is masked.
 | `crew backup run` | stage, then `restic backup`; records the outcome |
 | `crew backup prune` | `restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6`, then `restic prune` |
 | `crew backup check` | `restic check` |
-| `crew backup restore --to <dir> [--snapshot <id>]` | restores into a new or empty dir outside the live data, then verifies it |
+| `crew backup restore --to <dir> [--snapshot <id>]` | restores this host's latest snapshot (or the one named) into a new or empty dir of the caller's, outside the live data, then verifies it |
 | `crew backup status [--json]` | the last success and its age, and each operation's last outcome |
 
 One backup operation runs at a time (`state/backup/.lock`). A second one
@@ -800,8 +802,9 @@ lock, so a long upload does not make the tick skip.
 
 **When it fails.** Each outcome lands in `state/backup/status.json`, which the
 sentinel reads after every host pass. A failed run or check, or no successful
-run in 26 hours, opens a critical `backup:*` finding. A failed prune opens a
-warning that needs a person. The finding alerts once through the fleet's alert
+run in 26 hours, opens a critical `backup:*` finding. A failed prune, or a
+weekly prune or check that has not run in 8 days, opens a warning that needs a
+person. The finding alerts once through the fleet's alert
 channel, sits in Needs you until it clears, and clears on the next success.
 `crew backup status` exits 1 in the same cases, and the log is
 `state/backup/backup.log`.
@@ -810,10 +813,12 @@ channel, sits in Needs you until it clears, and clears on the next success.
 drill:
 
 ```
-sudo crew backup restore --to /var/tmp/crew-restore-$(date +%F)
+sudo crew backup restore --to "$(sudo mktemp -d /var/tmp/crew-restore.XXXXXX)"
 ```
 
-It restores the latest snapshot and checks every database in it. Each one must
+The scratch dir is the store in clear, so it comes from `mktemp -d`, never a
+predictable path. `restore` refuses a dir another user owns and makes it 0700.
+It restores this host's latest snapshot and checks every database in it. Each one must
 pass `PRAGMA integrity_check` and hold exactly the rows `MANIFEST.json`
 recorded at backup time. The live store's row count is printed beside each,
 since the live store has grown since the backup. Any failure exits 1 and opens

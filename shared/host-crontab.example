@@ -67,7 +67,7 @@
 # opens a sentinel finding: alerted once, and listed in Needs you.
 # shared/docs/host-maintenance.md, Backups, has the setup and the restore drill.
 # Commented out because they belong in `sudo crontab -e`, not in this file:
-#   30 3 * * * /usr/local/bin/crew backup run
+#   32 3 * * * /usr/local/bin/crew backup run
 #   50 3 * * 0 /usr/local/bin/crew backup prune && /usr/local/bin/crew backup check
 
 # The real-host drill is operator-attended by construction and is

@@ -17,9 +17,13 @@ in WAL mode can pair a main file and a -wal from two different moments; that
 is never done here, and the -wal, -shm and -journal sidecars are not staged.
 Every other file is copied as it is. Secrets are left out: each fleet's
 credential pool (`credentials/`), the engine's App key (`state/engine/`), any
-`*.pem`, and this module's own working dir (`state/backup/`). A MANIFEST.json
-at the root records each database's row count per table at the moment of the
-copy.
+`*.pem`, this module's own working dir (`state/backup/`) and the tick's
+per-run scratch dirs (`state/sched/run.*`). A file that vanishes mid-walk
+(the five-minute tick makes and removes files under state/) is skipped, never
+a failed backup. Sources are opened read-only, so a database that vanished is
+never re-created empty in the live tree. Staged databases are mode 0600. A
+MANIFEST.json at the root records each database's row count per table at the
+moment of the copy; a stage with no fleets tree or no database fails.
 
 VERIFY reads a restored tree: every database the manifest names must pass
 `PRAGMA integrity_check` and hold exactly the rows the manifest recorded.
@@ -40,9 +44,11 @@ import sqlite3
 import stat
 import sys
 import time
+import urllib.parse
 from datetime import datetime, timezone
 
 STALE_HOURS = 26          # a daily job, plus two hours of slack
+WEEKLY_STALE_DAYS = 8     # the weekly prune and check, plus a day of slack
 SQLITE_MAGIC = b"SQLite format 3\x00"
 SIDECARS = ("-wal", "-shm", "-journal")
 OPS = ("run", "prune", "check", "restore")
@@ -75,6 +81,8 @@ def _excluded(tree, rel_parts, name):
         return True
     if tree == "state" and rel_parts[:1] and rel_parts[0] in ("backup", "engine"):
         return True
+    if tree == "state" and rel_parts[:1] == ["sched"] and len(rel_parts) >= 2 and rel_parts[1].startswith("run."):
+        return True
     return False
 
 
@@ -84,9 +92,22 @@ def table_counts(conn):
     return {n: conn.execute('SELECT COUNT(*) FROM "%s"' % n.replace('"', '""')).fetchone()[0] for n in names}
 
 
+class StageError(Exception):
+    pass
+
+
 def copy_db(src, dst):
-    """A consistent copy through the online backup API; returns its table counts."""
-    s = sqlite3.connect(src, timeout=60)
+    """A consistent copy through the online backup API; returns its table counts.
+    The source is opened read-only (a URI), so one that vanished raises
+    FileNotFoundError and is never re-created empty."""
+    if not os.path.isfile(src):
+        raise FileNotFoundError(src)
+    try:
+        s = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(src), uri=True, timeout=60)
+    except sqlite3.OperationalError:
+        if not os.path.exists(src):
+            raise FileNotFoundError(src)
+        raise
     try:
         d = sqlite3.connect(dst)
         try:
@@ -95,19 +116,24 @@ def copy_db(src, dst):
             d.execute("PRAGMA journal_mode=DELETE")
             ok = d.execute("PRAGMA quick_check").fetchone()[0]
             if ok != "ok":
-                raise RuntimeError("the staged copy of %s fails quick_check: %s" % (src, ok))
-            return table_counts(d)
+                raise StageError("the staged copy of %s fails quick_check: %s" % (src, ok))
+            counts = table_counts(d)
         finally:
             d.close()
+        os.chmod(dst, 0o600)
+        return counts
     finally:
         s.close()
 
 
 def stage(stage_dir, trees, files):
-    os.makedirs(stage_dir, exist_ok=True)
-    manifest = {"created": _iso(time.time()), "host": socket.gethostname(), "databases": {}, "files": 0}
+    os.makedirs(stage_dir, mode=0o700, exist_ok=True)
+    manifest = {"created": _iso(time.time()), "host": socket.gethostname(), "databases": {}, "files": 0,
+                "skipped": []}
     for tree, src in trees:
         if not os.path.isdir(src):
+            if tree == "fleets":
+                raise StageError("no fleets tree at %s: is this the host's data dir?" % src)
             continue
         for root, dirs, names in os.walk(src):
             rel = os.path.relpath(root, src)
@@ -123,22 +149,33 @@ def stage(stage_dir, trees, files):
                     continue
                 p = os.path.join(root, n)
                 q = os.path.join(out_dir, n)
-                st = os.lstat(p)
-                if stat.S_ISLNK(st.st_mode):
-                    os.symlink(os.readlink(p), q)
-                elif not stat.S_ISREG(st.st_mode):
-                    continue
-                elif n in dbs:
-                    manifest["databases"]["/".join([tree] + parts + [n])] = copy_db(p, q)
-                else:
-                    shutil.copy2(p, q)
-                    manifest["files"] += 1
+                rel = "/".join([tree] + parts + [n])
+                try:
+                    st = os.lstat(p)
+                    if stat.S_ISLNK(st.st_mode):
+                        os.symlink(os.readlink(p), q)
+                    elif not stat.S_ISREG(st.st_mode):
+                        continue
+                    elif n in dbs:
+                        manifest["databases"][rel] = copy_db(p, q)
+                    else:
+                        shutil.copy2(p, q)
+                        manifest["files"] += 1
+                except FileNotFoundError:
+                    # Gone between the walk and the copy: the tick's own churn.
+                    for leftover in (q, q + "-journal"):
+                        if os.path.lexists(leftover):
+                            os.unlink(leftover)
+                    manifest["skipped"].append(rel)
     for dest, src in files:
         if os.path.isfile(src):
             q = os.path.join(stage_dir, dest)
             os.makedirs(os.path.dirname(q), exist_ok=True)
             shutil.copy2(src, q)
             manifest["files"] += 1
+    if not manifest["databases"]:
+        raise StageError("staged no database: nothing worth a snapshot under %s"
+                         % ", ".join(src for _, src in trees))
     with open(os.path.join(stage_dir, "MANIFEST.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, sort_keys=True, indent=1)
     return manifest
@@ -221,6 +258,7 @@ def record(state_dir, op, ok, error="", snapshot="", now=None):
         entry["snapshot"] = snapshot
     st[op] = entry
     if op == "run" and ok:
+        st.setdefault("first_success", entry["at"])
         st["last_success"] = entry["at"]
         if snapshot:
             st["last_snapshot"] = snapshot
@@ -263,6 +301,20 @@ def findings(state_dir, now=None):
         out.append({"kind": "backup", "subject": "check", "severity": "critical",
                     "what": "restic check of the backup repository failed at %s (%s)" % (chk.get("at"), chk.get("error")),
                     "evidence": {"check": chk}})
+    # The weekly jobs: one that has not run in WEEKLY_STALE_DAYS, once backups
+    # have existed that long, is as silent a failure as a failed one (a
+    # skipped run records nothing).
+    first = _epoch(st.get("first_success"))
+    if first and now - first > WEEKLY_STALE_DAYS * 86400:
+        for op in ("prune", "check"):
+            e = st.get(op) or {}
+            if e and not e.get("ok"):
+                continue
+            if not e or now - _epoch(e.get("at")) > WEEKLY_STALE_DAYS * 86400:
+                out.append({"kind": "backup", "subject": op + "-stale", "severity": "warn", "human": True,
+                            "what": "the weekly backup %s has not run in %d days (last: %s)"
+                            % (op, WEEKLY_STALE_DAYS, e.get("at") or "never"),
+                            "evidence": {op: e, "first_success": st.get("first_success")}})
     pr = st.get("prune") or {}
     if pr and not pr.get("ok"):
         out.append({"kind": "backup", "subject": "prune", "severity": "warn", "human": True,
@@ -320,8 +372,14 @@ def main(argv):
         d = _opt(rest, "--stage")
         if not d:
             raise SystemExit("backup.py stage: --stage is required")
-        m = stage(d, _pairs(rest, "--tree"), _pairs(rest, "--file"))
-        print("staged %d files and %d databases" % (m["files"], len(m["databases"])))
+        try:
+            m = stage(d, _pairs(rest, "--tree"), _pairs(rest, "--file"))
+        except (StageError, sqlite3.Error, OSError) as e:
+            print("staging failed: %s" % e)
+            return 1
+        print("staged %d files and %d databases%s" % (
+            m["files"], len(m["databases"]),
+            (", skipped %d that vanished mid-walk" % len(m["skipped"])) if m["skipped"] else ""))
         return 0
     if verb == "verify":
         root = _opt(rest, "--root")

@@ -1302,7 +1302,7 @@ Credential pools, the engine's App key and floor.env are left out.
   run       stage and snapshot; the first run creates the repository
   prune     forget all but 7 daily, 4 weekly and 6 monthly snapshots, then prune
   check     restic check of the repository
-  restore   restore the latest snapshot (or --snapshot <id>) into --to <dir>,
+  restore   restore this host's latest snapshot (or --snapshot <id>) into --to <dir>,
             a new or empty directory outside the live data, then verify every
             database: integrity_check, and the row counts it was backed up with
   status    the last success and its age, and each operation's last outcome;

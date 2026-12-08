@@ -158,16 +158,9 @@ backup_fail() { # OP WHY — record, log, say, exit 1
 
 backup_run() {
   local stage snap summary rc=0
+  # Nothing this run writes is for anyone but its owner (root).
+  umask 077
   backup_begin run
-  # The repository is made on the first run: restic says 10 for "none there".
-  backup_restic cat config || rc=$?
-  if [ "$rc" -eq 10 ]; then
-    backup_restic init || backup_fail run "restic init failed: $(backup_tail)"
-    echo "backup: initialised the repository"
-    backup_log "run: initialised the repository"
-  elif [ "$rc" -ne 0 ]; then
-    backup_fail run "the repository did not open: $(backup_tail)"
-  fi
   stage="$(backup_dir)/stage"
   rm -rf -- "$stage"
   mkdir -m 0700 "$stage" || backup_fail run "cannot create $stage"
@@ -175,7 +168,18 @@ backup_run() {
   [ ! -f "$(policy_file)" ] || files+=(--file "host/host.conf=$(policy_file)")
   [ ! -f "$SERVICE_CONF" ] || files+=(--file "host/service.conf=$SERVICE_CONF")
   summary="$(backup_py stage --stage "$stage" --tree "fleets=$(fleets_dir)" --tree "state=$HOST_STATE_DIR" \
-    ${files[@]+"${files[@]}"} 2>&1)" || { rm -rf -- "$stage"; backup_fail run "staging failed: $(tail -n1 <<<"$summary")"; }
+    ${files[@]+"${files[@]}"} 2>&1)" || { rm -rf -- "$stage"; backup_fail run "$(tail -n1 <<<"$summary")"; }
+  # Staged first, so a host with nothing to back up never makes a repository.
+  # The repository is made on the first run: restic says 10 for "none there".
+  backup_restic cat config || rc=$?
+  if [ "$rc" -eq 10 ]; then
+    backup_restic init || { rm -rf -- "$stage"; backup_fail run "restic init failed: $(backup_tail)"; }
+    echo "backup: initialised the repository"
+    backup_log "run: initialised the repository"
+  elif [ "$rc" -ne 0 ]; then
+    rm -rf -- "$stage"
+    backup_fail run "the repository did not open: $(backup_tail)"
+  fi
   # From inside the stage, so the snapshot's tree is fleets/, state/, host/
   # and MANIFEST.json, and its path is the same every night (restic's parent).
   rc=0
@@ -212,11 +216,20 @@ backup_check() {
 
 # backup_restore DIR [SNAPSHOT] — into a dir of the operator's choosing, never
 # over the live stores; then every database is verified against the manifest.
+# The restored tree is the store in clear: it is made 0700 under umask 077, and
+# an existing dir someone else owns is refused (a predictable path under
+# /var/tmp could have been made by anyone).
 backup_restore() {
-  local to="$1" snap="${2:-latest}" abs live out rc=0
+  local to="$1" snap="${2:-}" abs live out rc=0 owner
+  umask 077
   abs="$(realpath -m -- "$to")" || usage_error "backup restore --to $to: not a path"
-  if [ -e "$abs" ] && [ -n "$(ls -A "$abs" 2>/dev/null)" ]; then
-    die "backup restore --to $abs: not empty — restore into a new or empty directory"
+  if [ -e "$abs" ]; then
+    [ -d "$abs" ] || die "backup restore --to $abs: not a directory"
+    owner="$(stat -c %u "$abs")"
+    [ "$owner" = "$(id -u)" ] ||
+      die "backup restore --to $abs: owned by uid $owner, not by $(id -un) — restore into a dir of your own (mktemp -d)"
+    [ -z "$(ls -A "$abs" 2>/dev/null)" ] ||
+      die "backup restore --to $abs: not empty — restore into a new or empty directory"
   fi
   for live in "$(fleets_dir)" "$HOST_STATE_DIR" "$CREW_DATA_DIR"; do
     [ -d "$live" ] || continue
@@ -226,14 +239,23 @@ backup_restore() {
     esac
   done
   backup_begin restore
-  mkdir -p "$abs" || backup_fail restore "cannot create $abs"
-  backup_restic restore "$snap" --tag "$BACKUP_TAG" --target "$abs" ||
+  if [ -d "$abs" ]; then
+    chmod 0700 "$abs" || backup_fail restore "cannot chmod $abs"
+  else
+    mkdir -p "$(dirname "$abs")" || backup_fail restore "cannot create $(dirname "$abs")"
+    mkdir -m 0700 "$abs" || backup_fail restore "cannot create $abs"
+  fi
+  # The latest snapshot is THIS host's (run tags it --host "$(hostname)"): a
+  # repository other hosts share must never hand the drill their snapshot.
+  local -a pick=(latest --host "$(hostname)")
+  [ -z "$snap" ] || pick=("$snap")
+  backup_restic restore "${pick[@]}" --tag "$BACKUP_TAG" --target "$abs" ||
     backup_fail restore "restic restore failed: $(backup_tail)"
-  echo "backup: restored snapshot $snap into $abs"
+  echo "backup: restored snapshot ${snap:-latest} of $(hostname) into $abs"
   out="$(backup_py verify --root "$abs" --live "fleets=$(fleets_dir)" --live "state=$HOST_STATE_DIR")" || rc=$?
   printf '%s\n' "$out"
   if [ "$rc" -ne 0 ]; then backup_fail restore "the restored tree did not verify: $(grep -m1 '^FAIL' <<<"$out")"; fi
   backup_record restore 1
-  backup_log "restore ok: $snap into $abs, verified"
+  backup_log "restore ok: ${snap:-latest} into $abs, verified"
   echo "backup: verified — every database passes integrity_check and holds the rows it was backed up with"
 }

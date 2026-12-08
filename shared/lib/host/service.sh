@@ -80,7 +80,8 @@ EOF
     tick) verb="tick"; when="*:0/5" ;;
     restart) verb="restart --all"; when="*-*-* 04:10:00" ;;
     reset) verb="reset --all"; when="Sun *-*-* 05:10:00" ;;
-    backup) verb="backup run"; when="*-*-* 03:30:00" ;;
+    # Off the tick's five-minute grid, so a run does not start beside a tick.
+    backup) verb="backup run"; when="*-*-* 03:32:00" ;;
     backup-check) verb="backup prune"; when="Sun *-*-* 03:50:00" ;;
     *) return 1 ;;
   esac

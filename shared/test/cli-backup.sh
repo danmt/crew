@@ -162,6 +162,19 @@ capture backup run
 t backup-open-password-file-is-refused 1 "$(grep -c "$PWFILE is mode 644" <<<"$OUT")"
 chmod 600 "$PWFILE"
 
+# A run that finds nothing worth a snapshot fails (#990 review): no fleets
+# tree (a state dir resolved for the wrong account), or no database in it.
+OUT="$(CREW_FLEETS_DIR="$TMP/nowhere" run_crew backup run 2>&1)"; RC=$?
+t backup-run-without-a-fleets-tree-is-1 1 "$RC"
+t backup-run-without-a-fleets-tree-says-so 1 "$(grep -c "no fleets tree at $TMP/nowhere" <<<"$OUT")"
+mkdir -p "$TMP/bare-fleets/x"; printf 'x claude builder\n' >"$TMP/bare-fleets/x/fleet.roster"
+cp "$ROOT/examples/fleet.conf" "$ROOT/examples/repos.txt" "$TMP/bare-fleets/x/"
+OUT="$(CREW_FLEETS_DIR="$TMP/bare-fleets" CREW_HOST_STATE_DIR="$TMP/bare-state" run_crew backup run 2>&1)"; RC=$?
+t backup-run-with-no-database-is-1 1 "$RC"
+t backup-run-with-no-database-says-so 1 "$(grep -c 'staged no database' <<<"$OUT")"
+t backup-run-with-no-database-is-recorded false "$(jq -r .run.ok "$TMP/bare-state/backup/status.json")"
+t backup-run-with-no-database-makes-no-repository no "$([ -e "$TMP/repo/config" ] && echo yes || echo no)"
+
 # --- a backup while a store is mid-write ------------------------------------------
 # A writer holds alpha's store open in WAL mode with checkpoints off: 40 rows
 # live only in the -wal while `crew backup run` copies the store.
@@ -175,6 +188,8 @@ BG_PID=$!
 for _ in $(seq 1 100); do [ -f "$TMP/writer-ready" ] && break; sleep 0.1; done
 t backup-fixture-has-rows-only-in-the-wal yes "$([ -s "$FLEETS/alpha/store/fleet.sqlite-wal" ] && echo yes || echo no)"
 LIVE_ALPHA="$(count "$FLEETS/alpha/store/fleet.sqlite" 'SELECT COUNT(*) FROM duty_log')"
+mkdir -p "$STATE/sched/run.4242"; printf 'scratch\n' >"$STATE/sched/run.4242/decision"
+: >"$TMP/restic-argv"
 t backup-fixture-alpha-rows 160 "$LIVE_ALPHA"
 
 capture backup run
@@ -182,6 +197,7 @@ t backup-run-is-0 0 "$RC"
 t backup-run-initialises-the-repository 1 "$(grep -c '^backup: initialised the repository' <<<"$OUT")"
 t backup-run-names-the-snapshot 1 "$(grep -cE '^backup: snapshot [0-9a-f]{8} — staged [0-9]+ files and 3 databases$' <<<"$OUT")"
 t backup-run-records-success true "$(status_field .run.ok)"
+t backup-run-tags-this-host 1 "$(grep -c "^backup --tag crew --host $(hostname) --json \.$" "$TMP/restic-argv")"
 t backup-run-records-the-snapshot 64 "$(status_field .last_snapshot | tr -d '\n' | wc -c)"
 t backup-run-leaves-no-stage no "$([ -e "$STATE/backup/stage" ] && echo yes || echo no)"
 t backup-status-file-is-world-readable 644 "$(stat -c %a "$STATE/backup/status.json")"
@@ -197,8 +213,13 @@ t backup-status-json-has-no-findings 0 "$(jq '.findings | length' <<<"$OUT")"
 
 # --- the restore drill ------------------------------------------------------------
 DRILL="$TMP/drill"
-capture backup restore --to "$DRILL"
+: >"$TMP/restic-argv"
+(umask 022; capture backup restore --to "$DRILL"; printf '%s\n' "$RC" >"$TMP/rc"; printf '%s\n' "$OUT" >"$TMP/out")
+RC="$(cat "$TMP/rc")"; OUT="$(cat "$TMP/out")"
 t backup-restore-is-0 0 "$RC"
+t backup-restore-picks-this-hosts-latest 1 "$(grep -c "^restore latest --host $(hostname) --tag crew --target $DRILL$" "$TMP/restic-argv")"
+t backup-restore-dir-is-0700 700 "$(stat -c %a "$DRILL")"
+t backup-restore-databases-are-0600 600 "$(stat -c %a "$DRILL/fleets/alpha/store/fleet.sqlite")"
 t backup-restore-verifies-alpha 1 "$(grep -c '^ok    fleets/alpha/store/fleet.sqlite: integrity ok, [0-9]* tables, [0-9]* rows as backed up; live has ' <<<"$OUT")"
 t backup-restore-verifies-the-history 1 "$(grep -c '^ok    state/sched/history.sqlite: integrity ok, 1 tables, 33 rows as backed up; live has 33$' <<<"$OUT")"
 t backup-restore-says-verified 1 "$(grep -c '^backup: verified' <<<"$OUT")"
@@ -220,6 +241,7 @@ t drill-leaves-out-the-credential-pools 0 "$(find "$DRILL" -path '*credentials*'
 t drill-leaves-out-the-engine-key 0 "$(find "$DRILL" \( -path '*/state/engine*' -o -name '*.pem' \) | grep -c . || true)"
 t drill-has-no-wal-or-shm 0 "$(find "$DRILL" -name '*-wal' -o -name '*-shm' -o -name '*-journal' | grep -c . || true)"
 t drill-has-no-backup-workdir no "$([ -e "$DRILL/state/backup" ] && echo yes || echo no)"
+t drill-leaves-out-the-ticks-run-dirs no "$([ -e "$DRILL/state/sched/run.4242" ] && echo yes || echo no)"
 
 # Verification catches a damaged restore: rows gone, then bytes broken.
 py 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("DELETE FROM duty_log WHERE n < 5"); c.commit()' "$DRILL/fleets/beta/store/fleet.sqlite"
@@ -242,9 +264,49 @@ t verify-not-a-backup-is-1 1 "$RC"
 
 capture backup restore --to "$DRILL"
 t backup-restore-into-a-non-empty-dir-is-1 1 "$RC"
+# A dir another user owns (e.g. one pre-made at a guessable /var/tmp path) is
+# refused even when empty. Any empty dir this account does not own will do.
+FOREIGN=""
+for d in /mnt /srv /media /opt /home/lost+found; do
+  if [ -d "$d" ] && [ "$(stat -c %u "$d")" != "$(id -u)" ] && [ -z "$(ls -A "$d" 2>/dev/null)" ]; then FOREIGN="$d"; break; fi
+done
+if [ -n "$FOREIGN" ]; then
+  capture backup restore --to "$FOREIGN"
+  t backup-restore-into-a-foreign-dir-is-1 1 "$RC"
+  t backup-restore-into-a-foreign-dir-says-whose 1 "$(grep -c "backup restore --to $FOREIGN: owned by uid" <<<"$OUT")"
+else
+  echo "cli-backup: no empty dir owned by another user here — the foreign-owner refusal is not exercised"
+fi
 capture backup restore --to "$FLEETS/alpha/restored"
 t backup-restore-into-the-live-data-is-2 2 "$RC"
 t backup-restore-into-the-live-data-makes-nothing no "$([ -e "$FLEETS/alpha/restored" ] && echo yes || echo no)"
+
+# A file or database that vanishes mid-walk is skipped, never a failed
+# stage; a vanished database is never re-created empty in the live tree.
+OUT="$(PYTHONPATH="$ROOT/fleet-floor/server" python3 - "$FLEETS" "$TMP/stage-vanish" <<'PY'
+import os, shutil, sys
+from floor import backup
+real_copy2, real_copy_db = shutil.copy2, backup.copy_db
+def copy2(p, q, **kw):
+    if p.endswith("fleet.roster") and "/beta/" in p:
+        raise FileNotFoundError(p)
+    return real_copy2(p, q, **kw)
+def copy_db(p, q):
+    if "/beta/" in p:
+        raise FileNotFoundError(p)
+    return real_copy_db(p, q)
+backup.shutil.copy2, backup.copy_db = copy2, copy_db
+m = backup.stage(sys.argv[2], [("fleets", sys.argv[1])], [])
+print(" ".join(sorted(m["skipped"])), len(m["databases"]))
+gone = os.path.join(sys.argv[2], "never.sqlite")
+try:
+    real_copy_db(gone + ".src", gone)
+except FileNotFoundError:
+    print("missing-raised", os.path.exists(gone + ".src"))
+PY
+)"
+t stage-skips-what-vanished "fleets/beta/fleet.roster fleets/beta/store/fleet.sqlite 1" "$(head -1 <<<"$OUT")"
+t stage-never-creates-a-vanished-database "missing-raised False" "$(sed -n 2p <<<"$OUT")"
 
 # --- prune and check --------------------------------------------------------------
 : >"$TMP/restic-argv"
@@ -287,6 +349,20 @@ jq --arg t "$(date -u -d '-30 hours' +%Y-%m-%dT%H:%M:%SZ)" '.last_success = $t |
 t backup-stale-opens-a-finding 1 "$(sentinel | grep -c '^opened	critical	backup:stale		no host backup in 26 h: the last success was ')"
 capture backup status
 t backup-status-when-stale-is-1 1 "$RC"
+
+# A weekly job that never runs — a lock-skipped one records nothing — is
+# flagged after 8 days, once backups have existed that long (#990 review).
+jq --arg old "$(date -u -d '-10 days' +%Y-%m-%dT%H:%M:%SZ)" --arg c "$(date -u -d '-9 days' +%Y-%m-%dT%H:%M:%SZ)" \
+   --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+   '.first_success = $old | .last_success = $now | .run.at = $now | .check.at = $c | .prune.at = $now' \
+  "$STATE/backup/status.json" >"$TMP/st.json" && mv "$TMP/st.json" "$STATE/backup/status.json"
+OPENED="$(sentinel)"
+t backup-weekly-check-not-run-opens-a-warning 1 "$(grep -c '^opened	warn	backup:check-stale		the weekly backup check has not run in 8 days' <<<"$OPENED")"
+t backup-weekly-prune-recent-opens-nothing 0 "$(grep -c 'backup:prune-stale' <<<"$OPENED" || true)"
+t backup-stale-clears-on-a-success 1 "$(grep -c '^cleared	critical	backup:stale' <<<"$OPENED")"
+jq --arg old "$(date -u -d '-2 days' +%Y-%m-%dT%H:%M:%SZ)" 'del(.check) | .first_success = $old' \
+  "$STATE/backup/status.json" >"$TMP/st.json" && mv "$TMP/st.json" "$STATE/backup/status.json"
+t backup-weekly-young-backups-are-not-flagged 0 "$(sentinel | grep -c '^opened.*-stale' || true)"
 
 SECRET_SEEN=0
 for f in "$TMP/restic-argv" "$STATE/backup/status.json" "$STATE/backup/backup.log" "$STATE/sentinel/findings.json" "$STATE/sentinel/log.jsonl"; do

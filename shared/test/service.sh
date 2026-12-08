@@ -118,7 +118,7 @@ t unit-tick-runs-the-cli "ExecStart=$CLI tick" "$(grep '^ExecStart=' "$CREW_SYST
 t unit-restart-is-all "ExecStart=$CLI restart --all" "$(grep '^ExecStart=' "$CREW_SYSTEMD_DIR/crew-restart.service")"
 t unit-skips-and-nothing-are-not-failures 3 "$(cat "$CREW_SYSTEMD_DIR"/crew-{tick,restart,reset}.service | grep -cx 'SuccessExitStatus=3 4')"
 # #984: the backup units run as root — backup.env is root's — daily and weekly.
-t unit-backup-daily-03-30 1 "$(grep -cx 'OnCalendar=\*-\*-\* 03:30:00' "$CREW_SYSTEMD_DIR/crew-backup.timer")"
+t unit-backup-daily-03-32 1 "$(grep -cx 'OnCalendar=\*-\*-\* 03:32:00' "$CREW_SYSTEMD_DIR/crew-backup.timer")"
 t unit-backup-check-sunday-03-50 1 "$(grep -cx 'OnCalendar=Sun \*-\*-\* 03:50:00' "$CREW_SYSTEMD_DIR/crew-backup-check.timer")"
 t unit-backup-runs-as-root 0 "$(cat "$CREW_SYSTEMD_DIR"/crew-backup{,-check}.service | grep -c '^User=' || true)"
 t unit-backup-runs-the-cli "ExecStart=$CLI backup run" "$(grep '^ExecStart=' "$CREW_SYSTEMD_DIR/crew-backup.service")"
