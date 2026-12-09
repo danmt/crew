@@ -102,6 +102,49 @@ disk_level_prev() {
   l="$(awk 'NR == 1 { print $1; exit }' "$(disk_level_file)" 2>/dev/null || true)"
   case "$l" in ok|warn|critical) echo "$l" ;; esac
 }
+# disk_level_held_since — when the pool was last read, as an ISO time, for a
+# level held because it cannot be read now; nothing when there is none.
+disk_level_held_since() {
+  local at
+  at="$(awk 'NR == 1 { print $3; exit }' "$(disk_level_file)" 2>/dev/null || true)"
+  [[ "${at:-}" =~ ^[0-9]+$ ]] || return 0
+  date -u -d "@$at" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true
+}
+# disk_release_log — who released a held level, and when (crew disk release).
+disk_release_log() { printf '%s/release.log\n' "$(disk_dir)"; }
+# disk_release ACTOR — the escape hatch for a level held while the pool cannot
+# be read (a pool renamed, CREW_DISK_POOL wrong, a grant changed): the
+# operator says the pool is not full, the held level goes, and the release is
+# logged. rc 0 and nothing changed when there is nothing held.
+disk_release() {
+  local actor="$1" f line t _u _p
+  f="$(disk_level_file)"
+  read -r t _u _p <<<"$(disk_pool_read || true)"
+  if [ -n "${t:-}" ]; then
+    echo "  nothing to release: the pool $(disk_pool_name) reads now, and its level is read from it (crew disk)"
+    return 0
+  fi
+  if [ "$(disk_level_prev)" != critical ]; then
+    echo "  nothing to release: no level is held"
+    return 0
+  fi
+  line="$(head -1 "$f" 2>/dev/null || true)"
+  printf '%s %s by=%s held=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" "$actor" "${line// /,}" \
+    >>"$(disk_release_log)" || { echo "  REFUSED — the release could not be logged in $(disk_release_log); nothing released"; return 1; }
+  rm -f "$f" || { echo "  FAILED — $f could not be removed"; return 1; }
+  echo "  released: the critical level held since $(date -u -d "@$(awk '{print $3}' <<<"$line")" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo '?') is cleared, by $actor (logged in $(disk_release_log)); the gates pass until the pool $(disk_pool_name) can be read again"
+}
+# disk_released — "AT BY" of the last release, when it came after the last
+# readable level (a release the pool has since overtaken says nothing).
+disk_released() {
+  local l at by
+  l="$(tail -1 "$(disk_release_log)" 2>/dev/null || true)"
+  [ -n "$l" ] || return 0
+  read -r at _ by _ <<<"$l"
+  [ ! -s "$(disk_level_file)" ] || return 0
+  echo "$at ${by#by=}"
+}
+
 disk_level_record() { # LEVEL PCT
   local f; f="$(disk_level_file)"
   mkdir -p "${f%/*}" 2>/dev/null || return 0
@@ -147,7 +190,7 @@ disk_growth_gate() {
   [ "$level" = critical ] || return 0
   read -r _ c <<<"$(disk_marks)"
   if [ "$pct" = "?" ]; then
-    echo "  $1: REFUSED — the storage pool $(disk_pool_name) cannot be read, and its last reading was critical (at ${c}%): $2 until it reads back under (crew disk)"
+    echo "  $1: REFUSED — the storage pool $(disk_pool_name) cannot be read; held at critical since $(disk_level_held_since) (its last reading, past ${c}%): $2 until it reads back under, or the operator releases it (crew disk release)"
   else
     echo "  $1: REFUSED — the storage pool $(disk_pool_name) is ${pct}% used — critical at ${c}%, cleared under $((c - DISK_HYSTERESIS_PTS))%: $2 until then (crew disk)"
   fi
@@ -276,10 +319,15 @@ disk_survey() {
 # root itemizer last recorded (disk/holders.json) ride along, with their age,
 # and fill a snapshot's size where incus could not give one.
 disk_survey_json() {
-  local t="" u="" p level="unknown" pct="" w c b rows="" members trims="" line holders last
+  local t="" u="" p level="unknown" pct="" w c b rows="" members trims="" line holders last held=false released=""
   last="$(head -1 "$(disk_level_file)" 2>/dev/null || true)"
+  # The level the gates act on, read the way they read it (disk_level_now):
+  # the floor and the sentinel are never told a level the gates do not hold.
+  read -r level pct <<<"$(disk_level_now)"
+  [ "$pct" != "?" ] || { held=true; pct=""; }
+  [ "$pct" != "-" ] || pct=""
   read -r t u p <<<"$(disk_pool_read || true)"
-  [ -n "$t" ] && read -r level pct <<<"$(disk_level "$u" "$t" "$(disk_level_prev)")"
+  [ -n "$t" ] || released="$(disk_released)"
   [ -n "$p" ] || p="$(disk_pool_name)"
   read -r w c <<<"$(disk_marks)"
   members="$(disk_members)"
@@ -293,6 +341,7 @@ disk_survey_json() {
   [ -f "$holders" ] && jq -e . "$holders" >/dev/null 2>&1 || holders=/dev/null
   jq -n --arg rows "$rows" --arg members "$members" --arg trims "$trims" \
     --arg t "$t" --arg u "$u" --arg p "$p" --arg level "$level" --arg pct "$pct" --arg last "$last" \
+    --argjson heldlvl "$held" --arg released "$released" \
     --argjson w "$w" --argjson c "$c" --argjson hyst "$DISK_HYSTERESIS_PTS" --argjson now "$(date +%s)" \
     --slurpfile h "$holders" '
     def num: if . == "" then null else (tonumber? // null) end;
@@ -316,7 +365,9 @@ disk_survey_json() {
     | {at: $now, pool: (if $t == "" then {name: $p, readable: false} else
          {name: $p, readable: true, total_bytes: ($t | num), used_bytes: ($u | num), pct: ($pct | num)} end),
        level: $level, marks: {warn_pct: $w, critical_pct: $c, hysteresis_pts: $hyst},
-       blind: ($t == ""),
+       blind: ($t == ""), held: $heldlvl,
+       held_since: (if $heldlvl then ($last | split(" ") | .[2] | tonumber? // null | if . == null then null else todate end) else null end),
+       released: (if $released == "" then null else ($released | split(" ") | {at: .[0], by: .[1]}) end),
        last_readable: ($last | split(" ") | if length >= 3 and (.[0] | test("^(ok|warn|critical)$")) then {level: .[0], pct: (.[1] | tonumber? // null), at: (.[2] | tonumber? // null)} else null end),
        instances_bytes: $inst, snapshots_bytes: $snaps,
        gap_bytes: (if $t == "" then null else (($u | num) - $inst - $snaps) end),
@@ -362,7 +413,8 @@ disk_report() {
     (if .pool.readable then
       "disk — pool \(.pool.name): \(.pool.used_bytes | h) of \(.pool.total_bytes | h) (\(.pool.pct)%) · \(.level | ascii_upcase) (warn \(.marks.warn_pct)% · critical \(.marks.critical_pct)%)",
       "  instances \(.instances_bytes | h) · snapshots \(.snapshots_bytes | h)\(if (.unknown_snapshot_sizes | length) > 0 then " (+ unsized on \(.unknown_snapshot_sizes | join(", ")))" else "" end) · GAP \(.gap_bytes | h) held by nothing an instance accounts for"
-     else "disk — pool \(.pool.name): not readable from this account; the guard is blind (incus storage info)" end),
+     elif .held then "disk — pool \(.pool.name): HELD at critical since \(.held_since // "?"): pool unreadable (last read \(.last_readable.pct // "?")%); nothing that grows disk is admitted until it reads back under, or: crew disk release"
+     else "disk — pool \(.pool.name): not readable from this account; the guard is blind (incus storage info)\(if .released != null then " · a held critical level was released by \(.released.by) at \(.released.at)" else "" end)" end),
     (if .holders != null then "  the gap itemized by root at \(.holders.at) (pool-holders.sh --record)" else empty end),
     "",
     "  \("BOX" | .[0:26] + (" " * (26 - length))) \("STATE" + " " * 4) \("DISK" + " " * 5) \("CAP" + " " * 4) \("SNAPSHOTS" + " " * 21) LAST TRIM",
@@ -400,7 +452,7 @@ disk_guard_pass() {
     fi
   elif [ "$prev" = critical ]; then
     DISK_LEVEL=critical; DISK_PCT="?"
-    echo "disk: pool $(disk_pool_name) cannot be read, and its last reading was CRITICAL — held there until it reads back under"
+    echo "disk: pool $(disk_pool_name) cannot be read — HELD at critical since $(disk_level_held_since), its last reading, until it reads back under or the operator releases it (crew disk release)"
   fi
   # The due members, the longest untrimmed first (never trimmed: 0).
   local at queue=""
@@ -440,7 +492,7 @@ disk_admission_hold() {
   [ "$DISK_LEVEL" = critical ] || return 0
   local c; read -r _ c <<<"$(disk_marks)"
   if [ "$DISK_PCT" = "?" ]; then
-    echo "disk: the storage pool cannot be read, and its last reading was critical (at ${c}%) — nothing that grows disk is admitted"
+    echo "disk: the storage pool cannot be read; held at critical since $(disk_level_held_since) (past ${c}%) — nothing that grows disk is admitted (crew disk release)"
   else
     echo "disk: the storage pool is ${DISK_PCT}% used — critical at ${c}%, cleared under $((c - DISK_HYSTERESIS_PTS))% — nothing that grows disk is admitted"
   fi

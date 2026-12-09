@@ -748,7 +748,7 @@ policy:
 | Level | At | What the guard does |
 | --- | --- | --- |
 | warn | `DISK_WARN_PCT`, 75% | **B1, host reclaim:** deletes each member's snapshots outside the keep list (`armed`, `bootstrapped`, `pristine` and every `gold-*`). This is the host taking back pool space, not a cleanup inside the box. The sentinel opens `disk-warn` |
-| critical | `DISK_CRITICAL_PCT`, 90% | **B3, run less:** the host pass admits nothing and makes no room (every candidate is held, `disk:`); `crew reset --cut` and `crew gold` refuse; `crew new`, `crew create-all` and `crew up` create no box; `crew up`, `crew start`, `crew resume`, `crew restart` and `crew upgrade` start no stopped box (a running one is left running; `crew reset` still restores, which only shrinks a disk). **B4, tell the operator:** the sentinel opens `disk-critical`, which alerts and lands in Needs you |
+| critical | `DISK_CRITICAL_PCT`, 90% | **B3, run less:** the host pass admits nothing and makes no room (every candidate is held, `disk:`); `crew reset --cut` and `crew gold` refuse; `crew new`, `crew create-all` and `crew up` create no box; `crew up`, `crew start`, `crew resume`, `crew restart` and `crew upgrade` start no stopped box, nor do the floor's Restart and wake (a running one is left running; `crew up` and `create-all` hold that box and go on with the rest). Two verbs start a stopped box at critical **on purpose**, because they help recovery: `crew reset` (a restore only shrinks a disk) and `crew unhire` (it starts the box to hand its claims back, then stops it). **B4, tell the operator:** the sentinel opens `disk-critical`, which alerts and lands in Needs you |
 
 B1 here deletes snapshots only. Orphaned volumes and unused cached images are
 itemized by `pool-holders.sh` (below) and left for the operator to delete,
@@ -758,6 +758,22 @@ A level clears only two points under its mark (critical at 90% holds until
 the pool reads under 88%), so a pool at the edge does not flap. A pool that
 cannot be read is not back under: a critical level stays in force, the open
 disk findings stay open, and `disk-blind` opens beside them.
+
+A critical level held that way is shown as **HELD** — in `crew disk` ("held
+at critical since <time>: pool unreadable"), in `crew host --json` and `crew
+disk --json` (`held: true`, `held_since`), and in every refusal. If the pool
+stays unreadable for a reason that is not a full pool (it was renamed,
+`CREW_DISK_POOL` is wrong, the incus grant changed), fix that, or release the
+hold:
+
+    crew disk release
+
+It clears the held level and logs who and when in `<state>/disk/release.log`;
+the gates pass until the pool can be read again, and the sentinel keeps
+`disk-blind` open, saying who released it. A pool that reads needs no
+release: its level is read from it. `crew disk gate <box>` answers what the
+gates would (rc 1 and the refusal); the floor asks it before it starts a
+box.
 
 **Trim (A, the bridge to the host).** Running members are trimmed (`fstrim
 -av` as the guest's root, through the host's `box incus` exec) every

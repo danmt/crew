@@ -104,6 +104,11 @@ chmod +x "$SHIM/incus"
   t hysteresis-89-after-critical-stays-critical "critical 89" "$(disk_level 89 100 critical)"
   t hysteresis-88-after-critical-stays-critical "critical 88" "$(disk_level 88 100 critical)"
   t hysteresis-87-after-critical-clears-to-warn "warn 87" "$(disk_level 87 100 critical)"
+  # Critical falling straight past the warn mark lands on warn, never ok, while
+  # it is inside warn's own margin.
+  t hysteresis-74-after-critical-is-warn "warn 74" "$(disk_level 74 100 critical)"
+  t hysteresis-73-after-critical-is-warn "warn 73" "$(disk_level 73 100 critical)"
+  t hysteresis-72-after-critical-is-ok "ok 72" "$(disk_level 72 100 critical)"
   t hysteresis-89-from-warn-is-warn "warn 89" "$(disk_level 89 100 warn)"
   t hysteresis-73-after-warn-stays-warn "warn 73" "$(disk_level 73 100 warn)"
   t hysteresis-72-after-warn-clears "ok 72" "$(disk_level 72 100 warn)"
@@ -113,7 +118,7 @@ chmod +x "$SHIM/incus"
   rm -f "$DS/pool"
   echo "critical 93 1" >"$(disk_level_file)"
   t blind-after-critical-is-critical "critical ?" "$(disk_level_now)"
-  t blind-after-critical-gate-refuses 1 "$(disk_snapshot_gate b | grep -c 'cannot be read, and its last reading was critical')"
+  t blind-after-critical-gate-refuses 1 "$(disk_snapshot_gate b | grep -c 'cannot be read; held at critical since 1970-01-01T00:00:01Z (its last reading, past 90%): no snapshot is cut until it reads back under, or the operator releases it (crew disk release)')"
   echo "warn 80 1" >"$(disk_level_file)"
   t blind-after-warn-is-unknown "unknown -" "$(disk_level_now)"
   echo "critical 93 1" >"$(disk_level_file)"
@@ -136,7 +141,8 @@ chmod +x "$SHIM/incus"
   DISK_LEVEL=critical DISK_PCT=93
   t admission-held-at-critical "disk: the storage pool is 93% used — critical at 90%, cleared under 88% — nothing that grows disk is admitted" "$(disk_admission_hold)"
   DISK_PCT="?"
-  t admission-held-blind "disk: the storage pool cannot be read, and its last reading was critical (at 90%) — nothing that grows disk is admitted" "$(disk_admission_hold)"
+  echo "critical 93 1" >"$(disk_level_file)"
+  t admission-held-blind "disk: the storage pool cannot be read; held at critical since 1970-01-01T00:00:01Z (past 90%) — nothing that grows disk is admitted (crew disk release)" "$(disk_admission_hold)"
   t human-figure 22.5GiB "$(disk_human $((22 * G + G / 2)))"
   t human-null "?" "$(disk_human null)"
   echo "pure $PASS $FAIL"
@@ -384,15 +390,73 @@ t guard-records-the-level critical "$(awk '{print $1}' "$STATE/disk/level")"
 echo "$((100 * G)) $((89 * G))" >"$DS/pool"
 capture tick --dry-run
 t hysteresis-tick-89-after-critical-holds 1 "$(grep -c '^  a-tri: held — disk: the storage pool is 89% used — critical at 90%, cleared under 88%' <<<"$OUT")"
+# ONE LEVEL: what the floor and the sentinel are told is what the gates hold.
+capture disk gate a-tri
+t gate-89-after-critical-refuses 1 "$RC"
+capture disk --json
+t survey-89-after-critical-is-the-gates-level critical "$(jq -r .level <<<"$OUT")"
+rm -rf "$STATE/sentinel"; sentinel >/dev/null
+t sentinel-89-after-critical-holds-disk-critical true "$(jq -r 'has("disk-critical:default")' "$STATE/sentinel/findings.json")"
 echo "$((100 * G)) $((87 * G))" >"$DS/pool"
 capture tick --dry-run
 t hysteresis-tick-87-clears-the-hold 0 "$(grep -c 'held — disk:' <<<"$OUT")"
 t hysteresis-tick-87-is-warn 1 "$(grep -c '^disk: pool default is 87% used .* — WARN' <<<"$OUT")"
+capture disk gate a-tri
+t gate-87-after-critical-passes 0 "$RC"
+capture disk --json
+t survey-87-after-critical-is-the-gates-level warn "$(jq -r .level <<<"$OUT")"
+sentinel >/dev/null
+t sentinel-87-after-critical-clears-disk-critical false "$(jq -r 'has("disk-critical:default")' "$STATE/sentinel/findings.json")"
+rm -rf "$STATE/sentinel"
 rm -f "$DS/pool"
 capture tick --dry-run
-t blind-tick-after-critical-says-so 1 "$(grep -c '^disk: pool default cannot be read, and its last reading was CRITICAL' <<<"$OUT")"
-t blind-tick-after-critical-holds 1 "$(grep -c '^  a-tri: held — disk: the storage pool cannot be read, and its last reading was critical' <<<"$OUT")"
+t blind-tick-after-critical-says-so 1 "$(grep -c '^disk: pool default cannot be read — HELD at critical since 20' <<<"$OUT")"
+t blind-tick-after-critical-holds 1 "$(grep -c '^  a-tri: held — disk: the storage pool cannot be read; held at critical since 20.*(crew disk release)' <<<"$OUT")"
 t blind-tick-prunes-nothing 0 "$(grep -c 'would delete\|pruned' <<<"$OUT")"
+
+# THE HELD LEVEL IS VISIBLE: the survey, crew disk, the host JSON and the
+# refusal all say it is held, since when, and how it is released.
+capture disk --json
+t held-survey-level critical "$(jq -r .level <<<"$OUT")"
+t held-survey-held true "$(jq -r .held <<<"$OUT")"
+t held-survey-since "$(date -u -d "@$(awk '{print $3}' "$STATE/disk/level")" +%Y-%m-%dT%H:%M:%SZ)" "$(jq -r .held_since <<<"$OUT")"
+t held-survey-last-readable "critical 95" "$(jq -r '"\(.last_readable.level) \(.last_readable.pct)"' <<<"$OUT")"
+capture disk
+t held-disk-text-says-held 1 "$(grep -c '^disk — pool default: HELD at critical since 20.*: pool unreadable (last read 95%).*crew disk release$' <<<"$OUT")"
+capture host --json
+t held-host-json-says-held "critical true" "$(jq -r '"\(.disk.level) \(.disk.held)"' <<<"$OUT")"
+capture disk gate a-tri
+t held-gate-refuses 1 "$RC"
+t held-gate-names-the-release 1 "$(grep -c 'or the operator releases it (crew disk release)' <<<"$OUT")"
+# A lost findings.json still alerts: the held level opens disk-critical.
+rm -rf "$STATE/sentinel"
+S="$(sentinel)"
+t held-sentinel-opens-disk-critical 1 "$(grep -c '^opened	critical	disk-critical:default	' <<<"$S")"
+t held-sentinel-opens-disk-blind 1 "$(grep -c '^opened	warn	disk-blind:default	' <<<"$S")"
+t held-disk-py-cli-shows-disk-blind 1 "$(python3 "$ROOT/fleet-floor/server/floor/disk.py" findings --state "$STATE" | jq '[.[] | select(.kind == "disk-blind")] | length')"
+# THE ESCAPE HATCH: crew disk release clears it, logs who and when.
+CREW_ACTOR=op-tester capture disk release
+t release-exits-0 0 "$RC"
+t release-says-released 1 "$(grep -c '^  released: the critical level held since 20.* is cleared, by op-tester' <<<"$OUT")"
+t release-logs-who 1 "$(grep -c ' by=op-tester held=critical,95,' "$STATE/disk/release.log")"
+t release-clears-the-level 0 "$([ -e "$STATE/disk/level" ] && echo 1 || echo 0)"
+capture disk gate a-tri
+t release-gate-passes 0 "$RC"
+capture tick --dry-run
+t release-tick-holds-nothing-for-the-disk 0 "$(grep -c 'held — disk:' <<<"$OUT")"
+capture disk --json
+t release-survey "unknown false op-tester" "$(jq -r '"\(.level) \(.held) \(.released.by)"' <<<"$OUT")"
+S="$(sentinel)"
+t release-sentinel-clears-disk-critical 1 "$(grep -c '^cleared	critical	disk-critical:default	' <<<"$S")"
+t release-sentinel-keeps-disk-blind-saying-so 1 "$(jq -r '."disk-blind:default".what' "$STATE/sentinel/findings.json" | grep -c 'released by op-tester')"
+rm -rf "$STATE/sentinel"
+capture disk release
+t release-twice-has-nothing-to-release 1 "$(grep -c 'nothing to release: no level is held' <<<"$OUT")"
+echo "$((100 * G)) $((50 * G))" >"$DS/pool"
+capture disk release
+t release-a-readable-pool-has-nothing-to-release 1 "$(grep -c 'nothing to release: the pool default reads now' <<<"$OUT")"
+capture disk gate
+t gate-without-a-box-is-a-usage-error 2 "$RC"
 
 # Every verb that grows the pool asks the gate first, at critical: the gold,
 # a new box, a start, an upgrade's wake. Nothing reaches box.
@@ -412,6 +476,22 @@ t gate-start-at-critical-says-the-tick-will 1 "$(grep -c 'a-tri: on duty; the ho
 capture upgrade a-tri
 t gate-upgrade-at-critical-wakes-nothing 0 "$(calls 'start a-tri')"
 t gate-upgrade-at-critical-says-skipped 1 "$(grep -c 'upgrade SKIPPED on a-tri' <<<"$OUT")"
+# crew up past a refused box: a missing box FIRST is held, and the roster goes
+# on — the running box after it is still reached, and the summary is printed.
+cp "$FLEETS/a/fleet.roster" "$TMP/roster.keep"
+{ echo "a-miss claude builder"; cat "$TMP/roster.keep"; } >"$FLEETS/a/fleet.roster"
+: >"$DS/calls"
+capture up --fleet a
+t up-at-critical-holds-the-missing-box 1 "$(grep -c '^  a-miss: REFUSED — the storage pool default is 95% used.*no box is created' <<<"$OUT")"
+t up-at-critical-creates-nothing 0 "$(calls 'new ')"
+t up-at-critical-starts-nothing 0 "$(calls 'start ')"
+t up-at-critical-reaches-the-running-box-after 1 "$(grep -c 'a-build' <<<"$OUT" | awk '{print ($1 > 0)}')"
+t up-at-critical-prints-its-summary 1 "$(grep -c '^up: 2 box(es) HELD by the disk guard — the pool is past its critical mark: a-miss, a-tri$' <<<"$OUT")"
+capture create-all --fleet a
+t create-all-at-critical-holds-and-goes-on 1 "$(grep -c '^create-all: 1 HELD by the disk guard (a-miss)' <<<"$OUT")"
+t create-all-at-critical-counts-the-rest 1 "$(grep -c '0 created, 2 existing, 0 failed' <<<"$OUT")"
+t create-all-at-critical-exits-1 1 "$RC"
+cp "$TMP/roster.keep" "$FLEETS/a/fleet.roster"
 # Back under: the gold is cut, and its trim comes before its snapshot.
 echo "$((100 * G)) $((50 * G))" >"$DS/pool"
 : >"$DS/calls"

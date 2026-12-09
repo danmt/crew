@@ -749,7 +749,7 @@ CMDS=(
   "restart^<box>... | --all [--force-after <hours>]^Drain and cycle selected boxes; busy boxes are skipped^cmd_restart"
   "resize^<box> [--size s|m|l|xl|default] [--cpu <n>] [--memory <size>] [--disk <size>] [--restart [--force-after <hours>]] [--force] [--dry-run]^Change a member's box size: its roster line, applied stopped or at a graceful restart^cmd_resize"
   "host^[--json]^The host's CPUs, memory and pool beside what every box is allotted^cmd_host"
-  "disk^[--json] | trim <box>... | trim --all^The storage pool against its warn and critical marks, each box's disk, snapshots and last trim, and the gap no instance accounts for; trim a guest now^cmd_disk"
+  "disk^[--json] | trim <box>... | trim --all | release | gate <box> [<what>]^The storage pool against its warn and critical marks, each box's disk, snapshots and last trim, and the gap no instance accounts for; trim a guest now^cmd_disk"
   "operator^list | add <name> [--generate] | rm <name>^The floor's logins, one per person: the password on stdin, stored hashed, never read back^cmd_operator"
   "planner^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--login <gh-login>]]^The host's planner of fleets: make its reserved fleet and member, or say where it stands^cmd_planner"
   "sentinel^[--json] | init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl]^The sentinel: its instruments' open findings, or make the chair that diagnoses them; it never acts^cmd_sentinel"
@@ -1332,7 +1332,15 @@ critical mark the host pass admits nothing, no snapshot is cut ('crew reset
 --cut', 'crew gold'), no box is created and no stopped box started ('crew
 new', 'up', 'start', 'resume', 'restart', 'upgrade'), and the sentinel opens a
 critical finding: alerted once, and listed in Needs you. A level clears two
-points under its mark; a pool that cannot be read keeps a critical level.
+points under its mark; a pool that cannot be read keeps a critical level,
+shown as HELD in 'crew disk', until it reads back under.
+
+  crew disk release   clear a critical level held while the pool cannot be
+                      read (a pool renamed, CREW_DISK_POOL wrong, a grant
+                      changed); logged with who and when in the disk state
+  crew disk gate <box> [<what>]
+                      rc 1 and the refusal when the pool would refuse growth
+                      for <box>; the floor's start and wake ask it
 
 Running guests are trimmed (fstrim -av, as the guest's root) every
 DISK_TRIM_HOURS (24; 0 is off) and before every snapshot crew cuts, so space a
@@ -3152,12 +3160,15 @@ cmd_create_all() {
   max_args create-all 0 "$@"
   need_box
   require_operator_config "crew create-all"
-  local name agent role from made=0 existing=0 failed=0 failed_names=""
+  local name agent role from made=0 existing=0 failed=0 failed_names="" held=0 held_names=""
   while read -r name agent role from; do
     validate_profiles "$agent" "$role"
     if box_exists "$name"; then
       echo "$name: exists"
       existing=$((existing + 1))
+    elif ! disk_growth_gate "$name" "no box is created"; then
+      # The disk guard (#993): held, and the rest of the roster goes on.
+      held=$((held + 1)); held_names="${held_names}${held_names:+, }$name"
     else
       if create_box "$name" "$agent" "$role" "$from"; then
         made=$((made + 1))
@@ -3168,6 +3179,9 @@ cmd_create_all() {
     fi
   done < <(read_roster)
   echo
+  if [ "$held" -ne 0 ]; then
+    echo "create-all: $held HELD by the disk guard ($held_names) — the pool is past its critical mark; re-run once it is back under (crew disk)"
+  fi
   if [ "$failed" -eq 0 ] && [ "$existing" -eq 0 ]; then
     echo "$made created. Next: log each new box into GitHub (crew login <box> gh, or the floor's Credentials;"
   else
@@ -3175,7 +3189,7 @@ cmd_create_all() {
     echo "Next: log each new box into GitHub (crew login <box> gh, or the floor's Credentials;"
   fi
   echo "a token on stdin, never read back), then 'crew hire-all', then each agent: crew login <box> agent."
-  if [ "$failed" -ne 0 ]; then return 1; fi
+  if [ "$failed" -ne 0 ] || [ "$held" -ne 0 ]; then return 1; fi
 }
 
 cmd_hire() {
@@ -3371,7 +3385,7 @@ cmd_up() {
   # same "once, not per box" property.
   resolve_engine HEAD
   local name agent role from state failed=0 skipped=0 skipped_names="" rc conv
-  local new_box=0 would_create=0 would_start=0 would_hire=0
+  local new_box=0 would_create=0 would_start=0 would_hire=0 disk_held=0 disk_held_names=""
   foreign_actor_check
   while read -r name agent role from; do
     [ -z "$only" ] || [ "$name" = "$only" ] || continue
@@ -3398,6 +3412,10 @@ cmd_up() {
       if [ "$dry" -eq 1 ]; then
         echo "$name: WOULD create ($agent/$role${from:+ from $from})"
         would_create=$((would_create + 1))
+      elif ! disk_growth_gate "$name" "no box is created"; then
+        # The disk guard (#993): this box is held, the rest of the roster goes on.
+        disk_held=$((disk_held + 1)); disk_held_names="${disk_held_names}${disk_held_names:+, }$name"
+        continue
       else
         create_box "$name" "$agent" "$role" "$from"
       fi
@@ -3411,7 +3429,10 @@ cmd_up() {
           echo "$name: WOULD start"
           would_start=$((would_start + 1))
         elif ! disk_growth_gate "$name" "it is not started"; then
-          :   # the disk guard (#993): said above; the host tick starts it once the pool is back under
+          # The disk guard (#993): said above; not hired stopped, and the rest
+          # of the roster goes on. The host tick starts it once back under.
+          disk_held=$((disk_held + 1)); disk_held_names="${disk_held_names}${disk_held_names:+, }$name"
+          continue
         else
           sched_start_note "$name"
           box start "$name" </dev/null
@@ -3463,6 +3484,12 @@ cmd_up() {
   if [ "$dry" -eq 0 ] && [ "$failed" -ne 0 ]; then
     echo
     echo "up: $failed box(es) could NOT be hired — see the errors above"
+  fi
+
+  if [ "$disk_held" -ne 0 ]; then
+    echo
+    echo "up: $disk_held box(es) HELD by the disk guard — the pool is past its critical mark: $disk_held_names"
+    echo "    re-run crew up once it is back under (crew disk)"
   fi
 
   if [ "$dry" -eq 0 ]; then
@@ -4034,6 +4061,22 @@ cmd_disk() {
         disk_trim "$b" || rc=1
       done
       return "$rc" ;;
+    release)
+      # The escape hatch for a critical level held while the pool cannot be
+      # read (#993): logged with who and when.
+      shift
+      [ "$#" -eq 0 ] || usage_error "usage: crew disk release"
+      require_operator_config "crew disk release"
+      disk_release "${CREW_ACTOR:-${SUDO_USER:-$(id -un)}}"
+      return ;;
+    gate)
+      # The gate every growth path asks, for a caller that is not this
+      # script — the floor's start and wake (#993). rc 1 and the refusal when
+      # the pool is past its critical mark (or held there); rc 0 otherwise.
+      shift
+      { [ "$#" -ge 1 ] && [ "$#" -le 2 ]; } || usage_error "usage: crew disk gate <box> [<what is refused>]"
+      disk_growth_gate "$1" "${2:-it is not started}"
+      return ;;
     --json) json=1; shift; [ "$#" -eq 0 ] || usage_error "usage: $(synopsis_of disk)" ;;
     "") : ;;
     -h|--help) show_help disk; return 0 ;;
@@ -5040,6 +5083,8 @@ restore_box() { # NAME
   # checkpoint's — a re-run would carry THOSE as if they were live.
   local creds_lost=""
   [ -z "$creds" ] || creds_lost=" — and its live credentials, read before the restore, did not go back: it holds the checkpoint's (set them again with crew login $name gh|agent once it answers)"
+  # Not asked of the disk guard (#993), deliberately: a restore only shrinks
+  # a disk, so a reset helps a full pool recover.
   if ! box start "$name" </dev/null; then
     echo "  $name: FAILED — restored to $RESET_LABEL but the start failed; start it with: box start $name${creds_lost} — and the store HOLDS its memory until a reset writes it back (its pulls land only the log meanwhile): re-run crew reset $name"
     return 1
@@ -6483,6 +6528,8 @@ cmd_unhire() {
   case "$st" in
     frozen) member_thaw "$b" >/dev/null 2>&1 || die "$b is frozen and could not be thawed to hand back its claims" ;;
     stopped)
+      # Not asked of the disk guard (#993), deliberately: unhiring helps a
+      # full pool recover — the box is started once and then stopped.
       echo "  $b: starting it once, to hand back its claims as itself"
       box start "$b" </dev/null || die "$b could not be started — off duty on the host, but its claims still name it"
       tick_box_ready "$b" "$HOST_TICK_READY_S" || die "$b did not answer within ${HOST_TICK_READY_S}s — off duty on the host, but its claims still name it; re-run 'crew unhire $b'" ;;

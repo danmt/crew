@@ -21,7 +21,10 @@ writes it is not running) or one whose pool could not be read gives no new
 level, so it never clears a level: the disk findings already open stay open,
 and `disk-blind` opens beside them to say the reading is gone. A host that
 never had a disk finding gets none for being blind (a restricted grant may
-never read its pool). The levels themselves carry hysteresis: the guard keeps
+never read its pool) — unless the gates hold its level at critical (the
+survey's `held`), which opens disk-critical so a lost findings.json still
+alerts. A level the operator released (`crew disk release`) leaves disk-blind
+alone. The levels themselves carry hysteresis: the guard keeps
 a level until the pool is two points under its mark (disk.sh).
 
     disk.py findings --state <dir>     the findings as JSON, for a fixture
@@ -47,23 +50,43 @@ def load(state_dir):
         return None
 
 
-def _blind(s, was, now, why):
-    """The open disk findings, kept, and disk-blind beside them; nothing when
-    none was open."""
-    kept = [dict(f) for f in (was or {}).values()
-            if f.get("kind") in ("disk-warn", "disk-critical")]
-    if not kept:
+def _blind(s, was, now, why, fresh):
+    """While the reading is gone: the open disk findings, kept, and disk-blind
+    beside them. A fresh survey whose level the gates HOLD at critical opens
+    disk-critical even when nothing was open (a lost findings.json still
+    alerts); one the operator released (crew disk release) keeps disk-blind
+    alone. Nothing when nothing is open, held or released."""
+    s = s or {}
+    pool = (s.get("pool") or {}).get("name") or "pool"
+    last = s.get("last_readable") or {}
+    released = s.get("released") if fresh else None
+    kept = [] if released else [
+        {"kind": f["kind"], "subject": f["subject"], "severity": f["severity"],
+         "what": f["what"], "evidence": f.get("evidence") or {},
+         "human": f.get("needs_human", False)}
+        for f in (was or {}).values() if f.get("kind") in ("disk-warn", "disk-critical")]
+    held = fresh and s.get("held") and s.get("level") == "critical"
+    if held and not any(f["kind"] == "disk-critical" for f in kept):
+        kept.append({"kind": "disk-critical", "subject": pool, "severity": "critical",
+                     "what": "the storage pool %s cannot be read, and the gates hold it at critical since %s "
+                             "(its last reading, %s%%): nothing is admitted and no snapshot cut until it reads "
+                             "back under, or the operator releases it (crew disk release)"
+                             % (pool, s.get("held_since") or "?", last.get("pct", "?")),
+                     "evidence": {"held_since": s.get("held_since"), "last_readable": last or None},
+                     "human": True})
+    if not kept and not released:
         return []
-    out = [{"kind": f["kind"], "subject": f["subject"], "severity": f["severity"],
-            "what": f["what"], "evidence": f.get("evidence") or {},
-            "human": f.get("needs_human", False)} for f in kept]
-    last = (s or {}).get("last_readable") or {}
-    out.append({"kind": "disk-blind", "subject": kept[0]["subject"], "severity": "warn",
-                "what": "the storage pool reading is %s; the disk findings stay open until a reading clears them%s"
-                        % (why, (" (last read %s at %s%%)" % (last.get("level"), last.get("pct"))) if last else ""),
-                "evidence": {"why": why, "last_readable": last or None, "survey_at": (s or {}).get("at")},
-                "human": True})
-    return out
+    subject = kept[0]["subject"] if kept else pool
+    what = "the storage pool reading is %s; the disk findings stay open until a reading clears them%s" % (
+        why, (" (last read %s at %s%%)" % (last.get("level"), last.get("pct"))) if last else "")
+    if released:
+        what = "the storage pool reading is %s; the held critical level was released by %s at %s (crew disk release)" % (
+            why, released.get("by"), released.get("at"))
+    kept.append({"kind": "disk-blind", "subject": subject, "severity": "warn", "what": what,
+                 "evidence": {"why": why, "last_readable": last or None, "survey_at": s.get("at"),
+                              "held": bool(held), "released": released},
+                 "human": True})
+    return kept
 
 
 def findings(state_dir, now=None, was=None):
@@ -72,12 +95,12 @@ def findings(state_dir, now=None, was=None):
     now = now or time.time()
     s = load(state_dir)
     if not isinstance(s, dict):
-        return _blind(None, was, now, "missing")
+        return _blind(None, was, now, "missing", False)
     pool = s.get("pool") or {}
     if now - (s.get("at") or 0) > STALE_S:
-        return _blind(s, was, now, "stale (no host pass has written it for %d min)" % ((now - (s.get("at") or 0)) // 60))
+        return _blind(s, was, now, "stale (no host pass has written it for %d min)" % ((now - (s.get("at") or 0)) // 60), False)
     if not pool.get("readable"):
-        return _blind(s, was, now, "blind (the pool could not be read)")
+        return _blind(s, was, now, "blind (the pool could not be read)", True)
     level = s.get("level")
     if level not in ("warn", "critical"):
         return []
@@ -110,7 +133,12 @@ def main(argv):
         state = argv[2]
     if not state:
         raise SystemExit("usage: disk.py findings --state <dir>")
-    print(json.dumps(findings(state), sort_keys=True))
+    try:
+        with open(os.path.join(state, "sentinel", "findings.json"), encoding="utf-8") as f:
+            was = json.load(f)
+    except (OSError, ValueError):
+        was = {}
+    print(json.dumps(findings(state, None, was), sort_keys=True))
     return 0
 
 

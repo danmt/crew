@@ -291,7 +291,17 @@ class RestartFleet(Fleet):
         return self.unreachable
 
 
-def restart(box, unreachable, mode, refuses=None, state="running"):
+def disk_gate_call(argv):
+    """`crew disk gate <box> …` (#993) as the call lists spell it, else None."""
+    if len(argv) >= 4 and argv[0].endswith("/crew") and argv[1:3] == ["disk", "gate"]:
+        return "gate " + argv[3]
+    return None
+
+
+GATE_REFUSAL = "  %s: REFUSED — the storage pool default is 95%% used — critical at 90%%, cleared under 88%%: it is not started until then (crew disk)"
+
+
+def restart(box, unreachable, mode, refuses=None, state="running", critical=False):
     """One restart. `refuses` is the argv fragment the host rejects, or None.
 
     Its `calls` are asserted in EXACT order, unlike wake-silent's (#604): one
@@ -308,6 +318,10 @@ def restart(box, unreachable, mode, refuses=None, state="running"):
     floor.box_states = lambda: ({} if state is None else {box: state})
 
     def recording_run(argv, _timeout, _stdin_data=None, env=None):
+        gate = disk_gate_call(argv)
+        if gate:
+            calls.append(gate)
+            return (1, GATE_REFUSAL % argv[3], "") if critical else (0, "", "")
         line = " ".join(argv)
         calls.append(line)
         if refuses and refuses in line:
@@ -378,7 +392,7 @@ assert calls == ["box down gentle-d", "box start gentle-d"], calls
 calls, status, payload = restart(
     "already-e", False, "graceful", refuses="box down", state="stopped")
 assert status == 200, (status, payload)
-assert calls == ["box start already-e"], calls
+assert calls == ["gate already-e", "box start already-e"], calls
 assert [r["step"] for r in payload["results"]] == ["down", "start"], payload
 assert [r["ok"] for r in payload["results"]] == [True, True], payload
 # Reported, not silently dropped: the reply still has both steps, and the stop
@@ -391,7 +405,19 @@ assert payload["results"][0]["out"] == "already stopped", payload
 # the code, and a force stop that started skipping boxes on a stale `box list`
 # would be #486's silent-escalation ruling failing open in the other direction.
 calls, status, payload = restart("force-f", True, "force", state="stopped")
-assert calls == ["box incus force-f -- stop --force", "box start force-f"], calls
+assert calls == ["box incus force-f -- stop --force", "gate force-f", "box start force-f"], calls
+
+# THE DISK GUARD (#993): a restart of a STOPPED box past the pool's critical
+# mark asks the CLI's gate and starts nothing; the refusal is the start row.
+calls, status, payload = restart("disk-g", False, "graceful", state="stopped", critical=True)
+assert calls == ["gate disk-g"], calls
+assert status == 500, (status, payload)
+assert [r["step"] for r in payload["results"]] == ["down", "disk"], payload
+assert payload["results"][1]["ok"] is False and payload["results"][1]["refused"] is True, payload
+assert "REFUSED — the storage pool default is 95% used" in payload["results"][1]["out"], payload
+# ...and a running box's restart is a cycle: no gate is asked, even at critical.
+calls, status, payload = restart("disk-h", False, "graceful", critical=True)
+assert calls == ["box down disk-h", "box start disk-h"], calls
 
 
 # `wake-silent` against the state it was sending its wake into. All four boxes
@@ -423,7 +449,7 @@ wake_calls = []
 
 
 def wake_run(argv, _timeout, _stdin_data=None, env=None):
-    wake_calls.append(" ".join(argv[:3]))
+    wake_calls.append(disk_gate_call(argv) or " ".join(argv[:3]))
     return 0, "done", ""
 
 
@@ -442,7 +468,7 @@ assert not any("wake-wedged" in call for call in wake_calls), wake_calls
 # one rule no interleaving can change (#604): the decisive assertion above,
 # kept standalone and untouched, and exactly one verb per woken box, the verb
 # its state calls for.
-WAKE_EXPECTED = ["box start wake-stopped", "box exec wake-unmeasured",
+WAKE_EXPECTED = ["gate wake-stopped", "box start wake-stopped", "box exec wake-unmeasured",
                  "box exec wake-answering"]
 
 
@@ -457,8 +483,9 @@ assert wake_calls_ok(wake_calls), wake_calls
 for order in itertools.permutations(WAKE_EXPECTED):
     assert wake_calls_ok(list(order)), order
 for wrong in (WAKE_EXPECTED + ["box exec wake-wedged"],
-              ["box start wake-stopped", "box start wake-unmeasured", "box exec wake-answering"],
-              ["box exec wake-stopped", "box exec wake-unmeasured", "box exec wake-answering"],
+              ["gate wake-stopped", "box start wake-stopped", "box start wake-unmeasured", "box exec wake-answering"],
+              ["gate wake-stopped", "box exec wake-stopped", "box exec wake-unmeasured", "box exec wake-answering"],
+              WAKE_EXPECTED[1:],
               WAKE_EXPECTED[:2]):
     assert not wake_calls_ok(wrong), wrong
 assert [r["box"] for r in payload["results"]] == [u["box"] for u in WAKE_UNITS], payload
@@ -469,6 +496,30 @@ assert [r["step"] for r in payload["results"]] == [
 assert [r["ok"] for r in payload["results"]] == [True, True, False, True], payload
 assert status == 500, (status, payload)
 assert payload["results"][2]["out"].startswith("wedged — not woken"), payload
+
+# THE DISK GUARD (#993): past the critical mark the stopped box is not
+# started — the gate refuses and its row says so — while the running ones
+# are still resumed (a resume grows nothing).
+crit_calls = []
+
+
+def crit_run(argv, _timeout, _stdin_data=None, env=None):
+    gate = disk_gate_call(argv)
+    crit_calls.append(gate or " ".join(argv[:3]))
+    if gate:
+        return 1, GATE_REFUSAL % argv[3], ""
+    return 0, "done", ""
+
+
+floor.run = crit_run
+status, payload = floor.do_command(WakeFleet(WAKE_UNITS), {"action": "wake-silent"})
+assert "box start wake-stopped" not in crit_calls, crit_calls
+assert "gate wake-stopped" in crit_calls, crit_calls
+row = payload["results"][0]
+assert row["box"] == "wake-stopped" and row["step"] == "disk" and row["ok"] is False and row["refused"] is True, payload
+assert "REFUSED" in row["out"], payload
+assert status == 500, (status, payload)
+floor.run = wake_run
 
 # A BOX THAT LEFT THE HOST WHILE WEDGED draws no row at all (round 1,
 # claude-bot). `fleet.get()`'s units are a snapshot up to a poll old while
