@@ -122,8 +122,10 @@ disk_release_log() { printf '%s/release.log\n' "$(disk_dir)"; }
 # so its failing to read proves nothing about the tick. Nor does an old level
 # file: a tick SKIPPED for the maintenance lock (restart --all, reset --all, a
 # resize) never reads the pool and looks the same. The proof is the guard's
-# own record (disk_blind_file): DISK_RELEASE_BLIND_PASSES consecutive host
-# passes that ran and could not read the pool, with no reading between.
+# own record (disk_blind_file): DISK_RELEASE_BLIND_PASSES consecutive passes
+# of the SERVICE's timer (CREW_TICK_SOURCE=timer, set by its unit) that could
+# not read the pool, with no reading between. A `crew tick` from a shell is
+# that shell's environment again, so it never counts.
 DISK_RELEASE_BLIND_PASSES=2
 disk_release() {
   local actor="$1" f line t _u _p since n
@@ -139,8 +141,9 @@ disk_release() {
   fi
   line="$(head -1 "$f" 2>/dev/null || true)"
   read -r since n <<<"$(disk_blind_read)"
-  if [ "${n:-0}" -lt "$DISK_RELEASE_BLIND_PASSES" ]; then
-    echo "  REFUSED — the host tick has not itself been blind for $DISK_RELEASE_BLIND_PASSES passes in a row (${n:-0} so far): this shell cannot read the pool, but that proves nothing about the tick. Nothing released — check CREW_DISK_POOL and the grant here, or release after the tick has failed to read it twice"
+  # Inverted on purpose: anything that is not a count of at least two refuses.
+  if ! [ "${n:-0}" -ge "$DISK_RELEASE_BLIND_PASSES" ] 2>/dev/null; then
+    echo "  REFUSED — the service tick has not itself been blind for $DISK_RELEASE_BLIND_PASSES passes in a row (${n:-0} so far): this shell cannot read the pool, but that proves nothing about the service. Nothing released — check CREW_DISK_POOL and the grant here; release after the service tick has failed to read it twice"
     return 1
   fi
   printf '%s %s by=%s held=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" "$actor" "${line// /,}" \
@@ -159,14 +162,15 @@ disk_released() {
   echo "$at ${by#by=}"
 }
 
-# disk_blind_file — "SINCE COUNT": the consecutive host passes that ran and
-# could not read the pool, and when the first was. Written by disk_guard_pass
-# alone (never a dry run, never a skipped tick); removed by its next reading.
+# disk_blind_file — "SINCE COUNT SOURCE": the consecutive service-timer passes
+# that could not read the pool, and when the first was. Written by
+# disk_guard_pass alone, on a timer pass (never a dry run, a skipped tick or a
+# `crew tick` from a shell); removed by any pass that reads the pool.
 disk_blind_file() { printf '%s/blind\n' "$(disk_dir)"; }
 disk_blind_read() {
   local since n
   read -r since n _ <"$(disk_blind_file)" 2>/dev/null || true
-  if ! [[ "${since:-}" =~ ^[0-9]+$ ]] || ! [[ "${n:-}" =~ ^[0-9]+$ ]]; then echo "0 0"; return 0; fi
+  if ! [[ "${since:-}" =~ ^[0-9]{1,12}$ ]] || ! [[ "${n:-}" =~ ^[0-9]{1,9}$ ]]; then echo "0 0"; return 0; fi
   echo "$since $n"
 }
 disk_blind_note() { # one more blind pass
@@ -175,7 +179,7 @@ disk_blind_note() { # one more blind pass
   read -r since n <<<"$(disk_blind_read)"
   [ "$n" -gt 0 ] || since="$(date +%s)"
   mkdir -p "${f%/*}" 2>/dev/null || return 0
-  { printf '%s %s\n' "$since" "$((n + 1))" >"$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"; } 2>/dev/null \
+  { printf '%s %s timer\n' "$since" "$((n + 1))" >"$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"; } 2>/dev/null \
     || rm -f "$f.tmp.$$" 2>/dev/null || true
 }
 
@@ -478,7 +482,8 @@ disk_guard_pass() {
   prev="$(disk_level_prev)"
   read -r t u p <<<"$(disk_pool_read || true)"
   read -r w c <<<"$(disk_marks)"
-  [ -n "${t:-}" ] || [ "$dry" -eq 1 ] || disk_blind_note
+  # A blind pass counts only from the service's own timer (see disk_release).
+  if [ -z "${t:-}" ] && [ "$dry" -eq 0 ] && [ "${CREW_TICK_SOURCE:-}" = timer ]; then disk_blind_note; fi
   if [ -n "${t:-}" ]; then
     read -r DISK_LEVEL DISK_PCT <<<"$(disk_level "$u" "$t" "$prev")"
     [ "$dry" -eq 1 ] || { disk_level_record "$DISK_LEVEL" "$DISK_PCT"; rm -f "$(disk_blind_file)" 2>/dev/null || true; }

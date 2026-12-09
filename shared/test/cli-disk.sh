@@ -444,7 +444,7 @@ t held-disk-py-cli-shows-disk-blind 1 "$(python3 "$ROOT/fleet-floor/server/floor
 # ran and could not read the pool. This shell's blindness proves nothing.
 CREW_ACTOR=op-tester capture disk release
 t release-refused-without-blind-passes 1 "$RC"
-t release-refused-says-why 1 "$(grep -c '^  REFUSED — the host tick has not itself been blind for 2 passes in a row (0 so far)' <<<"$OUT")"
+t release-refused-says-why 1 "$(grep -c '^  REFUSED — the service tick has not itself been blind for 2 passes in a row (0 so far)' <<<"$OUT")"
 t release-refused-keeps-the-level critical "$(awk '{print $1}' "$STATE/disk/level")"
 t release-refused-logs-nothing 0 "$([ -s "$STATE/disk/release.log" ] && echo 1 || echo 0)"
 # Ticks SKIPPED for the maintenance lock never read the pool: an old level
@@ -457,22 +457,43 @@ flock -u "$LOCKFD"; exec {LOCKFD}>&-
 t skipped-ticks-note-no-blind-pass 0 "$([ -e "$STATE/disk/blind" ] && echo 1 || echo 0)"
 CREW_ACTOR=op-tester capture disk release
 t release-refused-after-skipped-ticks-and-an-old-level 1 "$RC"
-# One real blind pass is not two.
+# A `crew tick` from a shell is that shell again: its blind passes never count.
 capture tick
-t blind-pass-is-counted 1 "$(awk '{print $2}' "$STATE/disk/blind")"
+capture tick
+t manual-blind-ticks-do-not-count 0 "$([ -e "$STATE/disk/blind" ] && echo 1 || echo 0)"
+CREW_ACTOR=op-tester capture disk release
+t release-refused-after-manual-blind-ticks 1 "$RC"
+t release-refused-names-the-service-tick 1 "$(grep -c 'release after the service tick has failed to read it twice' <<<"$OUT")"
+# A dry run counts nothing either, even from the timer.
+CREW_TICK_SOURCE=timer capture tick --dry-run
+t blind-dry-run-leaves-no-blind-file 0 "$([ -e "$STATE/disk/blind" ] && echo 1 || echo 0)"
+# One service-timer blind pass is not two.
+CREW_TICK_SOURCE=timer capture tick
+t blind-pass-is-counted "1 timer" "$(awk '{print $2, $3}' "$STATE/disk/blind")"
 CREW_ACTOR=op-tester capture disk release
 t release-refused-after-one-blind-pass 1 "$RC"
-# A reading between clears the count (95%: still critical, freshly read).
+# A manual blind pass neither adds nor clears.
+capture tick
+t manual-blind-tick-neither-adds-nor-clears 1 "$(awk '{print $2}' "$STATE/disk/blind")"
+# A reading from ANY pass clears the count — a manual one here (95%: still
+# critical, freshly read).
 echo "$((100 * G)) $((95 * G))" >"$DS/pool"
 capture tick
-t a-reading-clears-the-blind-count 0 "$([ -e "$STATE/disk/blind" ] && echo 1 || echo 0)"
+t a-manual-reading-clears-the-blind-count 0 "$([ -e "$STATE/disk/blind" ] && echo 1 || echo 0)"
 rm -f "$DS/pool"
-capture tick
+CREW_TICK_SOURCE=timer capture tick
 CREW_ACTOR=op-tester capture disk release
 t release-refused-after-a-reading-between 1 "$RC"
 t release-refused-after-a-reading-says-1 1 "$(grep -c '(1 so far)' <<<"$OUT")"
-# Two blind passes in a row: the tick itself is blind, and the release goes.
-capture tick
+# A count too long to be a number refuses (never an error that lets it through).
+cp "$STATE/disk/blind" "$TMP/blind.keep"
+echo "1 99999999999999999999 timer" >"$STATE/disk/blind"
+CREW_ACTOR=op-tester capture disk release
+t release-refused-on-an-overlong-count 1 "$RC"
+t release-overlong-count-logs-nothing 0 "$([ -s "$STATE/disk/release.log" ] && echo 1 || echo 0)"
+cp "$TMP/blind.keep" "$STATE/disk/blind"
+# Two service-timer blind passes in a row: the service is blind, and it releases.
+CREW_TICK_SOURCE=timer capture tick
 t blind-passes-two-in-a-row 2 "$(awk '{print $2}' "$STATE/disk/blind")"
 echo stopped >"$DS/a-tri.state"
 CREW_ACTOR=op-tester capture disk release
