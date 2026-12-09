@@ -78,6 +78,9 @@ WantedBy=multi-user.target
 EOF
       return 0 ;;
     tick) verb="tick"; when="*:0/5" ;;
+    # Its own unit (#985), two minutes off the tick's grid: waking never
+    # waits on GitHub, and systemd never starts one while the last still runs.
+    maintain) verb="maintain"; when="*:2/5" ;;
     restart) verb="restart --all"; when="*-*-* 04:10:00" ;;
     reset) verb="reset --all"; when="Sun *-*-* 05:10:00" ;;
     # Off the tick's five-minute grid, so a run does not start beside a tick.
@@ -104,6 +107,25 @@ EOF
       [ "$kind" != backup-check ] || echo "ExecStart=$cli backup check"
       echo "# 4 is \"another crew backup is running\": reported, not a failure."
       echo "SuccessExitStatus=4"
+      ;;
+    service:maintain)
+      cat <<EOF
+# Written by \`crew service setup\` (#985).
+[Unit]
+Description=crew maintain — each driver=crew repository's pinned ceremony-maintain
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=$user
+Group=$group
+Environment=HOME=$data
+Environment=CREW_ETC_DIR=$etc
+ExecStart=$cli maintain
+# The step keeps its own four-minute deadline; this is the backstop.
+TimeoutStartSec=290
+EOF
       ;;
     service:*)
       cat <<EOF
@@ -143,7 +165,7 @@ EOF
 
 # service_units PREFIX — every unit file name setup writes, one per line.
 service_units() {
-  printf '%s\n' "$1-floor.service" "$1-tick.service" "$1-tick.timer" \
+  printf '%s\n' "$1-floor.service" "$1-tick.service" "$1-tick.timer" "$1-maintain.service" "$1-maintain.timer" \
     "$1-restart.service" "$1-restart.timer" "$1-reset.service" "$1-reset.timer" \
     "$1-backup.service" "$1-backup.timer" "$1-backup-check.service" "$1-backup-check.timer"
 }
@@ -209,6 +231,14 @@ service_setup() { # args: [--user U] [--group G] [--cli PATH] [--unit-prefix P] 
     PATH="$SERVICE_UNIT_PATH" command -v "$tool" >/dev/null 2>&1 ||
       die "crew service setup needs '$tool' installed system-wide, on the PATH its units run with ($SERVICE_UNIT_PATH): the engine reads GitHub with gh, minting its App's token with python3 and openssl — install it from the distribution (apt-get install $tool) and re-run"
   done
+  # The engine runs each driver=crew repository's ceremony-maintain (#985),
+  # whose labels-scope reads labeler.yml with mikefarah's yq v4. Said, not
+  # refused: a host whose repositories are all driver=actions never needs it,
+  # and every pass on a host without it is refused by name.
+  local yq_said
+  if ! yq_said="$(maintain_yq_ok "$SERVICE_UNIT_PATH")"; then
+    echo "  WARNING: no mikefarah yq v4 on the units' PATH ($yq_said) — driver=crew repositories are not maintained until it is installed system-wide (https://github.com/mikefarah/yq)"
+  fi
   need_box
   [ "$BOX_ENTRY_MODE_CACHED" = user ] ||
     die "crew service setup needs box 0.11.0 or later (its service grants, box#281); this host's box is older"
@@ -270,9 +300,9 @@ service_setup() { # args: [--user U] [--group G] [--cli PATH] [--unit-prefix P] 
     echo "  fleets: $(CREW_FLEETS_DIR="$data/fleets" fleet_dirs | cut -f1 | paste -sd' ' -)"
   fi
   if [ "$nostart" -eq 0 ]; then
-    systemctl enable --now "$prefix-floor.service" "$prefix-tick.timer" "$prefix-restart.timer" "$prefix-reset.timer" ||
+    systemctl enable --now "$prefix-floor.service" "$prefix-tick.timer" "$prefix-maintain.timer" "$prefix-restart.timer" "$prefix-reset.timer" ||
       die "systemctl enable --now failed"
-    echo "  started: $prefix-floor.service and the tick, restart and reset timers"
+    echo "  started: $prefix-floor.service and the tick, maintain, restart and reset timers"
     service_floor_current "$prefix"
     if service_backup_configured "$etc"; then
       systemctl enable --now "$prefix-backup.timer" "$prefix-backup-check.timer" ||
@@ -282,7 +312,7 @@ service_setup() { # args: [--user U] [--group G] [--cli PATH] [--unit-prefix P] 
       echo "  backups: not set up — write $etc/backup.env (shared/docs/host-maintenance.md, Backups), then re-run setup"
     fi
   else
-    echo "  not started (--no-start): systemctl enable --now $prefix-floor.service $prefix-{tick,restart,reset}.timer"
+    echo "  not started (--no-start): systemctl enable --now $prefix-floor.service $prefix-{tick,maintain,restart,reset}.timer"
   fi
   echo
   echo "next:"
@@ -346,7 +376,7 @@ service_check() { # [--unit-prefix P] — read-only; exit 1 on drift
     if [ -f "$SERVICE_SYSTEMD_DIR/$u" ] && [ "$(cat "$SERVICE_SYSTEMD_DIR/$u")" = "$body" ]; then ck ok "unit $u"
     else ck no "unit $u is missing or changed (re-run setup)"; fi
   done < <(service_units "$prefix")
-  for u in "$prefix-floor.service" "$prefix-tick.timer" "$prefix-restart.timer" "$prefix-reset.timer"; do
+  for u in "$prefix-floor.service" "$prefix-tick.timer" "$prefix-maintain.timer" "$prefix-restart.timer" "$prefix-reset.timer"; do
     if systemctl is-active --quiet "$u" 2>/dev/null; then ck ok "$u active"; else ck no "$u is not active"; fi
   done
   # The backup timers are owed once backups are set up (#984), and said otherwise.

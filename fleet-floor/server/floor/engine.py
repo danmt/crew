@@ -137,6 +137,7 @@ def status():
     return {"configured": True, "id": int(app["id"]), "slug": app.get("slug", ""),
             "name": app.get("name", ""), "owner": app.get("owner", ""),
             "html_url": app.get("html_url", ""), "install_url": install_url(app),
+            "installations": app.get("installations") or {},
             "permissions": PERMISSIONS}
 
 
@@ -156,9 +157,22 @@ def _write_private(path, data, mode):
         raise
 
 
-def save(app, pem):
+def parse_installations(pins):
+    """{owner (lower): id} from `OWNER=ID` strings; raises EngineError."""
+    out = {}
+    for p in pins or ():
+        owner, sep, iid = str(p).partition("=")
+        if not sep or not RE_OWNER.match(owner) or not RE_APP_ID.match(iid):
+            raise EngineError("--installation takes OWNER=ID (the number in the installation's settings URL), not %r" % p)
+        out[owner.lower()] = int(iid)
+    return out
+
+
+def save(app, pem, installations=None):
     """Store the App: the key first (0600), then the metadata that makes it
-    live, so a crash between the two leaves the previous App or none."""
+    live, so a crash between the two leaves the previous App or none.
+    INSTALLATIONS pins an installation id per owner (#985); none, and each
+    repository's installation is looked up."""
     d, meta, key = _paths()
     os.makedirs(d, mode=0o700, exist_ok=True)
     os.chmod(d, 0o700)
@@ -166,10 +180,13 @@ def save(app, pem):
     keep = {k: app.get(k) for k in ("id", "slug", "name", "html_url")}
     keep["owner"] = ((app.get("owner") or {}).get("login") if isinstance(app.get("owner"), dict)
                      else app.get("owner")) or ""
+    if installations:
+        keep["installations"] = dict(installations)
     keep["saved_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     _write_private(meta, json.dumps(keep, indent=2) + "\n", 0o600)
     with _LOCK:
         _TOKENS.clear()
+        _REPO_TOKENS.clear()
     return status()
 
 
@@ -184,6 +201,7 @@ def remove():
             pass
     with _LOCK:
         _TOKENS.clear()
+        _REPO_TOKENS.clear()
     return removed
 
 
@@ -195,7 +213,13 @@ def _b64u(b):
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
 
 
-def jwt(app_id, key_path):
+def _cap(timeout, default):
+    """DEFAULT seconds, or TIMEOUT when the caller has less time left (#985:
+    the maintain step's deadline reaches every call it makes)."""
+    return default if timeout is None else max(0.5, min(default, timeout))
+
+
+def jwt(app_id, key_path, timeout=None):
     """A ten-minute JWT for the App, RS256 by openssl. The key stays a path:
     it is never read into this process."""
     now = int(time.time())
@@ -205,7 +229,7 @@ def jwt(app_id, key_path):
     signing = ("%s.%s" % (head, body)).encode("ascii")
     try:
         p = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key_path],
-                           input=signing, capture_output=True, timeout=20, check=False)
+                           input=signing, capture_output=True, timeout=_cap(timeout, 20), check=False)
     except FileNotFoundError:
         raise EngineError("openssl is not installed on this host; the engine signs its App's JWT with it")
     except subprocess.TimeoutExpired:
@@ -216,9 +240,10 @@ def jwt(app_id, key_path):
     return "%s.%s" % (signing.decode("ascii"), _b64u(p.stdout))
 
 
-def _request(method, path, bearer=None, body=None):
+def _request(method, path, bearer=None, body=None, timeout=None):
     """(status, json-or-None). Never raises on an HTTP status; raises
-    EngineError when GitHub could not be reached at all."""
+    EngineError when GitHub could not be reached at all, or not within
+    TIMEOUT seconds (at most HTTP_TIMEOUT_S)."""
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(API + path, data=data, method=method)
     req.add_header("Accept", "application/vnd.github+json")
@@ -229,7 +254,7 @@ def _request(method, path, bearer=None, body=None):
     if bearer:
         req.add_header("Authorization", "Bearer " + bearer)
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as r:
+        with urllib.request.urlopen(req, timeout=_cap(timeout, HTTP_TIMEOUT_S)) as r:
             raw = r.read()
             st = r.status
     except urllib.error.HTTPError as e:
@@ -291,6 +316,154 @@ def token_for(owner):
     return tok
 
 
+# --------------------------------------------------------------------------
+# The maintainer's token (#985): one repository, the write set ceremony needs
+# --------------------------------------------------------------------------
+#
+# The engine runs the pinned ceremony-maintain of each repository on
+# driver=crew, with an installation token of this same App (engine-tools
+# design, "Which App").
+# That token writes — labels, merges, reruns, the release-label check run —
+# so it is narrower than the board reads' token in two ways: it is scoped to
+# ONE repository (`repositories: [name]`), and it asks only for the
+# permissions below, never the installation's whole grant.
+#
+# What the installation grants is read first, so a permission the operator
+# has not given is said by name instead of GitHub's bare 422:
+#   - one in MAINTAIN_REQUIRED missing: no token; the pass is refused, named;
+#   - one in MAINTAIN_WANTED missing: the token is minted without it, and the
+#     pass runs degraded, saying what it cannot do (MAINTAIN_LOSS).
+# `statuses: read` is wanted, not required: the operator's App may lack it,
+# and everything but a legacy commit status still reads.
+MAINTAIN_REQUIRED = {
+    "metadata": "read",
+    "contents": "read",        # labels.conf, labeler.yml, a version file
+    "actions": "read",         # the check rollup's workflow runs
+    "issues": "write",         # labels and comments
+    "pull_requests": "write",
+    "checks": "write",         # the release-label App check run
+}
+MAINTAIN_WANTED = {
+    "contents": "write",       # an auto-merge, under the repository's own policy
+    "actions": "write",        # a gated rerun
+    "statuses": "read",        # legacy commit statuses in the check rollup
+}
+MAINTAIN_LOSS = {
+    "contents": "no merge can land (contents: write is not granted)",
+    "actions": "no rerun can start (actions: write is not granted)",
+    "statuses": "commit statuses are not readable (statuses: read is not granted); a check rollup holding one may not read",
+}
+_LEVELS = {"read": 1, "write": 2, "admin": 3}
+RE_REPO = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
+_REPO_TOKENS = {}              # repo (lower) -> (token, expires_epoch, info)
+
+
+def _grants(granted, perm, level):
+    return _LEVELS.get((granted or {}).get(perm, ""), 0) >= _LEVELS[level]
+
+
+def maintain_permissions(granted):
+    """(permissions to ask for, required ones missing, wanted ones lost) for an
+    installation that grants GRANTED ({permission: level})."""
+    want, missing, lost = {}, [], []
+    for perm, level in sorted(MAINTAIN_REQUIRED.items()):
+        if _grants(granted, perm, level):
+            want[perm] = level
+        else:
+            missing.append("%s: %s" % (perm, level))
+    for perm, level in sorted(MAINTAIN_WANTED.items()):
+        if _grants(granted, perm, level):
+            want[perm] = level
+        elif perm not in [m.split(":")[0] for m in missing]:
+            lost.append(perm)
+    return want, missing, lost
+
+
+def pinned_installation(app, owner):
+    """The installation id the operator pinned for OWNER (`crew engine set
+    APP_ID --installation OWNER=ID`), or None: then it is looked up."""
+    pins = (app or {}).get("installations") or {}
+    v = pins.get(owner.lower()) if isinstance(pins, dict) else None
+    return int(v) if v is not None and RE_APP_ID.match(str(v)) else None
+
+
+def _installation_of_repo(app, repo, signed, timeout=None):
+    """(installation id, its granted permissions) for REPO."""
+    owner = repo.split("/")[0]
+    pinned = pinned_installation(app, owner)
+    if pinned:
+        st, js = _request("GET", "/app/installations/%d" % pinned, bearer=signed, timeout=timeout)
+        if st in (401, 403):
+            raise EngineError("GitHub refused the App %s (id %s): %s — check its private key"
+                              % (app.get("slug") or "?", app["id"], _gh_message(js)))
+        if st != 200 or not isinstance(js, dict):
+            raise EngineError("installation %d, pinned for %s, is not one of the App's (%s: %s) — "
+                              "fix it with crew engine set" % (pinned, owner, st, _gh_message(js)))
+        login = ((js.get("account") or {}).get("login") or "")
+        if login.lower() != owner.lower():
+            raise EngineError("installation %d, pinned for %s, belongs to %s — fix it with crew engine set"
+                              % (pinned, owner, login or "another account"))
+        return pinned, js.get("permissions") or {}
+    st, js = _request("GET", "/repos/%s/installation" % repo, bearer=signed, timeout=timeout)
+    if st == 200 and isinstance(js, dict) and js.get("id"):
+        return int(js["id"]), js.get("permissions") or {}
+    if st in (401, 403):
+        raise EngineError("GitHub refused the App %s (id %s): %s — check its private key"
+                          % (app.get("slug") or "?", app["id"], _gh_message(js)))
+    raise EngineError("the engine's App %s is not installed on %s — install it: %s"
+                      % (app.get("slug") or app["id"], repo, install_url(app)))
+
+
+def bot_login(app):
+    """The login an installation token writes as: `<slug>[bot]`."""
+    slug = (app or {}).get("slug") or ""
+    return "%s[bot]" % slug if slug else ""
+
+
+def repo_token(repo, deadline=None):
+    """The maintainer's token for REPO, or None when no App is configured.
+
+    Returns {"token", "expires", "actor", "lost", "installation"}: `actor` is
+    the App's bot login (ceremony-maintain's CEREMONY_ACTOR), `lost` the
+    wanted permissions the installation does not grant. Minted from a JWT,
+    scoped to REPO alone, held in this process's memory until TOKEN_SLACK_S
+    before its expiry, and never written anywhere. Raises EngineError, naming
+    the fix, when the App is not installed there or lacks a required grant.
+    DEADLINE (an epoch) caps every call it makes."""
+    def left():
+        return None if deadline is None else deadline - time.time()
+    if not RE_REPO.match(repo or ""):
+        raise EngineError("%r is not OWNER/NAME" % (repo,))
+    app = load()
+    if not app:
+        return None
+    k = repo.lower()
+    with _LOCK:
+        hit = _REPO_TOKENS.get(k)
+        if hit and hit[1] - TOKEN_SLACK_S > time.time():
+            return dict(hit[2], token=hit[0])
+    _d, _meta, key = _paths()
+    signed = jwt(app["id"], key, timeout=left())
+    inst, granted = _installation_of_repo(app, repo, signed, timeout=left())
+    want, missing, lost = maintain_permissions(granted)
+    if missing:
+        raise EngineError("the engine's App %s lacks %s on %s — add them on the App's settings page (%s), "
+                          "then accept them on the installation"
+                          % (app.get("slug") or app["id"], ", ".join(missing), repo,
+                             app.get("html_url") or "Permissions & events"))
+    st, js = _request("POST", "/app/installations/%d/access_tokens" % inst, bearer=signed,
+                      body={"repositories": [repo.split("/", 1)[1]], "permissions": want}, timeout=left())
+    if st != 201 or not isinstance(js, dict) or not js.get("token"):
+        raise EngineError("GitHub would not mint a token for %s on installation %d (%s: %s) — "
+                          "is the repository among the installation's repositories?"
+                          % (repo, inst, st, _gh_message(js)))
+    info = {"expires": _iso_epoch(js.get("expires_at")), "actor": bot_login(app),
+            "lost": lost, "installation": inst}
+    with _LOCK:
+        _REPO_TOKENS[k] = (js["token"], info["expires"], info)
+    return dict(info, token=js["token"])
+
+
 def gh_env(owner):
     """The environment for a `gh` child reading OWNER's repositories: the
     App's token when one is configured, this process's own otherwise."""
@@ -307,7 +480,7 @@ def gh_env(owner):
 # Giving the engine an App
 # --------------------------------------------------------------------------
 
-def verify_and_save(app_id, pem):
+def verify_and_save(app_id, pem, installations=None):
     """An existing App: check the key signs for it (GET /app as the App)
     BEFORE anything is stored. Returns status(); raises EngineError."""
     app_id = str(app_id or "").strip()
@@ -331,7 +504,7 @@ def verify_and_save(app_id, pem):
     if st != 200 or not isinstance(js, dict) or str(js.get("id")) != app_id:
         raise EngineError("GitHub did not accept that key for App %s (%s: %s) — nothing stored"
                           % (app_id, st, _gh_message(js)))
-    return save(js, pem.strip())
+    return save(js, pem.strip(), installations)
 
 
 def manifest(base_url, org=""):
@@ -399,8 +572,10 @@ def main(argv):
         if verb == "status" and len(argv) == 2:
             print(json.dumps(status()))
             return 0
-        if verb == "set" and len(argv) == 3:
-            st = verify_and_save(argv[2], sys.stdin.read(KEY_MAX + 1))
+        if verb == "set" and len(argv) >= 3 and len(argv) % 2 == 1 \
+                and all(a == "--installation" for a in argv[3::2]):
+            pins = parse_installations(argv[4::2])
+            st = verify_and_save(argv[2], sys.stdin.read(KEY_MAX + 1), pins)
             print("engine: GitHub App %s (id %s, owner %s) — install it on the fleet's repositories: %s"
                   % (st["slug"], st["id"], st["owner"] or "?", st["install_url"]))
             return 0
@@ -411,7 +586,7 @@ def main(argv):
     except EngineError as e:
         sys.stderr.write("engine: %s\n" % e)
         return 1
-    sys.stderr.write("usage: engine.py token OWNER | status | set APP_ID (key on stdin) | remove\n")
+    sys.stderr.write("usage: engine.py token OWNER | status | set APP_ID [--installation OWNER=ID]... (key on stdin) | remove\n")
     return 2
 
 

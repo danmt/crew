@@ -964,4 +964,50 @@ capture tick
 t unstaged-sets-nothing-aside 0 "$(grep -c 'alpha: veto .*:passed' <<<"$OUT")"
 t unstaged-says-why 1 "$(grep -c 'alpha: its box was staged without o/r — its work there is not set aside; a wake re-stages it' <<<"$OUT")"
 
+# ── #985: the maintain step is its own unit, never the tick's ───────────────
+# A stub runner records each call and probes the host maintenance lock. An
+# App on file makes the engine "configured" (its key does not sign; that is
+# not what this asks).
+ENG="$TMP/engine-app"
+mkdir -p "$ENG"
+printf '{"id": 1, "slug": "x"}\n' >"$ENG/app.json"
+: >"$ENG/app.pem"
+cat >"$TMP/maintain-stub.py" <<'PY'
+import fcntl, os, sys
+fd = os.open(os.path.join(os.environ["CREW_HOST_STATE_DIR"], ".host-maintenance.lock"), os.O_RDWR | os.O_CREAT)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    r = "free"
+except OSError:
+    r = "HELD"
+with open(os.environ["MAINT_PROBE"], "a") as f:
+    f.write("%s %s\n" % (r, " ".join(sys.argv[1:])))
+PY
+mt() { MAINT_PROBE="$TMP/maint-probe" CREW_ENGINE_DIR="$ENG" CREW_MAINTAIN_PY="$TMP/maintain-stub.py" "$@"; }
+: >"$TMP/maint-probe"
+mt capture tick
+t tick-runs-no-maintain-step "" "$(cat "$TMP/maint-probe")"
+: >"$TMP/maint-probe"
+mt capture maintain
+t maintain-one-fleet-runs-its-repositories "free tick o/r" "$(cat "$TMP/maint-probe")"
+t maintain-is-in-the-job-log 1 "$(grep -c 'maintain run start$' "$CREW_HOST_STATE_DIR/host-maintenance.log")"
+: >"$TMP/maint-probe"
+mt capture maintain --dry-run
+t maintain-dry-run-is-passed-on "free tick --dry-run o/r" "$(cat "$TMP/maint-probe")"
+# Over every fleet on the host, as its timer runs it: each scheduled fleet's
+# repositories once, a fleet off the schedule not at all.
+FL="$TMP/maint-fleets"
+for f in one two off; do
+  mkdir -p "$FL/$f"
+  cp "$CONF/fleet.conf" "$CONF/notify-repos.txt" "$CONF/doctrine.conf" "$CONF/fleet.roster" "$FL/$f/"
+done
+printf 'a/one\nshared/x\n' >"$FL/one/repos.txt"
+printf 'shared/x\nb/two\n' >"$FL/two/repos.txt"
+printf 'c/off\n' >"$FL/off/repos.txt"
+echo 'HOST_SCHEDULE=off' >>"$FL/off/fleet.conf"
+: >"$TMP/maint-probe"
+OUT="$(mt env -u CREW_CONFIG_DIR CREW_FLEETS_DIR="$FL" HT_STATE="$STATE" PATH="$SHIM:$PATH" bash "$CLI" maintain 2>&1)"; RC=$?
+t maintain-over-every-fleet-exits-0 0 "$RC"
+t maintain-over-every-fleet-runs-each-scheduled-repository-once "free tick a/one shared/x b/two" "$(cat "$TMP/maint-probe")"
+
 suite_finish

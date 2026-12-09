@@ -183,6 +183,13 @@ box                                       host (the floor, fleet-floor/server/fl
   The watcher reports a larger file as `BIG <id> <bytes>`. That message is
   rejected and stored without its payload, because the log keeps what lands
   in it forever.
+- **Acting (#985).** An accepted message, the first time it is stored, is
+  handed to the engine's accept hooks after its ack. One is wired today: a
+  message whose `repo` and `ref` (`pr/N`, `issue/N`, `#N`) name an item of
+  the fleet's registry runs that repository's pinned `ceremony-maintain` for
+  the item at once (`fleet-floor/server/floor/maintain.py`;
+  shared/docs/host-maintenance.md, "The boards the engine keeps"). A hook's
+  failure is logged and costs nothing else.
 - **Off switch.** `CREW_BUS=0` in the floor's environment turns the
   collector off.
 

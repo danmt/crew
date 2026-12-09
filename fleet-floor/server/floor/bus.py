@@ -27,7 +27,9 @@ it is not a JSON object, has no type, names a type TYPES does not hold, or
 comes from a member none of whose roles may send it. Phase 1 ships TYPES
 empty — the bus delivers, nothing acts — so today every message is rejected
 as unknown, and that is the correct, logged, replied answer. Phase 2 adds the
-first acting types (`rerun`, `merge-approved`).
+first acting types (`rerun`, `merge-approved`). An accepted message is handed
+to the Bus's `on_accept` hooks after its ack, once (#985: the floor runs the
+engine's ceremony-maintain pass for the item a message names).
 
 EXACTLY ONCE. The event row and any reply it owes are written in ONE
 transaction, keyed UNIQUE on (kind, box, message id); the ack is sent after
@@ -359,11 +361,31 @@ class StreamDead(Exception):
     pass
 
 
-def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None):
+def _accepted(box, raw, hooks):
+    """Hand an accepted, newly stored message to each hook (#985: the
+    engine's pass for the item it names). After the commit and never before:
+    a hook acts on what the log holds. A hook's failure is logged and costs
+    nothing else, never the stream."""
+    if not hooks:
+        return
+    try:
+        msg = json.loads(raw.decode("utf-8"))
+    except Exception:                                   # noqa: BLE001
+        return
+    for hook in hooks:
+        try:
+            hook(box, msg.get("type"), msg)
+        except Exception as e:                          # noqa: BLE001
+            _log("%s: an accept hook failed: %s: %s" % (box, type(e).__name__, e))
+
+
+def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None, on_accept=None):
     """Read one watcher's stream until it ends. Returns the number of
     messages stored. Every line is answered before the next is read, and the
     owed replies are offered after each, so a reply waits at most one TICK.
-    A store or roster error propagates: the supervisor logs it and restarts."""
+    A store or roster error propagates: the supervisor logs it and restarts.
+    ON_ACCEPT: callables (box, type, message) run for each accepted message
+    the first time it is stored."""
     stored = 0
     offered = set()
     inflight = {}
@@ -453,6 +475,8 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None):
                 stored += 1
                 _log("%s: %s %s%s" % (box, msg_id, verdict, (" — " + reason) if reason else ""))
             send("ACK %s" % msg_id)
+            if new and verdict == "accepted":
+                _accepted(box, raw, on_accept)
             offer()
     except (BrokenPipeError, StreamDead) as e:
         _log("%s: stream dropped: %s" % (box, e))
@@ -468,8 +492,9 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None):
 class Bus:
     """One watcher per member, each restarted whenever it exits."""
 
-    def __init__(self, members=None, command=None, roles_for=None, path=None):
+    def __init__(self, members=None, command=None, roles_for=None, path=None, on_accept=None):
         self._members = members      # callable -> list of box names; default the roster
+        self._on_accept = list(on_accept or ())
         self._command = command or watch_command
         self._roles_for = roles_for
         self._path = path
@@ -498,7 +523,7 @@ class Bus:
                                         start_new_session=True)
                 with self._lock:
                     self._procs[box] = proc
-                serve_stream(box, proc, self._roles_for, self._path)
+                serve_stream(box, proc, self._roles_for, self._path, on_accept=self._on_accept)
             except (Exception, SystemExit) as e:            # noqa: BLE001
                 # Anything — a locked or full store, a store newer than this
                 # crew (connect's SystemExit), a roster that would not read —

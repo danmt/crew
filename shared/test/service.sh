@@ -108,9 +108,9 @@ t setup-rule-is-the-cli-and-nothing-else "%crew ALL=(crew) NOPASSWD: $CLI" "$(gr
 t setup-writes-service-conf "CREW_SERVICE_USER=crew|CREW_SERVICE_GROUP=crew|CREW_SERVICE_CLI=$CLI|CREW_DATA_DIR=$CREW_DATA_DIR|CREW_UNIT_PREFIX=crew" "$(paste -sd'|' "$CREW_ETC_DIR/service.conf")"
 t setup-writes-floor-env-with-a-password 1 "$(grep -cE '^CREW_FLOOR_PASS=[A-Za-z0-9]{12,}$' "$CREW_ETC_DIR/floor.env")"
 t setup-floor-env-is-not-world-readable 640 "$(/usr/bin/stat -c %a "$CREW_ETC_DIR/floor.env")"
-t setup-writes-eleven-units 11 "$(find "$CREW_SYSTEMD_DIR" -name 'crew-*' -type f | grep -c .)"
+t setup-writes-thirteen-units 13 "$(find "$CREW_SYSTEMD_DIR" -name 'crew-*' -type f | grep -c .)"
 t unit-tick-every-five-minutes 1 "$(grep -cx 'OnCalendar=\*:0/5' "$CREW_SYSTEMD_DIR/crew-tick.timer")"
-t unit-timers-catch-up-missed-runs 5 "$(cat "$CREW_SYSTEMD_DIR"/crew-*.timer | grep -cx 'Persistent=true')"
+t unit-timers-catch-up-missed-runs 6 "$(cat "$CREW_SYSTEMD_DIR"/crew-*.timer | grep -cx 'Persistent=true')"
 t unit-restart-daily-04-10 1 "$(grep -cx 'OnCalendar=\*-\*-\* 04:10:00' "$CREW_SYSTEMD_DIR/crew-restart.timer")"
 t unit-reset-sunday-05-10 1 "$(grep -cx 'OnCalendar=Sun \*-\*-\* 05:10:00' "$CREW_SYSTEMD_DIR/crew-reset.timer")"
 t unit-jobs-run-as-the-account 3 "$(cat "$CREW_SYSTEMD_DIR"/crew-{tick,restart,reset}.service | grep -cx 'User=crew')"
@@ -120,6 +120,12 @@ t unit-tick-marks-the-timer-source 1 "$(grep -cx 'Environment=CREW_TICK_SOURCE=t
 t unit-only-the-tick-marks-the-timer-source 0 "$(cat "$CREW_SYSTEMD_DIR"/crew-{restart,reset}.service | grep -c 'CREW_TICK_SOURCE' || true)"
 t unit-restart-is-all "ExecStart=$CLI restart --all" "$(grep '^ExecStart=' "$CREW_SYSTEMD_DIR/crew-restart.service")"
 t unit-skips-and-nothing-are-not-failures 3 "$(cat "$CREW_SYSTEMD_DIR"/crew-{tick,restart,reset}.service | grep -cx 'SuccessExitStatus=3 4')"
+# #985: the boards the engine keeps, on their own unit, off the tick's grid.
+t unit-maintain-every-five-minutes-off-the-tick 1 "$(grep -cx 'OnCalendar=\*:2/5' "$CREW_SYSTEMD_DIR/crew-maintain.timer")"
+t unit-maintain-runs-the-cli "ExecStart=$CLI maintain" "$(grep '^ExecStart=' "$CREW_SYSTEMD_DIR/crew-maintain.service")"
+t unit-maintain-runs-as-the-account 1 "$(grep -cx 'User=crew' "$CREW_SYSTEMD_DIR/crew-maintain.service")"
+t unit-maintain-is-a-oneshot-with-a-backstop "Type=oneshot|TimeoutStartSec=290" "$(grep -E '^(Type|TimeoutStartSec)=' "$CREW_SYSTEMD_DIR/crew-maintain.service" | paste -sd'|' -)"
+t unit-tick-runs-no-maintain 0 "$(grep -c maintain "$CREW_SYSTEMD_DIR/crew-tick.service" || true)"
 # #984: the backup units run as root — backup.env is root's — daily and weekly.
 t unit-backup-daily-03-32 1 "$(grep -cx 'OnCalendar=\*-\*-\* 03:32:00' "$CREW_SYSTEMD_DIR/crew-backup.timer")"
 t unit-backup-check-sunday-03-50 1 "$(grep -cx 'OnCalendar=Sun \*-\*-\* 03:50:00' "$CREW_SYSTEMD_DIR/crew-backup-check.timer")"
@@ -130,7 +136,7 @@ t unit-backup-busy-is-not-a-failure 2 "$(cat "$CREW_SYSTEMD_DIR"/crew-backup{,-c
 t setup-says-backups-are-not-set-up 1 "$(grep -c "^  backups: not set up — write $CREW_ETC_DIR/backup.env" <<<"$OUT")"
 t unit-floor-reads-floor-env 1 "$(grep -cx "EnvironmentFile=$CREW_ETC_DIR/floor.env" "$CREW_SYSTEMD_DIR/crew-floor.service")"
 t unit-floor-runs-as-the-account 1 "$(grep -cx 'User=crew' "$CREW_SYSTEMD_DIR/crew-floor.service")"
-t setup-reloads-and-starts "systemctl daemon-reload|systemctl enable --now crew-floor.service crew-tick.timer crew-restart.timer crew-reset.timer|systemctl show -p MainPID --value crew-floor.service" "$(grep '^systemctl' "$SV_LOG" | paste -sd'|' -)"
+t setup-reloads-and-starts "systemctl daemon-reload|systemctl enable --now crew-floor.service crew-tick.timer crew-maintain.timer crew-restart.timer crew-reset.timer|systemctl show -p MainPID --value crew-floor.service" "$(grep '^systemctl' "$SV_LOG" | paste -sd'|' -)"
 # #831: a crew server starts with no fleets — the floor's New fleet makes the first.
 t setup-makes-no-fleet 0 "$(calls 'init --fleet')"
 t setup-leaves-the-index-empty 0 "$(find "$CREW_DATA_DIR/fleets" -mindepth 1 | grep -c . || true)"
@@ -146,7 +152,7 @@ OUT="$(CREW_SERVICE_ASSUME_ROOT=1 bash "$CLI" service setup --cli "$CLI" 2>&1)";
 t setup-again-exits-0 0 "$RC"
 t setup-again-creates-no-account 0 "$(calls '^useradd\|^groupadd')"
 t setup-again-keeps-the-password "$PASS1" "$(grep '^CREW_FLOOR_PASS=' "$CREW_ETC_DIR/floor.env")"
-t setup-again-changes-no-unit 11 "$(grep -c '  unit crew-.*: same$' <<<"$OUT")"
+t setup-again-changes-no-unit 13 "$(grep -c '  unit crew-.*: same$' <<<"$OUT")"
 t setup-again-makes-no-fleet 0 "$(calls 'init --fleet')"
 OUT="$(CREW_SERVICE_ASSUME_ROOT=1 bash "$CLI" service setup --cli "$CLI" --fleet main 2>&1)"; RC=$?
 t setup-with-a-fleet-is-refused 1 "$RC"
@@ -199,6 +205,12 @@ printf '# hand edit\n' >>"$CREW_SYSTEMD_DIR/crew-tick.timer"
 OUT="$(CREW_SERVICE_ASSUME_ROOT=1 bash "$CLI" service check 2>&1)"; RC=$?
 t check-a-changed-unit-is-1 1 "$RC"
 t check-names-the-unit 1 "$(grep -c 'DRIFT  unit crew-tick.timer is missing or changed' <<<"$OUT")"
+# A host set up before #985 has no maintain unit: check says so.
+CREW_SERVICE_ASSUME_ROOT=1 bash "$CLI" service setup --cli "$CLI" >/dev/null 2>&1
+rm -f "$CREW_SYSTEMD_DIR/crew-maintain.service" "$CREW_SYSTEMD_DIR/crew-maintain.timer" "$TMP/marks/active-crew-maintain.timer"
+OUT="$(CREW_SERVICE_ASSUME_ROOT=1 bash "$CLI" service check 2>&1)"; RC=$?
+t check-flags-a-missing-maintain-unit 1 "$RC"
+t check-names-the-maintain-units 3 "$(grep -cE 'DRIFT  (unit crew-maintain\.(service|timer) is missing or changed|crew-maintain\.timer is not active)' <<<"$OUT")"
 CREW_SERVICE_ASSUME_ROOT=1 bash "$CLI" service setup --cli "$CLI" --no-caps >/dev/null 2>&1
 OUT="$(SV_OWNER=root:root CREW_SERVICE_ASSUME_ROOT=1 bash "$CLI" service check 2>&1)"; RC=$?
 t check-names-wrong-ownership 1 "$(grep -c "DRIFT  $CREW_DATA_DIR is not owned by crew:crew (root:root)" <<<"$OUT")"
@@ -248,7 +260,7 @@ t as-the-account-it-reads-the-service-index 1 "$(grep -c '^up --dry-run: 0 would
 : >"$SV_LOG"
 OUT="$(CREW_SERVICE_ASSUME_ROOT=1 bash "$CLI" service teardown 2>&1)"; RC=$?
 t teardown-exits-0 0 "$RC"
-t teardown-stops-every-unit 11 "$(calls '^systemctl disable --now crew-')"
+t teardown-stops-every-unit 13 "$(calls '^systemctl disable --now crew-')"
 t teardown-removes-the-units 0 "$(find "$CREW_SYSTEMD_DIR" -name 'crew-*' -type f | grep -c . || true)"
 t teardown-stops-before-revoking 1 "$(awk '/^systemctl disable/{d=NR} /^box revoke/{r=NR} END{print (d && r && d < r) ? 1 : 0}' "$SV_LOG")"
 t teardown-revokes-the-grant "box revoke crew" "$(grep '^box revoke' "$SV_LOG")"

@@ -764,8 +764,11 @@ def serve(bind, port, user, password, interval):
         # fleet's child collects its own members and nobody else's.
         # A box the ping tier sees come up is drained first, not after the
         # watcher's retry backoff.
+        # An accepted message that names an item (repo + ref) runs the
+        # engine's ceremony-maintain for that item at once (#985).
         if bus.enabled():
-            fleet.on_box_up.append(bus.Bus().start().poke)
+            from floor import maintain
+            fleet.on_box_up.append(bus.Bus(on_accept=[maintain.asks().from_message]).start().poke)
 
     httpd = ThreadingHTTPServer((bind, port), Handler)
     httpd.daemon_threads = True

@@ -550,13 +550,16 @@ unset LIFE_DOWN_FAIL_ONCE
 HOST_CRONTAB="$ROOT/shared/host-crontab.example"
 host_cron_lines="$(grep -vE '^[[:space:]]*(#|$)' "$HOST_CRONTAB" || true)"
 t hostcron-example-exists yes "$([ -f "$HOST_CRONTAB" ] && echo yes || echo no)"
-# Three job lines since 0.1.4: the daily restart, the host tick (#759) and
+# Four job lines: the daily restart, the host tick (#759), the maintain step (#985) and
 # the weekly reset (#761), which #678 deferred until the store could hold
 # what a restore wipes.
-t hostcron-schedules-three-job-lines 3 \
+t hostcron-schedules-four-job-lines 4 \
   "$(printf '%s\n' "$host_cron_lines" | grep -c '[^[:space:]]' || true)"
 t hostcron-ticks-every-five-minutes 1 \
   "$(printf '%s\n' "$host_cron_lines" | grep -cE '^\*/5 \* \* \* \* .*crew tick$' || true)"
+# #985: the maintain step on its own line, off the tick's grid.
+t hostcron-maintain-off-the-tick 1 \
+  "$(printf '%s\n' "$host_cron_lines" | grep -cE '^2-59/5 \* \* \* \* .*crew maintain$' || true)"
 t hostcron-no-flock-in-any-line 0 \
   "$(printf '%s\n' "$host_cron_lines" | grep -c 'flock' || true)"
 t hostcron-no-redirect-in-any-line 0 \

@@ -19,13 +19,14 @@ that keeps the reset useful.
 | when | job | what it does |
 |---|---|---|
 | every 5 min | `crew tick` | reads each board once, starts members for their work, stops idle boxes (#759) |
+| every 5 min, at :02, :07, … | `crew maintain` | each `driver=crew` repository's pinned ceremony-maintain, within a 4-minute deadline ([The boards the engine keeps](#the-boards-the-engine-keeps--drivercrew-985)) |
 | daily, 04:10 | `crew restart --all` | drains and cycles every roster box that is running; a stopped or paused box is left as it is |
 | Sunday, 05:10 | `crew reset --all` | every box back to its `armed` checkpoint, its memory drained first and written back under the duty lock (#761) |
 | daily, 03:32 | `crew backup run` | as root, once backups are set up: the host's stores and config to the restic repository ([Backups](#backups-984)) |
 | Sunday, 03:50 | `crew backup prune`, then `crew backup check` | as root: thins the snapshots to 7 daily, 4 weekly and 6 monthly, then checks the repository |
 
 `sudo crew service setup` writes and starts them: `crew-tick.timer`,
-`crew-restart.timer` and `crew-reset.timer`, each firing a oneshot
+`crew-maintain.timer`, `crew-restart.timer` and `crew-reset.timer`, each firing a oneshot
 `crew-<job>.service` as the `crew` account. `Persistent=true` means a run the
 host missed while it was down runs at the next boot (a missed Sunday reset is
 not skipped for a week), `systemctl list-timers 'crew-*'` shows each one's last
@@ -582,6 +583,139 @@ copy, and a reason a budget or a breaker vetoed leaves that board unmarked,
 so it is read again once the lane opens even if nothing moves. A breaker tripped in the store's copy vetoes a
 lane only while the box runs: a stopped box is started for the work and its
 own gate — the one thing that can clear the breaker — decides.
+
+## The boards the engine keeps — `driver=crew` (#985)
+
+A repository whose `.github/labels.conf` says `driver=crew` hands its
+bookkeeping and housekeeping to crew's engine: labels and the board, gated
+reruns, merges under the repository's own policy, and the `release-label`
+check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
+`0.8.0` and later); the engine runs them, on the host, as its GitHub App.
+
+- **Every five minutes, on its own unit**: `crew-maintain.timer` fires
+  `crew maintain` two minutes off the tick's grid, as its own oneshot, never
+  inside the tick. Waking never waits on GitHub, the step never takes the
+  host maintenance lock, and systemd never starts one while the last still
+  runs. Each `driver=crew` repository of every scheduled fleet gets one
+  `ceremony-maintain --repo` pass, resumed from the cursor the last pass
+  printed: incremental, and full when there is no cursor or once an hour.
+  The step has a **deadline of 4 minutes** from its start. Everything it
+  does comes out of that deadline: the token, the settings, yq, the tag's
+  commit, the archive, the fetch lock, and the cost reads. A pass starts only
+  with 20 s left (after a reserve for the cost read), gets at most 3 minutes,
+  and is killed at the deadline. Repositories run least recently attempted
+  first, and one the deadline cut off goes first next time (`deferred to the
+  next step, first in line`). The tags' commits are re-checked within the
+  same deadline when 10 s are left, whatever the repositories did. Each
+  repository's hourly full pass is asked for (`--full`) in its own
+  five-minute slot of the hour, so they do not all land on one step. A fleet
+  off the host schedule (`HOST_SCHEDULE=off`) is not maintained by the
+  timer; `crew maintain --fleet <id>` still reaches it.
+- **At once, for an outbox ask**: an accepted bus message whose `repo` and
+  `ref` (`pr/N`, `issue/N`, or `#N`) name an item of this fleet's registry
+  runs `--pr N` or `--issue N` from the floor within seconds. A repository
+  outside the fleet's registry is not run.
+- **Which ceremony**: the repository's own pin, the ref on its
+  `uses: heavy-duty/ceremony/.github/workflows/release.yml@<tag>` line. A pin
+  below `0.8.0`, or one that is not a release tag, is refused and named on
+  every step (`ceremony pin 0.7.14 is older than 0.8.0`). Each tag is
+  resolved to its commit, and that commit fetched once, without a token
+  (ceremony is public), into a cached checkout **stored by commit**
+  (`ceremony/<sha>/`), and reused. A pass runs from its commit's directory
+  to its end: nothing renames or removes a checkout a pass may still be
+  running from. A pinned commit no pass has used for a day is pruned by a
+  step that read every repository; one no tag names any more, after an hour
+  unused (longer than any pass). One fetch at a time across the timer's and
+  the floor's processes. A by-tag checkout from before this layout is never
+  used again and is pruned after an hour.
+- **A tag is the commit it first named.** The first fetch records tag →
+  commit in `maintain/ceremony/.pins.json` and checks that the archive is
+  that commit; the tag is re-resolved hourly and on every re-fetch. A tag
+  that now names another commit is refused on every pass with
+  `CEREMONY TAG MOVED: …` (ceremony's code runs as the account that holds
+  the App's key). Check the tag on heavy-duty/ceremony. To accept the new
+  commit, delete the tag's entry from `.pins.json`: the next pass resolves
+  the tag, fetches the commit it names now into its own directory, and pins
+  it. A pass still running from the old commit finishes from it; that
+  directory is pruned an hour after its last use. Archives are always
+  fetched by the commit the tag resolved to, never by the tag's name, and a
+  download is held to the step's deadline as a whole.
+- **One pass per repository at a time**: every pass names the same lock
+  file, so an outbox pass and the timer's pass never overlap. The timer's
+  pass waits up to 60 s for it (never past the deadline) and then retries
+  next step; an outbox pass waits ten minutes.
+
+Each pass is one line in the step's output (`journalctl -u crew-maintain`)
+and in the host job log, with its cost:
+
+```text
+  heavy-duty/crew: maintain incremental repo (ceremony 0.8.0) ok in 14.2s — API core 38, graphql 6
+  heavy-duty/gig: not maintained — ceremony pin 0.7.14 is older than 0.8.0: ceremony-maintain ships at 0.8.0 — …
+```
+
+The API numbers are what the App's installation used across the pass, read
+from `/rate_limit` (free). The installation's budget is shared with the board
+reads, so a pass measured while the floor also reads is an upper bound.
+
+Under the host state dir (`~/.local/state/crew`, or the service's
+`/var/lib/crew/state`), `maintain/` holds:
+
+| path | what |
+| --- | --- |
+| `passes.log` | one JSON line per pass: repository, scope, mode, ceremony tag and commit, exit, failed steps, seconds, API core and GraphQL used (rotated at 1 MB) |
+| `last/<owner>.<name>.{repo,item}.log` | the whole output of the repository's last pass of each kind |
+| `cursors/<owner>.<name>` | ceremony's opaque cursor; delete it to force the next pass full |
+| `ceremony/<sha>/` | the cached checkout of each pinned commit (~4 MB each) |
+| `ceremony/.pins.json` | tag → commit, recorded on first fetch; a `moved` entry is a refused tag |
+| `attempts.json`, `full/` | the step's rotation order, and each repository's last full pass |
+| `trees/<owner>.<name>/.github/labels.conf` | the default branch's labels.conf, re-read every pass: the only file ceremony-maintain reads from its tree |
+| `locks/` | the per-repository lock |
+
+By hand: `python3 <crew>/fleet-floor/server/floor/maintain.py pass
+<owner/name> [--pr N | --issue N] [--full] [--dry-run]` runs one pass,
+`… tick --dry-run <owner/name>...` says what a step would run, and `… prune`
+drops unused tags. `crew maintain --dry-run` says it for every scheduled
+fleet's repositories. `crew tick` runs no pass.
+
+### Operator setup
+
+The App is the engine's App above (Credentials → Engine, or `crew engine
+set`); ceremony-maintain never runs as a person. Its private key stays on the
+engine host (`maintain/`'s sibling `engine/app.pem`, 0600, never read back),
+and its installation tokens are minted there, one per repository, kept in
+memory until five minutes before they expire, and never written anywhere.
+
+1. **Extend the App's permissions** on its settings page (Permissions &
+   events), then accept them on each installation. The maintainer's token
+   asks for: Issues, Pull requests and Checks — read and write; Contents
+   and Actions — read at least (write for merges and reruns); Metadata —
+   read; Commit statuses — read, if you can. A missing required grant
+   refuses the pass and names it; a missing write on Contents or Actions, or
+   no Commit statuses, runs the pass degraded and says what it cannot do on
+   every line.
+2. **Install the App** on every `driver=crew` repository. Ceremony's tags are
+   fetched without a token, because heavy-duty/ceremony is public: the App
+   need not be installed there for this.
+3. **Give the engine the App** if it has none: `sudo crew engine set
+   <app-id> < key.pem`. The installation is looked up per repository; to pin
+   one, add `--installation <owner>=<id>` (the number in the installation's
+   settings URL), once per owner.
+4. **Check a repository** before moving it: `python3 …/maintain.py tick
+   --dry-run <owner/name>` says whether it is `driver=crew`, which ceremony it
+   pins, and whether the App can mint for it.
+5. **Move the repository** to ceremony `0.8.0` and `driver=crew` (ceremony's
+   docs, "Moving a repository to `driver=crew`"). The next step maintains it.
+
+**A host set up before #985** has no `crew-maintain` unit: re-run `sudo crew
+service setup` to write and start it. Until then,
+`crew service check` reports it as drift, and no repository is maintained.
+
+The engine needs `bash`, `gh`, `jq`, `flock`, `openssl` and **mikefarah's
+`yq` v4** on the host, on the PATH the service runs with: ceremony's
+labels-scope reads `.github/labeler.yml` with `yq -o=json` (the Python `yq`
+of the same name will not do). Without it every pass is refused, by name
+(`the engine host needs mikefarah yq v4 for labels-scope`), and `crew
+service setup` warns.
 
 ## The host's scheduler and its policy (#934)
 

@@ -90,8 +90,28 @@ def is_blocking: (is_green or is_pending) | not;
 # independent. startedAt (or a status's createdAt) identifies the generation;
 # completedAt breaks same-second CheckRun ties. A still-running tied rerun
 # therefore loses to completed evidence, which is the fail-closed direction.
+# THE LABEL MACHINE'S OWN RUNS ARE NOT HEAD EVIDENCE (#982), read exactly as
+# ceremony's lib/checks.sh reads them (its #208 exclusion, narrowed by #644's
+# SELF_GRADED). Since ceremony 0.7.14 the labels automation, the sweep and the
+# rerun service are jobs of ONE caller named `housekeeping`, and a job its
+# router skips is skipped under its bare id, not its check name. So a red
+# `ci-rerun / service` (an infrastructure failure of the rerun service) stays
+# the newest check of that name at the head until the next push, and grading
+# it woke ci-red on a head whose real checks were green. Every entry of the
+# `housekeeping` workflow is dropped BEFORE the newest-per-check collapse,
+# except the two guards that are verdicts about the PR: `refs-not-closing` and
+# `release-label`, ceremony's SELF_GRADED list. A guard the run SKIPPED is no
+# verdict (its job was routed away) and is dropped too, as ceremony drops it,
+# so it can never stand in for a red guard as passing. The workflow's name is
+# ceremony's fixed caller name (docs/CONSUMERS.md, "Housekeeping caller").
+def self_graded: ["refs-not-closing", "release-label"];
+def head_evidence:
+  (.workflowName // "") != "housekeeping"
+  or (((.name // .context // "") as $n | (self_graded | index($n)) != null)
+      and (((.conclusion // .state // "") | ascii_upcase) != "SKIPPED"));
+
 def latest_checks:
-  (.statusCheckRollup // [])
+  [(.statusCheckRollup // [])[] | select(head_evidence)]
   | group_by([
       (.name // .context // "?"),
       (.__typename // ""),
