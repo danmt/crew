@@ -361,9 +361,10 @@ class StreamDead(Exception):
     pass
 
 
-def _accepted(box, raw, hooks):
+def _accepted(box, raw, hooks, msg_id=None):
     """Hand an accepted, newly stored message to each hook (#985: the
-    engine's pass for the item it names). After the commit and never before:
+    engine's pass for the item it names; a rerun ask), with its id, the
+    name a hook's reply goes under. After the commit and never before:
     a hook acts on what the log holds. A hook's failure is logged and costs
     nothing else, never the stream."""
     if not hooks:
@@ -374,7 +375,7 @@ def _accepted(box, raw, hooks):
         return
     for hook in hooks:
         try:
-            hook(box, msg.get("type"), msg)
+            hook(box, msg.get("type"), msg, msg_id)
         except Exception as e:                          # noqa: BLE001
             _log("%s: an accept hook failed: %s: %s" % (box, type(e).__name__, e))
 
@@ -384,8 +385,8 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None, on_accep
     messages stored. Every line is answered before the next is read, and the
     owed replies are offered after each, so a reply waits at most one TICK.
     A store or roster error propagates: the supervisor logs it and restarts.
-    ON_ACCEPT: callables (box, type, message) run for each accepted message
-    the first time it is stored."""
+    ON_ACCEPT: callables (box, type, message, message id) run for each
+    accepted message the first time it is stored."""
     stored = 0
     offered = set()
     inflight = {}
@@ -476,7 +477,7 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None, on_accep
                 _log("%s: %s %s%s" % (box, msg_id, verdict, (" — " + reason) if reason else ""))
             send("ACK %s" % msg_id)
             if new and verdict == "accepted":
-                _accepted(box, raw, on_accept)
+                _accepted(box, raw, on_accept, msg_id)
             offer()
     except (BrokenPipeError, StreamDead) as e:
         _log("%s: stream dropped: %s" % (box, e))

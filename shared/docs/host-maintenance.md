@@ -615,6 +615,26 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   `ref` (`pr/N`, `issue/N`, or `#N`) name an item of this fleet's registry
   runs `--pr N` or `--issue N` from the floor within seconds. A repository
   outside the fleet's registry is not run.
+- **At once, for a builder's rerun ask**: a builder that judges a red run
+  infrastructure and cannot rerun it itself posts its evidence comment
+  (`🔁 rerun owed at head <full-sha>`), then `crew-post.sh rerun --repo R
+  --ref pr/N --set head=<sha> --set run=<run id>`. Only a member whose roles
+  include `builder` may send it. The floor (`floor/rerun.py`) checks that
+  the repository is this fleet's and `driver=crew`, that the pull request
+  is the sender's, that its head and the run's are the head named, and that
+  no rerun already started at that head. Then, under the repository's
+  maintain lock, it sets `rerun-owed` if the builder has not and runs the
+  pinned ceremony's `actions/ci-rerun/ci-rerun.sh` as the App, with the
+  sender's GitHub login as `ACTOR`. The script checks gates 2–4 (the head
+  unmoved since the evidence, the run's conclusion `failure`, its first
+  attempt), reruns the failed jobs, removes the label and comments on the
+  PR. The builder's inbox gets `<id>.reply`: `started`, `refused` (with the
+  gate, 1–4, when ceremony's gates refused) or `error`. **Limits**, read
+  from the event log (`kind='rerun-outcome'`): one answered ask per head, 4
+  asks per box per hour, 3 per pull request per day. A malformed or limited
+  ask spends no allowance. A label the engine set is removed again when
+  nothing answered it. Reruns need the App's Actions write; without it the
+  reply is `error` and names the refused API call.
 - **Which ceremony**: the repository's own pin, the ref on its
   `uses: heavy-duty/ceremony/.github/workflows/release.yml@<tag>` line. A pin
   below `0.8.0`, or one that is not a release tag, is refused and named on

@@ -150,8 +150,8 @@ box                                       host (the floor, fleet-floor/server/fl
   for each type, the roles that may send it and the fields it requires. An
   unknown type, a role that may not send it, a missing field, or a body that
   is not a JSON object is **rejected**. A rejected message is still stored and
-  acked, and the box gets a reply in `inbox/new/<id>.reply` saying why. Phase
-  1 ships the registry empty: the bus delivers, and no message acts yet.
+  acked, and the box gets a reply in `inbox/new/<id>.reply` saying why. The
+  registry holds one type, `rerun` (#985), registered when the floor starts.
 - **The event log** is the `events` table in the fleet's
   `store/fleet.sqlite`. The engine is its only writer. Triggers refuse every
   UPDATE and DELETE, so the log is append-only. A row is unique on
@@ -188,7 +188,10 @@ box                                       host (the floor, fleet-floor/server/fl
   message whose `repo` and `ref` (`pr/N`, `issue/N`, `#N`) name an item of
   the fleet's registry runs that repository's pinned `ceremony-maintain` for
   the item at once (`fleet-floor/server/floor/maintain.py`;
-  shared/docs/host-maintenance.md, "The boards the engine keeps"). A hook's
+  shared/docs/host-maintenance.md, "The boards the engine keeps"). A
+  `rerun` ask (builders only: `repo`, `ref`, `head`, `run`) runs the pinned
+  ceremony's `ci-rerun.sh` instead (`floor/rerun.py`), and its outcome comes
+  back as `inbox/new/<id>.reply`. Hooks get the message id as well. A hook's
   failure is logged and costs nothing else.
 - **Off switch.** `CREW_BUS=0` in the floor's environment turns the
   collector off.
