@@ -99,6 +99,18 @@ STUB = r'''#!/usr/bin/env bash
   printf 'CONF %s\n' "$(tr '\n' '|' < "$tree/.github/labels.conf")"
 } >>"$STUB_LOG"
 rc="$(cat "$STUB_CTL" 2>/dev/null || echo 0)"
+if [ "$rc" = late ]; then
+  # ceremony-maintain's own shape: its root fixed once, an action run by path
+  # at a later step.
+  root="$(cd "$(dirname "$0")/.." && pwd)"
+  echo "ROOT $root" >>"$STUB_LOG"
+  : >"$STUB_LOG.started"
+  while [ ! -e "$STUB_LOG.go" ]; do sleep 0.05; done
+  echo "maintain: pass incremental repo=x scope=repo"
+  bash "$root/lib/driver.sh" || exit $?
+  echo "maintain: cursor v1.1.1"
+  exit 0
+fi
 if [ "$rc" = sleep ]; then echo "maintain: pass full repo=x scope=repo"; ( echo "$BASHPID" >"$STUB_LOG.grandchild"; exec sleep 31.4159 ) & wait; exit 0; fi
 case "$*" in *--pr*|*--issue*) scope=item ;; *) scope=repo ;; esac
 echo "maintain: pass full repo=x scope=$scope"
@@ -123,7 +135,7 @@ def tarball(top):
         d.type = tarfile.DIRTYPE
         tar.addfile(d)
         add("bin/ceremony-maintain", STUB.encode(), 0o755)
-        add("lib/driver.sh", b"# lib\n")
+        add("lib/driver.sh", b"echo driver-ok from %s\n" % top.encode())
         ln = tarfile.TarInfo(top + "/escape")
         ln.type, ln.linkname = tarfile.SYMTYPE, "/etc/passwd"
         tar.addfile(ln)
@@ -136,6 +148,7 @@ TARS = {"0.8.0": tarball("heavy-duty-ceremony-abc1234"), "0.9.1": tarball("heavy
 COMMITS = {"0.8.0": SHA_A, "0.9.1": SHA_B}
 TAR_DELAY = {"s": 0}
 API_DELAY = {"s": 0}
+DRIP = {"s": 0}
 HITS = []
 MINTS = []
 RATE = {"used": 1000}
@@ -187,6 +200,20 @@ class GitHub(BaseHTTPRequestHandler):
         if p.startswith("/codeload/"):
             tag = p.rsplit("/", 1)[1]
             time.sleep(TAR_DELAY["s"])
+            if DRIP["s"]:
+                raw = TARS[tag]
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/gzip")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    for i in range(0, len(raw), 64):
+                        self.wfile.write(raw[i:i + 64])
+                        self.wfile.flush()
+                        time.sleep(DRIP["s"])
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             return self.reply(200, None, raw=TARS[tag], ctype="application/gzip")
         if p.startswith("/repos/heavy-duty/ceremony/commits/"):
             tag = p.rsplit("/", 1)[1]
@@ -404,7 +431,7 @@ try:
     cur = open(os.path.join(MD, "cursors", "acme.site")).read().strip()
     t("pass-keeps-the-cursor-it-printed", True, cur.startswith("v1.") and rec["cursor_kept"])
     t("pass-logs-its-api-cost", (5, 0), (rec["api_core"], rec["api_graphql"]))
-    t("pass-log-line", "acme/site", passes()[-1]["repo"])
+    t("pass-log-line", ("acme/site", SHA_A[:12]), (passes()[-1]["repo"], passes()[-1]["commit"]))
     t("pass-last-output-kept", True, "labels: something happened" in open(
         os.path.join(MD, "last", "acme.site.repo.log")).read())
     t("pass-describe-names-the-cost", True,
@@ -416,7 +443,8 @@ try:
       tar_gets[0][1] if tar_gets else None)
     t("ceremony-fetched-without-a-token", ([""], [""]), ([a for _m, _p, a in tar_gets], [a for _m, _p, a in code_gets]))
     t("ceremony-tag-pinned-to-its-commit-on-first-fetch", SHA_A, maintain.pins()["0.8.0"]["sha"])
-    cdir = os.path.join(MD, "ceremony", "0.8.0")
+    cdir = os.path.join(MD, "ceremony", SHA_A)
+    t("ceremony-stored-by-commit", True, os.path.isdir(cdir) and not os.path.exists(os.path.join(MD, "ceremony", "0.8.0")))
     t("ceremony-checkout-complete", True, os.path.isfile(os.path.join(cdir, ".crew-complete"))
       and os.access(os.path.join(cdir, "bin", "ceremony-maintain"), os.X_OK))
     t("ceremony-links-are-not-unpacked", False, os.path.lexists(os.path.join(cdir, "escape")))
@@ -521,7 +549,7 @@ try:
     maintain.MIN_FREE_BYTES = 1 << 62
     err = raises(lambda: maintain.ensure_ceremony("0.9.1"), maintain.Refused)
     maintain.MIN_FREE_BYTES = saved
-    t("a-full-disk-refuses-a-fetch", True, "MB free" in err and not os.path.isdir(os.path.join(MD, "ceremony", "0.9.1")))
+    t("a-full-disk-refuses-a-fetch", True, "MB free" in err and not os.path.isdir(os.path.join(MD, "ceremony", SHA_B)))
     t("an-unpublished-tag-is-said", True, "could not be resolved" in raises(
         lambda: maintain.ensure_ceremony("0.8.9"), maintain.Refused))
     t("a-cached-tag-is-refused-below-the-floor-too", True, "older than" in raises(
@@ -604,7 +632,7 @@ try:
     maintain.PASS_MIN_S, maintain.RATE_TIMEOUT_S = saved
 
     # The fetch lock is waited for within the deadline, and never for ever.
-    shutil.rmtree(os.path.join(MD, "ceremony", "0.9.1"), ignore_errors=True)
+    shutil.rmtree(os.path.join(MD, "ceremony", SHA_B), ignore_errors=True)
     saved_wait = maintain.FETCH_LOCK_WAIT_S
     maintain.FETCH_LOCK_WAIT_S = 4
     with maintain._FetchLock():
@@ -678,15 +706,16 @@ try:
     t("archive-within-the-cap-passes", 2, len(members_of(evil_tar(["top/a", "top/b"]))[0]))
 
     # --- trust on first use: a moved tag is refused ---------------------------------------------
-    shutil.rmtree(os.path.join(MD, "ceremony", "0.9.1"), ignore_errors=True)
+    shutil.rmtree(os.path.join(MD, "ceremony", SHA_B), ignore_errors=True)
     TARS["0.9.1"] = tarball("heavy-duty-ceremony-fff0000")
     t("archive-of-another-commit-is-refused", True, "not def5678" in raises(
         lambda: maintain.ensure_ceremony("0.9.1"), maintain.Refused))
-    t("archive-mismatch-leaves-no-checkout", False, os.path.isdir(os.path.join(MD, "ceremony", "0.9.1")))
+    t("archive-mismatch-leaves-no-checkout", [], [n for n in os.listdir(os.path.join(MD, "ceremony"))
+                                                  if n.startswith(("def5678", "fff0000", ".tmp-"))])
     TARS["0.9.1"] = tarball("heavy-duty-ceremony-def5678")
     maintain.ensure_ceremony("0.9.1")
     t("tofu-records-the-first-commit", SHA_B, maintain.pins()["0.9.1"]["sha"])
-    shutil.rmtree(os.path.join(MD, "ceremony", "0.9.1"))
+    shutil.rmtree(os.path.join(MD, "ceremony", SHA_B))
     COMMITS["0.9.1"] = "fff0000" + "2" * 33
     TARS["0.9.1"] = tarball("heavy-duty-ceremony-fff0000")
     err = raises(lambda: maintain.ensure_ceremony("0.9.1"), maintain.Refused)
@@ -714,10 +743,10 @@ try:
       [h[1] for h in HITS if "/tarball/" in h[1]])
     t("tofu-accepting-a-moved-tag-pins-the-new-commit", COMMITS["0.8.0"], maintain.pins()["0.8.0"]["sha"])
     t("tofu-accepting-a-moved-tag-runs-the-new-commit", COMMITS["0.8.0"],
-      maintain._marker_sha(os.path.join(MD, "ceremony", "0.8.0", ".crew-complete")))
-    t("tofu-the-old-checkout-is-set-aside-for-a-running-pass", True,
-      any(n.startswith(".tmp-old-0.8.0-") for n in os.listdir(os.path.join(MD, "ceremony"))))
-    ino = os.stat(os.path.join(MD, "ceremony", "0.8.0", "bin", "ceremony-maintain")).st_ino
+      maintain._marker_sha(os.path.join(MD, "ceremony", COMMITS["0.8.0"], ".crew-complete")))
+    t("tofu-the-old-commit-is-left-where-it-was", True,
+      os.path.isfile(os.path.join(MD, "ceremony", SHA_A, ".crew-complete")))
+    ino = os.stat(os.path.join(MD, "ceremony", COMMITS["0.8.0"], "bin", "ceremony-maintain")).st_ino
     p_ = maintain.pins()
     p_.pop("0.8.0")
     maintain._pins_put(p_)
@@ -725,7 +754,7 @@ try:
     maintain.ensure_ceremony("0.8.0")
     t("tofu-an-unpinned-checkout-of-the-same-commit-is-kept-and-pinned",
       (ino, COMMITS["0.8.0"], 0),
-      (os.stat(os.path.join(MD, "ceremony", "0.8.0", "bin", "ceremony-maintain")).st_ino,
+      (os.stat(os.path.join(MD, "ceremony", COMMITS["0.8.0"], "bin", "ceremony-maintain")).st_ino,
        maintain.pins()["0.8.0"]["sha"], len([h for h in HITS if "/tarball/" in h[1]])))
 
     # The pins are re-checked even when a repository is always refused, and
@@ -760,7 +789,7 @@ try:
     maintain._pins_put(p_)
 
     # --- two processes, one tag ---------------------------------------------------------------
-    shutil.rmtree(os.path.join(MD, "ceremony", "0.8.0"))
+    shutil.rmtree(os.path.join(MD, "ceremony", COMMITS["0.8.0"]))
     TAR_DELAY["s"] = 1.0
     HITS.clear()
     racer = os.path.join(TMP, "racer.py")
@@ -771,11 +800,94 @@ try:
     ps = [subprocess.Popen([sys.executable, racer], stdout=subprocess.PIPE, text=True) for _ in range(2)]
     inos = [p.communicate(timeout=60)[0].strip() for p in ps]
     TAR_DELAY["s"] = 0
-    final_ino = str(os.stat(os.path.join(MD, "ceremony", "0.8.0", "bin", "ceremony-maintain")).st_ino)
+    final_ino = str(os.stat(os.path.join(MD, "ceremony", COMMITS["0.8.0"], "bin", "ceremony-maintain")).st_ino)
     t("two-processes-fetch-a-tag-once", 1, len([h for h in HITS if "/tarball/" in h[1]]))
     t("two-processes-share-one-checkout", [final_ino, final_ino], inos)
     t("a-complete-checkout-is-never-replaced", final_ino,
       str(os.stat(maintain.ensure_ceremony("0.8.0") + "/bin/ceremony-maintain").st_ino))
+
+    # --- a tag that moves under a running pass -------------------------------------------------
+    # A pass is running from the tag's commit when the operator accepts the
+    # tag's move and a step re-points it: the pass keeps its own tree to the
+    # end (an action run by path at a later step still runs, from the old
+    # commit), and the new commit runs the next pass.
+    was = maintain.pins()["0.8.0"]["sha"]
+    reset_stub("late")
+    for f_ in (STUB_LOG + ".started", STUB_LOG + ".go"):
+        if os.path.exists(f_):
+            os.remove(f_)
+    box = {}
+    th = threading.Thread(target=lambda: box.update(rec=maintain.run("acme/site")))
+    th.start()
+    for _ in range(200):
+        if os.path.exists(STUB_LOG + ".started"):
+            break
+        time.sleep(0.05)
+    newer = "abc7777" + "5" * 33
+    COMMITS["0.8.0"] = newer
+    TARS["0.8.0"] = tarball("heavy-duty-ceremony-abc7777")
+    p_ = maintain.pins()
+    p_.pop("0.8.0")
+    maintain._pins_put(p_)
+    moved_to = maintain.ensure_ceremony("0.8.0")
+    pruned_now = maintain.prune({"0.8.0"})
+    open(STUB_LOG + ".go", "w").close()
+    th.join(30)
+    last_out = open(os.path.join(MD, "last", "acme.site.repo.log")).read()
+    t("moved-under-a-pass-the-pass-ran-from-its-own-commit", True,
+      ("ROOT " + os.path.realpath(os.path.join(MD, "ceremony", was))) in open(STUB_LOG).read())
+    t("moved-under-a-pass-the-pass-finishes", (0, True),
+      (box["rec"]["exit"], ("driver-ok from heavy-duty-ceremony-" + was[:7]) in last_out))
+    t("moved-under-a-pass-nothing-pruned-while-it-may-run", [], pruned_now)
+    t("moved-under-a-pass-the-tag-points-at-the-new-commit", (os.path.realpath(os.path.join(MD, "ceremony", newer)), newer),
+      (moved_to, maintain.pins()["0.8.0"]["sha"]))
+    reset_stub("late")                      # .go is still there: it runs straight through
+    rec = maintain.run("acme/site")
+    t("moved-under-a-pass-the-next-pass-runs-the-new-commit", (0, [os.path.realpath(os.path.join(MD, "ceremony", newer))]),
+      (rec["exit"], stub_lines("ROOT")))
+    maintain.prune({"0.8.0"}, now=time.time() + maintain.SUPERSEDED_PRUNE_S + 60)
+    t("moved-the-superseded-commit-is-pruned-after-any-pass-could-run", (False, True),
+      (os.path.isdir(os.path.join(MD, "ceremony", was)), os.path.isdir(os.path.join(MD, "ceremony", newer))))
+    t("superseded-prune-outlasts-the-longest-pass", True, maintain.SUPERSEDED_PRUNE_S > maintain.PASS_TIMEOUT_S)
+    a_day_on = time.time() + maintain.PRUNE_AFTER_S + 60
+    maintain.prune({"0.8.0"}, now=a_day_on)
+    t("prune-keeps-a-commit-a-read-repository-pins", True, os.path.isdir(os.path.join(MD, "ceremony", newer)))
+    maintain.prune(set(), now=a_day_on)
+    t("prune-drops-a-pinned-commit-no-read-repository-used-for-a-day", (False, newer),
+      (os.path.isdir(os.path.join(MD, "ceremony", newer)), maintain.pins()["0.8.0"]["sha"]))
+    p_ = maintain.pins()
+    p_["0.8.0"] = {"first": 1}                # an entry with no commit: as good as none
+    maintain._pins_put(p_)
+    maintain.ensure_ceremony("0.8.0")
+    t("an-entry-with-no-commit-is-pinned", newer, maintain.pins()["0.8.0"].get("sha"))
+    legacy = os.path.join(MD, "ceremony", "0.8.0")
+    os.makedirs(os.path.join(legacy, "bin"), exist_ok=True)
+    open(os.path.join(legacy, ".used"), "w").close()
+    t("an-old-by-tag-checkout-is-never-handed-out", os.path.realpath(os.path.join(MD, "ceremony", newer)),
+      maintain.ensure_ceremony("0.8.0"))
+    os.utime(os.path.join(legacy, ".used"), (time.time() - maintain.SUPERSEDED_PRUNE_S - 60,) * 2)
+    t("an-old-by-tag-checkout-is-pruned", (True, False),
+      ("0.8.0" in [n for n, _b in maintain.prune({"0.8.0"})], os.path.isdir(legacy)))
+
+    # --- a download that drips -------------------------------------------------------------------
+    # The socket timeout is per read; a server that sends a little at a time
+    # must still not outlast the deadline.
+    p_ = maintain.pins()
+    p_.pop("0.9.1", None)
+    maintain._pins_put(p_)
+    COMMITS["0.9.1"] = SHA_B
+    TARS["0.9.1"] = tarball("heavy-duty-ceremony-def5678")
+    DRIP["s"] = 0.3
+    t0 = time.time()
+    try:
+        maintain.ensure_ceremony("0.9.1", deadline=time.time() + 3)
+        kind = "fetched"
+    except Exception as e:                          # noqa: BLE001
+        kind = type(e).__name__
+    took = time.time() - t0
+    t("a-dripping-download-ends-at-the-deadline", (True, True), (kind in ("OutOfTime", "Refused"), took < 3 + 1.5))
+    t("a-dripping-download-leaves-no-checkout", False, os.path.isdir(os.path.join(MD, "ceremony", SHA_B)))
+    DRIP["s"] = 0
 
     # --- yq: mikefarah v4 on the PATH, or no pass ----------------------------------------------
     maintain._YQ_OK.clear()

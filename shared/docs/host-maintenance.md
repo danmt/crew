@@ -618,11 +618,16 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
 - **Which ceremony**: the repository's own pin, the ref on its
   `uses: heavy-duty/ceremony/.github/workflows/release.yml@<tag>` line. A pin
   below `0.8.0`, or one that is not a release tag, is refused and named on
-  every tick (`ceremony pin 0.7.14 is older than 0.8.0`). Each tag is fetched
-  once, without a token (ceremony is public), into a cached checkout and
-  reused; a tag no pass has used for a day is pruned by a tick that read
-  every repository. One fetch at a time across the tick's and the floor's
-  processes, and a complete checkout is never replaced under a running pass.
+  every step (`ceremony pin 0.7.14 is older than 0.8.0`). Each tag is
+  resolved to its commit, and that commit fetched once, without a token
+  (ceremony is public), into a cached checkout **stored by commit**
+  (`ceremony/<sha>/`), and reused. A pass runs from its commit's directory
+  to its end: nothing renames or removes a checkout a pass may still be
+  running from. A pinned commit no pass has used for a day is pruned by a
+  step that read every repository; one no tag names any more, after an hour
+  unused (longer than any pass). One fetch at a time across the timer's and
+  the floor's processes. A by-tag checkout from before this layout is never
+  used again and is pruned after an hour.
 - **A tag is the commit it first named.** The first fetch records tag →
   commit in `maintain/ceremony/.pins.json` and checks that the archive is
   that commit; the tag is re-resolved hourly and on every re-fetch. A tag
@@ -630,9 +635,11 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   `CEREMONY TAG MOVED: …` (ceremony's code runs as the account that holds
   the App's key). Check the tag on heavy-duty/ceremony. To accept the new
   commit, delete the tag's entry from `.pins.json`: the next pass resolves
-  the tag, sets the old checkout aside (removed an hour later), fetches the
-  commit the tag names now, and pins it. Archives are always fetched by the
-  commit the tag resolved to, never by the tag's name.
+  the tag, fetches the commit it names now into its own directory, and pins
+  it. A pass still running from the old commit finishes from it; that
+  directory is pruned an hour after its last use. Archives are always
+  fetched by the commit the tag resolved to, never by the tag's name, and a
+  download is held to the step's deadline as a whole.
 - **One pass per repository at a time**: every pass names the same lock
   file, so an outbox pass and the timer's pass never overlap. The timer's
   pass waits up to 60 s for it (never past the deadline) and then retries
@@ -655,10 +662,10 @@ Under the host state dir (`~/.local/state/crew`, or the service's
 
 | path | what |
 | --- | --- |
-| `passes.log` | one JSON line per pass: repository, scope, mode, ceremony tag, exit, failed steps, seconds, API core and GraphQL used (rotated at 1 MB) |
+| `passes.log` | one JSON line per pass: repository, scope, mode, ceremony tag and commit, exit, failed steps, seconds, API core and GraphQL used (rotated at 1 MB) |
 | `last/<owner>.<name>.{repo,item}.log` | the whole output of the repository's last pass of each kind |
 | `cursors/<owner>.<name>` | ceremony's opaque cursor; delete it to force the next pass full |
-| `ceremony/<tag>/` | the cached checkout of each pinned tag (~4 MB each) |
+| `ceremony/<sha>/` | the cached checkout of each pinned commit (~4 MB each) |
 | `ceremony/.pins.json` | tag → commit, recorded on first fetch; a `moved` entry is a refused tag |
 | `attempts.json`, `full/` | the step's rotation order, and each repository's last full pass |
 | `trees/<owner>.<name>/.github/labels.conf` | the default branch's labels.conf, re-read every pass: the only file ceremony-maintain reads from its tree |

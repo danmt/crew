@@ -19,11 +19,14 @@ driver and ceremony-maintain"; the engine-tools design, "The engine side
     `uses: heavy-duty/ceremony/.github/workflows/release.yml@<ref>` line, the
     single pin ceremony's docs name ("Version pinning"). A pin older than
     0.8.0, or one that is not a release tag, is refused and said: there is no
-    ceremony-maintain below 0.8.0. Each tag is fetched once, without a token
-    (ceremony is public), into a cached checkout (`ceremony/<tag>/`) under a
-    host-wide flock, held to the commit it first named (trust on first use,
-    `ensure_ceremony`), and reused; a tag no repository has used for
-    PRUNE_AFTER_S is pruned. mikefarah's yq v4 must be on the PATH.
+    ceremony-maintain below 0.8.0. Each tag is resolved to its commit and
+    that commit fetched once, without a token (ceremony is public), into a
+    cached checkout BY COMMIT (`ceremony/<sha>/`) under a host-wide flock;
+    the tag is held to the commit it first named (trust on first use,
+    `ensure_ceremony`). A pass is handed its commit's directory, which
+    nothing renames or removes while it can still be running; a commit no
+    pin names any more is pruned once unused for SUPERSEDED_PRUNE_S, and one
+    no repository read has pinned for PRUNE_AFTER_S. mikefarah's yq v4 must be on the PATH.
   - WITH WHAT. The engine's App, through `engine.repo_token`: an installation
     token scoped to the one repository, with the write set ceremony needs.
     `CEREMONY_ACTOR` is the App's bot login. No App, no pass: a person's
@@ -232,11 +235,20 @@ def write_tree(repo, conf):
 
 
 # --------------------------------------------------------------------------
-# a cached checkout per ceremony tag
+# a cached checkout per ceremony commit; tags map to commits in .pins.json
 # --------------------------------------------------------------------------
+#
+# Checkouts are stored by COMMIT, never by tag: ceremony-maintain fixes its
+# root once and runs its actions by path at later steps, so a pass must keep
+# the tree it started from to its end. A tag that moves (accepted by the
+# operator) points at a new directory; the old one stays, untouched, until
+# it has been unused for longer than any pass can run.
+SHA_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+SUPERSEDED_PRUNE_S = max(3600, PASS_TIMEOUT_S + 600)
 
-def ceremony_dir(tag):
-    return _path("ceremony", tag)
+
+def ceremony_dir(sha):
+    return os.path.realpath(_path("ceremony", sha))
 
 
 def _touch(path):
@@ -298,7 +310,10 @@ def fetch_tarball(tag, sha, deadline=None):
                 if time.time() > t_end:
                     time_left(deadline)
                     raise Refused("ceremony %s could not be fetched in %ds" % (tag, limit))
-                chunk = r.read(65536)
+                # read1: what has arrived, not a block until 64 KB or the end
+                # (read(n) waits for all n, so a dripping server would run
+                # the whole download before the clock was looked at).
+                chunk = r.read1(65536)
                 if not chunk:
                     break
                 buf.write(chunk)
@@ -408,92 +423,92 @@ def _marker_sha(marker):
     try:
         with open(marker, encoding="utf-8") as f:
             parts = f.read().split()
-        return parts[1] if len(parts) > 1 and re.match(r"\A[0-9a-f]{40}\Z", parts[1]) else None
+        return parts[1] if len(parts) > 1 and SHA_RE.match(parts[1]) else None
     except OSError:
         return None
 
 
+def _fetch_into(tag, sha, final, log, deadline):
+    """Fetch commit SHA (what TAG names) and unpack it as FINAL, complete
+    with its `.crew-complete` marker, or raise. Under the fetch lock."""
+    root = _path("ceremony")
+    free = shutil.disk_usage(root).free
+    if free < MIN_FREE_BYTES:
+        raise Refused("only %d MB free under %s; fetching ceremony %s needs %d MB"
+                      % (free // 2**20, root, tag, MIN_FREE_BYTES // 2**20))
+    data = fetch_tarball(tag, sha, deadline)
+    tmp = tempfile.mkdtemp(dir=root, prefix=".tmp-%s-" % sha[:12])
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            members, top = _safe_members(tar)
+            short = (top or "").rsplit("-", 1)[-1]
+            if len(short) < 7 or not sha.startswith(short):
+                raise Refused("the ceremony %s archive is commit %r, not %s, which the tag names"
+                              % (tag, short, sha[:12]))
+            for m, rel in members:
+                dest = os.path.join(tmp, rel)
+                if m.isdir():
+                    os.makedirs(dest, exist_ok=True)
+                    continue
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                src = tar.extractfile(m)
+                with open(dest, "wb") as f:
+                    shutil.copyfileobj(src, f)
+                os.chmod(dest, 0o755 if m.mode & 0o111 else 0o644)
+        if not os.path.isfile(os.path.join(tmp, "bin", "ceremony-maintain")):
+            raise Refused("ceremony %s has no bin/ceremony-maintain" % tag)
+        with open(os.path.join(tmp, ".crew-complete"), "w") as f:
+            f.write("%s %s fetched %s\n" % (tag, sha, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+        if os.path.isdir(final):
+            shutil.rmtree(final)      # no marker, under the lock: an unpack that died
+        os.rename(tmp, final)
+        tmp = None
+        if log:
+            log("ceremony %s (%s) fetched into %s" % (tag, sha[:12], final))
+    except (tarfile.TarError, EOFError, OSError) as e:
+        raise Refused("the ceremony %s archive did not unpack (%s)" % (tag, e))
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 def ensure_ceremony(tag, log=None, deadline=None):
-    """The cached checkout of ceremony TAG, fetched once and held to the commit
-    it first named. Its `.used` stamp is touched on every call, which is what
-    pruning reads. A complete checkout is replaced only when its tag has no
-    pin and now names another commit (the operator accepting a moved tag);
-    it is moved aside then, not deleted, for a pass still running from it."""
+    """The checkout of the commit ceremony TAG names, as a real path, held to
+    the commit the tag first named. Its `.used` stamp is touched on every
+    call, which is what pruning reads. A pinned tag whose checkout is there
+    costs no request; a missing one is re-fetched after checking the tag
+    still names the pinned commit. A tag with no pin (first use, or the
+    operator accepting a moved tag by deleting its entry) is resolved and
+    pinned to what it names now. A complete checkout is never replaced,
+    renamed or removed here: a pass may be running from it."""
     if check_pin(tag):
         raise Refused(check_pin(tag))
-    final = ceremony_dir(tag)
-    marker = os.path.join(final, ".crew-complete")
+    os.makedirs(_path("ceremony"), exist_ok=True)
     with _FetchLock(deadline):
         pinned = pins().get(tag) or {}
         if pinned.get("moved"):
             raise Refused(moved_message(tag, pinned.get("sha", "?"), pinned["moved"]))
-        if os.path.isfile(marker) and not pinned.get("sha"):
-            # A checkout with no pin: the operator removed a moved tag's entry
-            # (or the pins were lost). The tag names what it names now: the
-            # checkout is kept when it is that commit, set aside otherwise.
-            sha = resolve_tag(tag, deadline)
-            if _marker_sha(marker) != sha:
-                aside = os.path.join(_path("ceremony"), ".tmp-old-%s-%d" % (tag, int(time.time())))
-                os.rename(final, aside)
-                os.utime(aside, None)       # pruned as a leftover an hour from now
+        sha = pinned.get("sha") if SHA_RE.match(str(pinned.get("sha") or "")) else None
+        if not (sha and os.path.isfile(os.path.join(_path("ceremony", sha), ".crew-complete"))):
+            now_sha = resolve_tag(tag, deadline)
+            if sha and now_sha != sha:
+                p = pins()
+                p[tag] = dict(pinned, moved=now_sha)
+                _pins_put(p)
                 if log:
-                    log("ceremony %s now names %s: its old checkout was set aside, re-fetching" % (tag, sha[:12]))
-            else:
+                    log(moved_message(tag, sha, now_sha))
+                raise Refused(moved_message(tag, sha, now_sha))
+            sha = now_sha
+            final = _path("ceremony", sha)
+            if not os.path.isfile(os.path.join(final, ".crew-complete")):
+                _fetch_into(tag, sha, final, log, deadline)
+            if pinned.get("sha") != sha:
                 p = pins()
                 p[tag] = {"sha": sha, "first": int(time.time()), "verified": int(time.time())}
                 _pins_put(p)
-        if not os.path.isfile(marker):
-            root = _path("ceremony")
-            free = shutil.disk_usage(root).free
-            if free < MIN_FREE_BYTES:
-                raise Refused("only %d MB free under %s; fetching ceremony %s needs %d MB"
-                              % (free // 2**20, root, tag, MIN_FREE_BYTES // 2**20))
-            sha = resolve_tag(tag, deadline)
-            if pinned.get("sha") and pinned["sha"] != sha:
-                p = pins()
-                p[tag] = dict(pinned, moved=sha)
-                _pins_put(p)
-                if log:
-                    log(moved_message(tag, pinned["sha"], sha))
-                raise Refused(moved_message(tag, pinned["sha"], sha))
-            data = fetch_tarball(tag, sha, deadline)
-            tmp = tempfile.mkdtemp(dir=root, prefix=".tmp-%s-" % tag)
-            try:
-                with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
-                    members, top = _safe_members(tar)
-                    short = (top or "").rsplit("-", 1)[-1]
-                    if len(short) < 7 or not sha.startswith(short):
-                        raise Refused("the ceremony %s archive is commit %r, not %s, which the tag names"
-                                      % (tag, short, sha[:12]))
-                    for m, rel in members:
-                        dest = os.path.join(tmp, rel)
-                        if m.isdir():
-                            os.makedirs(dest, exist_ok=True)
-                            continue
-                        os.makedirs(os.path.dirname(dest), exist_ok=True)
-                        src = tar.extractfile(m)
-                        with open(dest, "wb") as f:
-                            shutil.copyfileobj(src, f)
-                        os.chmod(dest, 0o755 if m.mode & 0o111 else 0o644)
-                if not os.path.isfile(os.path.join(tmp, "bin", "ceremony-maintain")):
-                    raise Refused("ceremony %s has no bin/ceremony-maintain" % tag)
-                with open(os.path.join(tmp, ".crew-complete"), "w") as f:
-                    f.write("%s %s fetched %s\n" % (tag, sha, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
-                if os.path.isdir(final):
-                    shutil.rmtree(final)      # no marker, under the lock: an unpack that died
-                os.rename(tmp, final)
-                tmp = None
-                p = pins()
-                p[tag] = {"sha": sha, "first": p.get(tag, {}).get("first") or int(time.time()),
-                          "verified": int(time.time())}
-                _pins_put(p)
-                if log:
-                    log("ceremony %s (%s) fetched into %s" % (tag, sha[:12], final))
-            except (tarfile.TarError, EOFError, OSError) as e:
-                raise Refused("the ceremony %s archive did not unpack (%s)" % (tag, e))
-            finally:
-                if tmp:
-                    shutil.rmtree(tmp, ignore_errors=True)
+                if pinned and log:
+                    log("ceremony %s now pinned to %s" % (tag, sha[:12]))
+        final = ceremony_dir(sha)
         _touch(os.path.join(final, ".used"))
     return final
 
@@ -546,11 +561,14 @@ def _dir_bytes(d):
 
 
 def prune(keep=(), now=None, deadline=None):
-    """Remove each cached tag not in KEEP whose last use is older than
-    PRUNE_AFTER_S, and any unpack leftover older than an hour. Returns
-    [(tag, bytes freed)]. A tag in use by a pass right now was touched when
-    that pass began, so it is never past the age. The pins outlive it: a
-    re-fetch is held to the same commit."""
+    """Remove cached checkouts no pass can be using. KEEP is the tags the
+    step's repositories pin; their commits stay. A commit no pin names any
+    more (its tag moved and was accepted) goes once unused for
+    SUPERSEDED_PRUNE_S, longer than any pass runs; a pinned commit none of
+    KEEP names, once unused for PRUNE_AFTER_S (its pin stays, so a re-fetch
+    is held to the same commit). A directory of the old by-tag layout is
+    never handed to a pass again and goes like a superseded one, and an
+    unpack leftover after an hour. Returns [(name, bytes freed)]."""
     now = time.time() if now is None else now
     root = _path("ceremony")
     out = []
@@ -559,13 +577,15 @@ def prune(keep=(), now=None, deadline=None):
     except OSError:
         return out
     with _FetchLock(deadline):
+        p = pins()
+        pinned = {r.get("sha") for r in p.values() if isinstance(r, dict)}
+        kept = {(p.get(tg) or {}).get("sha") for tg in keep}
         for name in sorted(names):
             d = os.path.join(root, name)
-            if not os.path.isdir(d) or name in keep:
+            if not os.path.isdir(d) or name in kept:
                 continue
             if name.startswith(".tmp-"):
-                age = now - os.stat(d).st_mtime
-                if age > 3600:
+                if now - os.stat(d).st_mtime > 3600:
                     out.append((name, _dir_bytes(d)))
                     shutil.rmtree(d, ignore_errors=True)
                 continue
@@ -573,8 +593,11 @@ def prune(keep=(), now=None, deadline=None):
                 used = os.stat(os.path.join(d, ".used")).st_mtime
             except OSError:
                 used = os.stat(d).st_mtime
-            if now - used > PRUNE_AFTER_S:
-                out.append((name, _dir_bytes(d)))
+            limit = PRUNE_AFTER_S if (SHA_RE.match(name) and name in pinned) else SUPERSEDED_PRUNE_S
+            if now - used > limit:
+                tags = sorted(tg for tg, r in p.items() if isinstance(r, dict) and r.get("sha") == name)
+                label = "%s (%s)" % (name[:12], ", ".join(tags)) if SHA_RE.match(name) else name
+                out.append((label, _dir_bytes(d)))
                 shutil.rmtree(d, ignore_errors=True)
     return out
 
@@ -838,7 +861,7 @@ def run(repo, pr=None, issue=None, lock_wait=None, dry_run=False, full=False, ti
             _write_atomic(_path("full", repo_key(repo)), "%d\n" % int(t0))
     c = cost(before, after)
     rec = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "repo": repo, "scope": scope,
-           "mode": parsed["mode"], "ceremony": s["pin"], "exit": rc,
+           "mode": parsed["mode"], "ceremony": s["pin"], "commit": os.path.basename(cdir)[:12], "exit": rc,
            "result": EXIT_WORDS.get(rc, "killed" if rc == 124 else "exit %d" % rc),
            "failed_steps": parsed["failed"], "secs": secs,
            "api_core": c["core"], "api_graphql": c["graphql"],
