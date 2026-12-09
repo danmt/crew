@@ -33,8 +33,9 @@
 # VISIBILITY. disk_survey reads the pool, every box's own disk and the
 # snapshots it holds, the last trim, and the GAP: pool used less what the
 # instances account for. It lands in $HOST_STATE_DIR/disk/survey.json, which
-# the sentinel reads (floor/disk.py), and in `crew disk`, `crew status` and
-# `crew host --json` (the floor's host reading). What the gap is made of is
+# the sentinel reads (floor/disk.py) and `crew host --json` (the floor's host
+# reading) carries as written (disk_survey_last); `crew disk` and `crew status`
+# read it live. What the gap is made of is
 # root's to itemize: shared/lib/host/pool-holders.sh, run by the operator.
 #
 # CREW_DISK_POOL names the pool outright (the drill's test pool, a fixture);
@@ -149,6 +150,9 @@ disk_release() {
   printf '%s %s by=%s held=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" "$actor" "${line// /,}" \
     >>"$(disk_release_log)" || { echo "  REFUSED — the release could not be logged in $(disk_release_log); nothing released"; return 1; }
   rm -f "$f" || { echo "  FAILED — $f could not be removed"; return 1; }
+  # The stored survey still says held: rewrite it, so `crew host` and the
+  # floor stop showing the hold now rather than at the next pass.
+  disk_survey >/dev/null 2>&1 || true
   echo "  released: the critical level held since $(date -u -d "@$(awk '{print $3}' <<<"$line")" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo '?') is cleared, by $actor (logged in $(disk_release_log)); the gates pass until the pool $(disk_pool_name) can be read again"
 }
 # disk_released — "AT BY" of the last release, when it came after the last
@@ -364,15 +368,18 @@ disk_survey() {
   printf '%s\n' "$s"
 }
 
-# disk_survey_json — the reading, printed and written nowhere: what the read
-# verbs (`crew status`, `crew host --json`) show. The holders the operator's
+# disk_survey_json — the reading, printed and written nowhere: what the live
+# read verbs (`crew status`, `crew disk`) show; `crew host` carries the copy
+# disk_survey last wrote. The holders the operator's
 # root itemizer last recorded (disk/holders.json) ride along, with their age,
 # and fill a snapshot's size where incus could not give one.
 disk_survey_json() {
   local t="" u="" p level="unknown" pct="" w c b rows="" members trims="" line holders last held=false released=""
   last="$(head -1 "$(disk_level_file)" 2>/dev/null || true)"
   # The level the gates act on, read the way they read it (disk_level_now):
-  # the floor and the sentinel are never told a level the gates do not hold.
+  # this reading never tells a level the gates do not hold. The host reading
+  # (`crew host`, the floor) is the stored copy, and may lag the gates by up
+  # to one pass.
   read -r level pct <<<"$(disk_level_now)"
   if [ "$pct" = "?" ]; then held=true; pct=""; fi   # held: no figure, the last reading is in last_readable
   if [ "$pct" = "-" ]; then pct=""; fi              # unreadable and not held: no figure

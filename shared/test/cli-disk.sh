@@ -518,6 +518,7 @@ t release-exits-0 0 "$RC"
 t release-says-released 1 "$(grep -c '^  released: the critical level held since 20.* is cleared, by op-tester' <<<"$OUT")"
 t release-logs-who 1 "$(grep -c ' by=op-tester held=critical,95,' "$STATE/disk/release.log")"
 t release-clears-the-level 0 "$([ -e "$STATE/disk/level" ] && echo 1 || echo 0)"
+t release-rewrites-the-stored-survey "false op-tester" "$(jq -r '"\(.held) \(.released.by)"' "$STATE/disk/survey.json")"
 capture disk gate a-tri
 t release-gate-passes 0 "$RC"
 capture tick --dry-run
