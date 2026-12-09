@@ -64,7 +64,7 @@ printf '#!/bin/sh\necho "yq 3.4.1"\n' >"$TMP/pyyq/yq"
 chmod +x "$TMP/yq4/yq" "$TMP/yq3/yq" "$TMP/pyyq/yq"
 SYS=/usr/sbin:/usr/bin:/sbin:/bin
 t yq-v4-ok "" "$(maintain_yq_ok "$TMP/yq4:$SYS")"
-t yq-missing-said "no yq on the PATH" "$(maintain_yq_ok "$TMP/empty:$SYS")"
+t yq-missing-said "no yq on the PATH" "$(maintain_yq_ok "$TMP/empty")"
 maintain_yq_ok "$TMP/yq3:$SYS" >/dev/null; t yq-mikefarah-v3-refused 1 "$?"
 t yq-python-yq-refused "found 'yq 3.4.1'" "$(maintain_yq_ok "$TMP/pyyq:$SYS")"
 t service-setup-warns-without-yq 1 "$(grep -c 'maintain_yq_ok "\$SERVICE_UNIT_PATH"' "$ROOT/shared/lib/host/service.sh")"

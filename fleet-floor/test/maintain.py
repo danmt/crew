@@ -63,6 +63,19 @@ os.chmod(os.path.join(YQBIN, "yq"), 0o755)
 SYS_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Never this box's own ~/.local/bin yq: the suite's PATH is the system's plus
 # a stub mikefarah yq, and the yq tests take even that away.
+# The system's own PATH, less any yq on it (a CI runner ships mikefarah's):
+# every other tool linked into one directory, for the tests that take yq away.
+NOYQ = os.path.join(TMP, "noyq")
+os.makedirs(NOYQ)
+for _d in SYS_PATH.split(":"):
+    try:
+        _names = os.listdir(_d)
+    except OSError:
+        continue
+    for _n in _names:
+        _src, _dst = os.path.join(_d, _n), os.path.join(NOYQ, _n)
+        if _n != "yq" and not os.path.lexists(_dst) and os.access(_src, os.X_OK) and not os.path.isdir(_src):
+            os.symlink(_src, _dst)
 os.environ["PATH"] = YQBIN + ":" + SYS_PATH
 os.environ["STUB_LOG"] = STUB_LOG
 os.environ["STUB_CTL"] = STUB_CTL
@@ -919,8 +932,8 @@ try:
     # --- yq: mikefarah v4 on the PATH, or no pass ----------------------------------------------
     maintain._YQ_OK.clear()
     t("yq-v4-passes", None, maintain.yq_check())
-    t("yq-missing-is-refused-by-name", True, "needs mikefarah yq v4 for labels-scope" in (maintain.yq_check(SYS_PATH) or "")
-      and "no yq on the PATH" in (maintain.yq_check(SYS_PATH) or ""))
+    t("yq-missing-is-refused-by-name", True, "needs mikefarah yq v4 for labels-scope" in (maintain.yq_check(NOYQ) or "")
+      and "no yq on the PATH" in (maintain.yq_check(NOYQ) or ""))
     other = os.path.join(TMP, "pyyq")
     os.makedirs(other)
     with open(os.path.join(other, "yq"), "w") as f:
@@ -933,7 +946,7 @@ try:
         f.write("#!/bin/sh\necho 'yq (https://github.com/mikefarah/yq/) version 3.4.1'\n")
     os.chmod(os.path.join(v3, "yq"), 0o755)
     t("yq-mikefarah-v3-is-refused", True, bool(maintain.yq_check(v3 + ":" + SYS_PATH)))
-    os.environ["PATH"] = SYS_PATH
+    os.environ["PATH"] = NOYQ
     reset_stub(0)
     err = raises(lambda: maintain.run("acme/site"), maintain.Refused)
     t("yq-missing-refuses-the-pass-and-runs-nothing", (True, []), ("mikefarah yq v4" in err, stub_lines("ARGS")))
