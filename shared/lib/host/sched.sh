@@ -259,7 +259,7 @@ sched_host_pass() {
 
   # Greedy: the best remaining candidate, admitted or held, then the next.
   local -a LEFT=("${!C[@]}")
-  local pos=0
+  local pos=0 sleepers_woken=0
   while [ "${#LEFT[@]}" -gt 0 ]; do
     best=""; bkey=""
     for i in "${LEFT[@]}"; do
@@ -278,6 +278,8 @@ sched_host_pass() {
     [ "$frun" -ge "$crun" ] || frun="$crun"
     if [ -n "$(disk_admission_hold)" ]; then
       why_held="$(disk_admission_hold)"   # past the critical mark: every candidate, chairs too
+    elif sleep_is_asleep "$cb" && [ -n "$(sleep_wakes_held "$sleepers_woken")" ]; then
+      why_held="$(sleep_wakes_held "$sleepers_woken")"   # a fleet of sleepers waking at once (#993)
     elif sched_is_chair "$cf"; then
       why_held=""   # a chair's slot is reserved
     elif [ "$frun" -ge "$ccap" ]; then
@@ -294,7 +296,7 @@ sched_host_pass() {
       why_held="the host has $(size_human "$(host_mem_bytes available)") available, short of $(size_human "$cmem") and its reserve"
     fi
     # Not enough room on resources: stop idle boxes ranked clearly below.
-    if [ -n "$why_held" ] && [ "$DISK_LEVEL" != critical ] && ! sched_is_chair "$cf" && [ "$frun" -lt "$ccap" ]; then
+    if [ -n "$why_held" ] && [ "$DISK_LEVEL" != critical ] && [ "${why_held#deep sleep:}" = "$why_held" ] && ! sched_is_chair "$cf" && [ "$frun" -lt "$ccap" ]; then
       local need=0
       [ $((amem + cmem)) -le "$budget" ] || need=$((amem + cmem - budget))
       if [ "$need" -gt 0 ] || { [ -n "$cap" ] && [ "$arun" -ge "$cap" ]; }; then
@@ -324,6 +326,7 @@ sched_host_pass() {
     amem=$((amem + cmem)); acpu=$((acpu + ccpu)); arun=$((arun + 1))
     FMEM[$cf]=$(( ${FMEM[$cf]:-0} + cmem )); FRUN[$cf]=$(( frun + 1 ))
     SCHED_STARTED=$((SCHED_STARTED + 1))
+    ! sleep_is_asleep "$cb" || sleepers_woken=$((sleepers_woken + 1))
     sched_decision "$decisions" "$cb" "$cf" "$cwhy" "$ccls" "$cpr" "$eff" "$waited" admitted "" "$pos" "$cmem"
     if [ "$dry" -eq 1 ]; then
       echo "  $cb: starting why=$cwhy"

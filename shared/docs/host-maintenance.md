@@ -886,7 +886,60 @@ policy:
 
 B1 here deletes snapshots only. Orphaned volumes and unused cached images are
 itemized by `pool-holders.sh` (below) and left for the operator to delete,
-because finding them needs root. B2 (deep sleep, D8) is #993's second part.
+because finding them needs root.
+
+**B2, deep sleep (D8).** A member idle past `DEEP_SLEEP_AFTER` (7 days; a
+roster line's `sleep=<n>d`, `sleep=<n>h` or `sleep=never` overrides it) is put
+into cold storage on every pass, at any level:
+
+1. Its memory is already in the store: the host tick drains a box before every
+   stop it makes. The store **holds** it, the same hold a reset takes.
+2. While the box is stopped, its disk goes back to its own `armed` checkpoint.
+   On btrfs that re-clones the instance from the snapshot, copy-on-write, so
+   every block written since the cut goes back to the pool.
+3. A record under `<state>/sleep/asleep/<box>` says since when and why.
+
+The box itself is kept. Removing the instance would free nothing more,
+because the checkpoint it would be re-cloned from has to stay and holds the
+same blocks. It would also destroy the snapshots the keep list protects.
+
+A member sleeps only if all of these hold: it is on duty, its box is stopped,
+it is not a chair, its `armed` checkpoint passes the reset's own checks (the
+label is there, and the version recorded beside it is a version and not
+stale), its store holds its memory, and no reset write-back is owed. Idleness
+counts from the latest of: its newest session in the store, its last wake,
+and the first pass that saw it.
+
+**Past the warn mark** the longest-idle members sleep first, ahead of their
+own threshold, down to `DEEP_SLEEP_WARN_AFTER` (24h). These warn-ahead sleeps
+stop once the pool reads back under the mark's margin. A `sleep=never` line is
+named and kept. At most `DEEP_SLEEP_PER_PASS` (2) members sleep per pass. This
+runs **ahead of the B1 prune**: a sleep loses nothing, while a prune deletes a
+rollback point. A sleep only shrinks a disk, so it also runs at critical and
+on a blind pool.
+
+**Waking needs no separate decision.** The tick reads the board for a sleeper
+as for any stopped member. The host pass admits at most
+`DEEP_SLEEP_WAKES_PER_PASS` (1) sleepers per pass, so a fleet that wakes all at
+once is spread out. Once the guest answers, and before its first duty:
+
+1. its pool credentials go back;
+2. its memory is written back from the store under its duty lock. This is the
+   reset's own write-back. The checkpoint carries `.memory-pending`, so the
+   box's cron holds until it is done.
+
+Any start does this: the tick's, `crew start`, and a reset, which wakes a
+sleeper. A sleeper found running by some other route is finished by the next
+tick. A write-back that fails stops the box again, still asleep. A wake grows
+a disk, so at critical the host pass holds it and `crew start` refuses, like
+any other start.
+
+A sleeper shows as `deep-sleep` in `crew status`, with a `deep sleep:` line in
+`crew status <box>`. `crew host --json` lists sleepers under `asleep`, and each
+box carries `asleep`. Credentials set on the box since its checkpoint was cut,
+by anything other than the pool, cannot be carried across a sleep: they live
+only on the box's disk (#765), and a stopped box cannot be read. Re-cut with
+`crew reset --cut <box>` after such a change.
 
 A level clears only two points under its mark (critical at 90% holds until
 the pool reads under 88%), so a pool at the edge does not flap. A pool that
@@ -947,8 +1000,38 @@ CLI's verbs ask the gate in-process and never fail open that way.
 `DISK_TRIM_HOURS` and before every snapshot crew cuts, so space a guest freed
 reaches the pool. At most two are trimmed per host pass, the longest untrimmed
 first; the rest are taken in the passes after. `crew disk trim <box>` trims one
-now. The trim after a box cleanup comes with that cleanup, in #993's second
-part.
+now.
+
+After a box cleanup, the engine writes `~/duty/.trim-owed` ("epoch bytes"),
+which reaches the store with every pull. A box whose `.trim-owed` is newer
+than its last trim is trimmed first, whether or not it is due.
+
+**Cleanup inside the box (A).** The engine cleans up what its own sessions
+leave behind:
+
+- **Review checkouts.** `review.txt` asks the session to remove
+  `review-<N>` after the verdict, and the tick already reclaims a *clean*
+  leftover. A *dirty* one, though, was moved to `kept-review-<N>-<sha>` and
+  kept for as long as it stayed dirty, along with its `node_modules` and build
+  output. This is the likeliest filler of the 35 GiB reviewer. Now every
+  reviewer tick removes a checkout that is done: its PR is closed or merged,
+  the reviewer's verdict stands at the PR's current head, or it is older than
+  `REVIEW_WT_MAX_HOURS` (24). Removal follows the builder's order: the clean
+  removal first; only where that refuses, the dirt is recorded under
+  `~/duty/.review-kept` (the diff and the untracked list); and only once that
+  record is written, the forced removal. A live detached run protects its
+  repository's checkouts.
+- **Parked-run outputs.** A `run_detached` stamp and log that no park owns
+  (the session never declared one) and that is not running goes once it is
+  older than the same cap.
+- **Builder worktrees.** These go with their branch once its PR is merged or
+  closed (`_wt_release`, every tick, so a PR merged while the box was asleep
+  is caught on its first tick). `node_modules` and ignored build output go
+  with the tree.
+- **The daily reaper.** On top of transcripts and caches by last use, it now
+  covers bun's, pnpm's and yarn's stores, caps every cache root together at
+  `REAPER_CACHE_MAX_MB` (8192), least recently used first, and removes session
+  logs older than `REAPER_LOG_DAYS` (14).
 
 **Visibility (C).** `crew disk` (and the disk block of `crew status`, `crew host`, and `crew host
 --json`, which the floor reads) shows the pool, its level, and the **gap**: pool
@@ -969,7 +1052,11 @@ picks up snapshot sizes incus cannot give.
 
 The real-host drill is `sudo bash drill/disk-guard.sh [--trim-box <box>]`: it
 fills a 4GiB test pool through ok, warn and critical and checks the readings,
-the sentinel's findings and the held admission, then removes the pool.
+the sentinel's findings and the held admission, then removes the pool. Deep
+sleep has its own, `sudo bash drill/deep-sleep.sh --box <member>`: it puts a
+member to sleep, checks that its disk went back to `armed` and that its
+memory is held, wakes it, and checks that its memory is back before its first
+duty runs.
 
 ## Backups (#984)
 

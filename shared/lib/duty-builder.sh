@@ -3381,7 +3381,7 @@ _builder_repo() {
   # so the newest is the one the worktree was last living under. ---
   if [ -d "$dir/.git" ]; then
     git -C "$dir" worktree prune 2>/dev/null || true
-    local wt_branch wt_path wt_prs pr_states pr_num
+    local wt_branch wt_path wt_prs pr_states pr_num wt_bytes
     while read -r wt_branch wt_path; do
       [ -z "$wt_branch" ] && continue
       wt_prs="$(gh pr list -R "$R" --author "$ME" --head "$wt_branch" \
@@ -3396,7 +3396,13 @@ _builder_repo() {
         *)
           pr_num="$(printf '%s' "$wt_prs" | jq -r 'max_by(.number).number // empty' 2>/dev/null)"
           log "$R: $wt_branch is done ($pr_states) — removing worktree $wt_path"
-          _wt_release "$dir" "$R" "$wt_branch" "$wt_path" "$pr_num" "$DUTY_DIR/.seen-wt-dirty" || true
+          # Whatever the tree holds goes with it — node_modules and build
+          # output included (`git worktree remove` deletes ignored files) —
+          # and the host is told there is space to trim back (#993 A).
+          wt_bytes="$(tree_bytes "$wt_path")"
+          if _wt_release "$dir" "$R" "$wt_branch" "$wt_path" "$pr_num" "$DUTY_DIR/.seen-wt-dirty"; then
+            trim_owed_note "$wt_bytes"
+          fi
           git -C "$dir" worktree prune 2>/dev/null || true
           ;;
       esac

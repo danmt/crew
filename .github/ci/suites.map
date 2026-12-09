@@ -57,7 +57,7 @@ shared/prompts/mechanic.txt	host-sched
 shared/prompts/plan.txt	host-sched
 shared/prompts/fragment-escalate.txt	triage,host-sched
 shared/prompts/*	builder,review,triage,hygiene,release
-shared/conf/fleet.defaults.conf	conf,model-prices,common/conf,boot-gate,vitals,credentials,host-tick,cli-fleets
+shared/conf/fleet.defaults.conf	conf,model-prices,common/conf,boot-gate,vitals,credentials,host-tick,cli-fleets,reaper,review
 shared/conf/*	conf,model-prices,common/conf,boot-gate,vitals,credentials
 shared/host-crontab.example	cli-lifecycle,cli-reset,host-tick
 shared/docs/*	none
@@ -74,6 +74,7 @@ shared/lib/host/policy.sh	host-sched,host-tick,cli-fleets,cli-disk
 shared/lib/host/backup.sh	cli-backup,cli-host,service
 shared/lib/host/wake.sh	host-tick,host-sched,cli-lifecycle
 shared/lib/host/disk.sh	cli-disk,host-sched,host-tick,cli-host,cli-reset
+shared/lib/host/sleep.sh	cli-disk,host-sched,host-tick,cli-host,cli-reset
 shared/lib/host/pool-holders.sh	cli-disk
 shared/lib/host/*	host-tick,cli-lifecycle
 fleet-floor/server/probe.sh	floor-no-browser,cli-store,host-tick,release
@@ -87,7 +88,7 @@ fleet-floor/server/floor/sentinel.py	host-sched,floor-no-browser,cli-backup,cli-
 fleet-floor/server/floor/disk.py	cli-disk,host-sched,floor-no-browser
 fleet-floor/server/floor/backup.py	cli-backup,host-sched,floor-no-browser
 fleet-floor/server/floor/pressure.py	host-sched,floor-no-browser
-fleet-floor/server/floor/store.py	floor-no-browser,host-tick,host-sched,cli-reset,cli-store,cli-lifecycle,bus
+fleet-floor/server/floor/store.py	floor-no-browser,host-tick,host-sched,cli-reset,cli-store,cli-lifecycle,bus,cli-disk
 fleet-floor/server/floor/bus.py	bus,floor-no-browser,maintain
 fleet-floor/server/floor/maintain.py	maintain
 fleet-floor/server/floor/server.py	floor-no-browser,maintain

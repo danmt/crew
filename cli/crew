@@ -91,6 +91,8 @@ source "$CREW_ROOT/shared/lib/host/backup.sh"
 # The disk guard (#993): pool watermarks, trims, prunes, the disk survey.
 # shellcheck source=shared/lib/host/disk.sh
 source "$CREW_ROOT/shared/lib/host/disk.sh"
+# shellcheck source=shared/lib/host/sleep.sh
+source "$CREW_ROOT/shared/lib/host/sleep.sh"
 ROLES_DIR="$CREW_ROOT/shared/conf/roles"
 AGENTS_DIR="$CREW_ROOT/shared/conf/agents"
 
@@ -1875,8 +1877,9 @@ box_state() {
 # roster_creds_of (shared/lib/host/pool.sh) is the one reader of the token.
 # A `model=<name>` token (#915) is stripped the same way: the box's engine is
 # its reader, from the roster staged into it, and install.sh checks the name.
-# A `size=<spec>` token (#922) likewise: roster_size_of reads it.
-read_roster() { grep -vE '^[[:space:]]*(#|$)' "$ROSTER" | sed -E 's/[[:space:]]+(creds|model|size)=[^[:space:]]*//g'; }
+# A `size=<spec>` token (#922) likewise: roster_size_of reads it. And a
+# `sleep=<n>d|<n>h|never` token (#993): sleep_token_of reads it.
+read_roster() { grep -vE '^[[:space:]]*(#|$)' "$ROSTER" | sed -E 's/[[:space:]]+(creds|model|size|sleep)=[^[:space:]]*//g'; }
 roster_line() { read_roster | awk -v n="$1" '$1 == n {print $2, $3, $4; exit}'; }
 roster_names() { read_roster | awk '{print $1}'; }
 install_identity_args() { # NAME AGENT ROLE — shell words for remote install.sh
@@ -3995,7 +3998,9 @@ cmd_host() {
     # there is none or it does not read as JSON. `crew disk --json` is live.
     local disk; disk="$(disk_survey_last 2>/dev/null)" || disk=null
     [ -n "$disk" ] && jq -e . >/dev/null 2>&1 <<<"$disk" || disk=null
-    jq -n --arg rows "$rows" --argjson disk "$disk" --argjson cpus "${cpus:-0}" --argjson mt "${mt:-0}" --argjson ma "${ma:-0}" \
+    # Deep sleepers (#993 B2): [{box, since, reason, idle_seconds}], [] when none.
+    local asleep; asleep="$(sleep_json 2>/dev/null)"; jq -e 'type == "array"' >/dev/null 2>&1 <<<"$asleep" || asleep='[]'
+    jq -n --arg rows "$rows" --argjson disk "$disk" --argjson asleep "$asleep" --argjson cpus "${cpus:-0}" --argjson mt "${mt:-0}" --argjson ma "${ma:-0}" \
       --arg pt "${pt:-}" --arg pu "${pu:-}" --arg pn "${pn:-}" --arg caps "$caps" '
       def bytes: if . == null or . == "?" or . == "-" then null else
         (capture("^(?<n>[0-9]+)(?<u>[A-Za-z]*)$") // null) as $m
@@ -4012,8 +4017,9 @@ cmd_host() {
                 grant: {cpu: ($c[0]|num), memory_bytes: ($c[1]|bytes), disk_bytes: ($c[2]|bytes)}},
          presets: {s: {cpu: 2, memory: "4GiB", disk: "30GiB"}, m: {cpu: 4, memory: "8GiB", disk: "60GiB"},
                    l: {cpu: 8, memory: "16GiB", disk: "120GiB"}, xl: {cpu: 16, memory: "32GiB", disk: "240GiB"}},
-         boxes: $boxes,
+         boxes: ($boxes | map(.box as $b | .asleep = any($asleep[]; .box == $b))),
          disk: $disk,
+         asleep: $asleep,
          allotted: {all: {cpu: ([$boxes[].cpu // 0] | add // 0), memory_bytes: ([$boxes[].memory_bytes // 0] | add // 0), disk_bytes: ([$boxes[].disk_bytes // 0] | add // 0)},
                     running: {cpu: ([$boxes[] | select(.state == "running") | .cpu // 0] | add // 0), memory_bytes: ([$boxes[] | select(.state == "running") | .memory_bytes // 0] | add // 0)}}}'
     return 0
@@ -4974,17 +4980,21 @@ cut_box() { # NAME
 # Stop, confirm stopped, restore, start — cycle_box's discipline, for its
 # reason: a stop that does not take must never be followed by anything, and
 # here "anything" includes rolling a running box's disk out from under it.
-restore_box() { # NAME
-  local name="$1" recorded stale live state why pstate hold_rc stopped_here=0 creds="" creds_read=0
+# reset_checkpoint_refusal NAME — why NAME's `armed` checkpoint cannot be
+# restored, as the sentence after "REFUSED — ", or nothing when it can (the
+# checks a stopped box allows: the label, and the version recorded beside it).
+# restore_box's own, and deep sleep's (#993), which restores the same label.
+reset_checkpoint_refusal() { # NAME
+  local name="$1" recorded stale
   case "$(has_reset_checkpoint "$name"; echo $?)" in
     2)
-      echo "  $name: REFUSED — could not read its snapshot labels; a reset is not performed on an unverified box"
-      return 1 ;;
+      echo "could not read its snapshot labels; a reset is not performed on an unverified box"
+      return 0 ;;
     1)
       # Never a fallback to `bootstrapped` or `pristine` (D-out): both return a
       # creds-free, unhired box, which is a bootstrap and not a maintenance.
-      echo "  $name: REFUSED — no $RESET_LABEL checkpoint (crew reset --cut $name takes one); it is NOT rolled back to any other label"
-      return 1 ;;
+      echo "no $RESET_LABEL checkpoint (crew reset --cut $name takes one); it is NOT rolled back to any other label"
+      return 0 ;;
   esac
   recorded="$(checkpoint_field CHECKPOINT_VERSION "$name")"
   stale="$(checkpoint_field CHECKPOINT_STALE "$name")"
@@ -5001,8 +5011,8 @@ restore_box() { # NAME
   # missing, unreadable and malformed alike — checkpoint_field answers empty
   # for all three, and none of them is evidence of anything.
   if [ -z "$recorded" ]; then
-    echo "  $name: REFUSED — its $RESET_LABEL checkpoint records no engine version at $(checkpoint_file "$name") (missing, unreadable or malformed), so restoring it could silently downgrade the engine. Repair with: crew reset --cut $name"
-    return 1
+    echo "its $RESET_LABEL checkpoint records no engine version at $(checkpoint_file "$name") (missing, unreadable or malformed), so restoring it could silently downgrade the engine. Repair with: crew reset --cut $name"
+    return 0
   fi
   # NONEMPTY IS NOT THE SAME QUESTION AS COMPARABLE. `unknown` is the case that
   # matters, because a `--cut` used to write it itself out of an unparseable
@@ -5010,13 +5020,24 @@ restore_box() { # NAME
   # compared with what the box runs. On a stopped box the live side is empty by
   # construction, so this arm is the only one left to notice.
   if ! is_engine_version "$recorded"; then
-    echo "  $name: REFUSED — its $RESET_LABEL checkpoint records '$recorded' at $(checkpoint_file "$name"), which is not an engine version and cannot be compared with the box's, so restoring it could silently downgrade the engine. Repair with: crew reset --cut $name"
-    return 1
+    echo "its $RESET_LABEL checkpoint records '$recorded' at $(checkpoint_file "$name"), which is not an engine version and cannot be compared with the box's, so restoring it could silently downgrade the engine. Repair with: crew reset --cut $name"
+    return 0
   fi
   if [ -n "$stale" ]; then
-    echo "  $name: REFUSED — its $RESET_LABEL checkpoint was cut at crew@$recorded and the box was upgraded to crew@$stale since; restoring it would silently downgrade the engine. Repair with: crew reset --cut $name"
+    echo "its $RESET_LABEL checkpoint was cut at crew@$recorded and the box was upgraded to crew@$stale since; restoring it would silently downgrade the engine. Repair with: crew reset --cut $name"
+    return 0
+  fi
+  return 0
+}
+
+restore_box() { # NAME
+  local name="$1" recorded refusal live state why pstate hold_rc stopped_here=0 creds="" creds_read=0
+  refusal="$(reset_checkpoint_refusal "$name")"
+  if [ -n "$refusal" ]; then
+    echo "  $name: REFUSED — $refusal"
     return 1
   fi
+  recorded="$(checkpoint_field CHECKPOINT_VERSION "$name")"
   # A BACKSTOP, AND ONLY A BACKSTOP — the comment here used to claim more than
   # it could deliver, which is how the defect stayed hidden. It is read through
   # `box exec`, so it answers NOTHING on a stopped box, and the restore path
@@ -5131,6 +5152,8 @@ restore_box() { # NAME
     echo "  $name: FAILED — restored to $RESET_LABEL and started, but its memory did not come back from the store (above); its ticks run without it once the box's own grace passes (MEMORY_PENDING_GRACE_S) — and the store HOLDS its memory until a reset writes it back (its pulls land only the log meanwhile): re-run crew reset $name"
     return 1
   fi
+  # A deep sleeper reset is a sleeper woken: its memory is back (#993).
+  ! sleep_is_asleep "$name" || { sleep_clear "$name"; echo "  $name: it was deep asleep — awake now"; }
   # THE PAUSE AND THE CAP ARE KEPT (#763 review). The restored disk's cron is
   # live, and the box had to be up for its memory to be written — but a
   # paused box is the host's to keep down, and a box past FLEET_MAX_RUNNING
@@ -5249,7 +5272,9 @@ reset_restore_memory() {
     # resume a session that is no longer there — one failed session per key
     # for an agent that does not check first (#763 round 5). The handoff note
     # is the memory that crosses a reset; the next session starts fresh.
-    case "$base" in duty.log|.duty.lock*|.identity|.idle-ticks|.session-continue.*|.session-resume.*) rm -f "$f"; continue ;; esac
+    # `.trim-owed` is the box's word to the host about ITS disk (#993); the
+    # restored disk is not the one it spoke of.
+    case "$base" in duty.log|.duty.lock*|.identity|.idle-ticks|.session-continue.*|.session-resume.*|.trim-owed) rm -f "$f"; continue ;; esac
     count=$((count + 1))
   done
   if [ "$count" -eq 0 ]; then
@@ -5834,7 +5859,7 @@ tick_wake() {
 
 tick_run() { # DRY_RUN
   local dry="$1" repo rows prev name _agent roles _rest login reasons surviving why state idle line miss WAKE_LEDGER_LIVE held_repos
-  local WAKE_STATES_LIVE WAKE_STATES_LIVE_READ mem_held auth_dead unstaged intent loggedout nodigest
+  local WAKE_STATES_LIVE WAKE_STATES_LIVE_READ mem_held auth_dead unstaged intent loggedout nodigest _sl_since _sl_why
   local running=0 started=0 stopped=0 held=0 woke=0 vetoed=0 quiet=0 blind=0 pstate
   local -A ROWS=() DIGEST=()
   mkdir -p "$(TICK_DIGEST_DIR)" "$CONFIG_DIR/store/intent"
@@ -5970,7 +5995,17 @@ tick_run() { # DRY_RUN
     # copy would boot it to idle and be stopped again, every few ticks. A
     # running one's are read live, above.
     mem_held="$(store_py memory-held --box "$name" 2>/dev/null | head -1)"
-    [ -z "$mem_held" ] || echo "  $name: memory HELD since $mem_held — a reset's write-back is owed (re-run: crew reset $name); its stored waits and cuts are not read while it is stopped"
+    # A deep sleeper started by some other route (#993): its write-back is
+    # finished here, before the wake below can hand it work.
+    if [ -n "$mem_held" ] && [ "$state" = running ] && sleep_is_asleep "$name" && [ "$dry" -eq 0 ]; then
+      if sleep_wake_finish "$name"; then mem_held=""; fi
+    fi
+    if [ -n "$mem_held" ] && sleep_is_asleep "$name"; then
+      read -r _sl_since _sl_why _ <<<"$(sleep_line "$name")"
+      echo "  $name: deep asleep since $(date -u -d "@$_sl_since" +%Y-%m-%dT%H:%MZ 2>/dev/null || echo '?') ($_sl_why) — its memory is held in the store and written back when it wakes on work"
+    elif [ -n "$mem_held" ]; then
+      echo "  $name: memory HELD since $mem_held — a reset's write-back is owed (re-run: crew reset $name); its stored waits and cuts are not read while it is stopped"
+    fi
     if [ -z "$mem_held" ] || [ -n "$WAKE_STATES_LIVE_READ" ]; then
       reasons="$reasons$(wake_wait_reasons "$name")"$'\n'
       reasons="$reasons$(wake_release_reasons "$name")"$'\n'
@@ -6192,6 +6227,15 @@ tick_admit() {
   fi
   # Boot overhead (#946): from `box start` to a guest that answers.
   printf '%s %s\n' "$name" "$(( $(date +%s) - boot0 ))" >>"$run/boots"
+  # A deep sleeper's memory goes back before anything else runs in it (#993):
+  # one that does not is stopped again, still asleep, rather than let its
+  # cron run a duty with none of its ledgers.
+  if ! sleep_wake_finish "$name"; then
+    box down "$name" </dev/null >/dev/null 2>&1 || true
+    sched_awake_drop "$name"
+    return 1
+  fi
+  sleep_note_woke "$name"
   # A crontab a pause left commented, on a box resumed while it was stopped,
   # comes back live here; "nothing to resume" is the ordinary answer.
   bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1 || true
@@ -6205,6 +6249,73 @@ tick_admit() {
   local f v
   while read -r f v; do [ -n "$f" ] && printf '%s\n' "$v" >"$f"; done < <(sed -n 's/^digest //p' "$p")
   return 0
+}
+
+# tick_sleep BOX WHY IDLE_S — deep-sleep BOX (#993 B2): the host pass chose
+# it (shared/lib/host/sleep.sh says who and why). Its memory is in the store
+# from the drain before its last stop; the store holds it, and its disk goes
+# back to its `armed` checkpoint while it is stopped — every block written
+# since the cut back to the pool. rc 0 asleep · 1 refused or failed (said).
+# Run by sleep_pass, never by hand.
+tick_sleep() {
+  local name="$1" why="${2:-idle}" idle="${3:-0}" st intent refusal ver hold_rc=0
+  case "$idle" in ''|*[!0-9]*) idle=0 ;; esac
+  if sleep_is_asleep "$name"; then echo "  $name: deep asleep already"; return 0; fi
+  intent="$(intent_of "$name")"
+  [ "$intent" = on-duty ] || { echo "  $name: not deep-slept — $intent by the operator"; return 1; }
+  st="$(box_state "$name")"
+  [ "$st" = stopped ] || { echo "  $name: not deep-slept — its box is $st; only a stopped member sleeps"; return 1; }
+  # What it wakes with is the store's: a member the store holds nothing for
+  # would wake to nothing.
+  if [ -z "$(store_py states --box "$name" 2>/dev/null | head -1)" ]; then
+    echo "  $name: not deep-slept — the store holds none of its memory (never drained); it would wake to nothing"
+    return 1
+  fi
+  if [ -n "$(store_py memory-held --box "$name" 2>/dev/null)" ]; then
+    echo "  $name: not deep-slept — its memory is held for a reset's write-back already (crew reset $name)"
+    return 1
+  fi
+  refusal="$(reset_checkpoint_refusal "$name")"
+  if [ -n "$refusal" ]; then
+    echo "  $name: not deep-slept — $refusal"
+    return 1
+  fi
+  ver="$(checkpoint_field CHECKPOINT_VERSION "$name")"
+  store_py memory-hold --box "$name" >/dev/null 2>&1 || hold_rc=$?
+  if [ "$hold_rc" -ne 0 ]; then
+    echo "  $name: not deep-slept — the store could not hold its memory (rc $hold_rc); nothing changed"
+    return 1
+  fi
+  # Not asked of the disk guard: a restore only shrinks a disk, so a sleep
+  # runs past the critical mark too.
+  if ! box restore "$name" "$RESET_LABEL" --force </dev/null >/dev/null 2>&1; then
+    store_py memory-release --box "$name" >/dev/null 2>&1 || true
+    echo "  $name: deep sleep FAILED — the restore to $RESET_LABEL did not take; the box is stopped and as it was, its memory released"
+    return 1
+  fi
+  if ! sleep_record "$name" "$why" "$idle"; then
+    echo "  $name: deep-slept, but its record could not be written under $(sleep_dir) — it wakes like a reset box: crew reset $name writes its memory back"
+    return 1
+  fi
+  echo "  $name: deep-slept ($why, idle $(sleep_human "$idle")) — its disk back to $RESET_LABEL (crew@$ver), its memory held in the store; it wakes on its next work"
+}
+
+# sleep_wake_finish BOX — a deep sleeper's box is up and answering: before
+# its first duty, its pool credentials go back and its memory is written back
+# from the store under its duty lock (the reset's own write-back), then it is
+# awake. rc 0 awake (or never asleep) · 1 its memory did not come back, and it
+# stays asleep for the next start to retry.
+sleep_wake_finish() {
+  local name="$1" line since
+  sleep_is_asleep "$name" || return 0
+  line="$(sleep_line "$name")"; since="${line%% *}"
+  pool_fanout "$name" all "wake" || true
+  if ! reset_restore_memory "$name"; then
+    echo "  $name: woke from deep sleep, but its memory did not come back from the store (above) — still asleep; the next start retries the write-back"
+    return 1
+  fi
+  sleep_clear "$name"
+  echo "  $name: awake from deep sleep (asleep since $(date -u -d "@$since" +%Y-%m-%dT%H:%MZ 2>/dev/null || echo '?')) — re-cloned from $RESET_LABEL, its memory written back before its first duty"
 }
 
 # tick_evict BOX — stop an idle BOX to make room for a better-ranked candidate
@@ -6269,7 +6380,7 @@ cmd_engine() {
 }
 
 cmd_tick() {
-  local dry=0 admit="" evict="" restage="" hold=""
+  local dry=0 admit="" evict="" restage="" hold="" sleepbox=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --dry-run) dry=1; shift ;;
@@ -6284,10 +6395,21 @@ cmd_tick() {
       --hold)
         [ "${CREW_SCHED_INTERNAL:-}" = 1 ] || usage_error "--hold is the host's, not a command"
         [ "$#" -ge 4 ] || usage_error "--hold BOX LANE EPOCH"; hold="$2 $3 $4"; shift 4 ;;
+      # Deep sleep (#993): the disk guard's hand, run in the member's fleet.
+      --sleep)
+        [ "${CREW_SCHED_INTERNAL:-}" = 1 ] || usage_error "--sleep is the host's, not a command"
+        [ "$#" -ge 4 ] || usage_error "--sleep BOX WHY IDLE_S"; sleepbox="$2 $3 $4"; shift 4 ;;
       *) usage_error "unknown argument '$1' (usage: $(synopsis_of tick))" ;;
     esac
   done
   if [ -n "$restage" ]; then need_box; tick_restage "$restage" && echo "  $restage: re-staged"; return $?; fi
+  if [ -n "$sleepbox" ]; then
+    need_box
+    command -v python3 >/dev/null 2>&1 || die "python3 is required for deep sleep (the store)"
+    # shellcheck disable=SC2086  # three words: BOX WHY IDLE_S
+    tick_sleep $sleepbox
+    return $?
+  fi
   if [ -n "$hold" ]; then
     need_box
     local hb hl he
@@ -6416,6 +6538,8 @@ member_bring_up() {
       box start "$b" </dev/null || { echo "  $b: start FAILED"; return 1; }
       tick_box_ready "$b" "$HOST_TICK_READY_S" || { echo "  $b: started, but its guest did not answer within ${HOST_TICK_READY_S}s"; return 1; } ;;
   esac
+  # A deep sleeper (#993): its memory back before its first duty.
+  sleep_wake_finish "$b" || return 1
   member_apply_logouts "$b"
   bxn "$b" "$(host_resume_sh)" >/dev/null 2>&1 || true
   pool_fanout "$b" stale "start" || true
@@ -7076,6 +7200,11 @@ cmd_status() {
     fi
     # Its disk, the snapshots holding pool space, and its last trim (#993).
     disk_status_box "$b" 2>/dev/null || true
+    if sleep_is_asleep "$b"; then
+      local _sl_since _sl_why _sl_idle
+      read -r _sl_since _sl_why _sl_idle <<<"$(sleep_line "$b")"
+      echo "deep sleep: asleep since $(date -u -d "@$_sl_since" +%Y-%m-%dT%H:%MZ 2>/dev/null || echo '?') ($_sl_why, idle $(sleep_human "${_sl_idle:-0}") then) — its disk is back to $RESET_LABEL and its memory held in the store; it wakes on its next work"
+    fi
     case "$state" in
       current)
         echo "integrity: current — every engine file is what ${recorded:-this install} shipped" ;;
@@ -7342,8 +7471,16 @@ cmd_status() {
       # sleep and wakes it when its board has work (#885, as #875 on the floor).
       local stopped_note="stopped — crew up starts it, and crew hire $name puts it on duty"
       [ ! -f "$CONFIG_DIR/store/staged/$name.bench" ] || stopped_note="asleep — the host tick wakes it when its board has work"
+      local st_state=stopped _sl_since _sl_why _sl_idle
+      # Deep asleep (#993 B2): its disk back to its checkpoint, its memory in
+      # the store, and woken like any sleeper.
+      if sleep_is_asleep "$name"; then
+        read -r _sl_since _sl_why _sl_idle <<<"$(sleep_line "$name")"
+        st_state=deep-sleep
+        stopped_note="deep asleep since $(date -u -d "@$_sl_since" +%Y-%m-%d 2>/dev/null || echo '?') ($_sl_why, idle $(sleep_human "${_sl_idle:-0}") then) — its disk back to $RESET_LABEL, its memory in the store; the host tick wakes it when its board has work"
+      fi
       # shellcheck disable=SC2059
-      printf "$fmt" "$name" stopped "$host" - - - - "$stopped_note$(stored_brief="$(stored_note "$name" --brief)"; printf '%s' "${stored_brief:+ · $stored_brief}")"
+      printf "$fmt" "$name" "$st_state" "$host" - - - - "$stopped_note$(stored_brief="$(stored_note "$name" --brief)"; printf '%s' "${stored_brief:+ · $stored_brief}")"
       continue
     fi
     report="$(engine_report "$name")"

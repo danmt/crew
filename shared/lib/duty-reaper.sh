@@ -12,6 +12,12 @@
 # second is unevidenced on any box crew can read, and the third is the working
 # set, not garbage.
 #
+# Since #993 it reaps two more things its sessions leave: the per-session logs
+# under ~/duty/logs (written once, read while recent, never pruned before) and
+# whatever puts the caches past a size cap. The rest of ~/duty is still the
+# working set; review checkouts are duty-review.sh's to reclaim, and builder
+# worktrees duty-builder.sh's.
+#
 # TWO CLASSES, TWO DIFFERENT AGE QUESTIONS, and the difference is the whole
 # design. A transcript is WRITTEN and never read again, so its mtime is the
 # age of the session that wrote it. A cache is BUILT once and READ for months,
@@ -42,13 +48,25 @@
 REAPER_INTERVAL_DEFAULT=86400
 REAPER_TRANSCRIPT_DAYS_DEFAULT=14
 REAPER_CACHE_DAYS_DEFAULT=30
+REAPER_CACHE_MAX_MB_DEFAULT=8192
+REAPER_LOG_DAYS_DEFAULT=14
 
 # Where each class lives, resolved from $HOME at CALL time and never at source
 # time: the suite drives every sweep against a fabricated tree under a
 # temporary HOME, and a path frozen when the module was sourced would point at
 # the real one.
 _reaper_transcript_root() { printf '%s' "$HOME/.claude/projects"; }
-_reaper_cache_roots() { printf '%s\n' "$HOME/.cache" "$HOME/.npm"; }
+# The package managers' own stores beside ~/.cache and ~/.npm (#993 A): bun's
+# install cache, pnpm's content-addressed store, yarn berry's global cache.
+# Each is a cache in this file's sense — built once, read for months — and is
+# swept by last use, the same way.
+_reaper_cache_roots() {
+  printf '%s\n' "$HOME/.cache" "$HOME/.npm" "$HOME/.bun/install/cache" \
+    "$HOME/.local/share/pnpm/store" "$HOME/.yarn/berry/cache"
+}
+# The engine's own LOG_DIR (common.sh) and nothing else: the reaper never
+# spells out the working set's path, so it cannot drift into the rest of it.
+_reaper_log_root() { printf '%s' "${LOG_DIR:-}"; }
 
 # _reaper_whole NAME VALUE DEFAULT — VALUE if it is a whole number, else
 # DEFAULT with a warning. The same fail-safe duty-hygiene.sh applies to
@@ -460,9 +478,104 @@ _reaper_sweep_caches() {
 # (#540, claude-bot-andresmgsl). Every status that means something is now read
 # through an `if`, so both classes report on every path regardless of the call
 # shape. `reaper-bare-call-under-errexit-completes` is the guard.
+# _reaper_sweep_logs — session logs ($LOG_DIR, one file per session, #993 A)
+# older than REAPER_LOG_DAYS. A log is written once and read by the floor and
+# the store while it is recent; nothing reads a two-week-old one, and nothing
+# pruned them before. Its mtime is its session's age, as for a transcript.
+_reaper_sweep_logs() {
+  local root days doomed path count
+  local -a dead=()
+  REAPER_RECLAIMED_BYTES=0
+  root="$(_reaper_log_root)"
+  _reaper_whole REAPER_LOG_DAYS "${REAPER_LOG_DAYS:-$REAPER_LOG_DAYS_DEFAULT}" "$REAPER_LOG_DAYS_DEFAULT"
+  days="$REAPER_WHOLE"
+  if [ -z "$root" ]; then
+    log "reaper: session logs reclaimed 0 bytes — no LOG_DIR set on this box"
+    return 0
+  fi
+  if [ ! -d "$root" ]; then
+    log "reaper: session logs reclaimed 0 bytes — no $root on this box"
+    return 0
+  fi
+  if ! doomed="$(find "$root" -maxdepth 1 -type f \( -name '*.log' -o -name '*.peak' \) -mtime "+$days" -print 2>/dev/null)"; then
+    warn "reaper: could not read all of $root; session logs reclaimed 0 bytes — held rather than delete from a scan that did not finish (#993)"
+    return 0
+  fi
+  while IFS= read -r path; do [ -n "$path" ] && dead+=("$path"); done <<<"$doomed"
+  count="${#dead[@]}"
+  if [ "$count" -eq 0 ]; then
+    log "reaper: session logs reclaimed 0 bytes — nothing older than ${days}d under $root"
+    return 0
+  fi
+  _reaper_reclaim "session logs" "${dead[@]}"
+  log "reaper: session logs reclaimed $REAPER_RECLAIMED_BYTES bytes in $REAPER_RECLAIMED_COUNT files older than ${days}d under $root"
+  return 0
+}
+
+# _reaper_entry_last_use ENTRY — the newest atime of any file under ENTRY.
+_reaper_entry_last_use() {
+  find "$1" -type f -printf '%A@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
+}
+
+# _reaper_cap_caches — the size cap (#993 A): past REAPER_CACHE_MAX_MB across
+# every cache root, the least recently USED entries go first until the caches
+# are back under it, however recently each was used. The age sweep bounds what
+# is spare; this bounds what is too much. It holds on everything the age sweep
+# holds on (a root whose atimes do not advance, a scan that did not finish),
+# and while a session is live: a live build is reading its cache right now.
+_reaper_cap_caches() {
+  local cap_mb cap total root entry used live=0 bytes
+  local -a rows=() doomed=()
+  REAPER_RECLAIMED_BYTES=0
+  _reaper_whole REAPER_CACHE_MAX_MB "${REAPER_CACHE_MAX_MB:-$REAPER_CACHE_MAX_MB_DEFAULT}" "$REAPER_CACHE_MAX_MB_DEFAULT"
+  cap_mb="$REAPER_WHOLE"
+  [ "$cap_mb" -gt 0 ] || { log "reaper: cache cap off (REAPER_CACHE_MAX_MB=0)"; return 0; }
+  cap=$((cap_mb * 1048576))
+  total=0
+  while IFS= read -r root; do
+    [ -d "$root" ] || continue
+    if ! _reaper_atime_advances "$root"; then
+      log "reaper: cache cap — held on $root (its atimes do not advance, so last use cannot be read)"
+      continue
+    fi
+    for entry in "$root"/* "$root"/.[!.]*; do
+      [ -e "$entry" ] || continue
+      bytes="$(printf '%s\n' "$entry" | _reaper_bytes)"
+      used="$(_reaper_entry_last_use "$entry")"
+      [[ "$used" =~ ^[0-9]+$ ]] || used=0
+      total=$((total + bytes))
+      rows+=("$used $bytes $entry")
+    done
+  done < <(_reaper_cache_roots)
+  if [ "$total" -le "$cap" ]; then
+    log "reaper: caches hold $total bytes — under the ${cap_mb} MiB cap"
+    return 0
+  fi
+  _reaper_live_session || live=$?
+  if [ "$live" -ne 1 ]; then
+    log "reaper: caches hold $total bytes, past the ${cap_mb} MiB cap — held, $([ "$live" -eq 0 ] && echo "a session is live on this box" || echo "cannot tell whether a session is live")"
+    return 0
+  fi
+  local over=$((total - cap)) line
+  while IFS= read -r line; do
+    [ "$over" -gt 0 ] || break
+    read -r _ bytes entry <<<"$line"
+    doomed+=("$entry")
+    over=$((over - bytes))
+  done < <(printf '%s\n' "${rows[@]}" | sort -n -k1,1)
+  _reaper_reclaim "caches over the cap" "${doomed[@]}"
+  log "reaper: caches were $total bytes, past the ${cap_mb} MiB cap — the $REAPER_RECLAIMED_COUNT least recently used entries reclaimed $REAPER_RECLAIMED_BYTES bytes"
+  return 0
+}
+
 duty_reaper() {
+  local freed=0
   log "reaper sweep starting"
-  _reaper_sweep_transcripts
-  _reaper_sweep_caches
+  REAPER_RECLAIMED_BYTES=0; _reaper_sweep_transcripts; freed=$((freed + REAPER_RECLAIMED_BYTES))
+  REAPER_RECLAIMED_BYTES=0; _reaper_sweep_caches; freed=$((freed + REAPER_RECLAIMED_BYTES))
+  REAPER_RECLAIMED_BYTES=0; _reaper_cap_caches; freed=$((freed + REAPER_RECLAIMED_BYTES))
+  REAPER_RECLAIMED_BYTES=0; _reaper_sweep_logs; freed=$((freed + REAPER_RECLAIMED_BYTES))
+  # What came back reaches the host's pool only by a trim (#993 A).
+  if [ "$freed" -gt 0 ] && declare -F trim_owed_note >/dev/null; then trim_owed_note "$freed"; fi
   return 0
 }

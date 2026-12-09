@@ -260,4 +260,19 @@ t fork-api-failure-refuses-uncached 1 "$API_DOWN_RC"
 if grep -Fq 'fork-list API failed' <<<"$API_DOWN_LOG"; then r1=reported; else r1=MISSING; fi
 t fork-api-failure-reported reported "$r1"
 
+# --- trim_owed_note / tree_bytes (#993 A) -------------------------------------
+# A cleanup says what it freed so the host trims the box: "epoch bytes", the
+# bytes summed; nothing freed writes nothing.
+rm -f "$TMP/.trim-owed"
+trim_owed_note 0; trim_owed_note junk
+t trim-owed-nothing-freed-writes-nothing absent "$([ -e "$TMP/.trim-owed" ] && echo present || echo absent)"
+trim_owed_note 100; trim_owed_note 250
+t trim-owed-sums-the-bytes 350 "$(awk '{print $2}' "$TMP/.trim-owed")"
+t trim-owed-carries-when 1 "$(awk -v now="$(date +%s)" '$1 >= now - 60 && $1 <= now' "$TMP/.trim-owed" | grep -c .)"
+printf 'garbage\n' >"$TMP/.trim-owed"; trim_owed_note 7
+t trim-owed-a-garbled-record-restarts-the-sum 7 "$(awk '{print $2}' "$TMP/.trim-owed")"
+mkdir -p "$TMP/tb"; head -c 1234 /dev/zero >"$TMP/tb/f"
+t tree-bytes-counts-the-tree 1 "$([ "$(tree_bytes "$TMP/tb")" -ge 1234 ] && echo 1 || echo 0)"
+t tree-bytes-of-nothing-is-0 0 "$(tree_bytes "$TMP/nothing-here")"
+
 suite_finish

@@ -3484,6 +3484,14 @@ else
   r1=UNWIRED
 fi
 t wt-hygiene-block-calls-release wired "$r1"
+# #993 A: a released worktree's bytes (node_modules and build output go with
+# it — p168-ignored-only-* below proves ignored files leave with the tree) are
+# told to the host, read BEFORE the release and noted only when it succeeded.
+HYG="$(awk '/WORKTREE hygiene/,/^  fi$/' "$BMOD")"
+t wt-hygiene-measures-before-release 1 "$(awk '/wt_bytes="\$\(tree_bytes "\$wt_path"\)"/{m=NR} /_wt_release "\$dir"/{r=NR} END{print (m && r && m < r) ? 1 : 0}' <<<"$HYG")"
+t wt-hygiene-notes-trim-only-on-release 1 "$(grep -cE '^ +if _wt_release .*; then$' <<<"$HYG")"
+# shellcheck disable=SC2016  # the literal the module contains
+t wt-hygiene-notes-the-trim-owed 1 "$(grep -c 'trim_owed_note "\$wt_bytes"' <<<"$HYG")"
 # The PR the record goes on comes from the lookup that decided the branch was
 # done — one query, so the record can never name a different PR than the removal
 # was decided on, and the rare refusal path costs no second API call.

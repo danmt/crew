@@ -47,6 +47,8 @@ reaper_run() {
     BOT_CLI_CMD=("$cli")
     REAPER_TRANSCRIPT_DAYS="${REAP_TDAYS:-14}"
     REAPER_CACHE_DAYS="${REAP_CDAYS:-30}"
+    REAPER_CACHE_MAX_MB="${REAP_CAP_MB:-8192}"
+    LOG_DIR="$home/duty-logs"
     _reaper_atime_advances() { return "${REAP_ATIME_RC:-0}"; }
     duty_reaper
   )
@@ -485,6 +487,8 @@ t reaper-defaults-match-conf-interval "$REAPER_INTERVAL_DEFAULT" "$(conf_value R
 t reaper-defaults-match-conf-transcript "$REAPER_TRANSCRIPT_DAYS_DEFAULT" \
   "$(conf_value REAPER_TRANSCRIPT_DAYS)"
 t reaper-defaults-match-conf-cache "$REAPER_CACHE_DAYS_DEFAULT" "$(conf_value REAPER_CACHE_DAYS)"
+t reaper-defaults-match-conf-cache-cap "$REAPER_CACHE_MAX_MB_DEFAULT" "$(conf_value REAPER_CACHE_MAX_MB)"
+t reaper-defaults-match-conf-logs "$REAPER_LOG_DAYS_DEFAULT" "$(conf_value REAPER_LOG_DAYS)"
 # The interval is a fleet fact and must be at least the 5-minute tick period:
 # a shorter one would walk both trees on every tick forever.
 if [ "$(conf_value REAPER_INTERVAL)" -ge 300 ]; then r1=bounded; else r1=TOO-SHORT; fi
@@ -582,9 +586,60 @@ t reaper-module-does-not-touch-duty-dir "" "$(grep -F 'DUTY_DIR' "$REAP_MOD")"
 # The out-of-scope set, stated on the issue and asserted here so a later
 # session cannot drift into it: the swapfile is root-owned box shape, the
 # docker legs rest on measurements that were withdrawn, and ~/duty is the
-# working set.
+# working set. Session logs (#993) are reached only through the engine's own
+# LOG_DIR, never by spelling the working set's path.
 # shellcheck disable=SC2016  # the $HOME/duty spelling is the thing searched for
 t reaper-stays-out-of-scope "" \
   "$(grep -nE 'swapfile|docker|\$HOME/duty|~/duty' "$REAP_MOD" | grep -v '^[0-9]*:#' || true)"
+
+# --- #993 A: the package stores, the size cap, the session logs ----------------
+# bun's and pnpm's stores are caches like ~/.cache: swept by last use.
+HB="$(reaper_home h-bun)"
+mkdir -p "$HB/.bun/install/cache/old-pkg" "$HB/.local/share/pnpm/store/v3"
+head -c 100 /dev/zero >"$HB/.bun/install/cache/old-pkg/f"
+head -c 100 /dev/zero >"$HB/.local/share/pnpm/store/v3/f"
+touch -a -d '40 days ago' "$HB/.bun/install/cache/old-pkg/f"
+touch -a -d '2 days ago' "$HB/.local/share/pnpm/store/v3/f"
+reaper_run "$HB" "$DEAD_CLI" >/dev/null
+t reaper-bun-store-unused-removed absent "$(state "$HB/.bun/install/cache/old-pkg")"
+t reaper-pnpm-store-used-kept present "$(state "$HB/.local/share/pnpm/store/v3/f")"
+
+# Past the cap, the least recently USED go first until it is back under —
+# however recently each was used; under it, nothing.
+HC="$(reaper_home h-cap)"
+mkdir -p "$HC/.cache/a" "$HC/.cache/b" "$HC/.bun/install/cache/c"
+head -c 2097152 /dev/zero >"$HC/.cache/a/f"
+head -c 2097152 /dev/zero >"$HC/.cache/b/f"
+head -c 2097152 /dev/zero >"$HC/.bun/install/cache/c/f"
+touch -a -d '10 days ago' "$HC/.cache/a/f"
+touch -a -d '5 days ago' "$HC/.cache/b/f"
+touch -a -d '1 day ago' "$HC/.bun/install/cache/c/f"
+OUTC0="$(REAP_CAP_MB=8 reaper_run "$HC" "$DEAD_CLI")"
+t reaper-cap-under-removes-nothing present "$(state "$HC/.cache/a/f")"
+t reaper-cap-under-says-so 1 "$(grep -c 'under the 8 MiB cap' <<<"$OUTC0")"
+# Who cannot tell whether a session is live holds the cap, as it does the rest.
+OUTCH="$(REAP_CAP_MB=5 reaper_run "$HC" "")"
+t reaper-cap-held-when-liveness-unknown present "$(state "$HC/.cache/a/f")"
+t reaper-cap-held-says-why 1 "$(grep -c 'past the 5 MiB cap — held, cannot tell whether a session is live' <<<"$OUTCH")"
+rm -f "$TMP/.trim-owed"
+OUTC="$(REAP_CAP_MB=5 reaper_run "$HC" "$DEAD_CLI")"
+t reaper-cap-least-recently-used-goes absent "$(state "$HC/.cache/a")"
+t reaper-cap-stops-once-under present "$(state "$HC/.cache/b/f")"
+t reaper-cap-keeps-the-most-recent present "$(state "$HC/.bun/install/cache/c/f")"
+t reaper-cap-says-what-it-did 1 "$(grep -c 'past the 5 MiB cap — the 1 least recently used entries reclaimed' <<<"$OUTC")"
+t reaper-cap-notes-the-trim-owed 1 "$(awk '$2 >= 2097152' "$TMP/.trim-owed" 2>/dev/null | grep -c .)"
+
+# Session logs past REAPER_LOG_DAYS go; a recent one and a non-log stay.
+HL="$(reaper_home h-logs)"
+mkdir -p "$HL/duty-logs"
+head -c 300 /dev/zero >"$HL/duty-logs/20261101T000000Z-review-o_r_1.log"
+head -c 300 /dev/zero >"$HL/duty-logs/20261209T000000Z-review-o_r_2.log"
+printf 'x\n' >"$HL/duty-logs/notes.txt"
+touch -d '20 days ago' "$HL/duty-logs/20261101T000000Z-review-o_r_1.log" "$HL/duty-logs/notes.txt"
+OUTL="$(reaper_run "$HL" "$DEAD_CLI")"
+t reaper-logs-aged-removed absent "$(state "$HL/duty-logs/20261101T000000Z-review-o_r_1.log")"
+t reaper-logs-fresh-kept present "$(state "$HL/duty-logs/20261209T000000Z-review-o_r_2.log")"
+t reaper-logs-non-log-kept present "$(state "$HL/duty-logs/notes.txt")"
+t reaper-logs-says-bytes 1 "$(grep -c 'session logs reclaimed 300 bytes in 1 files older than 14d' <<<"$OUTL")"
 
 suite_finish

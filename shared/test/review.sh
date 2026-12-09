@@ -1174,6 +1174,7 @@ git -C "$RW/mut-work" worktree add --detach "$RW/mut-trees/repo/base-2" HEAD >/d
 (
   # shellcheck disable=SC1090  # deliberate mutation fixture
   source "$RW_MUT"
+  # shellcheck disable=SC2030  # this subshell's own TREES_DIR, on purpose
   TREES_DIR="$RW/mut-trees"
   reclaim_detached_review_worktrees >/dev/null
 )
@@ -1248,5 +1249,112 @@ env awk '/^reclaim_detached_review_worktrees$/ {
 t review-reclaim-dead-call-mutation-reds AFTER \
   "$(rw_tick_reclaim_order "$RW_DEAD_MUT")"
 
+
+# --- #993 A: done review checkouts and parked-run outputs ---------------------
+# The engine enforces what review.txt asks: a checkout whose PR is closed or
+# merged, whose verdict by this reviewer stands at the head, or which is older
+# than REVIEW_WT_MAX_HOURS goes — dirty ones included, in the builder's order
+# (clean removal, else record the dirt, and only then force). An open PR owed
+# a verdict keeps its checkout; a live detached run keeps every checkout of its
+# repository (the reclaim's own guard, reused).
+DC="$TMP/done-checkouts"
+mkdir -p "$DC/work/repo" "$DC/trees/repo"
+git -C "$DC/work/repo" init -q -b main
+git -C "$DC/work/repo" config user.email fixture@example.com
+git -C "$DC/work/repo" config user.name fixture
+git -C "$DC/work/repo" remote add origin https://github.com/fixture/repo.git
+printf 'seed\n' >"$DC/work/repo/seed"
+git -C "$DC/work/repo" add seed
+git -C "$DC/work/repo" commit -qm seed
+DC_HEAD="$(git -C "$DC/work/repo" rev-parse HEAD)"
+DC_OLD="dddddddddddddddddddddddddddddddddddddddd"
+for n in 50 51 52 53 54; do
+  git -C "$DC/work/repo" worktree add --detach "$DC/trees/repo/kept-review-$n-${DC_HEAD:0:7}" HEAD >/dev/null 2>&1
+  printf 'scratch %s\n' "$n" >"$DC/trees/repo/kept-review-$n-${DC_HEAD:0:7}/scratch.out"
+done
+printf 'changed\n' >"$DC/trees/repo/kept-review-50-${DC_HEAD:0:7}/seed"
+mkdir -p "$DC/trees/repo/kept-review-50-${DC_HEAD:0:7}/node_modules/pkg"
+printf 'x\n' >"$DC/trees/repo/kept-review-50-${DC_HEAD:0:7}/node_modules/pkg/index.js"
+git -C "$DC/work/repo" worktree add --detach "$DC/trees/repo/review-55" HEAD >/dev/null 2>&1
+git -C "$DC/work/repo" worktree add --detach "$DC/trees/repo/review-57" HEAD >/dev/null 2>&1
+git -C "$DC/work/repo" worktree add -b build/56 "$DC/trees/repo/review-56" HEAD >/dev/null 2>&1
+# 53 is older than the cap; nobody is asked about it.
+touch -d '30 hours ago' "$DC/trees/repo/kept-review-53-${DC_HEAD:0:7}/.git"
+DC_GH="$DC/gh-calls"; : >"$DC_GH"
+# shellcheck disable=SC2317  # reached only through the library under test
+gh() {
+  printf '%s\n' "$*" >>"$DC_GH"
+  case "$1 $2" in
+    "api repos/fixture/repo/pulls/50") echo "closed true $DC_HEAD" ;;
+    "api repos/fixture/repo/pulls/51") echo "open false $DC_HEAD" ;;
+    "api repos/fixture/repo/pulls/52") echo "open false $DC_HEAD" ;;
+    "api repos/fixture/repo/pulls/54") echo "$DC_54_STATE false $DC_HEAD" ;;
+    "api repos/fixture/repo/pulls/55") echo "open false $DC_HEAD" ;;
+    "api repos/fixture/repo/pulls/51/reviews") echo "$DC_HEAD APPROVED" ;;
+    "api repos/fixture/repo/pulls/52/reviews") echo "$DC_OLD CHANGES_REQUESTED" ;;
+    "api repos/fixture/repo/pulls/55/reviews") echo "$DC_HEAD APPROVED" ;;
+    "api repos/fixture/repo/pulls/57") echo "open false $DC_HEAD" ;;
+    "api repos/fixture/repo/pulls/57/reviews") echo "$DC_HEAD COMMENTED" ;;
+    *) return 1 ;;
+  esac
+}
+# 54 is open (owed a verdict) for the first run; closed for the second, when
+# its record cannot be written (the record dir is a file for that run).
+DC_54_STATE=open
+# shellcheck disable=SC2030,SC2031  # an earlier fixture subshell cannot change this caller
+DC_OLD_TREES="$TREES_DIR"; TREES_DIR="$DC/trees"
+ME=rev-a
+rm -rf "$TMP/.review-kept" "$TMP/.trim-owed"
+DC_OUT="$(review_reclaim_done_checkouts 2>&1)"
+DC_K() { printf '%s' "$DC/trees/repo/kept-review-$1-${DC_HEAD:0:7}"; }
+t done-checkout-merged-pr-goes gone "$([ ! -e "$(DC_K 50)" ] && printf gone || printf PRESENT)"
+t done-checkout-merged-pr-says-why 1 "$(grep -cF "removed dirty review checkout $(DC_K 50) (fixture/repo#50 at ${DC_HEAD:0:12}): its PR is merged" <<<"$DC_OUT")"
+DC_REC="$TMP/.review-kept/fixture__repo-50-${DC_HEAD:0:12}.patch"
+t done-checkout-dirt-recorded-first 1 "$(grep -c 'scratch.out' "$DC_REC" 2>/dev/null)"
+t done-checkout-record-carries-the-diff 1 "$(grep -c '^+changed$' "$DC_REC" 2>/dev/null)"
+t done-checkout-verdict-at-head-goes gone "$([ ! -e "$(DC_K 51)" ] && printf gone || printf PRESENT)"
+t done-checkout-verdict-at-head-says-why 1 "$(grep -c 'fixture/repo#51 .*its verdict stands at the head' <<<"$DC_OUT")"
+t done-checkout-verdict-at-an-old-head-stays present "$([ -e "$(DC_K 52)/scratch.out" ] && printf present || printf MISSING)"
+t done-checkout-older-than-the-cap-goes gone "$([ ! -e "$(DC_K 53)" ] && printf gone || printf PRESENT)"
+t done-checkout-older-asks-nobody 0 "$(grep -c 'pulls/53' "$DC_GH")"
+t done-checkout-clean-one-goes-without-a-record gone "$([ ! -e "$DC/trees/repo/review-55" ] && [ ! -e "$TMP/.review-kept/fixture__repo-55-${DC_HEAD:0:12}.patch" ] && printf gone || printf PRESENT)"
+t done-checkout-a-comment-is-no-verdict present "$([ -d "$DC/trees/repo/review-57" ] && printf present || printf MISSING)"
+t done-checkout-branch-checkout-is-builder-state present "$([ -d "$DC/trees/repo/review-56" ] && printf present || printf MISSING)"
+t done-checkout-says-the-host-trims 1 "$(grep -c 'the host trims this box next (.trim-owed)' <<<"$DC_OUT")"
+t done-checkout-notes-the-trim-owed 1 "$(awk '$2 > 0' "$TMP/.trim-owed" 2>/dev/null | grep -c .)"
+# A record that cannot be written keeps the checkout: no record, no force.
+t done-checkout-open-pr-owed-a-verdict-stays present "$([ -e "$(DC_K 54)/scratch.out" ] && printf present || printf MISSING)"
+DC_54_STATE=closed
+rm -rf "$TMP/.review-kept"; : >"$TMP/.review-kept"
+DC_OUT2="$(review_reclaim_done_checkouts 2>&1)"
+t done-checkout-unrecorded-dirt-stays present "$([ -e "$(DC_K 54)/scratch.out" ] && printf present || printf MISSING)"
+t done-checkout-unrecorded-dirt-said 1 "$(grep -cF "$(DC_K 54) is done (its PR is closed) but its dirt could not be recorded" <<<"$DC_OUT2")"
+rm -f "$TMP/.review-kept"
+# Mutation guard for the order: the force may never run before the record.
+DC_FN="$(declare -f _review_release_checkout)"
+t done-checkout-records-before-the-force 1 "$(awk '/\.review-kept/{r=NR} /worktree remove --force/{f=NR} END{print (r && f && r < f) ? 1 : 0}' <<<"$DC_FN")"
+
+# Parked-run outputs nothing owns: not running, no park, older than the cap.
+DC_D1="1111111111111111111111111111111111111111111111111111111111111111"
+DC_D2="2222222222222222222222222222222222222222222222222222222222222222"
+DC_D3="3333333333333333333333333333333333333333333333333333333333333333"
+# A park is per PR and head, so D2 sits at another head, the one a park holds.
+for d in "$DC_D1" "$DC_D2" "$DC_D3"; do
+  h="$DC_HEAD"; [ "$d" != "$DC_D2" ] || h="$DC_OLD"
+  dd="$(_detached_run_dir fixture/repo 60 "$h")"; mkdir -p "$dd"
+  printf 'version=1\nrepo=fixture/repo\npr=60\nhead=%s\ndigest=%s\nstate=complete\npid=999999\npid_start=1\nboot_id=x\nlog_path=%s\ncommand_b64=%s\nexit_status=0\nfinish_time=2026-12-01T00:00:00Z\n' \
+    "$h" "$d" "$dd/$d.log" "$(printf true | base64)" >"$dd/$d.stamp"
+  head -c 4096 /dev/zero >"$dd/$d.log"
+done
+dir="$(_detached_run_dir fixture/repo 60 "$DC_HEAD")"; DC_PDIR="$(_detached_run_dir fixture/repo 60 "$DC_OLD")"
+touch -d '30 hours ago' "$dir/$DC_D1.stamp" "$DC_PDIR/$DC_D2.stamp"
+DC_PARK="$(_review_park_path fixture/repo 60 "$DC_OLD")"; mkdir -p "${DC_PARK%/*}"; printf 'version=1\n' >"$DC_PARK"
+DC_OUT3="$(review_reclaim_done_checkouts 2>&1)"
+t parked-output-nothing-owns-goes gone "$([ ! -e "$dir/$DC_D1.stamp" ] && [ ! -e "$dir/$DC_D1.log" ] && printf gone || printf PRESENT)"
+t parked-output-said 1 "$(grep -c "removed the parked-run output nothing owns: fixture/repo#60@${DC_HEAD:0:12} $DC_D1" <<<"$DC_OUT3")"
+t parked-output-of-a-park-stays present "$([ -e "$DC_PDIR/$DC_D2.log" ] && printf present || printf MISSING)"
+t parked-output-recent-stays present "$([ -e "$dir/$DC_D3.log" ] && printf present || printf MISSING)"
+TREES_DIR="$DC_OLD_TREES"
+unset -f gh
 
 suite_finish

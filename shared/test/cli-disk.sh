@@ -198,16 +198,28 @@ case "$cmd" in
     esac ;;
   snapshot) echo "snap $1 ${2:-}" >>"$DS/calls" ;;
   start) echo "start $1" >>"$DS/calls"; echo running >"$DS/$1.state" ;;
+  restore) echo "restore $1 $2" >>"$DS/calls"; [ -f "$DS/restorefail" ] && exit 1; echo $((1024 ** 3)) >"$DS/$1.used" ;;
   down) echo "down $1" >>"$DS/calls"; echo stopped >"$DS/$1.state" ;;
   new) echo "new $*" >>"$DS/calls" ;;
   exec)
-    name="$1"; script="${*: -1}"; cat >/dev/null 2>&1 || true
+    name="$1"; script="${*: -1}"
+    case "$script" in
+      *'.crew-stage.'*)
+        case "$script" in *'.memory-restore.tar'*) f="$DS/$name.memtar" tag=putmem ;; *) f="$DS/$name.put" tag=put ;; esac
+        cat >"$f"
+        [ -f "$DS/execok" ] && [ "$(state_of "$name")" = running ] || exit 1
+        echo "$tag $name" >>"$DS/calls"; exit 0 ;;
+    esac
+    cat >/dev/null 2>&1 || true
     [ -f "$DS/execok" ] && [ "$(state_of "$name")" = running ] || exit 1
     case "$script" in
+      *'.memory-restore.tar'*) echo "writeback $name" >>"$DS/calls"; [ -f "$DS/wbfail" ] && { echo nope; exit 0; }; echo restored ;;
+      *'.wake-reason'*) echo "wake $name" >>"$DS/calls" ;;
       true) exit 0 ;;
       *'flock -n "$lock" true'*) echo "idle 0" ;;
       *'echo "::logstart"'*) echo "drain $name" >>"$DS/calls"; printf '::engine 9.9.9\n::now 2026-12-04T10:00:00Z\n::logstart\n::logend\n' ;;
       *'.idle-ticks'*) echo 0 ;;
+      *'df -Pk'*) echo 10485760 ;;
       *) exit 1 ;;
     esac ;;
   *) exit 0 ;;
@@ -688,5 +700,235 @@ capture disk --json
 t survey-takes-the-recorded-snapshot-size $((5 << 30)) "$(jq -r '.boxes[] | select(.box == "a-build") | .snapshots[] | select(.name == "manual") | .size_bytes' <<<"$OUT")"
 t survey-no-unsized-snapshot-left "" "$(jq -r '.unknown_snapshot_sizes | join(",")' <<<"$OUT")"
 t survey-says-when-root-itemized 1 "$(jq -r '.holders.at' <<<"$OUT" | grep -c '^20')"
+
+# ── deep sleep (#993 B2) ───────────────────────────────────────────────────
+# The pure rules: thresholds, the roster's sleep= token, the wake spread.
+(
+  HOST_STATE_DIR="$TMP/sleep-pure"; mkdir -p "$HOST_STATE_DIR"
+  export CREW_HOST_CONF="$TMP/sleep-pure/host.conf"
+  # shellcheck source=shared/lib/host/policy.sh
+  source "$ROOT/shared/lib/host/policy.sh"
+  # shellcheck source=shared/lib/host/sleep.sh
+  source "$ROOT/shared/lib/host/sleep.sh"
+  echo "seconds-7d $(sleep_seconds 7d)"
+  echo "seconds-36h $(sleep_seconds 36h)"
+  echo "seconds-0 $(sleep_seconds 0)"
+  sleep_seconds never >/dev/null; echo "seconds-never-rc $?"
+  sleep_seconds 7w >/dev/null; echo "seconds-junk-rc $?"
+  printf 'x claude triage sleep=3d\ny claude triage sleep=never\nz claude triage\nw claude triage sleep=soon\n' >"$HOST_STATE_DIR/roster"
+  echo "after-token $(sleep_after_of "$HOST_STATE_DIR/roster" x)"
+  sleep_after_of "$HOST_STATE_DIR/roster" y >/dev/null; echo "after-never-rc $?"
+  sleep_after_of "$HOST_STATE_DIR/roster" w >/dev/null; echo "after-junk-rc $?"
+  echo "after-default $(sleep_after_of "$HOST_STATE_DIR/roster" z)"
+  echo "policy-default $(policy_value DEEP_SLEEP_AFTER) $(policy_value DEEP_SLEEP_WARN_AFTER) $(policy_value DEEP_SLEEP_PER_PASS) $(policy_value DEEP_SLEEP_WAKES_PER_PASS)"
+  policy_set DEEP_SLEEP_AFTER=7 >/dev/null 2>&1; echo "policy-refuses-a-bare-number $?"
+  echo "wakes-held-0 [$(sleep_wakes_held 0)]"
+  echo "wakes-held-1 $(sleep_wakes_held 1 | grep -c 'spread out')"
+) >"$TMP/sleep-pure.out" 2>&1
+sp() { awk -v k="$1" '$1 == k { $1 = ""; sub(/^ /, ""); print; exit }' "$TMP/sleep-pure.out"; }
+t sleep-seconds-days 604800 "$(sp seconds-7d)"
+t sleep-seconds-hours 129600 "$(sp seconds-36h)"
+t sleep-seconds-zero-is-off 0 "$(sp seconds-0)"
+t sleep-seconds-never-is-no-duration 1 "$(sp seconds-never-rc)"
+t sleep-seconds-junk-is-no-duration 1 "$(sp seconds-junk-rc)"
+t sleep-after-the-roster-token 259200 "$(sp after-token)"
+t sleep-after-never 1 "$(sp after-never-rc)"
+t sleep-after-a-junk-token-never-sleeps 1 "$(sp after-junk-rc)"
+t sleep-after-the-policy-default 604800 "$(sp after-default)"
+t sleep-policy-defaults "7d 24h 2 1" "$(sp policy-default)"
+t sleep-policy-refuses-a-bare-number 2 "$(sp policy-refuses-a-bare-number)"
+t sleep-wakes-held-under-the-cap "[]" "$(sp wakes-held-0)"
+t sleep-wakes-held-at-the-cap 1 "$(sp wakes-held-1)"
+
+# The fleet: a-tri stopped, idle ten days (its newest session), with an
+# `armed` checkpoint recorded at 9.9.9 and a ledger in the store.
+STORE_A="$(CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" path)"
+TEN_DAYS_AGO="$(date -u -d '10 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+python3 - "$STORE_A" "$TEN_DAYS_AGO" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("INSERT INTO sessions(box, ts_end, kind, key) VALUES('a-tri', ?, 'triage', 'o/a#1')", (sys.argv[2],))
+c.execute("INSERT OR REPLACE INTO state_files(box, name, content) VALUES('a-tri', '.seen-triage', 'o/a#1 2026-11-29T00:00:00Z')")
+c.commit()
+PY
+cat >"$SHIM/gh" <<'GH'
+#!/usr/bin/env bash
+case "$1 $2" in "auth status") exit 0 ;; "issue list"|"pr list"|"api graphql") exit 0 ;; *) exit 1 ;; esac
+GH
+echo stopped >"$DS/a-tri.state"; echo stopped >"$DS/a-build.state"
+echo $((9 * G)) >"$DS/a-tri.used"
+printf 'armed %s\n' $((1 * G)) >"$DS/a-tri.snaps"
+mkdir -p "$STATE/sleep/seen"; date -d '11 days ago' +%s >"$STATE/sleep/seen/a-tri"; date +%s >"$STATE/sleep/seen/a-build"
+echo "$((100 * G)) $((60 * G))" >"$DS/pool"
+rm -f "$FLEETS/a/checkpoints/a-tri.conf"
+capture disk gate a-tri
+: >"$DS/calls"
+capture tick
+t sleep-refuses-an-unrecorded-checkpoint 1 "$(grep -c '^  a-tri: not deep-slept — its armed checkpoint records no engine version' <<<"$OUT")"
+t sleep-refused-restores-nothing 0 "$(calls restore)"
+t sleep-refused-holds-no-memory "" "$(CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-held --box a-tri)"
+mkdir -p "$FLEETS/a/checkpoints"; printf 'CHECKPOINT_VERSION=9.9.9\n' >"$FLEETS/a/checkpoints/a-tri.conf"
+
+capture tick --dry-run
+t sleep-dry-run-says-who 1 "$(grep -c '^  a-tri: would be deep-slept (idle, idle 10d)$' <<<"$OUT")"
+t sleep-dry-run-restores-nothing 0 "$(calls restore)"
+t sleep-a-member-idle-under-its-threshold-stays 0 "$(grep -c 'a-build: would be deep-slept' <<<"$OUT")"
+
+capture tick
+t sleep-restores-armed 1 "$(calls 'restore a-tri armed')"
+t sleep-says-what-it-did 1 "$(grep -c '^  a-tri: deep-slept (idle, idle 10d) — its disk back to armed (crew@9.9.9), its memory held in the store; it wakes on its next work$' <<<"$OUT")"
+t sleep-records-the-sleeper idle "$(awk '{print $2}' "$STATE/sleep/asleep/a-tri")"
+t sleep-holds-the-memory 1 "$(CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-held --box a-tri | grep -c '^20')"
+t sleep-runs-ahead-of-the-host-pass-summary 1 "$(grep -c 'member(s) deep-slept: the pool reads' <<<"$OUT")"
+t sleep-keeps-the-box 0 "$(calls 'rm ')"
+
+capture host --json
+t sleep-host-json-lists-the-sleeper "a-tri idle" "$(jq -r '.asleep[] | "\(.box) \(.reason)"' <<<"$OUT")"
+t sleep-host-json-marks-its-box true "$(jq -r '.boxes[] | select(.box == "a-tri") | .asleep' <<<"$OUT")"
+t sleep-host-json-others-awake false "$(jq -r '.boxes[] | select(.box == "a-build") | .asleep' <<<"$OUT")"
+capture status
+t sleep-status-row 1 "$(grep -E '^a-tri +deep-sleep ' <<<"$OUT" | grep -c 'deep asleep since 20.* (idle, idle 10d then) — its disk back to armed, its memory in the store')"
+capture status a-tri
+t sleep-status-box-line 1 "$(grep -c '^deep sleep: asleep since 20' <<<"$OUT")"
+
+# A sleeper is not slept twice, and its held memory is said as sleep, not as
+# a reset's owed write-back.
+: >"$DS/calls"
+capture tick
+t sleep-not-twice 0 "$(calls restore)"
+t sleep-said-as-sleep 1 "$(grep -c '^  a-tri: deep asleep since 20.* (idle) — its memory is held in the store and written back when it wakes on work$' <<<"$OUT")"
+t sleep-not-said-as-a-reset 0 "$(grep -c "a-tri: memory HELD since" <<<"$OUT")"
+
+# The wake at critical is held with every candidate: it grows disk.
+cat >"$SHIM/gh" <<'GH'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "issue list") printf 'I 8 2026-12-08T08:00:00Z needs-triage -\n'; exit 0 ;;
+  "pr list"|"api graphql") exit 0 ;;
+  *) exit 1 ;;
+esac
+GH
+echo "$((100 * G)) $((95 * G))" >"$DS/pool"
+capture tick --dry-run
+t sleep-wake-held-at-critical 1 "$(grep -c '^  a-tri: held — disk: the storage pool is 95% used' <<<"$OUT")"
+capture start a-tri
+t sleep-start-held-at-critical 1 "$(grep -c 'REFUSED' <<<"$OUT")"
+t sleep-start-at-critical-leaves-it-asleep 1 "$([ -s "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
+
+# Under the mark it wakes on its work: started, its memory written back under
+# its duty lock BEFORE the wake hands it the reason, and awake.
+echo "$((100 * G)) $((60 * G))" >"$DS/pool"
+touch "$DS/execok"; : >"$DS/calls"
+capture tick
+t sleep-wake-starts-it 1 "$(calls 'start a-tri')"
+t sleep-wake-ships-the-memory 1 "$(calls 'putmem a-tri')"
+t sleep-wake-writes-it-back 1 "$(calls 'writeback a-tri')"
+t sleep-wake-writes-back-before-the-first-duty 1 "$(awk '/^writeback a-tri/{w=NR} /^wake a-tri/{k=NR} END{print (w && k && w < k) ? 1 : 0}' "$DS/calls")"
+t sleep-wake-ships-the-ledger 1 "$(tar -tf "$DS/a-tri.memtar" 2>/dev/null | grep -c 'seen-triage')"
+t sleep-wake-says-so 1 "$(grep -c '^  a-tri: awake from deep sleep (asleep since 20' <<<"$OUT")"
+t sleep-wake-clears-the-record 0 "$([ -e "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
+t sleep-wake-releases-the-memory "" "$(CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-held --box a-tri)"
+t sleep-wake-notes-the-wake 1 "$([ -s "$STATE/sleep/woke/a-tri" ] && echo 1 || echo 0)"
+
+# A write-back that fails keeps it asleep, and stops the box again rather
+# than let its cron run a duty with none of its ledgers.
+echo stopped >"$DS/a-tri.state"
+sleep_rec="$(date +%s) idle 864000"; mkdir -p "$STATE/sleep/asleep"; echo "$sleep_rec" >"$STATE/sleep/asleep/a-tri"
+CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-hold --box a-tri
+rm -f "$DS"/a-tri.memtar; : >"$DS/calls"
+cat >"$SHIM/gh" <<'GH'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "issue list") printf 'I 9 2026-12-08T09:00:00Z needs-triage -\n'; exit 0 ;;
+  "pr list"|"api graphql") exit 0 ;;
+  *) exit 1 ;;
+esac
+GH
+touch "$DS/wbfail"
+capture tick
+t sleep-wake-failed-writeback-stays-asleep 1 "$([ -s "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
+t sleep-wake-failed-writeback-stops-it-again 1 "$(calls 'down a-tri')"
+t sleep-wake-failed-writeback-says-so 1 "$(grep -c 'a-tri: woke from deep sleep, but its memory did not come back from the store (above) — still asleep' <<<"$OUT")"
+t sleep-wake-failed-writeback-hands-no-reason 0 "$(calls 'wake a-tri')"
+rm -f "$DS/wbfail"
+
+# A sleeper started by another route (here, by hand) is finished by the next
+# tick before anything hands it work.
+echo running >"$DS/a-tri.state"; : >"$DS/calls"
+capture tick
+t sleep-running-sleeper-finished-by-the-tick 1 "$(calls 'writeback a-tri')"
+t sleep-running-sleeper-awake 0 "$([ -e "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
+
+# Past the warn mark the longest idle sleep AHEAD of their threshold, down to
+# DEEP_SLEEP_WARN_AFTER; a sleep runs at critical (it only shrinks a disk); a
+# line that says sleep=never is said and kept.
+echo stopped >"$DS/a-tri.state"; rm -f "$STATE/sleep/woke/a-tri"
+python3 - "$STORE_A" "$(date -u -d '2 days ago' +%Y-%m-%dT%H:%M:%SZ)" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("DELETE FROM sessions WHERE box='a-tri'")
+c.execute("INSERT INTO sessions(box, ts_end, kind, key) VALUES('a-tri', ?, 'triage', 'o/a#2')", (sys.argv[2],))
+c.commit()
+PY
+date -d '3 days ago' +%s >"$STATE/sleep/seen/a-tri"
+echo "$((100 * G)) $((60 * G))" >"$DS/pool"
+capture tick --dry-run
+t sleep-ok-keeps-a-member-under-its-threshold 0 "$(grep -c 'a-tri: would be deep-slept' <<<"$OUT")"
+sed -i 's/^a-tri claude triage$/a-tri claude triage sleep=never/' "$FLEETS/a/fleet.roster"
+echo "$((100 * G)) $((95 * G))" >"$DS/pool"
+capture tick --dry-run
+t sleep-never-is-said-at-the-mark 1 "$(grep -c '^  a-tri: idle 2d, but its roster line says sleep=never — not deep-slept for the pool$' <<<"$OUT")"
+# The token is stripped like creds=/model=: both members are still read.
+t sleep-never-token-keeps-the-roster-readable 1 "$(grep -c 'nothing-for 2,' <<<"$OUT")"
+sed -i 's/^a-tri claude triage sleep=never$/a-tri claude triage/' "$FLEETS/a/fleet.roster"
+: >"$DS/calls"
+capture tick
+t sleep-at-critical-runs 1 "$(calls 'restore a-tri armed')"
+t sleep-at-critical-names-the-pool pool-critical "$(awk '{print $2}' "$STATE/sleep/asleep/a-tri")"
+t sleep-at-critical-rereads-the-pool 1 "$(grep -c '1 member(s) deep-slept: the pool reads 95% now — CRITICAL' <<<"$OUT")"
+
+# A reset of a sleeper is its wake: the record goes once its memory is back.
+echo "$((100 * G)) $((60 * G))" >"$DS/pool"
+capture reset a-tri
+t sleep-reset-wakes-it 0 "$([ -e "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
+t sleep-reset-says-so 1 "$(grep -c '^  a-tri: it was deep asleep — awake now$' <<<"$OUT")"
+
+# A restore that fails releases the hold and leaves no record.
+echo stopped >"$DS/a-tri.state"; rm -f "$STATE/sleep/woke/a-tri"; date -d '11 days ago' +%s >"$STATE/sleep/seen/a-tri"
+python3 - "$STORE_A" "$TEN_DAYS_AGO" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("DELETE FROM sessions WHERE box='a-tri'")
+c.execute("INSERT INTO sessions(box, ts_end, kind, key) VALUES('a-tri', ?, 'triage', 'o/a#3')", (sys.argv[2],))
+c.commit()
+PY
+cat >"$SHIM/gh" <<'GH'
+#!/usr/bin/env bash
+case "$1 $2" in "auth status") exit 0 ;; "issue list"|"pr list"|"api graphql") exit 0 ;; *) exit 1 ;; esac
+GH
+touch "$DS/restorefail"
+capture tick
+t sleep-failed-restore-says-so 1 "$(grep -c '^  a-tri: deep sleep FAILED — the restore to armed did not take' <<<"$OUT")"
+t sleep-failed-restore-leaves-no-record 0 "$([ -e "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
+t sleep-failed-restore-releases-the-hold "" "$(CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-held --box a-tri)"
+rm -f "$DS/restorefail"
+
+# The host trims a box whose engine cleaned up since its last trim first,
+# due or not (its .trim-owed, as the store pulled it).
+echo running >"$DS/a-build.state"
+date +%s >"$TMP/now"; printf '%s 0 1073741824 0\n' "$(cat "$TMP/now")" >"$STATE/disk/trim/a-build"
+: >"$DS/calls"
+capture tick --dry-run
+t trim-owed-none-means-not-due 0 "$(grep -c '^  a-build: trim due$' <<<"$OUT")"
+python3 - "$STORE_A" "$(( $(cat "$TMP/now") + 60 ))" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("INSERT OR REPLACE INTO state_files(box, name, content) VALUES('a-build', '.trim-owed', ? || ' 5368709120')", (sys.argv[2],))
+c.commit()
+PY
+capture tick --dry-run
+t trim-owed-goes-first 1 "$(grep -c '^  a-build: trim due$' <<<"$OUT")"
 
 suite_finish

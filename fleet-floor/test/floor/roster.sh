@@ -273,6 +273,18 @@ t "roster-set: a size that is no size is refused" "400 1" \
   "$(rs_set '[{"box":"rs-working","agent":"claude","roles":["builder"],"size":"huge"}]' | tail -1) $(rs_set_body '[{"box":"rs-working","agent":"claude","roles":["builder"],"size":"12G/4/x"}]' | jqf "d['error']" | grep -c "size '12G/4/x' is not a size")"
 t "roster-set: clearing the size drops the token" "200 0" \
   "$(rs_set_status "${RS_SIZE_MEMBERS/\"size\":\"6\/12GiB\/80GiB\"/\"size\":\"\"}") $(grep -c 'size=' "$RS_ROSTER")"
+# #993 — when a member deep-sleeps rides its line too: read as `sleep`, never
+# as the from column, saved last, and checked against the host's own rule.
+sed -i 's/^\(rs-working  *claude  *builder\).*$/\1  creds=gh:bot,agent:max  sleep=never/' "$RS_ROSTER"
+t "roster: a sleep threshold is read as sleep, not as the from column" "never||gh:bot,agent:max" \
+  "$(rs_body GET /api/roster | jqf "[m['sleep']+'|'+m['from']+'|'+m['creds'] for m in d['members'] if m['box']=='rs-working'][0]")"
+RS_SLEEP_MEMBERS='[{"box":"rs-working","agent":"claude","roles":["builder"],"from":"rs-idle/armed","size":"l","sleep":"36h"},{"box":"rs-idle","agent":"codex","roles":["reviewer","triage"],"from":""},{"box":"rs-new","agent":"grok","roles":["reviewer"],"from":"rs-working/armed"}]'
+t "roster-set: a sleep threshold is saved last on the line" "200 1" \
+  "$(rs_set_status "$RS_SLEEP_MEMBERS") $(grep -cE '^rs-working +claude +builder +rs-idle/armed +size=l +sleep=36h$' "$RS_ROSTER")"
+t "roster-set: a sleep threshold that is none is refused" "400 1" \
+  "$(rs_set '[{"box":"rs-working","agent":"claude","roles":["builder"],"sleep":"soon"}]' | tail -1) $(rs_set_body '[{"box":"rs-working","agent":"claude","roles":["builder"],"sleep":"7w"}]' | jqf "d['error']" | grep -c "sleep '7w' is not a deep-sleep threshold")"
+t "roster-set: clearing the sleep threshold drops the token" "200 0" \
+  "$(rs_set_status "${RS_SLEEP_MEMBERS/\"sleep\":\"36h\"/\"sleep\":\"\"}") $(grep -c 'sleep=' "$RS_ROSTER")"
 # The host's room (#922): the CLI's own reading, served for the member page.
 t "host: the floor serves crew host --json, every box with its size and whether it is a member" "True True True" \
   "$(rs_body GET '/api/host?fresh=1' | jqf "str(d['host']['cpus'] > 0)+' '+str(any(b['box']=='rs-working' and b['member'] for b in d['boxes']))+' '+str('xl' in d['presets'])")"
