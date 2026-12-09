@@ -86,6 +86,11 @@ class Fleet:
         self.pings = {}                      # box -> {ok, ms, ts, fails, err}
         self._last_fails = {}                # previous round, for transition logging
         self.alerts = ReachabilityAlerts(alert_command, PING_FAILS_TO_WEDGE)
+        # Called with a box's name when a ping round finds it answering and
+        # the round before did not (it was stopped, asleep or wedged): the
+        # outbox bus drains a woken box first (#984).
+        self.on_box_up = []
+        self._last_ok = {}
 
     def agent_conf(self, agent):
         if agent not in self._confs:
@@ -347,12 +352,24 @@ class Fleet:
                                       >= PING_FAILS_TO_WEDGE):
                         log("ping: %s is answering again (%dms)" % (name, p["ms"]))
                 self._last_fails = {n: p["fails"] for n, p in res.items()}
+                self.notify_up(res)
                 with self.lock:
                     units = list(self.snapshot.get("units", []))
                 self.alerts.observe(res, read_roster(), units)
             except Exception as e:                          # noqa: BLE001
                 log("ping round failed: %s" % e)
             time.sleep(max(2, PING_INTERVAL_S - (time.time() - t0)))
+
+    def notify_up(self, res):
+        """Run on_box_up for each box answering now that did not last round."""
+        for name, p in sorted(res.items()):
+            if p["ok"] and not self._last_ok.get(name):
+                for hook in self.on_box_up:
+                    try:
+                        hook(name)
+                    except Exception as e:                  # noqa: BLE001
+                        log("ping: a box-up hook failed for %s: %s" % (name, e))
+        self._last_ok = {n: bool(p["ok"]) for n, p in res.items()}
 
     def get(self):
         """The evidence snapshot, with the fresher ping tier laid over it.
