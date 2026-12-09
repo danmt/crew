@@ -84,8 +84,10 @@ RUN_RE = re.compile(r"\A[1-9][0-9]{0,19}\Z")
 # The events a pull request's own checks run on.
 PR_EVENTS = ("pull_request", "pull_request_target")
 # Workflows the engine never reruns for a builder, by name or file: what
-# ships, deploys or keeps the board is not a pull request's check.
-DENIED_WORKFLOW_RE = re.compile(r"(?:^|[^a-z])(release|deploy|deployment|publish|pages|housekeeping)(?:[^a-z]|$)")
+# ships, deploys or keeps the board is not a pull request's check. The stems
+# match anywhere, in any case: a false refusal ("membership-tests" holds
+# "ship") costs a builder one rerun by hand, a false accept reruns a release.
+DENIED_WORKFLOW_RE = re.compile(r"release|deploy|publish|pages|housekeeping|ship|\bcd\b", re.I)
 # ceremony's names for its gates (ci-rerun.sh service_decision), and their
 # numbers in its doctrine.
 GATES = {"actor": 1, "head": 2, "verdict": 3, "allowance": 4}
@@ -268,7 +270,11 @@ def pick_run(runs, cutoff, self_name=SELF_WORKFLOW):
         if r.get("conclusion") == "success":
             continue
         cands.append(r)
-    cands.sort(key=lambda r: r.get("run_started_at") or r.get("created_at") or "", reverse=True)
+    # jq's `sort_by(...) | reverse`, exactly: a stable ascending sort, then
+    # reversed, so among runs started in the same second the one LAST in the
+    # API's order wins (sort(reverse=True) would keep the first).
+    cands.sort(key=lambda r: r.get("run_started_at") or r.get("created_at") or "")
+    cands.reverse()
     return cands[0] if cands else None
 
 
@@ -280,8 +286,8 @@ def check_run(wr, head, run):
     if wr.get("event") not in PR_EVENTS:
         raise Refused("run %d was triggered by %s, not by the pull request: only its own checks are rerun"
                       % (run, wr.get("event") or "an unknown event"))
-    name = (wr.get("name") or "").lower()
-    path = os.path.basename(wr.get("path") or "").lower()
+    name = wr.get("name") or ""
+    path = os.path.basename(wr.get("path") or "")
     if DENIED_WORKFLOW_RE.search(name) or DENIED_WORKFLOW_RE.search(path):
         raise Refused("run %d is the %s workflow (%s): release, deploy and housekeeping runs are never "
                       "rerun for a builder" % (run, wr.get("name") or "?", wr.get("path") or "?"))
@@ -366,9 +372,13 @@ def outcome_of(rc, out, run):
     if rc != 0 and (NOT_REMOVED in out or NO_START_COMMENT in out):
         # The rerun-failed-jobs POST came first and succeeded; only the
         # bookkeeping after it failed.
-        return _res("started", "the rerun started, but ceremony's bookkeeping after it failed (%s)"
-                    % ("the label was not removed" if NOT_REMOVED in out else "no start comment was posted"),
-                    spends="head", rerun=run)
+        # Which run it reran is not in the output: `verify` has the service
+        # read the runs again before anything is called started.
+        res = _res("error", "a rerun started, but ceremony's bookkeeping after it failed (%s), and which run it "
+                            "reran is not known" % ("the label was not removed" if NOT_REMOVED in out
+                                                    else "no start comment was posted"), spends="head")
+        res["verify"] = True
+        return res
     m = REFUSED_RE.search(out)
     if m:
         gate = GATES.get(m.group(2))
@@ -378,6 +388,25 @@ def outcome_of(rc, out, run):
                     gate=gate, spends="head" if gate == 4 else "box")
     last = [ln for ln in out.splitlines() if ln.strip()][-1:] or ["no output"]
     return _res("error", "ci-rerun.sh exited %s: %s" % (rc, last[0][:300]))
+
+
+def rerun_seen(gh, repo, head, run, token, res):
+    """After a start whose log line is missing: the run now on a second
+    attempt at HEAD. The named run there is `started`; another, or none
+    readable, stays `error` (spends the head either way)."""
+    st, js = gh("GET", "/repos/%s/actions/runs?head_sha=%s&per_page=100" % (repo, head), token)
+    runs = (js or {}).get("workflow_runs") if st == 200 and isinstance(js, dict) else None
+    if not isinstance(runs, list):
+        return res
+    again = [r for r in runs if isinstance(r.get("run_attempt"), int) and r["run_attempt"] >= 2]
+    if any(r.get("id") == run for r in again):
+        return _res("started", "run %d is on attempt 2 (ceremony's bookkeeping after the start failed: %s)"
+                    % (run, res["reason"].split("(", 1)[1].split(")", 1)[0]), spends="head", rerun=run)
+    if again:
+        other = again[0]
+        return _res("error", "ceremony reran run %s (%s), not the run %d you named"
+                    % (other.get("id"), other.get("name") or "?", run), spends="head", rerun=other.get("id"))
+    return res
 
 
 def _run_script(script, env, tree, timeout):
@@ -395,9 +424,11 @@ def _run_script(script, env, tree, timeout):
         return 124, (out or "") + "\nci-rerun.sh killed after %ds\n" % timeout
 
 
-def service(repo, pr, head, run, actor, prepare_fn=None, gh=None, timeout=None):
+def service(repo, pr, head, run, actor, prepare_fn=None, gh=None, timeout=None, mark=None):
     """Run the pinned ceremony's ci-rerun.sh for one ask. Returns the
-    outcome dict; raises Refused for what the engine will not try."""
+    outcome dict; raises Refused for what the engine will not try. MARK,
+    when given, is called before the engine sets the label: the record a
+    restart reads to take a label off that a crash left."""
     gh = gh or _gh
     tok, s, cdir, tree = (prepare_fn or prepare)(repo)
     token = tok["token"]
@@ -452,6 +483,8 @@ def service(repo, pr, head, run, actor, prepare_fn=None, gh=None, timeout=None):
         names = [(lb or {}).get("name") for lb in (pull.get("labels") or [])]
         added = LABEL not in names
         if added:
+            if mark:
+                mark(repo, pr)
             st, _js = gh("POST", "/repos/%s/issues/%d/labels" % (repo, pr), token, {"labels": [LABEL]})
             if st not in (200, 201):
                 raise Refused("`%s` could not be set on #%d (%s)" % (LABEL, pr, st), "error")
@@ -463,6 +496,8 @@ def service(repo, pr, head, run, actor, prepare_fn=None, gh=None, timeout=None):
                         "SELF_WORKFLOW": SELF_WORKFLOW})
             rc, out = _run_script(script, env, tree, RUN_TIMEOUT_S if timeout is None else timeout)
             res = outcome_of(rc, out, run)
+            if res.pop("verify", False):
+                res = rerun_seen(gh, repo, now_head, run, token, res)
         finally:
             # The label goes when the script did not take it off itself: one
             # the engine set and nothing serviced, or one a started rerun's
@@ -513,6 +548,30 @@ def reply_body(msg_id, res, ask):
         body["reason"] = body["reason"][: len(body["reason"]) // 2]
         text = json.dumps(body, sort_keys=True)
     return text
+
+
+def mark_label(box, msg_id, repo, pr, path=None):
+    """The engine is about to set `rerun-owed` for this ask (event log,
+    `rerun-label`): until the ask's outcome is recorded, a restart takes it
+    off again (`recover`)."""
+    from floor import store as fleet_store
+    conn = fleet_store.connect(path)
+    try:
+        conn.execute("INSERT OR IGNORE INTO events(at, kind, box, roles, msg_id, type, verdict, reason, payload)"
+                     " VALUES(?, 'rerun-label', ?, NULL, ?, ?, 'set', NULL, ?)",
+                     (fleet_store.now_iso(), box, msg_id, TYPE, json.dumps({"repo": repo, "pr": pr})))
+    finally:
+        conn.close()
+
+
+def clear_label(repo, pr, gh=None):
+    """Take `rerun-owed` off REPO#PR as the App (404 is fine: it is off)."""
+    tok = engine.repo_token(repo)
+    if not tok:
+        raise Refused("the engine has no GitHub App", "error")
+    st, _js = (gh or _gh)("DELETE", "/repos/%s/issues/%d/labels/%s" % (repo, pr, LABEL), tok["token"])
+    if st not in (200, 204, 404):
+        raise Refused("`%s` could not be removed from #%d (%s)" % (LABEL, pr, st), "error")
 
 
 def answered(box, msg_id, path=None):
@@ -573,7 +632,8 @@ def handle(box, msg_id, msg, repos=None, login_of=None, service_fn=None, path=No
         if not actor:
             raise Refused("the host doesn't know %s's GitHub login: no gh entry of the credential pool names "
                           "this box" % box)
-        res = (service_fn or service)(repo, pr, head, run, actor)
+        res = (service_fn or service)(repo, pr, head, run, actor,
+                                      mark=lambda r, n: mark_label(box, msg_id, r, n, path))
     except Refused as e:
         res = _res(e.kind, str(e), gate=e.gate, spends=e.spends)
     except Exception as e:                                  # noqa: BLE001
@@ -611,11 +671,13 @@ def on_message(box, mtype, msg, msg_id=None, asks=None, handler=None):
                        "%s's rerun %s" % (box, msg_id))
 
 
-def recover(asks=None, handler=None, path=None, now=None):
+def recover(asks=None, handler=None, path=None, now=None, clear=None):
     """At the floor's start: every accepted rerun ask with no outcome yet is
     queued again (the worker's queue is memory, and a restart empties it).
     One older than RECOVER_S is answered `error` instead: its evidence is
-    stale. Returns the number queued."""
+    stale. An ask the engine had set the label for (a `rerun-label` event)
+    has the label taken off first, on the worker: a crash between setting it
+    and its cleanup must not leave it up. Returns the number queued."""
     from floor import store as fleet_store
     now = time.time() if now is None else now
     conn = fleet_store.connect(path)
@@ -624,20 +686,42 @@ def recover(asks=None, handler=None, path=None, now=None):
             "SELECT e.at, e.box, e.msg_id, e.payload FROM events e WHERE e.kind='bus-message' AND e.type=?"
             " AND e.verdict='accepted' AND NOT EXISTS (SELECT 1 FROM events o WHERE o.kind='rerun-outcome'"
             " AND o.box=e.box AND o.msg_id=e.msg_id) ORDER BY e.seq", (TYPE,)).fetchall()
+        marks = {}
+        for m in conn.execute("SELECT box, msg_id, payload FROM events WHERE kind='rerun-label'"):
+            try:
+                p = json.loads(m["payload"] or "{}")
+                marks[(m["box"], m["msg_id"])] = (p["repo"], int(p["pr"]))
+            except (ValueError, KeyError, TypeError):
+                continue
     finally:
         conn.close()
     oldest = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - RECOVER_S))
+    clear = clear or clear_label
+    handler = handler or handle
     queued = 0
     for r in rows:
+        box, msg_id = r["box"], r["msg_id"]
         try:
             msg = json.loads(r["payload"] or "{}")
         except ValueError:
             msg = {}
-        if r["at"] < oldest or not isinstance(msg, dict):
-            record(r["box"], r["msg_id"], _res("error", "the floor restarted before this ask was answered, and it "
-                                                        "is now too old to act on: ask again", spends="none"),
-                   {}, path=path)
-            continue
-        if on_message(r["box"], TYPE, msg, r["msg_id"], asks=asks, handler=handler):
+        stale = r["at"] < oldest or not isinstance(msg, dict)
+        mark = marks.get((box, msg_id))
+
+        def recovered(b, mid, m, mark=mark, stale=stale):
+            if mark:
+                try:
+                    clear(*mark)
+                except Exception as e:                      # noqa: BLE001
+                    record(b, mid, _res("error", "the floor restarted mid-ask, and the `%s` it had set on %s#%d "
+                                                 "could not be removed (%s): ask again"
+                                        % (LABEL, mark[0], mark[1], e), spends="none"), {}, path=path)
+                    return None
+            if stale:
+                record(b, mid, _res("error", "the floor restarted before this ask was answered, and it is now "
+                                             "too old to act on: ask again", spends="none"), {}, path=path)
+                return None
+            return handler(b, mid, m)
+        if on_message(box, TYPE, msg if isinstance(msg, dict) else {}, msg_id, asks=asks, handler=recovered):
             queued += 1
     return queued

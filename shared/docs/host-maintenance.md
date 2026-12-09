@@ -626,8 +626,11 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   - the repository is this fleet's and `driver=crew`, and the pull request
     is the sender's, still at the head named.
   - the named run: at that head, triggered by the pull request (`pull_request`
-    or `pull_request_target`), not a release, deploy, publish, pages or
-    housekeeping workflow, a concluded `failure` on its first attempt.
+    or `pull_request_target`), a concluded `failure` on its first attempt,
+    and not a shipping workflow: `release`, `deploy`, `publish`, `pages`,
+    `housekeeping` or `ship` anywhere in its name or file name, or `cd` as a
+    word, in any case. That refuses some innocent names too
+    (`membership-tests`, `prerelease-lint`); such a run is rerun by hand.
 
   Then, under the repository's maintain lock, it reads the comments (every
   page). It refuses when a Bot or the App already posted
@@ -649,7 +652,9 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   only the sender's hour (4 per box). So no builder can lock another's pull
   request out. A malformed or limited ask spends nothing. A floor restart
   re-queues every accepted ask not yet answered; one older than a day is
-  answered `error`. Reruns need the App's Actions write; without it the
+  answered `error`. Before the engine sets `rerun-owed` it logs that it is
+  about to (`kind='rerun-label'`), so a label a crash left up is removed
+  before the ask is answered after the restart. Reruns need the App's Actions write; without it the
   reply is `error` and names the refused API call.
 - **Which ceremony**: the repository's own pin, the ref on its
   `uses: heavy-duty/ceremony/.github/workflows/release.yml@<tag>` line. A pin

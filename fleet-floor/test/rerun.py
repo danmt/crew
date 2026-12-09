@@ -125,7 +125,8 @@ class GH:
     the comments (paged), the label writes."""
 
     def __init__(self, head=HEAD, author="builder-1", labels=(), run=None, runs=None, comments=None,
-                 pr_status=200, run_status=200, label_status=200, comments_status=200, runs_status=200):
+                 pr_status=200, run_status=200, label_status=200, comments_status=200, runs_status=200,
+                 runs_after=None):
         self.calls = []
         self.head, self.author, self.labels = head, author, list(labels)
         self.run = run or wrun()
@@ -136,6 +137,7 @@ class GH:
         self.comments = comments if comments is not None else [EVID]
         self.pr_status, self.run_status, self.label_status = pr_status, run_status, label_status
         self.comments_status, self.runs_status = comments_status, runs_status
+        self.runs_after, self.runs_reads = runs_after, 0
 
     def __call__(self, method, path, token, body=None):
         self.calls.append((method, path, token, body))
@@ -146,6 +148,9 @@ class GH:
             return self.pr_status, {"head": {"sha": self.head}, "user": {"login": self.author},
                                     "labels": [{"name": n} for n in self.labels]}
         if method == "GET" and "/actions/runs?" in path:
+            self.runs_reads += 1
+            if self.runs_reads > 1 and self.runs_after is not None:
+                return self.runs_status, {"workflow_runs": self.runs_after}
             return self.runs_status, {"workflow_runs": self.runs}
         if method == "GET" and "/actions/runs/" in path:
             return self.run_status, self.run
@@ -245,6 +250,13 @@ try:
     t("pick-an-in-flight-run-is-a-candidate", 556, rerun.pick_run(
         GH().runs + [wrun(rid=556, conclusion=None, status="in_progress", made="2026-12-09T09:30:00Z")],
         EVIDENCE_AT)["id"])
+    same = "2026-12-09T09:00:00Z"
+    t("pick-a-tie-goes-to-the-last-listed-as-jq-does", 100, rerun.pick_run(
+        [wrun(rid=101, made=same), wrun(rid=100, made=same)], EVIDENCE_AT)["id"])
+    t("pick-a-tie-in-the-other-order", 101, rerun.pick_run(
+        [wrun(rid=100, made=same), wrun(rid=101, made=same)], EVIDENCE_AT)["id"])
+    t("service-a-same-second-sibling-ceremony-would-pick-is-refused", True, "would pick run 554" in raised(
+        lambda: svc(GH(runs=[wrun(), wrun(rid=554, name="e2e")])))[1])
     t("pick-never-its-own-workflow", None, rerun.pick_run([wrun(name="housekeeping")], EVIDENCE_AT))
     t("pick-nothing-after-the-evidence", None, rerun.pick_run([wrun(made="2026-12-09T11:00:00Z")], EVIDENCE_AT))
     t("pick-no-cutoff-filters-nothing", 555, rerun.pick_run([wrun(made="")], "")["id"])
@@ -307,11 +319,28 @@ try:
     svc(g)
     t("service-the-builder's-label-is-never-taken-off", [], g.writes())
     ctl("nolabel")
-    g = GH(labels=["rerun-owed"])
+    g = GH(labels=["rerun-owed"], runs_after=[wrun(attempt=2)])
     res = svc(g)
-    t("service-started-though-bookkeeping-failed", ("started", True, "head"),
-      (res["outcome"], "label was not removed" in res["reason"], res["spends"]))
+    t("service-a-start-without-its-log-line-is-read-back", ("started", True, "head", 555),
+      (res["outcome"], "label was not removed" in res["reason"], res["spends"], res["rerun"]))
     t("service-a-label-a-start-left-is-taken-off", [DEL], g.writes())
+    ctl("nolabel")
+    res = svc(GH(labels=["rerun-owed"], runs_after=[wrun(), wrun(rid=556, name="e2e", attempt=2)]))
+    t("service-an-unlogged-start-of-another-run-is-an-error", ("error", True, "head", 556),
+      (res["outcome"], "not the run 555 you named" in res["reason"], res["spends"], res["rerun"]))
+    ctl("nolabel")
+    res = svc(GH(labels=["rerun-owed"], runs_after=[wrun()]))
+    t("service-an-unlogged-start-nobody-can-see-is-an-error", ("error", True, "head"),
+      (res["outcome"], "not known" in res["reason"], res["spends"]))
+    ctl("nolabel")
+
+    class RunsGoDown(GH):
+        def __call__(self, method, path, token, body=None):
+            if method == "GET" and "/actions/runs?" in path and self.runs_reads >= 1:
+                return 502, None
+            return GH.__call__(self, method, path, token, body)
+    t("service-an-unlogged-start-with-runs-unread-is-an-error", ("error", "head"),
+      (lambda r: (r["outcome"], r["spends"]))(svc(RunsGoDown(labels=["rerun-owed"]))))
     ctl("apifail")
     t("service-the-api-refusing-is-an-error", "error", svc()["outcome"])
     ctl("sleep")
@@ -353,8 +382,16 @@ try:
       "never rerun for a builder" in raised(lambda: svc(GH(run=wrun(name="preview", path=".github/workflows/deploy-preview.yml"))))[1])
     t("service-housekeeping-is-refused", True,
       "never rerun for a builder" in raised(lambda: svc(GH(run=wrun(name="housekeeping", event="pull_request_target"))))[1])
-    t("service-a-word-inside-a-name-is-not-it", "started",
-      svc(GH(run=wrun(name="unpublished-tests", path=".github/workflows/tests.yml")))["outcome"])
+    for nm, path in (("prerelease", "ci.yml"), ("goreleaser", "ci.yml"), ("Deployments", "ci.yml"),
+                     ("checks", "cd.yml"), ("RELEASE", "ci.yml"), ("ci", "Ship-It.yml"), ("gh-pages", "ci.yml"),
+                     ("ci-cd", "ci.yml"), ("Publish to npm", "ci.yml")):
+        t("service-deny-list-refuses-%s-%s" % (nm, path), True, "never rerun for a builder" in raised(
+            lambda: svc(GH(run=wrun(name=nm, path=".github/workflows/" + path))))[1])
+    # The accepted cost of matching stems anywhere: a false refusal.
+    t("service-deny-list-false-refusal-is-the-safe-side", True, "never rerun for a builder" in raised(
+        lambda: svc(GH(run=wrun(name="membership-tests"))))[1])
+    t("service-deny-list-cd-is-a-word", "started",
+      svc(GH(run=wrun(name="abcde", path=".github/workflows/tests.yml")))["outcome"])
     ctl("started")
     t("service-run-in-flight-is-gate-3-retryable", ("refused", 3, "box"),
       (lambda r: (r[0], r[2], r[3]))(raised(lambda: svc(GH(run=wrun(conclusion=None, status="in_progress"))))))
@@ -422,6 +459,19 @@ try:
     t("prepare-writes-the-tree", "driver=crew\n", open(os.path.join(p[3], ".github", "labels.conf")).read())
     rerun.engine.repo_token, maintain.settings, maintain.ensure_ceremony = saved
 
+    # clear_label: as the App; a label already off is fine.
+    saved_tok = rerun.engine.repo_token
+    rerun.engine.repo_token = lambda repo, deadline=None: TOK
+    gone = []
+    t("clear-label-removes-it-as-the-app", [("DELETE", "/repos/acme/site/issues/40/labels/rerun-owed", "ghs_APP")],
+      rerun.clear_label("acme/site", 40, gh=lambda m, p_, tk, b=None: gone.append((m, p_, tk)) or (200, None)) or gone)
+    t("clear-label-already-off-is-fine", None, rerun.clear_label("acme/site", 40, gh=lambda *a: (404, None)))
+    t("clear-label-a-failure-is-said", "error",
+      raised(lambda: rerun.clear_label("acme/site", 40, gh=lambda *a: (502, None)))[0])
+    rerun.engine.repo_token = lambda repo, deadline=None: None
+    t("clear-label-no-app-is-said", "error", raised(lambda: rerun.clear_label("acme/site", 40, gh=lambda *a: (200, None)))[0])
+    rerun.engine.repo_token = saved_tok
+
     # --- the sender's login: the host's pool only ---------------------------------------------
     pool = {"entries": [{"service": "gh", "login": "builder-1", "members": [{"box": "b1"}]},
                         {"service": "claude", "login": "x", "members": [{"box": "b2"}]}]}
@@ -438,7 +488,7 @@ try:
 
     # --- the handler: recorded once, replied ------------------------------------------------
     def handle(box, mid, msg, outcome="started", login="builder-1", boom=None, spends="head", gate=None):
-        def fake(repo, pr, head, run, actor):
+        def fake(repo, pr, head, run, actor, mark=None):
             if boom:
                 raise boom
             seen.append((repo, pr, head, run, actor))
@@ -470,8 +520,16 @@ try:
     t("handle-a-malformed-ask-is-refused", ("refused", True), (res["outcome"], res["reason"].startswith("invalid: ")))
     res = handle("b1", "m4", dict(ask, ref="pr/13"), login="")
     t("handle-an-unknown-login-is-refused", ("refused", True), (res["outcome"], "doesn't know b1's GitHub login" in res["reason"]))
+    res = handle("b6", "m4f", dict(ask, ref="pr/13", login="builder-1", sender="b1"), login="")
+    t("handle-a-forged-login-field-is-ignored", ("refused", True, 1),
+      (res["outcome"], "doesn't know b6's GitHub login" in res["reason"], len(seen)))
+    res = handle("b7", "m4g", dict(ask, ref="pr/16", login="mallory"))
+    t("handle-the-actor-is-the-host's-login-never-the-message's", ("acme/site", 16, "builder-1"),
+      (seen[-1][0], seen[-1][1], seen[-1][4]))
     res = handle("b1", "m5", dict(ask, ref="pr/14"), boom=RuntimeError("kaput"))
     t("handle-a-crash-is-an-error", ("error", "RuntimeError: kaput"), (res["outcome"], inbox("b1", "m5")["reason"]))
+    t("handle-a-crash-spends-only-the-box", "box",
+      [r for r in rerun.recent(store.connect(), time.time()) if r["pr"] == 14][0]["spends"])
     res = handle("b3", "m6", dict(ask, ref="pr/15"), outcome="refused", gate=3, spends="box")
     t("handle-a-gate-refusal-carries-the-gate", 3, inbox("b3", "m6")["gate"])
     t("handle-a-retryable-gate-may-be-asked-again", "started",
@@ -482,7 +540,7 @@ try:
     rows = conn.execute("SELECT msg_id, verdict FROM events WHERE kind='rerun-outcome' ORDER BY seq").fetchall()
     conn.close()
     t("handle-the-event-log", [("m1", "started"), ("m2", "limited"), ("m3", "invalid"), ("m4", "refused"),
-                               ("m5", "error"), ("m6", "refused"), ("m6b", "started")], [(r[0], r[1]) for r in rows])
+                               ("m4f", "refused"), ("m4g", "started"), ("m5", "error"), ("m6", "refused"), ("m6b", "started")], [(r[0], r[1]) for r in rows])
     t("handle-limits-read-the-log", True,
       "already answered" in (rerun.limited(rerun.recent(store.connect(), time.time()), "b2", "acme/site", 12, HEAD,
                                            time.time()) or ""))
@@ -493,7 +551,7 @@ try:
 
     def via_service(box, mid, login, msg, gh):
         return rerun.handle(box, mid, msg, repos=REPOS, login_of=lambda b: login,
-                            service_fn=lambda *a: rerun.service(*a, prepare_fn=fake_prepare, gh=gh))
+                            service_fn=lambda *a, **kw: rerun.service(*a, prepare_fn=fake_prepare, gh=gh, **kw))
     pr20 = dict(ask, ref="pr/20")
     t("e2e-another-builder's-ask-is-refused", "refused",
       via_service("b2", "x1", "builder-2", pr20, GH())["outcome"])
@@ -542,10 +600,52 @@ try:
     asks2 = maintain.Asks(repos=lambda: REPOS, run_item=lambda *a: "a pass ran", log=logs.append)
     n = rerun.recover(asks=asks2, handler=lambda box, mid, msg: again.append((box, mid)) or {"outcome": "started"})
     asks2.drain()
-    t("recover-requeues-the-unanswered", (1, [("b1", "m11")]), (n, again))
+    t("recover-requeues-the-unanswered", (2, [("b1", "m11")]), (n, again))
     t("recover-an-old-ask-is-answered", ("error", True),
       (lambda r: (r["outcome"], "floor restarted" in r["reason"]))(inbox("b4", "old1")))
     t("recover-queues-only-what-is-still-unanswered", 1, rerun.recover(asks=asks2, handler=lambda *a: None))
+    asks2.drain()
+
+    # A crash after the engine set the label, before any cleanup (the floor
+    # killed as the label lands): the mark is in the log before the label
+    # is, and a restart takes the label off before answering.
+    class Dies(GH):
+        def __call__(self, method, path, token, body=None):
+            got = GH.__call__(self, method, path, token, body)
+            if method == "POST" and path.endswith("/labels"):
+                raise SystemExit("the floor died")
+            return got
+    crash_ask = dict(ask, ref="pr/40")
+    bus.collect("b5", "c1", json.dumps(crash_ask).encode(), roles=["builder"])
+    try:
+        rerun.handle("b5", "c1", crash_ask, repos=REPOS, login_of=lambda b: "builder-1",
+                     service_fn=lambda *a, **kw: rerun.service(*a, prepare_fn=fake_prepare, gh=Dies(), **kw))
+        crashed = "no"
+    except SystemExit:
+        crashed = "yes"
+    t("crash-the-floor-died-mid-ask", ("yes", False), (crashed, rerun.answered("b5", "c1")))
+    conn = store.connect()
+    marked = conn.execute("SELECT payload FROM events WHERE kind='rerun-label' AND box='b5' AND msg_id='c1'").fetchone()
+    conn.close()
+    t("crash-the-label-mark-was-logged-first", {"repo": "acme/site", "pr": 40},
+      json.loads(marked["payload"]) if marked else None)
+    cleared, later = [], []
+    asks3 = maintain.Asks(repos=lambda: REPOS, run_item=lambda *a: "a pass ran", log=logs.append)
+    rerun.recover(asks=asks3, clear=lambda repo, n: cleared.append((repo, n)),
+                  handler=lambda box, mid, msg: later.append((box, mid, list(cleared))) or {"outcome": "started"})
+    asks3.drain()
+    t("crash-recovery-takes-the-label-off-before-answering", [("b5", "c1", [("acme/site", 40)])],
+      [x for x in later if x[0] == "b5"])
+    bad_clear = maintain.Asks(repos=lambda: REPOS, run_item=lambda *a: "a pass ran", log=logs.append)
+
+    def no_clear(repo, n):
+        raise RuntimeError("GitHub down")
+    after_bad = []
+    rerun.recover(asks=bad_clear, clear=no_clear, handler=lambda *a: after_bad.append(a) or {"outcome": "started"})
+    bad_clear.drain()
+    t("crash-recovery-never-acts-past-a-label-it-could-not-clear", [], [a for a in after_bad if a[0] == "b5"])
+    t("crash-recovery-a-label-it-cannot-clear-is-answered", ("error", True),
+      (lambda r: (r["outcome"], "could not be removed" in r["reason"]))(inbox("b5", "c1")))
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 
