@@ -17,6 +17,11 @@
 #                                   is cut, and the sentinel opens a critical
 #                                   finding, which alerts and lands in Needs you
 #
+# A level is cleared only DISK_HYSTERESIS_PTS (2) points under its mark, read
+# against the last level the guard wrote (disk/level), so a pool at 89–90%
+# does not flap. A pool that cannot be read keeps the last readable level when
+# it was critical: blind is not back under.
+#
 # Deep-sleeping the longest-idle members at the warn mark is #993's second
 # half: it builds on the drain-and-remove path that half adds.
 #
@@ -86,36 +91,71 @@ disk_marks() {
   echo "$w $c"
 }
 
-# disk_level USED TOTAL — ok | warn | critical, and the whole percentage.
+DISK_HYSTERESIS_PTS=2
+
+# disk_level_file — "level pct epoch", the last level the guard read from a
+# readable pool. Written by disk_guard_pass alone.
+disk_level_file() { printf '%s/level\n' "$(disk_dir)"; }
+# disk_level_prev — that level, or nothing.
+disk_level_prev() {
+  local l
+  l="$(awk 'NR == 1 { print $1; exit }' "$(disk_level_file)" 2>/dev/null || true)"
+  case "$l" in ok|warn|critical) echo "$l" ;; esac
+}
+disk_level_record() { # LEVEL PCT
+  local f; f="$(disk_level_file)"
+  mkdir -p "${f%/*}" 2>/dev/null || return 0
+  { printf '%s %s %s\n' "$1" "$2" "$(date +%s)" >"$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"; } 2>/dev/null \
+    || rm -f "$f.tmp.$$" 2>/dev/null || true
+}
+
+# disk_level USED TOTAL [PREV] — ok | warn | critical, and the whole
+# percentage. With PREV, the level the pool was last read at, a level is kept
+# until the pool is DISK_HYSTERESIS_PTS under its mark.
 disk_level() {
-  local pct w c
+  local pct w c prev="${3:-}" h="$DISK_HYSTERESIS_PTS"
   pct=$(( $1 * 100 / $2 ))
   read -r w c <<<"$(disk_marks)"
-  if [ "$pct" -ge "$c" ]; then echo "critical $pct"
-  elif [ "$pct" -ge "$w" ]; then echo "warn $pct"
+  if [ "$pct" -ge "$c" ] || { [ "$prev" = critical ] && [ "$pct" -ge $((c - h)) ]; }; then echo "critical $pct"
+  elif [ "$pct" -ge "$w" ] || { { [ "$prev" = critical ] || [ "$prev" = warn ]; } && [ "$pct" -ge $((w - h)) ]; }; then echo "warn $pct"
   else echo "ok $pct"; fi
 }
 
-# disk_level_now — "level pct" read from the pool this moment, or "unknown -".
+# disk_level_now — "level pct" read from the pool this moment, against the
+# guard's last level. A pool that cannot be read answers "critical ?" when the
+# last readable level was critical — blind is not back under — and
+# "unknown -" otherwise.
 disk_level_now() {
-  local t u _p
+  local t u _p prev
+  prev="$(disk_level_prev)"
   read -r t u _p <<<"$(disk_pool_read || true)"
-  [ -n "${t:-}" ] || { echo "unknown -"; return 0; }
-  disk_level "$u" "$t"
+  if [ -z "${t:-}" ]; then
+    if [ "$prev" = critical ]; then echo "critical ?"; else echo "unknown -"; fi
+    return 0
+  fi
+  disk_level "$u" "$t" "$prev"
 }
 
-# disk_snapshot_gate NAME — rc 1, with the refusal printed, when the pool is
-# at or past the critical mark: a snapshot pins blocks the pool needs back.
-# An unreadable pool does not refuse — the guard cannot see, and the existing
-# per-box ceiling still stands — but says so.
-disk_snapshot_gate() {
+# disk_growth_gate NAME WHAT — rc 1, with the refusal printed, when the pool is
+# past its critical mark (or blind after it was): WHAT ("no snapshot is cut",
+# "no box is created", "it is not started") would grow the pool. An
+# unreadable pool that was not critical does not refuse: the guard cannot see,
+# and the per-box ceilings still stand.
+disk_growth_gate() {
   local level pct c
   read -r level pct <<<"$(disk_level_now)"
   [ "$level" = critical ] || return 0
   read -r _ c <<<"$(disk_marks)"
-  echo "  $1: REFUSED — the storage pool $(disk_pool_name) is ${pct}% used, at or over the ${c}% critical mark: no snapshot is cut until it is back under (crew disk)"
+  if [ "$pct" = "?" ]; then
+    echo "  $1: REFUSED — the storage pool $(disk_pool_name) cannot be read, and its last reading was critical (at ${c}%): $2 until it reads back under (crew disk)"
+  else
+    echo "  $1: REFUSED — the storage pool $(disk_pool_name) is ${pct}% used — critical at ${c}%, cleared under $((c - DISK_HYSTERESIS_PTS))%: $2 until then (crew disk)"
+  fi
   return 1
 }
+# disk_snapshot_gate NAME — the gate every snapshot crew cuts asks first: a
+# snapshot pins blocks the pool needs back.
+disk_snapshot_gate() { disk_growth_gate "$1" "no snapshot is cut"; }
 
 # --- trim ----------------------------------------------------------------------
 
@@ -136,7 +176,9 @@ disk_trim() {
   bytes="$(grep -oE '\(([0-9]+) bytes\)' <<<"$out" | tr -dc '0-9\n' | awk '{ s += $1 } END { printf "%d", s }')"
   f="$(disk_trim_file "$box")"
   mkdir -p "${f%/*}" 2>/dev/null || true
-  printf '%s %s %s %s\n' "$(date +%s)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${bytes:-0}" "$rc" >"$f" 2>/dev/null || true
+  # Whole or not at all: a reader meeting half a record would read no trim.
+  { printf '%s %s %s %s\n' "$(date +%s)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${bytes:-0}" "$rc" >"$f.tmp.$$" \
+      && mv -f "$f.tmp.$$" "$f"; } 2>/dev/null || rm -f "$f.tmp.$$" 2>/dev/null || true
   if [ "$rc" -eq 0 ]; then
     echo "  $box: trimmed — $(size_human "${bytes:-0}") discarded to the pool"
   else
@@ -167,10 +209,13 @@ disk_trim_before_snapshot() {
 
 # --- prune ---------------------------------------------------------------------
 
-# disk_prunable LABELS — the labels a prune removes: every one but the reset
-# checkpoint (`armed`, one per box: it is the newest by construction) and the
-# gold images (`gold-*`, the bake cache `crew new --from` clones).
-disk_prunable() { grep -vxE -- "$RESET_LABEL|gold-.*" <<<"$1" | grep . || true; }
+# disk_prunable LABELS — the labels a prune removes: every one but the KEEP
+# list — the reset checkpoint (`armed`, one per box: it is the newest by
+# construction), box's own `bootstrapped` and `pristine` (every box has
+# them; box's own rollback points), and the gold images (`gold-*`, the bake
+# cache `crew new --from` clones).
+disk_prune_keep() { printf '%s|bootstrapped|pristine|gold-.*\n' "${RESET_LABEL:-armed}"; }
+disk_prunable() { grep -vxE -- "$(disk_prune_keep)" <<<"$1" | grep . || true; }
 
 # disk_prune BOX DRY — delete BOX's prunable snapshots. One line per label.
 disk_prune() {
@@ -231,9 +276,10 @@ disk_survey() {
 # root itemizer last recorded (disk/holders.json) ride along, with their age,
 # and fill a snapshot's size where incus could not give one.
 disk_survey_json() {
-  local t="" u="" p level="unknown" pct="" w c b rows="" members trims="" line holders
+  local t="" u="" p level="unknown" pct="" w c b rows="" members trims="" line holders last
+  last="$(head -1 "$(disk_level_file)" 2>/dev/null || true)"
   read -r t u p <<<"$(disk_pool_read || true)"
-  [ -n "$t" ] && read -r level pct <<<"$(disk_level "$u" "$t")"
+  [ -n "$t" ] && read -r level pct <<<"$(disk_level "$u" "$t" "$(disk_level_prev)")"
   [ -n "$p" ] || p="$(disk_pool_name)"
   read -r w c <<<"$(disk_marks)"
   members="$(disk_members)"
@@ -246,16 +292,16 @@ disk_survey_json() {
   holders="$(disk_dir)/holders.json"
   [ -f "$holders" ] && jq -e . "$holders" >/dev/null 2>&1 || holders=/dev/null
   jq -n --arg rows "$rows" --arg members "$members" --arg trims "$trims" \
-    --arg t "$t" --arg u "$u" --arg p "$p" --arg level "$level" --arg pct "$pct" \
-    --argjson w "$w" --argjson c "$c" --argjson now "$(date +%s)" \
+    --arg t "$t" --arg u "$u" --arg p "$p" --arg level "$level" --arg pct "$pct" --arg last "$last" \
+    --argjson w "$w" --argjson c "$c" --argjson hyst "$DISK_HYSTERESIS_PTS" --argjson now "$(date +%s)" \
     --slurpfile h "$holders" '
-    def num: if . == "" then null else tonumber end;
+    def num: if . == "" then null else (tonumber? // null) end;
     def bytes: if . == null then null else
       (capture("^(?<n>[0-9]+)(?<u>[A-Za-z]*)$") // null) as $m
       | if $m == null then null else ($m.n | tonumber) * ({"":1,"B":1,"KiB":1024,"MiB":1048576,"GiB":1073741824,"TiB":1099511627776,"kB":1000,"KB":1000,"MB":1000000,"GB":1000000000,"TB":1000000000000}[$m.u] // 0) end end;
     ($h[0] // null) as $held
     | ($members | split("\n") | map(select(length > 0) | split(" ") | {key: .[0], value: {fleet: .[1], role: .[2]}}) | from_entries) as $m
-    | ($trims | split("\n") | map(select(length > 0) | split(" ") | {key: .[0], value: {at: .[2], bytes: (.[3] | tonumber), rc: (.[4] | tonumber)}}) | from_entries) as $tr
+    | ($trims | split("\n") | map(select(length > 0) | split(" ") | {key: .[0], value: {at: (.[2] // null), bytes: (.[3] // "" | tonumber? // null), rc: (.[4] // "" | tonumber? // null)}}) | from_entries) as $tr
     | [$rows | split("\n")[] | select(length > 0) | fromjson
        | . as $r
        | .snapshots |= map(. as $s | .size_bytes = ($s.size_bytes // ((($held // {}).snapshots // {})[$r.box + "/" + $s.name] // null)))
@@ -269,7 +315,9 @@ disk_survey_json() {
     | ([$boxes[].snapshot_bytes // 0] | add // 0) as $snaps
     | {at: $now, pool: (if $t == "" then {name: $p, readable: false} else
          {name: $p, readable: true, total_bytes: ($t | num), used_bytes: ($u | num), pct: ($pct | num)} end),
-       level: $level, marks: {warn_pct: $w, critical_pct: $c},
+       level: $level, marks: {warn_pct: $w, critical_pct: $c, hysteresis_pts: $hyst},
+       blind: ($t == ""),
+       last_readable: ($last | split(" ") | if length >= 3 and (.[0] | test("^(ok|warn|critical)$")) then {level: .[0], pct: (.[1] | tonumber? // null), at: (.[2] | tonumber? // null)} else null end),
        instances_bytes: $inst, snapshots_bytes: $snaps,
        gap_bytes: (if $t == "" then null else (($u | num) - $inst - $snaps) end),
        unknown_snapshot_sizes: ([$boxes[] | select(.snapshot_bytes == null) | .box]),
@@ -286,7 +334,7 @@ disk_status_box() {
     def h: if . == null then "?" elif . >= 1073741824 then "\((. / 1073741824 * 10 | floor) / 10)GiB"
       elif . >= 1048576 then "\(. / 1048576 | floor)MiB" else "\(.)B" end;
     ($trim | split(" ")) as $t
-    | "disk: \(.used_bytes | h) used of a \(.cap // "?") cap · snapshots: \(if (.snapshots | length) == 0 then "none" else (.snapshots | map(.name + " " + (.size_bytes | h)) | join(", ")) end) · last trim: \(if $trim == "" then "never" elif $t[3] != "0" then "\($t[1]) FAILED (rc \($t[3]))" else "\($t[1]), \($t[2] | tonumber | h) discarded" end)"' <<<"$j"
+    | "disk: \(.used_bytes | h) used of a \(.cap // "?") cap · snapshots: \(if (.snapshots | length) == 0 then "none" else (.snapshots | map(.name + " " + (.size_bytes | h)) | join(", ")) end) · last trim: \(if $trim == "" then "never" elif ($t | length) < 4 or (($t[3] // "") | test("^[0-9]+$") | not) then "unreadable (\($trim))" elif $t[3] != "0" then "\($t[1]) FAILED (rc \($t[3]))" else "\($t[1]), \($t[2] | tonumber? // null | h) discarded" end)"' <<<"$j"
 }
 
 # disk_human BYTES|null — a human figure with at most one decimal (cut, not
@@ -320,35 +368,60 @@ disk_report() {
     "  \("BOX" | .[0:26] + (" " * (26 - length))) \("STATE" + " " * 4) \("DISK" + " " * 5) \("CAP" + " " * 4) \("SNAPSHOTS" + " " * 21) LAST TRIM",
     (.boxes[] | select($only == 0 or .member)
       | (.snapshots | map(.name + "=" + (.size_bytes | h)) | join(",")) as $sn
-      | "  \(.box | .[0:26] + (" " * ([26 - length, 0] | max))) \(.state | .[0:8] + (" " * ([8 - length, 0] | max))) \((.used_bytes | h) + (" " * ([8 - ((.used_bytes | h) | length), 0] | max))) \(((.cap // "?")) + (" " * ([7 - ((.cap // "?") | length), 0] | max))) \((if $sn == "" then "-" else $sn end) + (" " * ([30 - (if $sn == "" then 1 else ($sn | length) end), 0] | max))) \(if .last_trim == null then "never" elif .last_trim.rc != 0 then "\(.last_trim.at) FAILED rc \(.last_trim.rc)" else "\(.last_trim.at) (\(.last_trim.bytes | h))" end)")' <<<"$s"
+      | "  \(.box | .[0:26] + (" " * ([26 - length, 0] | max))) \(.state | .[0:8] + (" " * ([8 - length, 0] | max))) \((.used_bytes | h) + (" " * ([8 - ((.used_bytes | h) | length), 0] | max))) \(((.cap // "?")) + (" " * ([7 - ((.cap // "?") | length), 0] | max))) \((if $sn == "" then "-" else $sn end) + (" " * ([30 - (if $sn == "" then 1 else ($sn | length) end), 0] | max))) \(if .last_trim == null then "never" elif .last_trim.rc == null then "unreadable record" elif .last_trim.rc != 0 then "\(.last_trim.at) FAILED rc \(.last_trim.rc)" else "\(.last_trim.at) (\(.last_trim.bytes | h))" end)")' <<<"$s"
 }
 
 # --- the guard -----------------------------------------------------------------
 
-# disk_guard_pass DRY — run at the top of every host pass. Reads the pool;
-# trims the running members that are due; past the warn mark prunes; past the
-# critical mark says the host stops growing. Leaves DISK_LEVEL and DISK_PCT
-# for the host pass's admission. Quiet on an ok pool: a trim is the only line.
+# disk_guard_pass DRY — run at the top of every host pass. Reads the pool
+# against the last level it read (hysteresis); trims at most
+# DISK_TRIMS_PER_PASS running members that are due, the longest untrimmed
+# first, so the pass is never held for a whole fleet's trims at once and the
+# trims spread across passes; past
+# the warn mark prunes; past the critical mark says the host stops growing. A
+# pool that cannot be read keeps a critical level it last read. Leaves
+# DISK_LEVEL and DISK_PCT ("?" when blind) for the host pass's admission.
+# Quiet on an ok pool: a trim is the only line.
 DISK_LEVEL=unknown
 DISK_PCT=""
 DISK_PRUNED=0
+DISK_TRIMS_PER_PASS="${CREW_DISK_TRIMS_PER_PASS:-2}"
 disk_guard_pass() {
-  local dry="${1:-0}" t u p w c b _f _r
+  local dry="${1:-0}" t u p w c b _f _r prev trims=0 due=0
   DISK_LEVEL=unknown; DISK_PCT=""; DISK_PRUNED=0
+  prev="$(disk_level_prev)"
   read -r t u p <<<"$(disk_pool_read || true)"
-  [ -z "${t:-}" ] || read -r DISK_LEVEL DISK_PCT <<<"$(disk_level "$u" "$t")"
   read -r w c <<<"$(disk_marks)"
-  if [ "$DISK_LEVEL" = warn ] || [ "$DISK_LEVEL" = critical ]; then
-    echo "disk: pool $p is ${DISK_PCT}% used ($(disk_human "$u") of $(disk_human "$t")) — ${DISK_LEVEL^^} (warn ${w}% · critical ${c}%)"
+  if [ -n "${t:-}" ]; then
+    read -r DISK_LEVEL DISK_PCT <<<"$(disk_level "$u" "$t" "$prev")"
+    [ "$dry" -eq 1 ] || disk_level_record "$DISK_LEVEL" "$DISK_PCT"
+    if [ "$DISK_LEVEL" = warn ] || [ "$DISK_LEVEL" = critical ]; then
+      echo "disk: pool $p is ${DISK_PCT}% used ($(disk_human "$u") of $(disk_human "$t")) — ${DISK_LEVEL^^} (warn ${w}% · critical ${c}%)"
+    fi
+  elif [ "$prev" = critical ]; then
+    DISK_LEVEL=critical; DISK_PCT="?"
+    echo "disk: pool $(disk_pool_name) cannot be read, and its last reading was CRITICAL — held there until it reads back under"
   fi
+  # The due members, the longest untrimmed first (never trimmed: 0).
+  local at queue=""
   while read -r b _f _r; do
     [ -n "$b" ] || continue
     [ "$(box_state "$b")" = running ] || continue
     disk_trim_due "$b" || continue
+    read -r at _ <<<"$(disk_trim_last "$b")"
+    [[ "${at:-}" =~ ^[0-9]+$ ]] || at=0
+    queue="$queue$at $b"$'\n'
+  done <<<"$(disk_members)"
+  while read -r at b; do
+    [ -n "${b:-}" ] || continue
+    due=$((due + 1))
+    [ "$trims" -lt "$DISK_TRIMS_PER_PASS" ] || continue
+    trims=$((trims + 1))
     if [ "$dry" -eq 1 ]; then echo "  $b: trim due"; continue; fi
     disk_trim "$b" || true
-  done <<<"$(disk_members)"
-  if [ "$DISK_LEVEL" = warn ] || [ "$DISK_LEVEL" = critical ]; then
+  done <<<"$(sort -n -k1,1 <<<"$queue")"
+  [ "$due" -le "$trims" ] || echo "  $((due - trims)) more trim(s) due — taken in the next passes, $DISK_TRIMS_PER_PASS at a time"
+  if [ -n "${t:-}" ] && { [ "$DISK_LEVEL" = warn ] || [ "$DISK_LEVEL" = critical ]; }; then
     while read -r b _f _r; do
       [ -n "$b" ] || continue
       box_exists "$b" || continue
@@ -356,7 +429,7 @@ disk_guard_pass() {
     done <<<"$(disk_members)"
   fi
   if [ "$DISK_LEVEL" = critical ]; then
-    echo "  the pool is past its critical mark: nothing is admitted and no snapshot is cut until it is back under ${c}%; the sentinel tells the operator"
+    echo "  the pool is past its critical mark: nothing is admitted and no snapshot is cut until it is back under $((c - DISK_HYSTERESIS_PTS))%; the sentinel tells the operator"
   fi
   [ "$dry" -eq 1 ] || disk_survey >/dev/null 2>&1 || true
 }
@@ -366,5 +439,9 @@ disk_guard_pass() {
 disk_admission_hold() {
   [ "$DISK_LEVEL" = critical ] || return 0
   local c; read -r _ c <<<"$(disk_marks)"
-  echo "disk: the storage pool is ${DISK_PCT}% used, at or over the ${c}% critical mark — nothing that grows disk is admitted"
+  if [ "$DISK_PCT" = "?" ]; then
+    echo "disk: the storage pool cannot be read, and its last reading was critical (at ${c}%) — nothing that grows disk is admitted"
+  else
+    echo "disk: the storage pool is ${DISK_PCT}% used — critical at ${c}%, cleared under $((c - DISK_HYSTERESIS_PTS))% — nothing that grows disk is admitted"
+  fi
 }

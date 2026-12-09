@@ -1326,10 +1326,13 @@ EOF
 
 The storage pool the boxes live on, read against two marks in the host
 policy: DISK_WARN_PCT (75) and DISK_CRITICAL_PCT (90). Every host pass reads
-it. Past the warn mark the guard prunes every member's snapshots but its
-'armed' checkpoint and its gold images; past the critical mark the host pass
-admits nothing, no snapshot is cut ('crew reset --cut', 'crew gold'), and the
-sentinel opens a critical finding: alerted once, and listed in Needs you.
+it. Past the warn mark the host reclaims every member's snapshots outside its
+keep list: 'armed', 'bootstrapped', 'pristine' and the gold images. Past the
+critical mark the host pass admits nothing, no snapshot is cut ('crew reset
+--cut', 'crew gold'), no box is created and no stopped box started ('crew
+new', 'up', 'start', 'resume', 'restart', 'upgrade'), and the sentinel opens a
+critical finding: alerted once, and listed in Needs you. A level clears two
+points under its mark; a pool that cannot be read keeps a critical level.
 
 Running guests are trimmed (fstrim -av, as the guest's root) every
 DISK_TRIM_HOURS (24; 0 is off) and before every snapshot crew cuts, so space a
@@ -2021,6 +2024,9 @@ create_box() {
   # clone comes up working. Guarded HERE rather than in cmd_new so that every
   # route to a clone is covered: `crew new --from`, and a roster line whose
   # fourth column names one, which `create-all` and `up` both read.
+  # The disk guard (#993): no new box while the pool is past its critical
+  # mark — a clone is cheap on btrfs, but its first boot and fetch are not.
+  disk_growth_gate "$name" "no box is created" >&2 || exit 1
   case "$from" in
     */"$RESET_LABEL")
       die "refusing to clone '$from': an $RESET_LABEL checkpoint contains ${from%%/*}'s live credentials and engine, so a box minted from it carries that box's identity. Gold images are the clone source (crew gold <box>)" ;;
@@ -3404,6 +3410,8 @@ cmd_up() {
         if [ "$dry" -eq 1 ]; then
           echo "$name: WOULD start"
           would_start=$((would_start + 1))
+        elif ! disk_growth_gate "$name" "it is not started"; then
+          :   # the disk guard (#993): said above; the host tick starts it once the pool is back under
         else
           sched_start_note "$name"
           box start "$name" </dev/null
@@ -3559,6 +3567,11 @@ clear_stale_duty_snapshots() {
 
 cycle_box() {
   local name="$1" initial_state="$2" before="" after delta state
+  # The disk guard (#993): a stopped box is not started past the critical
+  # mark. A running one is cycled — its disk is already the pool's.
+  if [ "$initial_state" = stopped ] && ! disk_growth_gate "$name" "it is not started"; then
+    return 1
+  fi
   if [ "$initial_state" != stopped ]; then
     before="$(box_free_kb "$name")" || {
       echo "  restart FAILED on $name — could not read free space before stop"
@@ -3937,7 +3950,10 @@ cmd_host() {
   pool="$(host_pool_bytes)"; read -r pt pu pn <<<"$pool"
   caps="$(host_grant_caps)"
   if [ "$json" -eq 1 ]; then
-    local disk; disk="$(disk_survey_json 2>/dev/null)"; [ -n "$disk" ] || disk=null
+    # The disk reading never costs the host reading (#993): a survey that
+    # fails, or answers what is not JSON, rides along as null.
+    local disk; disk="$(disk_survey_json 2>/dev/null)" || disk=null
+    jq -e . >/dev/null 2>&1 <<<"$disk" || disk=null
     jq -n --arg rows "$rows" --argjson disk "$disk" --argjson cpus "${cpus:-0}" --argjson mt "${mt:-0}" --argjson ma "${ma:-0}" \
       --arg pt "${pt:-}" --arg pu "${pu:-}" --arg pn "${pn:-}" --arg caps "$caps" '
       def bytes: if . == null or . == "?" or . == "-" then null else
@@ -6291,6 +6307,12 @@ member_bring_up() {
   case "$st" in
     frozen) member_thaw "$b" || { echo "  $b: it was frozen, and the thaw FAILED"; return 1; } ;;
     stopped)
+      # The disk guard (#993): on duty, but not started past the critical
+      # mark — the host tick starts it once the pool is back under.
+      if ! disk_growth_gate "$b" "it is not started now"; then
+        echo "  $b: on duty; the host tick starts it once the pool is back under"
+        return 0
+      fi
       sched_start_note "$b"
       box start "$b" </dev/null || { echo "  $b: start FAILED"; return 1; }
       tick_box_ready "$b" "$HOST_TICK_READY_S" || { echo "  $b: started, but its guest did not answer within ${HOST_TICK_READY_S}s"; return 1; } ;;
@@ -7575,6 +7597,11 @@ cmd_upgrade() {
     # the first `box exec`'s raw "Instance is not running" and call it FAILED.
     woken=0
     if [ "$(box_state "$b")" = stopped ]; then
+      # The disk guard (#993): a stopped box is not woken past the critical mark.
+      if ! disk_growth_gate "$b" "it is not woken for the upgrade"; then
+        echo "  upgrade SKIPPED on $b — upgrade it once the pool is back under: crew upgrade $b"
+        continue
+      fi
       echo "  $b: stopped — woken for the upgrade, and put back to sleep after it"
       if ! box start "$b" </dev/null; then
         echo "  upgrade FAILED on $b — it is stopped and could not be started (box start $b)"

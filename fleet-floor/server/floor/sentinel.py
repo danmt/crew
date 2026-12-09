@@ -32,6 +32,8 @@ Detectors, each from an incident the operator had to dig out by hand:
     disk-warn           the storage pool past its warn mark (#993; floor/disk.py)
     disk-critical       the storage pool past its critical mark: nothing is
                         admitted and no snapshot cut
+    disk-blind          the pool reading is stale or unreadable while a disk
+                        finding is open; that finding stays open
 """
 
 import json
@@ -80,7 +82,7 @@ def _roster(fleet_dir):
     return out
 
 
-def detect(fleets, state_dir, policy, now=None):
+def detect(fleets, state_dir, policy, now=None, was=None):
     """Every finding firing now: {id: finding}."""
     now = now or time.time()
     found = {}
@@ -213,7 +215,7 @@ def detect(fleets, state_dir, policy, now=None):
                      {"tokens_7d": used, "at_last_limit": ll["tokens_7d_before"], "last_limit": ll["at"]})
     for b in backup.findings(state_dir, now):
         flag(b["kind"], b["subject"], b["severity"], b["what"], b["evidence"], human=b.get("human", False))
-    for d in disk.findings(state_dir, now):
+    for d in disk.findings(state_dir, now, was):
         flag(d["kind"], d["subject"], d["severity"], d["what"], d["evidence"], human=d.get("human", False))
     return found
 
@@ -229,7 +231,7 @@ def run(fleets, state_dir, policy, now=None):
             was = json.load(f)
     except (OSError, ValueError):
         was = {}
-    found = detect(fleets, state_dir, policy, now)
+    found = detect(fleets, state_dir, policy, now, was)
     opened, cleared, out = [], [], {}
     for fid, f in found.items():
         prev = was.get(fid)

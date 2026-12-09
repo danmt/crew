@@ -736,20 +736,38 @@ decision and changes nothing.
 ## The disk guard (#993)
 
 A stopped box keeps its whole disk, and a full btrfs pool takes every box on
-the host down with it. Every host pass reads the pool (`incus storage info`)
-against two marks in the policy:
+the host down with it. #993 keeps two problems apart (D14). **Box rules** (A)
+are one box's own disk: its cap, cleanup inside it, reset, and trim, which is
+how space a box frees reaches the pool. **Host rules** (B) are the pool's
+capacity, climbed as a ladder from the step that loses nothing: B1 reclaim
+what nobody needs, B2 deep sleep, B3 run less, B4 tell the operator.
+
+Every host pass reads the pool (`incus storage info`) against two marks in the
+policy:
 
 | Level | At | What the guard does |
 | --- | --- | --- |
-| warn | `DISK_WARN_PCT`, 75% | prunes each member's snapshots but `armed` and `gold-*`; the sentinel opens `disk-warn` |
-| critical | `DISK_CRITICAL_PCT`, 90% | the host pass admits nothing (every candidate is held, `disk:`); `crew reset --cut` and `crew gold` refuse; the sentinel opens `disk-critical`, which alerts and lands in Needs you |
+| warn | `DISK_WARN_PCT`, 75% | **B1, host reclaim:** deletes each member's snapshots outside the keep list (`armed`, `bootstrapped`, `pristine` and every `gold-*`). This is the host taking back pool space, not a cleanup inside the box. The sentinel opens `disk-warn` |
+| critical | `DISK_CRITICAL_PCT`, 90% | **B3, run less:** the host pass admits nothing and makes no room (every candidate is held, `disk:`); `crew reset --cut` and `crew gold` refuse; `crew new`, `crew create-all` and `crew up` create no box; `crew up`, `crew start`, `crew resume`, `crew restart` and `crew upgrade` start no stopped box (a running one is left running; `crew reset` still restores, which only shrinks a disk). **B4, tell the operator:** the sentinel opens `disk-critical`, which alerts and lands in Needs you |
 
-Running members are trimmed (`fstrim -av` as the guest's root, through the
-host's `box incus` exec) every `DISK_TRIM_HOURS` and before every snapshot crew
-cuts, so space a guest freed reaches the pool. `crew disk trim <box>` trims one
-now.
+B1 here deletes snapshots only. Orphaned volumes and unused cached images are
+itemized by `pool-holders.sh` (below) and left for the operator to delete,
+because finding them needs root. B2 (deep sleep, D8) is #993's second part.
 
-`crew disk` (and the disk block of `crew status`, `crew host`, and `crew host
+A level clears only two points under its mark (critical at 90% holds until
+the pool reads under 88%), so a pool at the edge does not flap. A pool that
+cannot be read is not back under: a critical level stays in force, the open
+disk findings stay open, and `disk-blind` opens beside them.
+
+**Trim (A, the bridge to the host).** Running members are trimmed (`fstrim
+-av` as the guest's root, through the host's `box incus` exec) every
+`DISK_TRIM_HOURS` and before every snapshot crew cuts, so space a guest freed
+reaches the pool. At most two are trimmed per host pass, the longest untrimmed
+first; the rest are taken in the passes after. `crew disk trim <box>` trims one
+now. The trim after a box cleanup comes with that cleanup, in #993's second
+part.
+
+**Visibility (C).** `crew disk` (and the disk block of `crew status`, `crew host`, and `crew host
 --json`, which the floor reads) shows the pool, its level, and the **gap**: pool
 used less every box's disk and its snapshots. A large gap is space nothing crew
 sees accounts for. Itemize it as root, read-only:

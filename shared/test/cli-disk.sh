@@ -92,12 +92,35 @@ chmod +x "$SHIM/incus"
   t gate-unreadable-pool-does-not-refuse 0 "$(disk_snapshot_gate b >/dev/null; echo $?)"
   echo "100 95" >"$DS/pool"
   t gate-critical-refuses 1 "$(disk_snapshot_gate b >/dev/null; echo $?)"
-  t gate-says-why 1 "$(disk_snapshot_gate b | grep -c '^  b: REFUSED — the storage pool default is 95% used, at or over the 90% critical mark')"
+  t gate-says-why 1 "$(disk_snapshot_gate b | grep -c '^  b: REFUSED — the storage pool default is 95% used — critical at 90%, cleared under 88%: no snapshot is cut until then')"
   echo "100 80" >"$DS/pool"
   t gate-warn-cuts 0 "$(disk_snapshot_gate b >/dev/null; echo $?)"
 
-  t prune-keeps-armed-and-golds $'pre-upgrade\nmanual' "$(disk_prunable $'armed\ngold-crew-1.2.0\npre-upgrade\nmanual')"
-  t prune-nothing-left "" "$(disk_prunable $'armed\ngold-crew-1.2.0')"
+  t prune-keeps-the-keep-list $'pre-upgrade\nmanual' "$(disk_prunable $'armed\nbootstrapped\npristine\ngold-crew-1.2.0\npre-upgrade\nmanual')"
+  t prune-nothing-left "" "$(disk_prunable $'armed\nbootstrapped\npristine\ngold-crew-1.2.0')"
+  t prune-a-label-only-like-a-kept-one-goes "armed-old" "$(disk_prunable $'armed-old\narmed')"
+
+  # Hysteresis: a level holds until the pool is two points under its mark.
+  t hysteresis-89-after-critical-stays-critical "critical 89" "$(disk_level 89 100 critical)"
+  t hysteresis-88-after-critical-stays-critical "critical 88" "$(disk_level 88 100 critical)"
+  t hysteresis-87-after-critical-clears-to-warn "warn 87" "$(disk_level 87 100 critical)"
+  t hysteresis-89-from-warn-is-warn "warn 89" "$(disk_level 89 100 warn)"
+  t hysteresis-73-after-warn-stays-warn "warn 73" "$(disk_level 73 100 warn)"
+  t hysteresis-72-after-warn-clears "ok 72" "$(disk_level 72 100 warn)"
+  t hysteresis-74-from-ok-is-ok "ok 74" "$(disk_level 74 100 ok)"
+  # Blind after critical is still critical; blind after anything else is unknown.
+  mkdir -p "$(disk_dir)"
+  rm -f "$DS/pool"
+  echo "critical 93 1" >"$(disk_level_file)"
+  t blind-after-critical-is-critical "critical ?" "$(disk_level_now)"
+  t blind-after-critical-gate-refuses 1 "$(disk_snapshot_gate b | grep -c 'cannot be read, and its last reading was critical')"
+  echo "warn 80 1" >"$(disk_level_file)"
+  t blind-after-warn-is-unknown "unknown -" "$(disk_level_now)"
+  echo "critical 93 1" >"$(disk_level_file)"
+  echo "100 89" >"$DS/pool"
+  t level-now-carries-hysteresis "critical 89" "$(disk_level_now)"
+  rm -f "$(disk_level_file)"
+  t level-now-without-a-record "warn 89" "$(disk_level_now)"
 
   t trim-due-when-never 0 "$(disk_trim_due b; echo $?)"
   mkdir -p "$(disk_dir)/trim"
@@ -111,7 +134,9 @@ chmod +x "$SHIM/incus"
   DISK_LEVEL=warn
   t admission-free-below-critical "" "$(disk_admission_hold)"
   DISK_LEVEL=critical DISK_PCT=93
-  t admission-held-at-critical "disk: the storage pool is 93% used, at or over the 90% critical mark — nothing that grows disk is admitted" "$(disk_admission_hold)"
+  t admission-held-at-critical "disk: the storage pool is 93% used — critical at 90%, cleared under 88% — nothing that grows disk is admitted" "$(disk_admission_hold)"
+  DISK_PCT="?"
+  t admission-held-blind "disk: the storage pool cannot be read, and its last reading was critical (at 90%) — nothing that grows disk is admitted" "$(disk_admission_hold)"
   t human-figure 22.5GiB "$(disk_human $((22 * G + G / 2)))"
   t human-null "?" "$(disk_human null)"
   echo "pure $PASS $FAIL"
@@ -164,7 +189,20 @@ case "$cmd" in
         printf '/boot/efi: 0 B (0 bytes) trimmed on /dev/sda15\n/: 1 GiB (1073741824 bytes) trimmed on /dev/sda1\n' ;;
       *) exit 0 ;;
     esac ;;
-  exec) cat >/dev/null 2>&1 || true; exit 1 ;;
+  snapshot) echo "snap $1 ${2:-}" >>"$DS/calls" ;;
+  start) echo "start $1" >>"$DS/calls"; echo running >"$DS/$1.state" ;;
+  down) echo "down $1" >>"$DS/calls"; echo stopped >"$DS/$1.state" ;;
+  new) echo "new $*" >>"$DS/calls" ;;
+  exec)
+    name="$1"; script="${*: -1}"; cat >/dev/null 2>&1 || true
+    [ -f "$DS/execok" ] && [ "$(state_of "$name")" = running ] || exit 1
+    case "$script" in
+      true) exit 0 ;;
+      *'flock -n "$lock" true'*) echo "idle 0" ;;
+      *'echo "::logstart"'*) echo "drain $name" >>"$DS/calls"; printf '::engine 9.9.9\n::now 2026-12-04T10:00:00Z\n::logstart\n::logend\n' ;;
+      *'.idle-ticks'*) echo 0 ;;
+      *) exit 1 ;;
+    esac ;;
   *) exit 0 ;;
 esac
 EOF
@@ -220,6 +258,24 @@ t trim-failure-is-recorded 1 "$(awk '{print $4}' "$STATE/disk/trim/a-build")"
 rm -f "$DS/a-build.trimfail"
 capture disk trim
 t trim-without-a-box-is-a-usage-error 2 "$RC"
+# A record cut short (a disk that filled mid-write, a hand edit) never costs
+# the host reading: host --json still answers, with the disk in it.
+cp "$STATE/disk/trim/a-build" "$TMP/trim.keep"
+printf '1733700000 2026-12-09T' >"$STATE/disk/trim/a-build"
+capture host --json
+t truncated-trim-host-json-exits-0 0 "$RC"
+t truncated-trim-host-json-carries-the-disk ok "$(jq -r .disk.level <<<"$OUT")"
+t truncated-trim-reads-as-unknown "null null" "$(jq -r '.disk.boxes[] | select(.box == "a-build") | "\(.last_trim.bytes) \(.last_trim.rc)"' <<<"$OUT")"
+capture disk --json
+t truncated-trim-disk-json-exits-0 0 "$RC"
+capture status a-build
+t truncated-trim-status-exits-0 0 "$RC"
+printf 'garbage\n' >"$STATE/disk/trim/a-build"
+capture host --json
+t garbage-trim-host-json-exits-0 0 "$RC"
+cp "$TMP/trim.keep" "$STATE/disk/trim/a-build"
+# The record is written whole: no temporary is left beside it.
+t trim-record-leaves-no-temporary 0 "$(find "$STATE/disk/trim" -name '*.tmp.*' | wc -l | tr -d ' ')"
 
 capture host --json
 t host-json-carries-the-disk ok "$(jq -r .disk.level <<<"$OUT")"
@@ -277,7 +333,7 @@ echo stopped >"$DS/a-tri.state"
 echo "$((100 * G)) $((95 * G))" >"$DS/pool"
 capture tick --dry-run
 t guard-critical-says-growth-stops 1 "$(grep -c 'past its critical mark: nothing is admitted and no snapshot is cut' <<<"$OUT")"
-t admission-critical-holds-the-candidate 1 "$(grep -c '^  a-tri: held — disk: the storage pool is 95% used, at or over the 90% critical mark' <<<"$OUT")"
+t admission-critical-holds-the-candidate 1 "$(grep -c '^  a-tri: held — disk: the storage pool is 95% used — critical at 90%' <<<"$OUT")"
 t admission-critical-starts-nothing 0 "$(grep -c 'starting why=' <<<"$OUT")"
 
 # The sentinel: warn opens disk-warn alone; critical opens disk-critical
@@ -298,16 +354,84 @@ echo "$((100 * G)) $((80 * G))" >"$DS/pool"; bash "$CLI" disk --json >/dev/null 
 S="$(sentinel)"
 t sentinel-back-under-clears-the-critical 1 "$(grep -c '^cleared	critical	disk-critical:default	' <<<"$S")"
 t sentinel-back-under-keeps-the-warn true "$(jq -r 'has("disk-warn:default")' "$STATE/sentinel/findings.json")"
+# Blind is not back under: a stale survey, or one whose pool could not be
+# read, keeps the open finding open and opens disk-blind beside it.
 jq '.at = 1' "$STATE/disk/survey.json" >"$STATE/disk/survey.tmp" && mv "$STATE/disk/survey.tmp" "$STATE/disk/survey.json"
 S="$(sentinel)"
-t sentinel-a-stale-survey-says-nothing 1 "$(grep -c '^cleared	warn	disk-warn:default	' <<<"$S")"
+t sentinel-a-stale-survey-clears-nothing 0 "$(grep -c '^cleared' <<<"$S")"
+t sentinel-a-stale-survey-keeps-the-warn true "$(jq -r 'has("disk-warn:default")' "$STATE/sentinel/findings.json")"
+t sentinel-a-stale-survey-opens-disk-blind 1 "$(grep -c '^opened	warn	disk-blind:default	' <<<"$S")"
+echo "$((100 * G)) $((93 * G))" >"$DS/pool"; bash "$CLI" disk --json >/dev/null 2>&1
+S="$(sentinel)"
+t sentinel-a-fresh-reading-clears-disk-blind 1 "$(grep -c '^cleared	warn	disk-blind:default	' <<<"$S")"
+rm -f "$DS/pool"; bash "$CLI" disk --json >/dev/null 2>&1
+S="$(sentinel)"
+t sentinel-an-unreadable-pool-keeps-the-critical true "$(jq -r 'has("disk-critical:default")' "$STATE/sentinel/findings.json")"
+t sentinel-an-unreadable-pool-clears-nothing 0 "$(grep -c '^cleared' <<<"$S")"
+t sentinel-an-unreadable-pool-opens-disk-blind 1 "$(grep -c '^opened	warn	disk-blind:default	' <<<"$S")"
+rm -rf "$STATE/sentinel"
+S="$(sentinel)"
+t sentinel-blind-with-nothing-open-opens-nothing 0 "$(grep -c 'disk-' <<<"$S")"
+rm -rf "$STATE/sentinel"
 
-# The snapshot gate in both cutting verbs, ahead of their snapshot.
-t gate-in-reset-cut-and-gold 2 "$(grep -c 'disk_snapshot_gate "\$name"' "$CLI")"
-t trim-before-both-snapshots 2 "$(grep -c 'disk_trim_before_snapshot "\$name"' "$CLI")"
+# Hysteresis and blindness through the host pass. A real pass at 95% records
+# critical; 89% stays critical; 87% clears it to warn; a pool that cannot be
+# read after critical holds as critical.
+echo stopped >"$DS/a-tri.state"
+echo "$((100 * G)) $((95 * G))" >"$DS/pool"
+capture tick
+t guard-records-the-level critical "$(awk '{print $1}' "$STATE/disk/level")"
+echo "$((100 * G)) $((89 * G))" >"$DS/pool"
+capture tick --dry-run
+t hysteresis-tick-89-after-critical-holds 1 "$(grep -c '^  a-tri: held — disk: the storage pool is 89% used — critical at 90%, cleared under 88%' <<<"$OUT")"
+echo "$((100 * G)) $((87 * G))" >"$DS/pool"
+capture tick --dry-run
+t hysteresis-tick-87-clears-the-hold 0 "$(grep -c 'held — disk:' <<<"$OUT")"
+t hysteresis-tick-87-is-warn 1 "$(grep -c '^disk: pool default is 87% used .* — WARN' <<<"$OUT")"
+rm -f "$DS/pool"
+capture tick --dry-run
+t blind-tick-after-critical-says-so 1 "$(grep -c '^disk: pool default cannot be read, and its last reading was CRITICAL' <<<"$OUT")"
+t blind-tick-after-critical-holds 1 "$(grep -c '^  a-tri: held — disk: the storage pool cannot be read, and its last reading was critical' <<<"$OUT")"
+t blind-tick-prunes-nothing 0 "$(grep -c 'would delete\|pruned' <<<"$OUT")"
+
+# Every verb that grows the pool asks the gate first, at critical: the gold,
+# a new box, a start, an upgrade's wake. Nothing reaches box.
+echo "$((100 * G)) $((95 * G))" >"$DS/pool"
+: >"$DS/calls"
+capture gold a-build --force
+t gate-gold-at-critical-refuses 1 "$RC"
+t gate-gold-at-critical-says-why 1 "$(grep -c '^  a-build: REFUSED — the storage pool default is 95% used' <<<"$OUT")"
+t gate-gold-at-critical-cuts-nothing 0 "$(calls 'snap a-build')"
+t gate-gold-at-critical-trims-nothing 0 "$(calls 'trim a-build')"
+capture new --role builder --agent claude --name a-new --fleet a
+t gate-new-at-critical-refuses 1 "$(grep -c '^  a-new: REFUSED — the storage pool default is 95% used.*no box is created' <<<"$OUT")"
+t gate-new-at-critical-creates-nothing 0 "$(calls 'new ')"
+capture start a-tri
+t gate-start-at-critical-starts-nothing 0 "$(calls 'start a-tri')"
+t gate-start-at-critical-says-the-tick-will 1 "$(grep -c 'a-tri: on duty; the host tick starts it once the pool is back under' <<<"$OUT")"
+capture upgrade a-tri
+t gate-upgrade-at-critical-wakes-nothing 0 "$(calls 'start a-tri')"
+t gate-upgrade-at-critical-says-skipped 1 "$(grep -c 'upgrade SKIPPED on a-tri' <<<"$OUT")"
+# Back under: the gold is cut, and its trim comes before its snapshot.
+echo "$((100 * G)) $((50 * G))" >"$DS/pool"
+: >"$DS/calls"
+capture gold a-build --force
+t gate-gold-under-the-mark-cuts 0 "$RC"
+t gate-gold-trims-then-snapshots "trim a-build|snap a-build gold-crew-" "$(grep -E '^(trim|snap) a-build' "$DS/calls" | sed 's/gold-crew-.*/gold-crew-/' | paste -sd'|' -)"
+
+# The trims a pass takes are capped, the longest untrimmed first: the rest wait.
+echo running >"$DS/a-tri.state"
+rm -f "$STATE/disk/trim/a-tri"
+echo "$(( $(date +%s) - 30 * 3600 )) 2026-12-08T00:00:00Z 0 0" >"$STATE/disk/trim/a-build"
+CREW_DISK_TRIMS_PER_PASS=1 capture tick --dry-run
+t trim-cap-takes-the-never-trimmed-first 1 "$(grep -c '^  a-tri: trim due$' <<<"$OUT")"
+t trim-cap-leaves-the-rest 0 "$(grep -c '^  a-build: trim due$' <<<"$OUT")"
+t trim-cap-says-what-waits 1 "$(grep -c '^  1 more trim(s) due — taken in the next passes, 1 at a time$' <<<"$OUT")"
+echo stopped >"$DS/a-tri.state"
+
 
 # ── pool-holders.sh: the operator's root itemizer ─────────────────────────
-MNT="$TMP/pool"; HB="$TMP/hbin"; mkdir -p "$HB"
+MNT="$TMP/pool"; HB="$TMP/hbin"; mkdir -p "$HB"; export HB_DF_FAIL="$TMP/hb-df-fail"
 mkdir -p "$MNT/virtual-machines/a-build" "$MNT/virtual-machines/user-1000_a-tri" "$MNT/virtual-machines/gone" \
   "$MNT/virtual-machines-snapshots/a-build/armed" "$MNT/virtual-machines-snapshots/a-build/manual" \
   "$MNT/images/abc123" "$MNT/images/dead00" "$MNT/custom/default_scratch"
@@ -318,17 +442,21 @@ case "$1 $2" in
   "filesystem du")
     p="${*: -1}"; p="${p%/}"
     case "$p" in
-      */virtual-machines/a-build) t=$((23 << 30)) e=$((20 << 30)) ;;
-      */virtual-machines/user-1000_a-tri) t=$((3 << 30)) e=$((3 << 30)) ;;
-      */virtual-machines/gone) t=$((9 << 30)) e=$((9 << 30)) ;;
-      */a-build/armed) t=$((22 << 30)) e=$((2 << 30)) ;;
-      */a-build/manual) t=$((21 << 30)) e=$((5 << 30)) ;;
-      */images/abc123) t=$((1 << 30)) e=$((1 << 30)) ;;
-      */images/dead00) t=$((4 << 30)) e=$((4 << 30)) ;;
-      */custom/default_scratch) t=$((1 << 30)) e=$((1 << 30)) ;;
-      *) t=$((50 << 30)) e=$((45 << 30)) ;;
+      # A real shape: a-build and its two snapshots share 16G of base blocks.
+      # Each sees them in its Total; the mount counts them once in Set shared.
+      */virtual-machines/a-build) t=$((23 << 30)) e=$((7 << 30)) sh=$((16 << 30)) ;;
+      */virtual-machines/user-1000_a-tri) t=$((3 << 30)) e=$((3 << 30)) sh=- ;;
+      */virtual-machines/gone) t=$((9 << 30)) e=$((9 << 30)) sh=- ;;
+      */a-build/armed) t=$((18 << 30)) e=$((2 << 30)) sh=$((16 << 30)) ;;
+      */a-build/manual) t=$((21 << 30)) e=$((5 << 30)) sh=$((16 << 30)) ;;
+      */images/abc123) t=$((1 << 30)) e=$((1 << 30)) sh=- ;;
+      */images/dead00) t=$((4 << 30)) e=$((4 << 30)) sh=- ;;
+      */custom/default_scratch) t=$((1 << 30)) e=$((1 << 30)) sh=- ;;
+      # The mount: Total 80G (the 16G counted three times), Exclusive 32G,
+      # Set shared 16G once — 48G on disk.
+      *) t=$((80 << 30)) e=$((32 << 30)) sh=$((16 << 30)) ;;
     esac
-    printf '     Total   Exclusive  Set shared  Filename\n%s %s - %s\n' "$t" "$e" "$p" ;;
+    printf '     Total   Exclusive  Set shared  Filename\n%s %s %s %s\n' "$t" "$e" "$sh" "$p" ;;
   "filesystem usage") printf 'Overall:\n    Device size:\t\t%s\n    Device allocated:\t\t%s\n    Used:\t\t\t%s\n' $((100 << 30)) $((70 << 30)) $((60 << 30)) ;;
 esac
 EOF
@@ -339,7 +467,7 @@ case "$*" in
   "storage info default --bytes") printf 'info:\n  driver: btrfs\n  space used: %s\n  total space: %s\n' $((60 << 30)) $((100 << 30)) ;;
   "list --all-projects --format json") printf '[{"name":"a-build","project":"default","status":"Running"},{"name":"a-tri","project":"user-1000","status":"Stopped"}]\n' ;;
   "image list --all-projects --format json") printf '[{"fingerprint":"abc123"}]\n' ;;
-  "exec a-build --project default -- df -B1 --output=used /") printf '  Used\n4096\n' ;;
+  "exec a-build --project default -- df -B1 --output=used /") [ -f "$HB_DF_FAIL" ] && exit 1; printf '  Used\n4096\n' ;;
   *) exit 1 ;;
 esac
 EOF
@@ -355,11 +483,21 @@ t holders-custom-volumes 1 "$(jq -r '.by_category.custom.n' <<<"$H")"
 t holders-untrimmed-is-allocated-past-the-guests-use 1 "$(jq -r '.items[] | select(.instance == "a-build") | (.untrimmed_bytes > 0 and .guest_used_bytes == 4096)' <<<"$H" | grep -c true)"
 t holders-a-stopped-vm-has-no-untrimmed-figure null "$(jq -r '.items[] | select(.instance == "a-tri") | .untrimmed_bytes' <<<"$H")"
 t holders-chunk-slack $((10 << 30)) "$(jq -r .filesystem.chunk_slack_bytes <<<"$H")"
-t holders-unexplained $((10 << 30)) "$(jq -r .unexplained_bytes <<<"$H")"
+t holders-on-disk-is-exclusive-plus-shared-once $((48 << 30)) "$(jq -r .on_disk_bytes <<<"$H")"
+t holders-referenced-counts-each-shared-copy $((80 << 30)) "$(jq -r .referenced_bytes <<<"$H")"
+t holders-unexplained-is-used-past-on-disk $((12 << 30)) "$(jq -r .unexplained_bytes <<<"$H")"
 t holders-record-is-world-readable 644 "$(stat -c %a "$STATE/disk/holders.json")"
 HT="$(PATH="$HB:$PATH" CREW_POOL_HOLDERS_NOROOT=1 bash "$ROOT/shared/lib/host/pool-holders.sh" --mount "$MNT")"
-t holders-text-names-the-largest-first 1 "$(grep -m1 -E '^  (instance|orphan|snapshot|image|custom) ' <<<"$HT" | grep -c 'a-build ')"
-t holders-text-unexplained-line 1 "$(grep -c '^UNEXPLAINED: 10GiB' <<<"$HT")"
+t holders-text-names-the-largest-exclusive-first 1 "$(grep -m1 -E '^  (instance|orphan|snapshot|image|custom) ' <<<"$HT" | grep -c 'virtual-machines/gone')"
+t holders-text-unexplained-line 1 "$(grep -c '^UNEXPLAINED: 12GiB' <<<"$HT")"
+# A guest that does not answer df is that VM's untrimmed figure unknown, and
+# the run goes on.
+touch "$HB_DF_FAIL"
+HU="$(PATH="$HB:$PATH" CREW_POOL_HOLDERS_NOROOT=1 bash "$ROOT/shared/lib/host/pool-holders.sh" --mount "$MNT" --json)"
+t holders-df-failure-still-exits-0 0 "$?"
+t holders-df-failure-marks-the-vm-unknown "null untrimmed unknown: the guest did not answer df" "$(jq -r '.items[] | select(.category == "instance" and .instance == "a-build") | "\(.untrimmed_bytes) \(.note)"' <<<"$HU")"
+t holders-df-failure-keeps-the-rest a-tri "$(jq -r '.items[] | select(.instance == "a-tri") | .instance' <<<"$HU")"
+rm -f "$HB_DF_FAIL"
 HR="$(PATH="$HB:$PATH" bash "$ROOT/shared/lib/host/pool-holders.sh" --mount "$MNT" 2>&1)"
 t holders-refuses-without-root "$([ "$(id -u)" -eq 0 ] && echo 0 || echo 1)" "$(grep -c 'run as root' <<<"$HR")"
 

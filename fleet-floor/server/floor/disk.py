@@ -16,9 +16,13 @@ finding that OPENS, so a warn that turned critical under one id would never
 tell anybody. At critical both are open; back under it, only the critical
 clears.
 
-A survey older than STALE_S says nothing (the host pass that writes it is not
-running, which the sentinel's own detectors already report), and a pool this
-account cannot read says nothing either: no figure, no finding.
+BLIND IS NOT BACK UNDER. A survey older than STALE_S (the host pass that
+writes it is not running) or one whose pool could not be read gives no new
+level, so it never clears a level: the disk findings already open stay open,
+and `disk-blind` opens beside them to say the reading is gone. A host that
+never had a disk finding gets none for being blind (a restricted grant may
+never read its pool). The levels themselves carry hysteresis: the guard keeps
+a level until the pool is two points under its mark (disk.sh).
 
     disk.py findings --state <dir>     the findings as JSON, for a fixture
 """
@@ -43,14 +47,37 @@ def load(state_dir):
         return None
 
 
-def findings(state_dir, now=None):
+def _blind(s, was, now, why):
+    """The open disk findings, kept, and disk-blind beside them; nothing when
+    none was open."""
+    kept = [dict(f) for f in (was or {}).values()
+            if f.get("kind") in ("disk-warn", "disk-critical")]
+    if not kept:
+        return []
+    out = [{"kind": f["kind"], "subject": f["subject"], "severity": f["severity"],
+            "what": f["what"], "evidence": f.get("evidence") or {},
+            "human": f.get("needs_human", False)} for f in kept]
+    last = (s or {}).get("last_readable") or {}
+    out.append({"kind": "disk-blind", "subject": kept[0]["subject"], "severity": "warn",
+                "what": "the storage pool reading is %s; the disk findings stay open until a reading clears them%s"
+                        % (why, (" (last read %s at %s%%)" % (last.get("level"), last.get("pct"))) if last else ""),
+                "evidence": {"why": why, "last_readable": last or None, "survey_at": (s or {}).get("at")},
+                "human": True})
+    return out
+
+
+def findings(state_dir, now=None, was=None):
+    """The disk findings firing now. `was` is the sentinel's open set: a blind
+    or stale reading keeps the disk findings in it open."""
     now = now or time.time()
     s = load(state_dir)
     if not isinstance(s, dict):
-        return []
+        return _blind(None, was, now, "missing")
     pool = s.get("pool") or {}
-    if not pool.get("readable") or now - (s.get("at") or 0) > STALE_S:
-        return []
+    if now - (s.get("at") or 0) > STALE_S:
+        return _blind(s, was, now, "stale (no host pass has written it for %d min)" % ((now - (s.get("at") or 0)) // 60))
+    if not pool.get("readable"):
+        return _blind(s, was, now, "blind (the pool could not be read)")
     level = s.get("level")
     if level not in ("warn", "critical"):
         return []
