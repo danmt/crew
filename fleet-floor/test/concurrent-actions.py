@@ -301,7 +301,7 @@ def disk_gate_call(argv):
 GATE_REFUSAL = "  %s: REFUSED — the storage pool default is 95%% used — critical at 90%%, cleared under 88%%: it is not started until then (crew disk)"
 
 
-def restart(box, unreachable, mode, refuses=None, state="running", critical=False):
+def restart(box, unreachable, mode, refuses=None, state="running", critical=False, gate_reply=None):
     """One restart. `refuses` is the argv fragment the host rejects, or None.
 
     Its `calls` are asserted in EXACT order, unlike wake-silent's (#604): one
@@ -321,6 +321,8 @@ def restart(box, unreachable, mode, refuses=None, state="running", critical=Fals
         gate = disk_gate_call(argv)
         if gate:
             calls.append(gate)
+            if gate_reply is not None:
+                return gate_reply
             return (1, GATE_REFUSAL % argv[3], "") if critical else (0, "", "")
         line = " ".join(argv)
         calls.append(line)
@@ -415,6 +417,18 @@ assert status == 500, (status, payload)
 assert [r["step"] for r in payload["results"]] == ["down", "disk"], payload
 assert payload["results"][1]["ok"] is False and payload["results"][1]["refused"] is True, payload
 assert "REFUSED — the storage pool default is 95% used" in payload["results"][1]["out"], payload
+# THE GATE FAILS OPEN (documented in host-maintenance.md): only rc 1 WITH a
+# REFUSED line blocks. A usage error, a timeout, or rc 1 that is not a
+# refusal lets the start go ahead — a hung gate means `box start` would hang
+# too, and each box's own cap still stands.
+for i, reply in enumerate([(2, "", "usage: crew disk gate <box>"),
+                           (124, "", "timed out after 120s"),
+                           (1, "", "crew: something else went wrong")]):
+    name = "open-%d" % i
+    calls, status, payload = restart(name, False, "graceful", state="stopped", gate_reply=reply)
+    assert calls == ["gate " + name, "box start " + name], (reply, calls)
+    assert status == 200, (reply, status, payload)
+    assert [r["step"] for r in payload["results"]] == ["down", "start"], (reply, payload)
 # ...and a running box's restart is a cycle: no gate is asked, even at critical.
 calls, status, payload = restart("disk-h", False, "graceful", critical=True)
 assert calls == ["box down disk-h", "box start disk-h"], calls

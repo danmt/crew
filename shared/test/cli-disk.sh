@@ -367,6 +367,9 @@ S="$(sentinel)"
 t sentinel-a-stale-survey-clears-nothing 0 "$(grep -c '^cleared' <<<"$S")"
 t sentinel-a-stale-survey-keeps-the-warn true "$(jq -r 'has("disk-warn:default")' "$STATE/sentinel/findings.json")"
 t sentinel-a-stale-survey-opens-disk-blind 1 "$(grep -c '^opened	warn	disk-blind:default	' <<<"$S")"
+# The fixture command reads the open set too: over a stale survey, only what
+# was open makes the findings, so it must answer disk-warn (kept) here.
+t disk-py-cli-keeps-what-was-open "disk-blind disk-warn" "$(python3 "$ROOT/fleet-floor/server/floor/disk.py" findings --state "$STATE" | jq -r '[.[].kind] | sort | join(" ")')"
 echo "$((100 * G)) $((93 * G))" >"$DS/pool"; bash "$CLI" disk --json >/dev/null 2>&1
 S="$(sentinel)"
 t sentinel-a-fresh-reading-clears-disk-blind 1 "$(grep -c '^cleared	warn	disk-blind:default	' <<<"$S")"
@@ -428,6 +431,8 @@ t held-host-json-says-held "critical true" "$(jq -r '"\(.disk.level) \(.disk.hel
 capture disk gate a-tri
 t held-gate-refuses 1 "$RC"
 t held-gate-names-the-release 1 "$(grep -c 'or the operator releases it (crew disk release)' <<<"$OUT")"
+# The gate's output contract the floor reads: rc 1 and a REFUSED line.
+t gate-contract-refusal-says-REFUSED 1 "$(grep -c '^  a-tri: REFUSED — ' <<<"$OUT")"
 # A lost findings.json still alerts: the held level opens disk-critical.
 rm -rf "$STATE/sentinel"
 S="$(sentinel)"
@@ -435,6 +440,15 @@ t held-sentinel-opens-disk-critical 1 "$(grep -c '^opened	critical	disk-critical
 t held-sentinel-opens-disk-blind 1 "$(grep -c '^opened	warn	disk-blind:default	' <<<"$S")"
 t held-disk-py-cli-shows-disk-blind 1 "$(python3 "$ROOT/fleet-floor/server/floor/disk.py" findings --state "$STATE" | jq '[.[] | select(.kind == "disk-blind")] | length')"
 # THE ESCAPE HATCH: crew disk release clears it, logs who and when.
+# The tick read the pool moments ago (its level file is fresh): this shell's
+# blindness proves nothing, so the release is refused.
+CREW_ACTOR=op-tester capture disk release
+t release-refused-while-the-tick-reads 1 "$RC"
+t release-refused-says-why 1 "$(grep -c '^  REFUSED — the host tick read the pool [0-9]*s ago' <<<"$OUT")"
+t release-refused-keeps-the-level critical "$(awk '{print $1}' "$STATE/disk/level")"
+t release-refused-logs-nothing 0 "$([ -s "$STATE/disk/release.log" ] && echo 1 || echo 0)"
+# Two tick intervals with no reading: the tick is blind too, and it releases.
+read -r lv lp _ <"$STATE/disk/level"; echo "$lv $lp $(( $(date +%s) - 700 ))" >"$STATE/disk/level"
 CREW_ACTOR=op-tester capture disk release
 t release-exits-0 0 "$RC"
 t release-says-released 1 "$(grep -c '^  released: the critical level held since 20.* is cleared, by op-tester' <<<"$OUT")"
@@ -455,6 +469,16 @@ t release-twice-has-nothing-to-release 1 "$(grep -c 'nothing to release: no leve
 echo "$((100 * G)) $((50 * G))" >"$DS/pool"
 capture disk release
 t release-a-readable-pool-has-nothing-to-release 1 "$(grep -c 'nothing to release: the pool default reads now' <<<"$OUT")"
+capture disk gate a-tri
+t gate-contract-pass-is-rc-0 0 "$RC"
+t gate-contract-pass-says-nothing "" "$OUT"
+# A release the pool has since overtaken is not shown: a tick reads it again,
+# then it goes blind (not held: its last reading was ok) — no release named.
+capture tick
+rm -f "$DS/pool"
+capture disk --json
+t release-overtaken-is-not-shown "null unknown false" "$(jq -r '"\(.released) \(.level) \(.held)"' <<<"$OUT")"
+echo stopped >"$DS/a-tri.state"   # that tick admitted it; the gates below need it stopped
 capture disk gate
 t gate-without-a-box-is-a-usage-error 2 "$RC"
 
@@ -487,6 +511,16 @@ t up-at-critical-creates-nothing 0 "$(calls 'new ')"
 t up-at-critical-starts-nothing 0 "$(calls 'start ')"
 t up-at-critical-reaches-the-running-box-after 1 "$(grep -c 'a-build' <<<"$OUT" | awk '{print ($1 > 0)}')"
 t up-at-critical-prints-its-summary 1 "$(grep -c '^up: 2 box(es) HELD by the disk guard — the pool is past its critical mark: a-miss, a-tri$' <<<"$OUT")"
+# ONLY a held box in scope: up must not exit 0 on a box it never created.
+capture up a-miss --fleet a
+t up-only-a-held-box-exits-1 1 "$RC"
+t up-only-a-held-box-says-held 1 "$(grep -c '^up: 1 box(es) HELD by the disk guard' <<<"$OUT")"
+# The dry run honours the gate: it says WOULD hold, never WOULD create/start.
+capture up --dry-run --fleet a
+t up-dry-run-at-critical-holds-the-missing-box 1 "$(grep -c '^a-miss: WOULD hold (disk critical) — no box is created$' <<<"$OUT")"
+t up-dry-run-at-critical-holds-the-stopped-box 1 "$(grep -c '^a-tri: WOULD hold (disk critical) — not started$' <<<"$OUT")"
+t up-dry-run-at-critical-creates-and-starts-nothing 0 "$(grep -c 'WOULD create\|WOULD start' <<<"$OUT")"
+t up-dry-run-at-critical-counts-the-held 1 "$(grep -c '^up --dry-run: 0 would be created, 0 started, .* hired, 2 held by the disk guard$' <<<"$OUT")"
 capture create-all --fleet a
 t create-all-at-critical-holds-and-goes-on 1 "$(grep -c '^create-all: 1 HELD by the disk guard (a-miss)' <<<"$OUT")"
 t create-all-at-critical-counts-the-rest 1 "$(grep -c '0 created, 2 existing, 0 failed' <<<"$OUT")"

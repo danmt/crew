@@ -771,9 +771,23 @@ hold:
 It clears the held level and logs who and when in `<state>/disk/release.log`;
 the gates pass until the pool can be read again, and the sentinel keeps
 `disk-blind` open, saying who released it. A pool that reads needs no
-release: its level is read from it. `crew disk gate <box>` answers what the
-gates would (rc 1 and the refusal); the floor asks it before it starts a
-box.
+release: its level is read from it.
+
+A release needs proof that **the host tick itself** is blind, not just the
+shell running it: your shell may read the pool differently from the service
+(its own `CREW_DISK_POOL`, its own incus grant). Every tick that reads the
+pool rewrites `<state>/disk/level`, so `crew disk release` refuses while that
+file is younger than two tick intervals (600 s, `CREW_DISK_RELEASE_MIN_AGE_S`).
+A tick that still reads the pool, at 89% for example (still critical under
+hysteresis), keeps its hold.
+
+`crew disk gate <box>` answers what the gates would: rc 1 and a line with
+`REFUSED`. The floor asks it before it starts a box itself (Restart of a
+stopped box, the wake-silent start). The floor **fails open**: only rc 1 with
+`REFUSED` blocks. A gate that times out, crashes or answers anything else
+lets the start go ahead, because a gate that hangs means `box start` would
+hang too, and each box's own disk cap and the reset ceiling still apply. The
+CLI's verbs ask the gate in-process and never fail open that way.
 
 **Trim (A, the bridge to the host).** Running members are trimmed (`fstrim
 -av` as the guest's root, through the host's `box incus` exec) every
