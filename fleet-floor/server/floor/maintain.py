@@ -1,4 +1,4 @@
-"""The engine runs each driver=crew repository's pinned ceremony (#985).
+"""The engine runs the pinned ceremony of each repository on driver=crew (#985).
 
 WHAT IT IS. Ceremony states the board's rules; a driver runs them. A
 repository whose `.github/labels.conf` says `driver=crew` hands its
@@ -7,13 +7,13 @@ bookkeeping and housekeeping to crew's engine, which runs ceremony's
 driver and ceremony-maintain"; the engine-tools design, "The engine side
 (crew)"). This module is that runner:
 
-  - WHEN. After every host tick (`crew tick`, five minutes), once the host
-    maintenance lock is released, a `--repo` pass for each driver=crew
-    repository, resuming from the cursor the last pass printed: incremental,
-    and full when there is no cursor or once an hour; each repository's
-    hourly full pass is asked for in its own slot of the hour. The step has a
-    budget under the timer, least recently attempted repository first (see
-    `tick`). An outbox message that names one item runs `--pr N` or
+  - WHEN. Every five minutes, on its own systemd unit (crew-maintain.timer,
+    two minutes off the host tick's grid, so waking never waits on GitHub),
+    a `--repo` pass for each repository on driver=crew, resuming from the
+    cursor the last pass printed: incremental, and full when there is no
+    cursor or once an hour; each repository's hourly full pass is asked for
+    in its own slot of the hour. The step has a deadline under the timer,
+    least recently attempted repository first (see `tick`). An outbox message that names one item runs `--pr N` or
     `--issue N` at once, from the floor (`Asks`).
   - WHICH CEREMONY. The repository's own pin: the ref of its
     `uses: heavy-duty/ceremony/.github/workflows/release.yml@<ref>` line, the
@@ -102,6 +102,22 @@ MIN_FREE_BYTES = _env_int("CREW_MAINTAIN_MIN_FREE_BYTES", 256 * 1024 * 1024)
 MAX_TREE_BYTES = 64 * 1024 * 1024
 PASSES_LOG_MAX = 1024 * 1024
 
+class OutOfTime(Exception):
+    """The step's deadline came before this work could start or finish: the
+    repository is deferred to the next step, never counted as refused."""
+
+
+def time_left(deadline, cap=None, need=1.0):
+    """Seconds this call may take: CAP, or what is left of DEADLINE (an
+    epoch) when that is less. Raises OutOfTime when under NEED are left."""
+    if deadline is None:
+        return cap
+    left = deadline - time.time()
+    if left < need:
+        raise OutOfTime("%.0fs left" % max(0, left))
+    return left if cap is None else min(cap, left)
+
+
 class Refused(Exception):
     """A repository the engine will not run, said to the operator."""
 
@@ -143,10 +159,11 @@ def _write_atomic(path, text, mode=0o644):
 # the repository's settings, read at its default branch
 # --------------------------------------------------------------------------
 
-def read_file(repo, path, token):
+def read_file(repo, path, token, deadline=None):
     """A file's text at the default branch, or None when it does not exist.
     Raises Refused on anything else: an unread file is never read as absent."""
-    st, js = engine._request("GET", "/repos/%s/contents/%s" % (repo, path), bearer=token)
+    st, js = engine._request("GET", "/repos/%s/contents/%s" % (repo, path), bearer=token,
+                             timeout=time_left(deadline))
     if st == 404:
         return None
     if st != 200 or not isinstance(js, dict) or js.get("type") != "file":
@@ -190,16 +207,16 @@ def check_pin(ref):
     return None
 
 
-def settings(repo, token):
+def settings(repo, token, deadline=None):
     """{"driver", "conf", "pin"} for REPO. `pin` is read only for driver=crew.
     Raises Refused when it cannot be run."""
-    conf = read_file(repo, ".github/labels.conf", token)
+    conf = read_file(repo, ".github/labels.conf", token, deadline)
     if conf is None:
         return {"driver": "actions", "conf": None, "pin": None}
     driver = driver_of(conf)
     if driver != "crew":
         return {"driver": driver, "conf": conf, "pin": None}
-    rel = read_file(repo, ".github/workflows/release.yml", token)
+    rel = read_file(repo, ".github/workflows/release.yml", token, deadline)
     pin = pin_of(rel)
     why = check_pin(pin)
     if why:
@@ -259,21 +276,37 @@ def _safe_members(tar):
     return out, top
 
 
-def fetch_tarball(tag):
-    """The tag's source archive, as bytes, fetched WITHOUT a token: ceremony
-    is a public repository, and no credential of the engine's leaves the API
-    host for this (the API answers with a redirect to codeload)."""
+def fetch_tarball(tag, sha, deadline=None):
+    """The source archive of commit SHA (what TAG resolved to), as bytes,
+    fetched by that SHA rather than the tag's name, so a tag moved in between
+    cannot slip another commit in. WITHOUT a token: ceremony is a public
+    repository, and no credential of the engine's leaves the API host for
+    this (the API answers with a redirect to codeload)."""
     import urllib.request
     import urllib.error
-    req = urllib.request.Request("%s/repos/%s/tarball/%s" % (engine.API, CEREMONY_REPO, tag))
+    req = urllib.request.Request("%s/repos/%s/tarball/%s" % (engine.API, CEREMONY_REPO, sha))
     req.add_header("Accept", "application/vnd.github+json")
     req.add_header("User-Agent", "crew-engine")
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
-            data = r.read(MAX_TREE_BYTES + 1)
+        limit = time_left(deadline, 120)
+        t_end = time.time() + limit
+        with urllib.request.urlopen(req, timeout=limit) as r:
+            # The socket timeout is per read: the whole download is held to
+            # the deadline too, a chunk at a time.
+            buf = io.BytesIO()
+            while buf.tell() <= MAX_TREE_BYTES:
+                if time.time() > t_end:
+                    time_left(deadline)
+                    raise Refused("ceremony %s could not be fetched in %ds" % (tag, limit))
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                buf.write(chunk)
+            data = buf.getvalue()
     except urllib.error.HTTPError as e:
         raise Refused("ceremony %s could not be fetched (%s) — is it a published tag?" % (tag, e.code))
     except OSError as e:
+        time_left(deadline)               # cut short by the deadline: deferred, not refused
         raise Refused("ceremony %s could not be fetched (%s)" % (tag, getattr(e, "reason", e)))
     if len(data) > MAX_TREE_BYTES:
         raise Refused("the ceremony %s archive is larger than %d bytes" % (tag, MAX_TREE_BYTES))
@@ -311,9 +344,13 @@ def _pins_put(p):
     _write_atomic(_pins_path(), json.dumps(p, indent=2, sort_keys=True) + "\n", 0o644)
 
 
-def resolve_tag(tag):
+def resolve_tag(tag, deadline=None):
     """The commit SHA ceremony's TAG names now, read without a token."""
-    st, js = engine._request("GET", "/repos/%s/commits/%s" % (CEREMONY_REPO, tag))
+    try:
+        st, js = engine._request("GET", "/repos/%s/commits/%s" % (CEREMONY_REPO, tag),
+                                 timeout=time_left(deadline))
+    except engine.EngineError as e:
+        raise Refused("ceremony tag %s could not be resolved to a commit (%s)" % (tag, e))
     sha = (js or {}).get("sha") if isinstance(js, dict) else None
     if st != 200 or not isinstance(sha, str) or not re.match(r"\A[0-9a-f]{40}\Z", sha):
         raise Refused("ceremony tag %s could not be resolved to a commit (%s: %s)"
@@ -323,20 +360,42 @@ def resolve_tag(tag):
 
 def moved_message(tag, was, now_sha):
     return ("CEREMONY TAG MOVED: %s named %s when first fetched and names %s now — refusing to run it. "
-            "Check the tag on heavy-duty/ceremony, then remove its entry from %s"
+            "Check the tag on heavy-duty/ceremony; to accept the new commit, remove the tag's entry from %s "
+            "and the next pass fetches and pins it"
             % (tag, was[:12], now_sha[:12], _pins_path()))
+
+
+FETCH_LOCK_WAIT_S = _env_int("CREW_MAINTAIN_FETCH_LOCK_WAIT_S", 300)
 
 
 class _FetchLock:
     """ceremony/.fetch.lock, flock'd: one fetch, prune or pin write at a time
-    across every process on the host (the tick's and the floor's)."""
+    across every process on the host (the step's and the floor's). Waited for
+    at most FETCH_LOCK_WAIT_S, and never past DEADLINE (OutOfTime)."""
+
+    def __init__(self, deadline=None):
+        self.deadline = deadline
 
     def __enter__(self):
         root = _path("ceremony")
         os.makedirs(root, exist_ok=True)
         self.fd = os.open(os.path.join(root, ".fetch.lock"), os.O_RDWR | os.O_CREAT, 0o644)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
-        return self
+        give_up = time.time() + FETCH_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                pass
+            try:
+                time_left(self.deadline)
+                if time.time() > give_up:
+                    raise Refused("another process has held %s for %ds (a fetch that hangs?)"
+                                  % (os.path.join(root, ".fetch.lock"), FETCH_LOCK_WAIT_S))
+            except BaseException:
+                os.close(self.fd)
+                raise
+            time.sleep(0.1)
 
     def __exit__(self, *exc):
         try:
@@ -345,26 +404,51 @@ class _FetchLock:
             os.close(self.fd)
 
 
-def ensure_ceremony(tag, log=None):
+def _marker_sha(marker):
+    try:
+        with open(marker, encoding="utf-8") as f:
+            parts = f.read().split()
+        return parts[1] if len(parts) > 1 and re.match(r"\A[0-9a-f]{40}\Z", parts[1]) else None
+    except OSError:
+        return None
+
+
+def ensure_ceremony(tag, log=None, deadline=None):
     """The cached checkout of ceremony TAG, fetched once and held to the commit
     it first named. Its `.used` stamp is touched on every call, which is what
-    pruning reads. Never replaces a complete checkout: another process may be
-    running from it."""
+    pruning reads. A complete checkout is replaced only when its tag has no
+    pin and now names another commit (the operator accepting a moved tag);
+    it is moved aside then, not deleted, for a pass still running from it."""
     if check_pin(tag):
         raise Refused(check_pin(tag))
     final = ceremony_dir(tag)
     marker = os.path.join(final, ".crew-complete")
-    with _FetchLock():
+    with _FetchLock(deadline):
         pinned = pins().get(tag) or {}
         if pinned.get("moved"):
             raise Refused(moved_message(tag, pinned.get("sha", "?"), pinned["moved"]))
+        if os.path.isfile(marker) and not pinned.get("sha"):
+            # A checkout with no pin: the operator removed a moved tag's entry
+            # (or the pins were lost). The tag names what it names now: the
+            # checkout is kept when it is that commit, set aside otherwise.
+            sha = resolve_tag(tag, deadline)
+            if _marker_sha(marker) != sha:
+                aside = os.path.join(_path("ceremony"), ".tmp-old-%s-%d" % (tag, int(time.time())))
+                os.rename(final, aside)
+                os.utime(aside, None)       # pruned as a leftover an hour from now
+                if log:
+                    log("ceremony %s now names %s: its old checkout was set aside, re-fetching" % (tag, sha[:12]))
+            else:
+                p = pins()
+                p[tag] = {"sha": sha, "first": int(time.time()), "verified": int(time.time())}
+                _pins_put(p)
         if not os.path.isfile(marker):
             root = _path("ceremony")
             free = shutil.disk_usage(root).free
             if free < MIN_FREE_BYTES:
                 raise Refused("only %d MB free under %s; fetching ceremony %s needs %d MB"
                               % (free // 2**20, root, tag, MIN_FREE_BYTES // 2**20))
-            sha = resolve_tag(tag)
+            sha = resolve_tag(tag, deadline)
             if pinned.get("sha") and pinned["sha"] != sha:
                 p = pins()
                 p[tag] = dict(pinned, moved=sha)
@@ -372,7 +456,7 @@ def ensure_ceremony(tag, log=None):
                 if log:
                     log(moved_message(tag, pinned["sha"], sha))
                 raise Refused(moved_message(tag, pinned["sha"], sha))
-            data = fetch_tarball(tag)
+            data = fetch_tarball(tag, sha, deadline)
             tmp = tempfile.mkdtemp(dir=root, prefix=".tmp-%s-" % tag)
             try:
                 with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
@@ -414,14 +498,15 @@ def ensure_ceremony(tag, log=None):
     return final
 
 
-def verify_pins(now=None, log=None):
+def verify_pins(now=None, log=None, deadline=None):
     """Re-resolve each pinned tag not checked for VERIFY_EVERY_S; mark a tag
     that now names another commit MOVED (every later pass refuses it).
     Returns [(tag, message)] for each newly moved one. An unresolvable tag is
-    left for the next check: a GitHub hiccup is not a moved tag."""
+    left for the next check: a GitHub hiccup, or GitHub unreachable, is not a
+    moved tag. Stops, keeping what it learnt, when DEADLINE comes."""
     now = time.time() if now is None else now
     out = []
-    with _FetchLock():
+    with _FetchLock(deadline):
         p = pins()
         changed = False
         for tag, rec in sorted(p.items()):
@@ -430,9 +515,11 @@ def verify_pins(now=None, log=None):
             if now - float(rec.get("verified") or 0) < VERIFY_EVERY_S:
                 continue
             try:
-                sha = resolve_tag(tag)
+                sha = resolve_tag(tag, deadline)
             except Refused:
                 continue
+            except OutOfTime:
+                break
             changed = True
             if sha != rec["sha"]:
                 rec["moved"] = sha
@@ -458,7 +545,7 @@ def _dir_bytes(d):
     return total
 
 
-def prune(keep=(), now=None):
+def prune(keep=(), now=None, deadline=None):
     """Remove each cached tag not in KEEP whose last use is older than
     PRUNE_AFTER_S, and any unpack leftover older than an hour. Returns
     [(tag, bytes freed)]. A tag in use by a pass right now was touched when
@@ -471,7 +558,7 @@ def prune(keep=(), now=None):
         names = os.listdir(root)
     except OSError:
         return out
-    with _FetchLock():
+    with _FetchLock(deadline):
         for name in sorted(names):
             d = os.path.join(root, name)
             if not os.path.isdir(d) or name in keep:
@@ -517,12 +604,14 @@ def cursor_put(repo, token):
 # one pass
 # --------------------------------------------------------------------------
 
-def rate(token):
+def rate(token, deadline=None):
     """{"core": (used, reset), "graphql": (used, reset)}, or None unread.
-    GitHub does not count a /rate_limit call against the limit."""
+    GitHub does not count a /rate_limit call against the limit. Unread, too,
+    when DEADLINE leaves no time for it (at most RATE_TIMEOUT_S)."""
     try:
-        st, js = engine._request("GET", "/rate_limit", bearer=token)
-    except engine.EngineError:
+        st, js = engine._request("GET", "/rate_limit", bearer=token,
+                                 timeout=time_left(deadline, RATE_TIMEOUT_S))
+    except (engine.EngineError, OutOfTime):
         return None
     if st != 200 or not isinstance(js, dict):
         return None
@@ -533,6 +622,9 @@ def rate(token):
         if "used" in r and "reset" in r:
             out[k] = (int(r["used"]), int(r["reset"]))
     return out or None
+
+
+RATE_TIMEOUT_S = 5
 
 
 def cost(before, after):
@@ -597,14 +689,14 @@ def _log_pass(rec):
 _YQ_OK = {}
 
 
-def yq_check(path=None):
+def yq_check(path=None, deadline=None):
     """None when the PATH's yq is mikefarah's v4; else why not. A success is
     remembered for the process (per PATH); a failure is checked again."""
     path = os.environ.get("PATH", "") if path is None else path
     if _YQ_OK.get(path):
         return None
     try:
-        p = subprocess.run(["yq", "--version"], capture_output=True, text=True, timeout=20,
+        p = subprocess.run(["yq", "--version"], capture_output=True, text=True, timeout=time_left(deadline, 20),
                            env=dict(os.environ, PATH=path))
         said = ((p.stdout or "") + (p.stderr or "")).strip()
     except FileNotFoundError:
@@ -637,7 +729,7 @@ def full_slot(repo):
 
 
 def full_due(repo, now=None):
-    """True when crew asks REPO's tick pass to be full (--full)."""
+    """True when the engine asks REPO's tick pass to be full (--full)."""
     now = time.time() if now is None else now
     if not cursor_get(repo):
         return False                      # ceremony's pass is full anyway
@@ -659,27 +751,37 @@ EXIT_WORDS = {0: "ok", 1: "a step failed", 2: "usage or configuration error", 3:
               4: "the repository's lock was held"}
 
 
-def run(repo, pr=None, issue=None, lock_wait=None, dry_run=False, full=False, timeout=None):
+def run(repo, pr=None, issue=None, lock_wait=None, dry_run=False, full=False, timeout=None, deadline=None):
     """One ceremony-maintain pass over REPO: the whole board, or one item.
     Returns the pass record (also appended to passes.log). Raises Refused
     when the repository cannot be run (no App, not installed, a missing
-    grant, an old or missing pin, an unreadable labels.conf)."""
+    grant, an old or missing pin, an unreadable labels.conf).
+
+    DEADLINE (an epoch, the step's) bounds everything: each call before the
+    pass gets what is left; the pass itself starts only with PASS_MIN_S
+    left, after a reserve for the cost read that follows it, and is killed
+    at the deadline. OutOfTime when it came first: nothing was run."""
     if not RE_REPO.match(repo or ""):
         raise Refused("%r is not OWNER/NAME" % (repo,))
     try:
-        tok = engine.repo_token(repo)
+        tok = engine.repo_token(repo, deadline=deadline)
     except engine.EngineError as e:
+        time_left(deadline)               # a call cut short by the deadline is not a refusal
         raise Refused(str(e))
     if tok is None:
         raise Refused("the engine has no GitHub App: ceremony-maintain writes as the App, never as a person "
                       "(crew engine set, or the floor's Credentials → Engine)")
-    s = settings(repo, tok["token"])
+    try:
+        s = settings(repo, tok["token"], deadline)
+    except engine.EngineError as e:
+        time_left(deadline)
+        raise Refused(str(e))
     if s["driver"] != "crew":
         return {"repo": repo, "skipped": "driver=%s" % s["driver"]}
-    why = yq_check()
+    why = yq_check(deadline=deadline)
     if why:
         raise Refused(why)
-    cdir = ensure_ceremony(s["pin"])
+    cdir = ensure_ceremony(s["pin"], deadline=deadline)
     tree = write_tree(repo, s["conf"])
     scope = "pr:%s" % pr if pr else "issue:%s" % issue if issue else "repo"
     argv = ["bash", os.path.join(cdir, "bin", "ceremony-maintain"), "--repo", repo, "--tree", tree,
@@ -700,8 +802,14 @@ def run(repo, pr=None, issue=None, lock_wait=None, dry_run=False, full=False, ti
     if dry_run:
         argv.append("--dry-run")
     os.makedirs(_path("locks"), exist_ok=True)
-    limit = PASS_TIMEOUT_S if timeout is None else max(1, int(timeout))
-    before = rate(tok["token"])
+    before = rate(tok["token"], deadline)
+    # What is left, recomputed now, less a reserve for the cost read after.
+    cap = PASS_TIMEOUT_S if timeout is None else timeout
+    limit = cap if deadline is None else min(cap, time_left(deadline, need=PASS_MIN_S + RATE_TIMEOUT_S)
+                                                  - RATE_TIMEOUT_S)
+    limit = max(1, int(limit))
+    i = argv.index("--lock-wait") + 1
+    argv[i] = str(max(1, min(int(argv[i]), limit - 1)))
     t0 = time.time()
     proc = subprocess.Popen(argv, env=child_env(tok), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, cwd=tree, start_new_session=True)
@@ -720,7 +828,7 @@ def run(repo, pr=None, issue=None, lock_wait=None, dry_run=False, full=False, ti
         out = (out or "") + "\nmaintain-runner: killed after %ds\n" % limit
     out = out or ""
     secs = round(time.time() - t0, 1)
-    after = rate(tok["token"])
+    after = rate(tok["token"], deadline)
     parsed = parse_output(out)
     cursor_out = None
     if not (pr or issue) and rc in (0, 1) and parsed["cursor"] and not dry_run:
@@ -762,19 +870,24 @@ def describe(rec):
 
 
 # --------------------------------------------------------------------------
-# the tick: every driver=crew repository of the fleet
+# the maintain step: every repository on driver=crew, host-wide
 # --------------------------------------------------------------------------
 
-# The tick's maintain step runs AFTER the host maintenance lock is released
-# (cli/crew), under the per-repository locks alone, and within a budget under
-# the five-minute timer, so no board's bookkeeping ever holds up waking,
-# stopping, the daily restart or the weekly reset. Repositories run in order
-# of their last attempt, oldest first: one the budget cut off goes first next
-# tick. A pass on the tick path gets at most TICK_PASS_TIMEOUT_S and never
-# more than what is left of the budget.
+# The maintain step is its own systemd unit (crew-maintain.timer, two minutes
+# off the tick's five-minute grid; the CLI's maintain verb), so waking never waits on
+# GitHub: the tick unit runs none of this, systemd never starts a second
+# oneshot while one runs, and maintain/tick.lock guards a hand-run beside it.
+# The step has a DEADLINE, TICK_BUDGET_S from its start, under the timer's
+# five minutes: every call it makes (the token, the settings, yq, the tag's
+# commit, the archive, the fetch lock, the cost reads) gets what is left, a
+# pass starts only with PASS_MIN_S left and is killed at the deadline, and
+# the pins' re-check runs only with VERIFY_MIN_S left. Repositories run in
+# order of their last attempt, oldest first: one the deadline deferred goes
+# first next step.
 TICK_BUDGET_S = _env_int("CREW_MAINTAIN_TICK_BUDGET_S", 240)
 TICK_PASS_TIMEOUT_S = _env_int("CREW_MAINTAIN_TICK_PASS_TIMEOUT_S", 180)
-TICK_PASS_MIN_S = _env_int("CREW_MAINTAIN_TICK_PASS_MIN_S", 30)
+PASS_MIN_S = _env_int("CREW_MAINTAIN_PASS_MIN_S", 20)
+VERIFY_MIN_S = 10
 
 
 def _attempts():
@@ -801,8 +914,8 @@ def _attempted(repo, at):
 
 
 class _TickLock:
-    """maintain/tick.lock, non-blocking: one tick's maintain step at a time; a
-    tick that finds the last one still running skips its own."""
+    """maintain/tick.lock, non-blocking: one maintain step at a time; one that
+    finds the last still running skips its own."""
 
     def __enter__(self):
         os.makedirs(state_dir(), exist_ok=True)
@@ -818,70 +931,89 @@ class _TickLock:
         os.close(self.fd)
 
 
+def _dry_line(repo, deadline, keep):
+    tok = engine.repo_token(repo, deadline=deadline)
+    if tok is None:
+        raise Refused("the engine has no GitHub App")
+    s = settings(repo, tok["token"], deadline)
+    if s["driver"] != "crew":
+        return "%s: not maintained — driver=%s" % (repo, s["driver"])
+    keep.add(s["pin"])
+    why = yq_check(deadline=deadline)
+    return "%s: would run ceremony %s's ceremony-maintain --repo (%s)%s" % (
+        repo, s["pin"],
+        ("cursor %s%s" % (cursor_get(repo), ", --full" if full_due(repo) else ""))
+        if cursor_get(repo) else "full: no cursor",
+        (" — but " + why) if why else "")
+
+
 def tick(repos, dry_run=False, out=None, budget=None):
     """A --repo pass for each of REPOS that is driver=crew, oldest attempt
-    first, within BUDGET seconds; then, if every repository was read, the
-    pins re-verified and the tags none of them pinned pruned. Prints one line
-    per repository. Returns 1 when a pass failed (exit 1, 2, killed) or a
-    repository was refused, else 0."""
+    first, all within BUDGET seconds of the call; then the pins re-checked
+    (when time is left), and, if every repository was read, the tags none of
+    them pinned pruned. Prints one line per repository. Returns 1 when a pass
+    failed (exit 1, 2, killed), a repository was refused or a tag moved,
+    else 0."""
     out = out or sys.stdout
     budget = TICK_BUDGET_S if budget is None else budget
+    deadline = time.time() + budget
     repos = [r.strip() for r in repos if r.strip()]
     with _TickLock() as lk:
         if not lk.held:
-            print("  maintain: the last tick's maintain step is still running — skipped", file=out)
+            print("  maintain: the last maintain step is still running — skipped", file=out)
             return 0
         rc, keep, all_read, deferred = 0, set(), True, []
-        deadline = time.time() + budget
         for repo in rotation(repos):
-            left = deadline - time.time()
-            if not dry_run and left < TICK_PASS_MIN_S:
-                deferred.append(repo)
-                continue
             try:
+                time_left(deadline, need=PASS_MIN_S)
                 if dry_run:
-                    tok = engine.repo_token(repo)
-                    if tok is None:
-                        raise Refused("the engine has no GitHub App")
-                    s = settings(repo, tok["token"])
-                    if s["driver"] != "crew":
-                        print("  %s: not maintained — driver=%s" % (repo, s["driver"]), file=out)
-                        continue
-                    keep.add(s["pin"])
-                    why = yq_check()
-                    print("  %s: would run ceremony %s's ceremony-maintain --repo (%s)%s" % (
-                        repo, s["pin"],
-                        ("cursor %s%s" % (cursor_get(repo), ", --full" if full_due(repo) else ""))
-                        if cursor_get(repo) else "full: no cursor",
-                        (" — but " + why) if why else ""), file=out)
+                    print("  " + _dry_line(repo, deadline, keep), file=out)
                     continue
-                _attempted(repo, time.time())
-                rec = run(repo, full=full_due(repo), timeout=min(TICK_PASS_TIMEOUT_S, left),
-                          lock_wait=int(max(1, min(TICK_LOCK_WAIT_S, left - 1))))
+                at = time.time()
+                rec = run(repo, full=full_due(repo), timeout=TICK_PASS_TIMEOUT_S,
+                          lock_wait=TICK_LOCK_WAIT_S, deadline=deadline)
+                _attempted(repo, at)
                 if rec.get("ceremony"):
                     keep.add(rec["ceremony"])
                 print("  " + describe(rec), file=out)
                 if rec.get("exit") not in (None, 0, 3, 4):
                     rc = 1
+            except OutOfTime:
+                deferred.append(repo)
             except Refused as e:
+                _attempted(repo, time.time())
                 all_read = False
                 rc = 1
                 print("  %s: not maintained — %s" % (repo, e), file=out)
             except Exception as e:                          # noqa: BLE001
+                _attempted(repo, time.time())
                 all_read = False
                 rc = 1
                 print("  %s: not maintained — %s: %s" % (repo, type(e).__name__, e), file=out)
         if deferred:
-            print("  maintain: budget of %ds spent — %s deferred to the next tick, first in line"
+            print("  maintain: the %ds deadline came — %s deferred to the next step, first in line"
                   % (budget, " ".join(deferred)), file=out)
-        if not dry_run and all_read and not deferred:
-            # Only a tick that read every repository may judge a tag unused; a
-            # tag stays for PRUNE_AFTER_S past its last use whatever this says.
-            for tag, msg in verify_pins():
+        if dry_run:
+            return rc
+        # The pins are re-checked whatever the repositories did (one always
+        # refused must not stop it), within the deadline.
+        try:
+            time_left(deadline, need=VERIFY_MIN_S)
+            for tag, msg in verify_pins(deadline=deadline):
                 print("  maintain: " + msg, file=out)
                 rc = 1
-            for tag, freed in prune(keep):
-                print("  maintain: pruned ceremony %s (%d KB)" % (tag, freed // 1024), file=out)
+        except OutOfTime:
+            print("  maintain: no time left to re-check the ceremony tags' commits — next step", file=out)
+        except (Refused, engine.EngineError, OSError) as e:
+            print("  maintain: the ceremony tags' commits were not re-checked — %s" % e, file=out)
+        if all_read and not deferred:
+            # Only a step that read every repository may judge a tag unused; a
+            # tag stays for PRUNE_AFTER_S past its last use whatever this says.
+            try:
+                for tag, freed in prune(keep, deadline=deadline):
+                    print("  maintain: pruned ceremony %s (%d KB)" % (tag, freed // 1024), file=out)
+            except (OutOfTime, Refused, OSError) as e:
+                print("  maintain: nothing pruned — %s" % e, file=out)
         return rc
 
 

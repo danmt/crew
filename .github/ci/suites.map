@@ -68,7 +68,7 @@ shared/lib/host/pool.sh	pool,cli-reset,cli-lifecycle,host-tick
 shared/lib/host/service.sh	service,cli-backup,cli-lifecycle,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest
 shared/lib/host/pause.sh	host-tick,cli-lifecycle,cli-reset,floor-no-browser
 shared/lib/host/engine.sh	engine,host-tick,cli-lifecycle,service
-shared/lib/host/maintain.sh	maintain,host-tick,cli-lifecycle
+shared/lib/host/maintain.sh	maintain,host-tick,cli-lifecycle,service
 shared/lib/host/sched.sh	host-sched,host-tick,cli-fleets
 shared/lib/host/policy.sh	host-sched,host-tick,cli-fleets
 shared/lib/host/backup.sh	cli-backup,cli-host,service

@@ -759,6 +759,7 @@ CMDS=(
   "reset^[--cut] <box>... | --all [--force-after <hours>]^Restore boxes to their 'armed' checkpoint; --cut takes that checkpoint^cmd_reset"
   "status^[<box>]^Engine version and duty evidence, per box^cmd_status"
   "tick^[--dry-run]^The host tick: read each board once, start a box only for work its member owns, stop an idle one^cmd_tick"
+  "maintain^[--dry-run]^The boards the engine keeps: each driver=crew repository's pinned ceremony-maintain, within a deadline, on its own timer^cmd_maintain"
   "stop^<box> [--force]^Hold a member off, keeping its claims: it finishes its run (--force: ends it now), and only start lifts it^cmd_stop"
   "start^<box>^Lift a stop: the box comes up on duty, and the host tick wakes it when its board has work^cmd_start"
   "pause^<box>^Freeze a running member exactly where it is; resume continues the same session, however long from now^cmd_pause"
@@ -6146,13 +6147,27 @@ cmd_tick() {
   [ -f "$ROSTER" ] || die "no roster at $ROSTER"
   require_operator_config "crew tick"
   command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew tick' (the store)"
-  local rc=0
-  host_job tick tick_run "$dry" || rc=$?
-  # The boards the engine keeps (#985), AFTER the host lock is released and
-  # under a budget: a walk over every fleet runs them once, after its last
-  # fleet (fleet_walk); a tick for one fleet runs its own here.
-  [ -n "${CREW_FLEET_WALK:-}" ] || tick_maintain_logged "$dry" < <(production_registry)
-  return "$rc"
+  host_job tick tick_run "$dry"
+}
+
+# crew maintain — the boards the engine keeps (#985), on their own unit
+# (crew-maintain.timer), never inside the tick: waking never waits on GitHub,
+# and the step holds no host lock. Every scheduled fleet's repositories, or
+# the named fleet's alone. Its failures are said, never the unit's.
+cmd_maintain() {
+  local dry=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry=1; shift ;;
+      *) usage_error "unknown argument '$1' (usage: $(synopsis_of maintain))" ;;
+    esac
+  done
+  command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew maintain'"
+  if [ -n "$FLEET_ID" ] || [ -n "$CONFIG_DIR_GIVEN" ]; then
+    tick_maintain_logged "$dry" < <(production_registry)
+  else
+    tick_maintain_logged "$dry" < <(fleet_walk_registries)
+  fi
 }
 
 # --- a member's lifecycle: stop / start / pause / resume / unhire (#898) -------
@@ -7895,10 +7910,6 @@ fleet_walk() { # VERB ARGS...
     host_job tick-host sched_then_sentinel "$run" "$dry" || rc=$?
     rm -rf -- "$run"
     case "$rc" in 0) worst=0 ;; "$EXIT_NOTHING_TO_DO") : ;; *) worst="$rc" ;; esac
-    # The boards the engine keeps (#985): every walked fleet's repositories in
-    # one budgeted step, outside the host lock, after the host pass.
-    echo "== maintain"
-    tick_maintain_logged "$dry" < <(fleet_walk_registries)
   fi
   if [ "$n" -eq 0 ]; then
     # A crew server starts with no fleets (#831): the timers fire anyway, and
@@ -8203,7 +8214,7 @@ fi
 # and the rest read nothing fleet-wide.
 if [ -n "$FLEET_AUTO_MANY" ]; then
   case "$cmd" in
-    floor|operator|policy|pressure|flow|planner|sentinel|mechanic|help|profiles|versions|use|uninstall|init|service|box|fleet|queue|backup) : ;;
+    floor|operator|policy|pressure|flow|planner|sentinel|mechanic|help|profiles|versions|use|uninstall|init|service|box|fleet|queue|backup|maintain) : ;;
     *) usage_error "$FLEET_AUTO_MANY fleets on this host ($(fleet_dirs | cut -f1 | paste -sd' ' -)): name one with --fleet <id>" ;;
   esac
 fi

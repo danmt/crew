@@ -1,5 +1,5 @@
-# REFERENCE ONLY since #822: `crew service setup` installs these three jobs as
-# systemd timers (crew-tick, crew-restart, crew-reset), run as the crew account,
+# REFERENCE ONLY since #822: `crew service setup` installs these four jobs as
+# systemd timers (crew-tick, crew-maintain, crew-restart, crew-reset), run as the crew account,
 # and the two backup jobs at the end (crew-backup, crew-backup-check), run as
 # root once /etc/crew/backup.env exists (#984). The lines below are what each
 # timer runs, kept as the readable statement of the schedule.
@@ -12,12 +12,12 @@
 # written, and a skipped tick that wrote nothing made a wedged bot
 # indistinguishable from a healthy quiet one.
 #
-# THREE jobs are scheduled since 0.1.4: the host tick every five minutes, the
+# FOUR jobs are scheduled: the host tick and the maintain step (#985) every five minutes, the
 # daily restart, the weekly reset. Install with `crontab -e` on the box HOST
 # (not in a box). $HOME is expanded by cron; the path is the link `install.sh`
 # maintains.
 #
-# SEVERAL FLEETS (#814): these three lines serve every fleet on the host. With
+# SEVERAL FLEETS (#814): these lines serve every fleet on the host. With
 # no fleet selected each verb walks every definition in turn — the operator's
 # own (~/.config/crew) and each one in ~/.config/crew/fleets/ — and a fleet
 # whose fleet.conf says HOST_SCHEDULE=off is skipped by name. Set that on a
@@ -42,6 +42,12 @@
 # box's tick in the background and returns, so one long session never holds
 # this host's lock across the next boundaries.
 */5 * * * * $HOME/.local/bin/crew tick
+
+# The boards the engine keeps (#985): each driver=crew repository's pinned
+# ceremony-maintain, two minutes off the tick's grid and never inside it, so
+# waking never waits on GitHub. The step keeps its own four-minute deadline
+# and skips while the last one still runs.
+2-59/5 * * * * $HOME/.local/bin/crew maintain
 
 # Daily — drain and cycle every roster box that is RUNNING. A busy box is
 # SKIPPED by name and never forced; a box the host tick stopped stays stopped

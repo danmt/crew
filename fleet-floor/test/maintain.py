@@ -135,6 +135,7 @@ SHA_B = "def5678" + "1" * 33
 TARS = {"0.8.0": tarball("heavy-duty-ceremony-abc1234"), "0.9.1": tarball("heavy-duty-ceremony-def5678")}
 COMMITS = {"0.8.0": SHA_A, "0.9.1": SHA_B}
 TAR_DELAY = {"s": 0}
+API_DELAY = {"s": 0}
 HITS = []
 MINTS = []
 RATE = {"used": 1000}
@@ -169,15 +170,19 @@ class GitHub(BaseHTTPRequestHandler):
 
     def reply(self, st, obj, raw=None, ctype="application/json"):
         raw = raw if raw is not None else json.dumps(obj).encode()
-        self.send_response(st)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(st)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass                     # the client's deadline came first: what the slow tests ask
 
     def do_GET(self):
         auth = self.headers.get("Authorization", "")
         HITS.append(("GET", self.path, auth))
+        time.sleep(API_DELAY["s"])
         p = self.path
         if p.startswith("/codeload/"):
             tag = p.rsplit("/", 1)[1]
@@ -189,7 +194,9 @@ class GitHub(BaseHTTPRequestHandler):
                 return self.reply(404, {"message": "No commit found"})
             return self.reply(200, {"sha": COMMITS[tag]})
         if p.startswith("/repos/heavy-duty/ceremony/tarball/"):
-            tag = p.rsplit("/", 1)[1]
+            # By commit, as the engine asks; the archive is that tag's.
+            ref = p.rsplit("/", 1)[1]
+            tag = next((tg for tg, sha in COMMITS.items() if sha == ref), None)
             if tag not in TARS:
                 return self.reply(404, {"message": "Not Found"})
             self.send_response(302)
@@ -242,6 +249,7 @@ class GitHub(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(n) or b"{}")
         HITS.append(("POST", self.path, auth))
+        time.sleep(API_DELAY["s"])
         if not jwt_ok(auth):
             return self.reply(401, {"message": "bad JWT"})
         if self.path.startswith("/app/installations/") and self.path.endswith("/access_tokens"):
@@ -404,6 +412,8 @@ try:
     tar_gets = [h for h in HITS if h[1].startswith("/repos/heavy-duty/ceremony/tarball/")]
     code_gets = [h for h in HITS if h[1].startswith("/codeload/")]
     t("ceremony-fetched-once-per-tag", 1, len(tar_gets))
+    t("ceremony-fetched-by-the-commit-the-tag-names", "/repos/heavy-duty/ceremony/tarball/" + SHA_A,
+      tar_gets[0][1] if tar_gets else None)
     t("ceremony-fetched-without-a-token", ([""], [""]), ([a for _m, _p, a in tar_gets], [a for _m, _p, a in code_gets]))
     t("ceremony-tag-pinned-to-its-commit-on-first-fetch", SHA_A, maintain.pins()["0.8.0"]["sha"])
     cdir = os.path.join(MD, "ceremony", "0.8.0")
@@ -524,21 +534,21 @@ try:
 
     reset_stub("slow3")
     os.remove(os.path.join(MD, "attempts.json"))
-    saved = (maintain.TICK_PASS_MIN_S,)
-    maintain.TICK_PASS_MIN_S = 2
+    saved = (maintain.PASS_MIN_S, maintain.RATE_TIMEOUT_S)
+    maintain.PASS_MIN_S, maintain.RATE_TIMEOUT_S = 2, 1
     out = io.StringIO()
     t0 = time.time()
-    rc = maintain.tick(["acme/site", "nostat/x"], out=out, budget=4)
+    rc = maintain.tick(["acme/site", "nostat/x"], out=out, budget=6)
     took = time.time() - t0
-    t("tick-budget-is-enforced", True, took < 4 + 3)
-    t("tick-budget-defers-the-rest", True, "nostat/x deferred to the next tick" in out.getvalue())
+    t("tick-budget-is-enforced", True, took < 6 + 1.5)
+    t("tick-budget-defers-the-rest", True, "nostat/x deferred to the next step" in out.getvalue())
     t("tick-budget-runs-the-first", 1, len(stub_lines("ARGS")))
     t("tick-budget-caps-the-pass-and-the-lock-wait", True, int(stub_lines("ARGS")[0].split()[
-        stub_lines("ARGS")[0].split().index("--lock-wait") + 1]) <= 4)
+        stub_lines("ARGS")[0].split().index("--lock-wait") + 1]) <= 6)
     t("tick-rotation-puts-the-deferred-first", ["nostat/x", "acme/site"], maintain.rotation(["acme/site", "nostat/x"]))
     reset_stub("slow3")
     out = io.StringIO()
-    maintain.tick(["acme/site", "nostat/x"], out=out, budget=4)
+    maintain.tick(["acme/site", "nostat/x"], out=out, budget=6)
     t("tick-rotation-runs-the-starved-repository-next", True,
       "nostat/x: maintain" in out.getvalue() and "acme/site deferred" in out.getvalue())
     t("tick-rotation-alternates", ["acme/site", "nostat/x"], maintain.rotation(["acme/site", "nostat/x"]))
@@ -546,10 +556,72 @@ try:
     reset_stub("slow20")
     out = io.StringIO()
     t0 = time.time()
-    maintain.tick(["acme/site"], out=out, budget=4)
+    maintain.tick(["acme/site"], out=out, budget=6)
     took = time.time() - t0
-    t("tick-a-pass-never-outlives-the-budget", (True, True), (took < 4 + 3, "killed" in out.getvalue()))
-    maintain.TICK_PASS_MIN_S = saved[0]
+    t("tick-a-pass-never-outlives-the-budget", (True, True), (took < 6 + 1.5, "killed" in out.getvalue()))
+
+    # A slow GitHub (2 s a request): every call before the pass, the pass and
+    # the pins' re-check all come out of the one deadline.
+    engine._REPO_TOKENS.clear()
+    for tg in list(maintain.pins()):
+        p_ = maintain.pins()
+        p_[tg]["verified"] = 0
+        maintain._pins_put(p_)
+    reset_stub(0)
+    API_DELAY["s"] = 2
+    out = io.StringIO()
+    t0 = time.time()
+    maintain.tick(["acme/site", "nostat/x", "acme/actions"], out=out, budget=8)
+    took = time.time() - t0
+    API_DELAY["s"] = 0
+    t("tick-a-slow-github-keeps-the-deadline", True, took < 8 + 1.5)
+    t("tick-a-slow-github-defers-not-refuses", True, "deferred to the next step" in out.getvalue())
+    t("tick-a-slow-github-leaves-the-pins-for-the-next-step", (True, True),
+      (all(not r.get("verified") for r in maintain.pins().values()),
+       "no time left to re-check the ceremony tags' commits" in out.getvalue()))
+    API_DELAY["s"] = 4
+    for budget in (5, 12):
+        engine._REPO_TOKENS.clear()
+        t0 = time.time()
+        maintain.tick(["acme/site"], out=io.StringIO(), budget=budget)
+        took = time.time() - t0
+        t("tick-a-slow-github-keeps-a-%ds-deadline" % budget, True, took < budget + 1.5)
+    API_DELAY["s"] = 0
+    p_ = maintain.pins()
+    for tg in p_:
+        p_[tg]["verified"] = int(time.time())
+    maintain._pins_put(p_)
+    # Too little left for a pass: the next repository is deferred before any
+    # request is made for it.
+    maintain.PASS_MIN_S = 4
+    reset_stub("slow5")
+    os.remove(os.path.join(MD, "attempts.json"))
+    HITS.clear()
+    out = io.StringIO()
+    maintain.tick(["acme/site", "nostat/x"], out=out, budget=9)
+    t("tick-defers-without-a-request-when-a-pass-could-not-start", (True, []),
+      ("nostat/x deferred" in out.getvalue(), [h[1] for h in HITS if "/nostat/" in h[1]]))
+    maintain.PASS_MIN_S, maintain.RATE_TIMEOUT_S = saved
+
+    # The fetch lock is waited for within the deadline, and never for ever.
+    shutil.rmtree(os.path.join(MD, "ceremony", "0.9.1"), ignore_errors=True)
+    saved_wait = maintain.FETCH_LOCK_WAIT_S
+    maintain.FETCH_LOCK_WAIT_S = 4
+    with maintain._FetchLock():
+        t0 = time.time()
+        try:
+            maintain.ensure_ceremony("0.9.1", deadline=time.time() + 1.5)
+            kind = "ran"
+        except Exception as e:                      # noqa: BLE001
+            kind = type(e).__name__
+        took = time.time() - t0
+        t("fetch-lock-wait-ends-at-the-deadline", ("OutOfTime", True), (kind, took < 3))
+        maintain.FETCH_LOCK_WAIT_S = 1
+        t0 = time.time()
+        err = raises(lambda: maintain.ensure_ceremony("0.9.1"), maintain.Refused)
+        took = time.time() - t0
+        t("fetch-lock-wait-is-bounded-without-a-deadline", (True, True), ("another process has held" in (err or ""), took < 3))
+    maintain.FETCH_LOCK_WAIT_S = saved_wait
 
     reset_stub(0)
     with maintain._TickLock() as held_lock:
@@ -630,11 +702,62 @@ try:
     t("tofu-a-cached-moved-tag-is-refused-before-running", True, "CEREMONY TAG MOVED" in raises(
         lambda: maintain.run("acme/site"), maintain.Refused))
     t("tofu-verify-is-hourly", [], maintain.verify_pins())
-    COMMITS["0.8.0"] = SHA_A
+    # The operator accepts the moved tag the documented way: its entry goes.
+    TARS["0.8.0"] = tarball("heavy-duty-ceremony-abc9999")
     p_ = maintain.pins()
-    p_["0.8.0"].pop("moved")
+    p_.pop("0.8.0")
     maintain._pins_put(p_)
-    t("tofu-cleared-by-the-operator-runs-again", 0, maintain.run("acme/site")["exit"])
+    HITS.clear()
+    rec = maintain.run("acme/site")
+    t("tofu-accepting-a-moved-tag-runs-again", 0, rec["exit"])
+    t("tofu-accepting-a-moved-tag-refetches-it", ["/repos/heavy-duty/ceremony/tarball/" + COMMITS["0.8.0"]],
+      [h[1] for h in HITS if "/tarball/" in h[1]])
+    t("tofu-accepting-a-moved-tag-pins-the-new-commit", COMMITS["0.8.0"], maintain.pins()["0.8.0"]["sha"])
+    t("tofu-accepting-a-moved-tag-runs-the-new-commit", COMMITS["0.8.0"],
+      maintain._marker_sha(os.path.join(MD, "ceremony", "0.8.0", ".crew-complete")))
+    t("tofu-the-old-checkout-is-set-aside-for-a-running-pass", True,
+      any(n.startswith(".tmp-old-0.8.0-") for n in os.listdir(os.path.join(MD, "ceremony"))))
+    ino = os.stat(os.path.join(MD, "ceremony", "0.8.0", "bin", "ceremony-maintain")).st_ino
+    p_ = maintain.pins()
+    p_.pop("0.8.0")
+    maintain._pins_put(p_)
+    HITS.clear()
+    maintain.ensure_ceremony("0.8.0")
+    t("tofu-an-unpinned-checkout-of-the-same-commit-is-kept-and-pinned",
+      (ino, COMMITS["0.8.0"], 0),
+      (os.stat(os.path.join(MD, "ceremony", "0.8.0", "bin", "ceremony-maintain")).st_ino,
+       maintain.pins()["0.8.0"]["sha"], len([h for h in HITS if "/tarball/" in h[1]])))
+
+    # The pins are re-checked even when a repository is always refused, and
+    # GitHub out of reach is said, never a crash that skips pruning.
+    COMMITS["0.9.1"] = SHA_B
+    p_ = maintain.pins()
+    p_["0.9.1"] = {"sha": SHA_B, "verified": 0}
+    p_["0.8.0"]["verified"] = 0
+    maintain._pins_put(p_)
+    COMMITS["0.9.1"] = "fff1111" + "4" * 33
+    out = io.StringIO()
+    rc = maintain.tick(["acme/old"], out=out)
+    t("tofu-verify-runs-beside-a-refused-repository", (1, True),
+      (rc, "CEREMONY TAG MOVED: 0.9.1" in out.getvalue()))
+    saved_api = engine.API
+    engine.API = "http://127.0.0.1:9"
+    p_ = maintain.pins()
+    p_["0.8.0"]["verified"] = 0
+    maintain._pins_put(p_)
+    t("verify-with-github-unreachable-moves-nothing", [], maintain.verify_pins())
+    stale = os.path.join(MD, "ceremony", "0.6.0")
+    os.makedirs(stale, exist_ok=True)
+    open(os.path.join(stale, ".used"), "w").close()
+    os.utime(os.path.join(stale, ".used"), (time.time() - 3 * 86400,) * 2)
+    out = io.StringIO()
+    rc = maintain.tick([], out=out)
+    engine.API = saved_api
+    t("tick-with-github-unreachable-still-prunes", (0, False, True),
+      (rc, os.path.isdir(stale), "Traceback" not in out.getvalue()))
+    p_ = maintain.pins()
+    p_["0.8.0"]["verified"] = int(time.time())
+    maintain._pins_put(p_)
 
     # --- two processes, one tag ---------------------------------------------------------------
     shutil.rmtree(os.path.join(MD, "ceremony", "0.8.0"))

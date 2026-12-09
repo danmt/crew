@@ -213,7 +213,13 @@ def _b64u(b):
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
 
 
-def jwt(app_id, key_path):
+def _cap(timeout, default):
+    """DEFAULT seconds, or TIMEOUT when the caller has less time left (#985:
+    the maintain step's deadline reaches every call it makes)."""
+    return default if timeout is None else max(0.5, min(default, timeout))
+
+
+def jwt(app_id, key_path, timeout=None):
     """A ten-minute JWT for the App, RS256 by openssl. The key stays a path:
     it is never read into this process."""
     now = int(time.time())
@@ -223,7 +229,7 @@ def jwt(app_id, key_path):
     signing = ("%s.%s" % (head, body)).encode("ascii")
     try:
         p = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key_path],
-                           input=signing, capture_output=True, timeout=20, check=False)
+                           input=signing, capture_output=True, timeout=_cap(timeout, 20), check=False)
     except FileNotFoundError:
         raise EngineError("openssl is not installed on this host; the engine signs its App's JWT with it")
     except subprocess.TimeoutExpired:
@@ -234,9 +240,10 @@ def jwt(app_id, key_path):
     return "%s.%s" % (signing.decode("ascii"), _b64u(p.stdout))
 
 
-def _request(method, path, bearer=None, body=None):
+def _request(method, path, bearer=None, body=None, timeout=None):
     """(status, json-or-None). Never raises on an HTTP status; raises
-    EngineError when GitHub could not be reached at all."""
+    EngineError when GitHub could not be reached at all, or not within
+    TIMEOUT seconds (at most HTTP_TIMEOUT_S)."""
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(API + path, data=data, method=method)
     req.add_header("Accept", "application/vnd.github+json")
@@ -247,7 +254,7 @@ def _request(method, path, bearer=None, body=None):
     if bearer:
         req.add_header("Authorization", "Bearer " + bearer)
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as r:
+        with urllib.request.urlopen(req, timeout=_cap(timeout, HTTP_TIMEOUT_S)) as r:
             raw = r.read()
             st = r.status
     except urllib.error.HTTPError as e:
@@ -313,8 +320,9 @@ def token_for(owner):
 # The maintainer's token (#985): one repository, the write set ceremony needs
 # --------------------------------------------------------------------------
 #
-# The engine runs each driver=crew repository's pinned ceremony-maintain with
-# an installation token of this same App (engine-tools design, "Which App").
+# The engine runs the pinned ceremony-maintain of each repository on
+# driver=crew, with an installation token of this same App (engine-tools
+# design, "Which App").
 # That token writes — labels, merges, reruns, the release-label check run —
 # so it is narrower than the board reads' token in two ways: it is scoped to
 # ONE repository (`repositories: [name]`), and it asks only for the
@@ -379,12 +387,12 @@ def pinned_installation(app, owner):
     return int(v) if v is not None and RE_APP_ID.match(str(v)) else None
 
 
-def _installation_of_repo(app, repo, signed):
+def _installation_of_repo(app, repo, signed, timeout=None):
     """(installation id, its granted permissions) for REPO."""
     owner = repo.split("/")[0]
     pinned = pinned_installation(app, owner)
     if pinned:
-        st, js = _request("GET", "/app/installations/%d" % pinned, bearer=signed)
+        st, js = _request("GET", "/app/installations/%d" % pinned, bearer=signed, timeout=timeout)
         if st in (401, 403):
             raise EngineError("GitHub refused the App %s (id %s): %s — check its private key"
                               % (app.get("slug") or "?", app["id"], _gh_message(js)))
@@ -396,7 +404,7 @@ def _installation_of_repo(app, repo, signed):
             raise EngineError("installation %d, pinned for %s, belongs to %s — fix it with crew engine set"
                               % (pinned, owner, login or "another account"))
         return pinned, js.get("permissions") or {}
-    st, js = _request("GET", "/repos/%s/installation" % repo, bearer=signed)
+    st, js = _request("GET", "/repos/%s/installation" % repo, bearer=signed, timeout=timeout)
     if st == 200 and isinstance(js, dict) and js.get("id"):
         return int(js["id"]), js.get("permissions") or {}
     if st in (401, 403):
@@ -412,7 +420,7 @@ def bot_login(app):
     return "%s[bot]" % slug if slug else ""
 
 
-def repo_token(repo):
+def repo_token(repo, deadline=None):
     """The maintainer's token for REPO, or None when no App is configured.
 
     Returns {"token", "expires", "actor", "lost", "installation"}: `actor` is
@@ -420,7 +428,10 @@ def repo_token(repo):
     wanted permissions the installation does not grant. Minted from a JWT,
     scoped to REPO alone, held in this process's memory until TOKEN_SLACK_S
     before its expiry, and never written anywhere. Raises EngineError, naming
-    the fix, when the App is not installed there or lacks a required grant."""
+    the fix, when the App is not installed there or lacks a required grant.
+    DEADLINE (an epoch) caps every call it makes."""
+    def left():
+        return None if deadline is None else deadline - time.time()
     if not RE_REPO.match(repo or ""):
         raise EngineError("%r is not OWNER/NAME" % (repo,))
     app = load()
@@ -432,8 +443,8 @@ def repo_token(repo):
         if hit and hit[1] - TOKEN_SLACK_S > time.time():
             return dict(hit[2], token=hit[0])
     _d, _meta, key = _paths()
-    signed = jwt(app["id"], key)
-    inst, granted = _installation_of_repo(app, repo, signed)
+    signed = jwt(app["id"], key, timeout=left())
+    inst, granted = _installation_of_repo(app, repo, signed, timeout=left())
     want, missing, lost = maintain_permissions(granted)
     if missing:
         raise EngineError("the engine's App %s lacks %s on %s — add them on the App's settings page (%s), "
@@ -441,7 +452,7 @@ def repo_token(repo):
                           % (app.get("slug") or app["id"], ", ".join(missing), repo,
                              app.get("html_url") or "Permissions & events"))
     st, js = _request("POST", "/app/installations/%d/access_tokens" % inst, bearer=signed,
-                      body={"repositories": [repo.split("/", 1)[1]], "permissions": want})
+                      body={"repositories": [repo.split("/", 1)[1]], "permissions": want}, timeout=left())
     if st != 201 or not isinstance(js, dict) or not js.get("token"):
         raise EngineError("GitHub would not mint a token for %s on installation %d (%s: %s) — "
                           "is the repository among the installation's repositories?"

@@ -964,11 +964,10 @@ capture tick
 t unstaged-sets-nothing-aside 0 "$(grep -c 'alpha: veto .*:passed' <<<"$OUT")"
 t unstaged-says-why 1 "$(grep -c 'alpha: its box was staged without o/r — its work there is not set aside; a wake re-stages it' <<<"$OUT")"
 
-# ── #985: the maintain step runs after the host lock is released ─────────────
-# A stub runner probes the host maintenance lock while it runs: a step still
-# inside host_job would find it held. An App on file makes the engine
-# "configured" (its key does not sign, so the board reads fail; that is not
-# what this asks).
+# ── #985: the maintain step is its own unit, never the tick's ───────────────
+# A stub runner records each call and probes the host maintenance lock. An
+# App on file makes the engine "configured" (its key does not sign; that is
+# not what this asks).
 ENG="$TMP/engine-app"
 mkdir -p "$ENG"
 printf '{"id": 1, "slug": "x"}\n' >"$ENG/app.json"
@@ -984,11 +983,31 @@ except OSError:
 with open(os.environ["MAINT_PROBE"], "a") as f:
     f.write("%s %s\n" % (r, " ".join(sys.argv[1:])))
 PY
+mt() { MAINT_PROBE="$TMP/maint-probe" CREW_ENGINE_DIR="$ENG" CREW_MAINTAIN_PY="$TMP/maintain-stub.py" "$@"; }
 : >"$TMP/maint-probe"
-MAINT_PROBE="$TMP/maint-probe" CREW_ENGINE_DIR="$ENG" CREW_MAINTAIN_PY="$TMP/maintain-stub.py" capture tick
-t tick-maintain-runs-with-the-host-lock-free "free tick o/r" "$(cat "$TMP/maint-probe")"
-# The job log's last two lines: the tick's own end, then the maintain step's.
-t tick-maintain-logs-after-the-tick-ends "tick run end|maintain run start" \
-  "$(grep -oE '(tick run end|maintain run start)' "$CREW_HOST_STATE_DIR/host-maintenance.log" | tail -n 2 | paste -sd'|' -)"
+mt capture tick
+t tick-runs-no-maintain-step "" "$(cat "$TMP/maint-probe")"
+: >"$TMP/maint-probe"
+mt capture maintain
+t maintain-one-fleet-runs-its-repositories "free tick o/r" "$(cat "$TMP/maint-probe")"
+t maintain-is-in-the-job-log 1 "$(grep -c 'maintain run start$' "$CREW_HOST_STATE_DIR/host-maintenance.log")"
+: >"$TMP/maint-probe"
+mt capture maintain --dry-run
+t maintain-dry-run-is-passed-on "free tick --dry-run o/r" "$(cat "$TMP/maint-probe")"
+# Over every fleet on the host, as its timer runs it: each scheduled fleet's
+# repositories once, a fleet off the schedule not at all.
+FL="$TMP/maint-fleets"
+for f in one two off; do
+  mkdir -p "$FL/$f"
+  cp "$CONF/fleet.conf" "$CONF/notify-repos.txt" "$CONF/doctrine.conf" "$CONF/fleet.roster" "$FL/$f/"
+done
+printf 'a/one\nshared/x\n' >"$FL/one/repos.txt"
+printf 'shared/x\nb/two\n' >"$FL/two/repos.txt"
+printf 'c/off\n' >"$FL/off/repos.txt"
+echo 'HOST_SCHEDULE=off' >>"$FL/off/fleet.conf"
+: >"$TMP/maint-probe"
+OUT="$(mt env -u CREW_CONFIG_DIR CREW_FLEETS_DIR="$FL" HT_STATE="$STATE" PATH="$SHIM:$PATH" bash "$CLI" maintain 2>&1)"; RC=$?
+t maintain-over-every-fleet-exits-0 0 "$RC"
+t maintain-over-every-fleet-runs-each-scheduled-repository-once "free tick a/one shared/x b/two" "$(cat "$TMP/maint-probe")"
 
 suite_finish

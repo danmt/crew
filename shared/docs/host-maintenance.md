@@ -19,13 +19,14 @@ that keeps the reset useful.
 | when | job | what it does |
 |---|---|---|
 | every 5 min | `crew tick` | reads each board once, starts members for their work, stops idle boxes (#759) |
+| every 5 min, at :02, :07, … | `crew maintain` | each `driver=crew` repository's pinned ceremony-maintain, within a 4-minute deadline ([The boards the engine keeps](#the-boards-the-engine-keeps--drivercrew-985)) |
 | daily, 04:10 | `crew restart --all` | drains and cycles every roster box that is running; a stopped or paused box is left as it is |
 | Sunday, 05:10 | `crew reset --all` | every box back to its `armed` checkpoint, its memory drained first and written back under the duty lock (#761) |
 | daily, 03:32 | `crew backup run` | as root, once backups are set up: the host's stores and config to the restic repository ([Backups](#backups-984)) |
 | Sunday, 03:50 | `crew backup prune`, then `crew backup check` | as root: thins the snapshots to 7 daily, 4 weekly and 6 monthly, then checks the repository |
 
 `sudo crew service setup` writes and starts them: `crew-tick.timer`,
-`crew-restart.timer` and `crew-reset.timer`, each firing a oneshot
+`crew-maintain.timer`, `crew-restart.timer` and `crew-reset.timer`, each firing a oneshot
 `crew-<job>.service` as the `crew` account. `Persistent=true` means a run the
 host missed while it was down runs at the next boot (a missed Sunday reset is
 not skipped for a week), `systemctl list-timers 'crew-*'` shows each one's last
@@ -591,20 +592,25 @@ reruns, merges under the repository's own policy, and the `release-label`
 check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
 `0.8.0` and later); the engine runs them, on the host, as its GitHub App.
 
-- **After every tick**, once the host maintenance lock is released (a walk
-  over every fleet does it once, after the host pass), each `driver=crew`
-  repository gets one `ceremony-maintain --repo` pass, resumed from the
-  cursor the last pass printed: incremental, and full when there is no
-  cursor or once an hour. The step never holds the host lock, so a slow pass
-  never holds up waking, stopping, the daily restart or the weekly reset.
-  It has a **budget of 4 minutes** under the five-minute timer: repositories
-  run least recently attempted first, a pass gets at most 3 minutes and never
-  more than what is left, and a repository the budget cut off goes first next
-  tick (`deferred to the next tick, first in line`). A step that finds the
-  last one still running skips. Each repository's hourly full pass is asked
-  for (`--full`) in its own five-minute slot of the hour, so they do not all
-  land on one tick. A fleet off the host schedule (`HOST_SCHEDULE=off`) is
-  not walked, so its repositories are not maintained by the tick.
+- **Every five minutes, on its own unit**: `crew-maintain.timer` fires
+  `crew maintain` two minutes off the tick's grid, as its own oneshot, never
+  inside the tick. Waking never waits on GitHub, the step never takes the
+  host maintenance lock, and systemd never starts one while the last still
+  runs. Each `driver=crew` repository of every scheduled fleet gets one
+  `ceremony-maintain --repo` pass, resumed from the cursor the last pass
+  printed: incremental, and full when there is no cursor or once an hour.
+  The step has a **deadline of 4 minutes** from its start. Everything it
+  does comes out of that deadline: the token, the settings, yq, the tag's
+  commit, the archive, the fetch lock, and the cost reads. A pass starts only
+  with 20 s left (after a reserve for the cost read), gets at most 3 minutes,
+  and is killed at the deadline. Repositories run least recently attempted
+  first, and one the deadline cut off goes first next time (`deferred to the
+  next step, first in line`). The tags' commits are re-checked within the
+  same deadline when 10 s are left, whatever the repositories did. Each
+  repository's hourly full pass is asked for (`--full`) in its own
+  five-minute slot of the hour, so they do not all land on one step. A fleet
+  off the host schedule (`HOST_SCHEDULE=off`) is not maintained by the
+  timer; `crew maintain --fleet <id>` still reaches it.
 - **At once, for an outbox ask**: an accepted bus message whose `repo` and
   `ref` (`pr/N`, `issue/N`, or `#N`) name an item of this fleet's registry
   runs `--pr N` or `--issue N` from the floor within seconds. A repository
@@ -622,13 +628,18 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   that commit; the tag is re-resolved hourly and on every re-fetch. A tag
   that now names another commit is refused on every pass with
   `CEREMONY TAG MOVED: …` (ceremony's code runs as the account that holds
-  the App's key). Check the tag on heavy-duty/ceremony, then delete its entry
-  from `.pins.json` to accept the new commit.
+  the App's key). Check the tag on heavy-duty/ceremony. To accept the new
+  commit, delete the tag's entry from `.pins.json`: the next pass resolves
+  the tag, sets the old checkout aside (removed an hour later), fetches the
+  commit the tag names now, and pins it. Archives are always fetched by the
+  commit the tag resolved to, never by the tag's name.
 - **One pass per repository at a time**: every pass names the same lock
-  file, so an outbox pass and a tick's pass never overlap. A tick waits 60 s
-  for it and then retries next tick; an outbox pass waits ten minutes.
+  file, so an outbox pass and the timer's pass never overlap. The timer's
+  pass waits up to 60 s for it (never past the deadline) and then retries
+  next step; an outbox pass waits ten minutes.
 
-Each pass is one line in the tick's log, with its cost:
+Each pass is one line in the step's output (`journalctl -u crew-maintain`)
+and in the host job log, with its cost:
 
 ```text
   heavy-duty/crew: maintain incremental repo (ceremony 0.8.0) ok in 14.2s — API core 38, graphql 6
@@ -649,14 +660,15 @@ Under the host state dir (`~/.local/state/crew`, or the service's
 | `cursors/<owner>.<name>` | ceremony's opaque cursor; delete it to force the next pass full |
 | `ceremony/<tag>/` | the cached checkout of each pinned tag (~4 MB each) |
 | `ceremony/.pins.json` | tag → commit, recorded on first fetch; a `moved` entry is a refused tag |
-| `attempts.json`, `full/` | the tick's rotation order, and each repository's last full pass |
+| `attempts.json`, `full/` | the step's rotation order, and each repository's last full pass |
 | `trees/<owner>.<name>/.github/labels.conf` | the default branch's labels.conf, re-read every pass: the only file ceremony-maintain reads from its tree |
 | `locks/` | the per-repository lock |
 
 By hand: `python3 <crew>/fleet-floor/server/floor/maintain.py pass
 <owner/name> [--pr N | --issue N] [--full] [--dry-run]` runs one pass,
-`… tick --dry-run <owner/name>...` says what a tick would run, and `… prune`
-drops unused tags. `crew tick --dry-run` runs no pass.
+`… tick --dry-run <owner/name>...` says what a step would run, and `… prune`
+drops unused tags. `crew maintain --dry-run` says it for every scheduled
+fleet's repositories. `crew tick` runs no pass.
 
 ### Operator setup
 
@@ -685,7 +697,11 @@ memory until five minutes before they expire, and never written anywhere.
    --dry-run <owner/name>` says whether it is `driver=crew`, which ceremony it
    pins, and whether the App can mint for it.
 5. **Move the repository** to ceremony `0.8.0` and `driver=crew` (ceremony's
-   docs, "Moving a repository to `driver=crew`"). The next tick maintains it.
+   docs, "Moving a repository to `driver=crew`"). The next step maintains it.
+
+**A host set up before #985** has no `crew-maintain` unit: re-run `sudo crew
+service setup` to write and start it. Until then,
+`crew service check` reports it as drift, and no repository is maintained.
 
 The engine needs `bash`, `gh`, `jq`, `flock`, `openssl` and **mikefarah's
 `yq` v4** on the host, on the PATH the service runs with: ceremony's

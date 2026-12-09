@@ -1,18 +1,18 @@
-# shared/lib/host/maintain.sh — the engine runs each driver=crew repository's
-# pinned ceremony after the host tick (#985).
+# shared/lib/host/maintain.sh — `crew maintain`: the engine runs each
+# driver=crew repository's pinned ceremony, on its own timer (#985).
 #
 # A repository whose .github/labels.conf says driver=crew hands its labels,
-# reruns, merges and release guard to crew's engine: every tick runs its
-# pinned ceremony's `ceremony-maintain --repo`, from the cursor the last pass
-# printed. fleet-floor/server/floor/maintain.py is the runner (the floor runs
-# the same module for an outbox ask); this is the tick's door to it.
+# reruns, merges and release guard to crew's engine: every five minutes its
+# pinned ceremony's `ceremony-maintain --repo` runs, from the cursor the last
+# pass printed. fleet-floor/server/floor/maintain.py is the runner (the floor
+# runs the same module for an outbox ask); this is the CLI's door to it.
 #
-# THE HOST LOCK IS NEVER HELD HERE. cmd_tick runs this after host_job has
-# released the host maintenance lock (a walk over every fleet runs it once,
-# after the host pass): a pass can take minutes, and nothing long-running may
-# hold up waking, stopping, the daily restart or the weekly reset. The runner
-# keeps its own budget under the five-minute timer, takes only the
-# per-repository locks, and skips a step while the last tick's still runs.
+# NEVER INSIDE THE TICK. crew-maintain.timer fires `crew maintain` two
+# minutes off crew-tick's grid, as its own oneshot: waking never waits on
+# GitHub, systemd never starts a second one while one runs, and the host
+# maintenance lock is never taken here. The runner keeps a deadline under the
+# five minutes, takes only the per-repository locks, and skips a step while
+# the last still runs (a hand-run beside the timer's).
 #
 # shellcheck shell=bash
 
@@ -49,8 +49,9 @@ tick_maintain_logged() {
   return 0
 }
 
-# fleet_walk_registries — every walked fleet's work registry (a fleet off the
-# host schedule is not walked, so not maintained by the tick).
+# fleet_walk_registries — every scheduled fleet's work registry (a fleet off
+# the host schedule is not maintained by the timer; `crew maintain --fleet`
+# still reaches it).
 fleet_walk_registries() {
   local id dir
   while IFS=$'\t' read -r id dir; do
