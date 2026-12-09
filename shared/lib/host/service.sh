@@ -140,6 +140,7 @@ User=$user
 Group=$group
 Environment=HOME=$data
 Environment=CREW_ETC_DIR=$etc
+$([ "$kind" != tick ] || printf '%s\n%s' "# The disk guard counts a blind pass only from this timer (#993)." "Environment=CREW_TICK_SOURCE=timer")
 ExecStart=$cli $verb
 # 3 is "a box was skipped busy", 4 "nothing to do": reported, not failures.
 SuccessExitStatus=3 4

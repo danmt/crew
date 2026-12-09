@@ -2128,4 +2128,56 @@ w923_op rm bob
 t w923-ops-rm-the-last-says-the-shared-login-is-back "0|1" "$RC|$(grep -c 'the floor opens with its shared login again' <<<"$OUT")"
 rm -f "$W923_OPS"
 
+
+# --- the disk guard (#993): the cut asks the pool first, trims last ----------
+# An incus stand-in for the pool's figures ($STATE/pool, "total used"). Past
+# the critical mark the cut refuses BEFORE the old armed is removed, so the
+# box keeps its checkpoint; under it the trim lands between the reaper's
+# refusals and the snapshot, never after it.
+cat >"$SHIM/incus" <<'INCUSEOF'
+#!/usr/bin/env bash
+case "$*" in
+  "profile device get box-profile root pool") echo default ;;
+  "storage info default --bytes") [ -f "$RST_STATE/pool" ] || exit 1
+    read -r t u <"$RST_STATE/pool"; printf 'info:\n  space used: %s\n  total space: %s\n' "$u" "$t" ;;
+  *) exit 1 ;;
+esac
+INCUSEOF
+chmod +x "$SHIM/incus"
+rm -rf "$HOSTSTATE/disk"
+reset_case
+arm alpha
+echo "100 95" >"$STATE/pool"
+capture reset --cut alpha
+t disk-cut-at-critical-refuses 1 "$RC"
+t disk-cut-at-critical-says-why 1 "$(grep -c '^  alpha: REFUSED — the storage pool default is 95% used — critical at 90%' <<<"$OUT")"
+t disk-cut-at-critical-keeps-the-old-armed 0 "$(calls_of 'incus alpha snapshot delete')"
+t disk-cut-at-critical-cuts-nothing 0 "$(calls_of 'snapshot alpha')"
+t disk-cut-at-critical-keeps-armed-on-the-box armed "$(cat "$STATE/snaps-alpha")"
+reset_case
+arm alpha
+echo "100 50" >"$STATE/pool"
+capture reset --cut alpha
+t disk-cut-under-the-mark-cuts 0 "$RC"
+trim_at="$(grep -n '^incus alpha exec {} -- fstrim -av$' "$STATE/calls" | cut -d: -f1)"
+del_at="$(grep -n '^incus alpha snapshot delete {} armed$' "$STATE/calls" | cut -d: -f1)"
+snap_at="$(grep -n '^snapshot alpha armed$' "$STATE/calls" | cut -d: -f1)"
+t disk-cut-trims-once 1 "$(grep -c '^incus alpha exec {} -- fstrim -av$' "$STATE/calls")"
+t disk-cut-trims-before-the-snapshot yes "$([ -n "$trim_at" ] && [ -n "$snap_at" ] && [ "$trim_at" -lt "$snap_at" ] && echo yes || echo "trim@${trim_at:-none} snap@${snap_at:-none}")"
+t disk-cut-the-trim-failure-does-not-stop-it 1 "$(grep -c '^  alpha: armed cut at crew@' <<<"$OUT")"
+t disk-cut-deletes-the-old-armed-before-the-snapshot yes "$([ -n "$del_at" ] && [ "$del_at" -lt "$snap_at" ] && echo yes || echo no)"
+# A reaper refusal runs nothing in the box: no trim.
+reset_case
+arm alpha
+RST_LOGGED_IN="beta" capture reset --cut alpha
+t disk-cut-refused-trims-nothing 0 "$(calls_of 'incus alpha exec {} -- fstrim')"
+# A restart of a stopped box is a start: refused past the mark; a running one cycles.
+reset_case
+echo stopped >"$STATE/state-alpha"
+echo "100 95" >"$STATE/pool"
+capture restart alpha
+t disk-restart-of-a-stopped-box-at-critical-refuses 1 "$(grep -c 'REFUSED — the storage pool default is 95% used' <<<"$OUT")"
+t disk-restart-of-a-stopped-box-at-critical-starts-nothing 0 "$(calls_of 'start alpha')"
+rm -f "$SHIM/incus" "$STATE/pool"; rm -rf "$HOSTSTATE/disk"
+
 suite_finish
