@@ -16,30 +16,45 @@ WHAT THE ENGINE DOES, in the floor's one worker (maintain.Asks), in order:
 
   1. Reads the ask: a repository of this fleet, a pull request, a head
      (7-40 hex) and a run id. A malformed ask is refused and costs nothing.
-  2. Rate limits, from the event log: at most BOX_PER_HOUR asks a box an
-     hour, PR_PER_DAY asks a pull request a day, and one answered ask a head.
-     A looping builder spends its own allowance, never Actions minutes.
-  3. Refuses what is not the engine's to do: a repository not on
-     `driver=crew` (its Actions rerun service answers the label there), a
-     pull request the sender did not open, a run that is not at that head,
-     a sender whose GitHub login the host does not know.
-  4. Under the repository's maintain lock (the one ceremony-maintain takes,
-     so the timer's pass never services the same ask beside it), puts
-     `rerun-owed` on the pull request if the builder has not, and runs the
-     pinned ceremony's own `actions/ci-rerun/ci-rerun.sh` with the App's
-     token. ACTOR is the sender's login: gate 1 holds by construction, and
-     the script still measures it. The script checks gates 2-4 (head
-     unmoved since the evidence, the run's conclusion `failure`, the run on
-     its first attempt), reruns the failed jobs, removes the label, and
-     posts its marker comment on the PR.
+  2. Rate limits, from the event log (see SPENDS below).
+  3. Refuses what is not the engine's to do: a sender whose GitHub login the
+     host's credential pool does not name (a box's own word is never taken),
+     a repository not on `driver=crew`, a pull request the sender did not
+     open, a head that moved, and a named run that is not a first-attempt
+     `failure` of a pull-request workflow at that head, or is a release,
+     deploy or housekeeping workflow.
+  4. Under the repository's maintain lock (the one ceremony-maintain takes),
+     reads the PR again: a rerun ceremony already started at this head (its
+     marker, from a Bot or the App only), the author's evidence comment, and
+     the run ceremony's gates would pick (the same rule as ci-rerun.sh's
+     pick_run). Unless that run is the named one, nothing runs. Then it puts
+     `rerun-owed` on the PR if the builder has not, and runs the pinned
+     ceremony's own `actions/ci-rerun/ci-rerun.sh` with the App's token.
+     ACTOR is the sender's login: gate 1 holds by construction, and the
+     script still measures it. A label the engine set is taken off again
+     whatever the script did, unless the script started the rerun and took
+     it off itself, so the timer's pass never services it as the App's ask.
   5. Records the outcome in the event log (`rerun-outcome`) and replies to
      the sender's inbox in the same transaction: `started`, `refused` (with
-     the gate, 1-4, when ceremony's gates refused) or `error`.
+     the gate, 1-4, when a gate refused) or `error`.
+
+SPENDS. What an outcome costs, recorded with it:
+  - `head`: a rerun started, or gate 4 (the run is past its first attempt).
+    Only these count toward one answered ask per head and PR_PER_DAY asks a
+    pull request a day. Both are reached only after the pull request was
+    shown to be the sender's, so no builder can spend another's allowance.
+  - `box`: everything else the engine did work for (its own refusals, the
+    retryable gates 2 and 3 — no evidence yet, a run still in flight — and
+    errors). These count only toward the sender's BOX_PER_HOUR.
+  - `none`: a malformed or limited ask.
 
 An engine rerun posts no `ci-rerun / service` check run: the stale
 housekeeping evidence #982 taught head-checks to drop never arises from it,
 and the rerun's newer attempt supersedes the failure under head-checks'
-newest-per-check rule.
+latest-generation rule.
+
+A floor restart drops nothing: asks accepted and not yet answered are read
+back from the event log at start (`recover`).
 """
 
 import fcntl
@@ -61,8 +76,16 @@ BOX_PER_HOUR = 4
 PR_PER_DAY = 3
 RUN_TIMEOUT_S = 180
 LOCK_WAIT_S = 120
+RECOVER_S = 86400
+MAX_PAGES = 30
+SELF_WORKFLOW = "housekeeping"
 HEAD_RE = re.compile(r"\A[0-9a-f]{7,40}\Z")
 RUN_RE = re.compile(r"\A[1-9][0-9]{0,19}\Z")
+# The events a pull request's own checks run on.
+PR_EVENTS = ("pull_request", "pull_request_target")
+# Workflows the engine never reruns for a builder, by name or file: what
+# ships, deploys or keeps the board is not a pull request's check.
+DENIED_WORKFLOW_RE = re.compile(r"(?:^|[^a-z])(release|deploy|deployment|publish|pages|housekeeping)(?:[^a-z]|$)")
 # ceremony's names for its gates (ci-rerun.sh service_decision), and their
 # numbers in its doctrine.
 GATES = {"actor": 1, "head": 2, "verdict": 3, "allowance": 4}
@@ -70,15 +93,15 @@ GATE_WORDS = {1: "the asker is not a fleet identity in labels.conf",
               2: "the head moved since the evidence, or no evidence comment names it",
               3: "the run did not conclude failure",
               4: "the run is past its first attempt"}
-# ci-rerun.sh's comment marker for a rerun it started (its STARTED_MARKER).
+# ci-rerun.sh's markers: the evidence a builder posts, and the comment it
+# posts for a rerun it started.
+OWED_MARKER = "\U0001f501 rerun owed at head "
 STARTED_MARKER = "\U0001f501 rerun started at head "
 # What ci-rerun.sh logs (its `log` lines): the outcome is read from these.
 STARTED_RE = re.compile(r"^ci-rerun: started attempt (\d+) of (.*) \(run (\d+)\) at ([0-9a-f]+)", re.M)
 REFUSED_RE = re.compile(r"^ci-rerun: refused at ([0-9a-f]*): gate (\w+)", re.M)
-# Outcomes that count toward the limits: the ones the engine spent work on.
-# A refused-before-work ask (malformed, limited) does not, or a looping
-# builder would lengthen its own lockout without bound.
-SPENT = ("started", "refused", "error")
+NOT_REMOVED = "%s could not be removed" % LABEL
+NO_START_COMMENT = "the start comment could not be posted"
 
 
 def register():
@@ -87,16 +110,23 @@ def register():
 
 
 class Refused(Exception):
-    """The engine will not act; the reason is the reply."""
+    """The engine will not act; the reason is the reply. KIND is the outcome
+    (refused | error | invalid | limited); SPENDS what it costs."""
 
-    def __init__(self, reason, kind="engine", gate=None):
+    def __init__(self, reason, kind="refused", gate=None, spends=None):
         Exception.__init__(self, reason)
         self.kind = kind
         self.gate = gate
+        self.spends = spends or ("none" if kind in ("invalid", "limited") else "box")
+
+
+def _res(outcome, reason, gate=None, spends="box", attempt=None, rerun=None):
+    return {"outcome": outcome, "gate": gate, "reason": reason, "spends": spends, "attempt": attempt,
+            "rerun": rerun}
 
 
 # --------------------------------------------------------------------------
-# the ask
+# the ask, and the limits
 # --------------------------------------------------------------------------
 
 def parse(msg, repos):
@@ -134,27 +164,29 @@ def recent(conn, now):
         except ValueError:
             p = {}
         out.append({"at": r["at"], "box": r["box"], "outcome": r["verdict"], "repo": p.get("repo"),
-                    "pr": p.get("pr"), "head": p.get("head")})
+                    "pr": p.get("pr"), "head": p.get("head"), "spends": p.get("spends") or "none"})
     return out
 
 
 def limited(rows, box, repo, pr, head, now):
-    """Why this ask is over a limit, or None."""
+    """Why this ask is over a limit, or None. Only `head` outcomes count for
+    the pull request and its head; `head` and `box` outcomes count for the
+    sender's hour."""
     hour = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 3600))
-    spent = [r for r in rows if r["outcome"] in SPENT]
-    same_pr = [r for r in spent if (r["repo"] or "").lower() == repo.lower() and r["pr"] == pr]
+    same_pr = [r for r in rows if r["spends"] == "head"
+               and (r["repo"] or "").lower() == repo.lower() and r["pr"] == pr]
     for r in same_pr:
-        if r["outcome"] in ("started", "refused") and _same_head(r["head"], head):
-            return "this head was already answered (%s at %s): one rerun ask a head" % (r["outcome"], r["at"])
-    if len([r for r in spent if r["box"] == box and r["at"] >= hour]) >= BOX_PER_HOUR:
+        if _same_head(r["head"], head):
+            return "this head was already answered (%s at %s): one rerun a head" % (r["outcome"], r["at"])
+    if len([r for r in rows if r["box"] == box and r["spends"] in ("head", "box") and r["at"] >= hour]) >= BOX_PER_HOUR:
         return "this box asked %d reruns in the last hour, the most it may" % BOX_PER_HOUR
     if len(same_pr) >= PR_PER_DAY:
-        return "#%d had %d rerun asks in the last day, the most it may" % (pr, PR_PER_DAY)
+        return "#%d had %d reruns in the last day, the most it may" % (pr, PR_PER_DAY)
     return None
 
 
 # --------------------------------------------------------------------------
-# the service
+# GitHub reads
 # --------------------------------------------------------------------------
 
 def _gh(method, path, token, body=None):
@@ -164,6 +196,106 @@ def _gh(method, path, token, body=None):
     except engine.EngineError:
         return 0, None
 
+
+def _failed(st):
+    return "error" if st == 0 or st >= 500 else "refused"
+
+
+def _pages(gh, path, token, what):
+    """Every item of a list endpoint, 100 a page, at most MAX_PAGES."""
+    out = []
+    for page in range(1, MAX_PAGES + 1):
+        st, js = gh("GET", "%s%sper_page=100&page=%d" % (path, "&" if "?" in path else "?", page), token)
+        if st != 200 or not isinstance(js, list):
+            raise Refused("%s could not be read (%s)" % (what, st), "error")
+        out.extend(js)
+        if len(js) < 100:
+            return out
+    return out
+
+
+def _marker_head(first, marker):
+    """The SHA a marker line names (ceremony's parse: backtick, case, the hex
+    run, 7-40 long), or ""."""
+    if not first.startswith(marker):
+        return ""
+    rest = first[len(marker):].lstrip("`").lower()
+    m = re.match(r"[0-9a-f]*", rest)
+    sha = m.group(0) if m else ""
+    return sha if 7 <= len(sha) <= 40 else ""
+
+
+def started_here(comments, head, app_login):
+    """A rerun-started marker naming HEAD from a Bot or the App (ceremony's
+    rerun_ask rule: no commenter can make one), or None."""
+    me = (app_login or "").lower()
+    for c in comments:
+        user = (c or {}).get("user") or {}
+        by = (user.get("login") or "").lower()
+        if not (user.get("type") == "Bot" or (me and (by == me or by == me + "[bot]"))):
+            continue
+        sha = _marker_head(((c or {}).get("body") or "").split("\n", 1)[0].rstrip("\r"), STARTED_MARKER)
+        if sha and _same_head(sha, head):
+            return c
+    return None
+
+
+def evidence(comments, author):
+    """(named head, cutoff) from the PR author's comments, newest marker
+    wins, as ci-rerun.sh's evidence_named_head and evidence_marker_time read
+    them."""
+    named, cutoff = "", ""
+    for c in comments:
+        if ((c or {}).get("user") or {}).get("login") != author:
+            continue
+        first = ((c or {}).get("body") or "").split("\n", 1)[0].rstrip("\r")
+        if first.startswith(OWED_MARKER):
+            named, cutoff = _marker_head(first, OWED_MARKER), c.get("created_at") or ""
+    return named, cutoff
+
+
+def pick_run(runs, cutoff, self_name=SELF_WORKFLOW):
+    """The run ci-rerun.sh's pick_run chooses: the newest (by start) run at
+    the head, not this service's own workflow, created before the evidence,
+    that did not succeed (an unconcluded run included); or None."""
+    cands = []
+    for r in runs:
+        if self_name and r.get("name") == self_name:
+            continue
+        made = r.get("created_at") or r.get("run_started_at") or ""
+        if cutoff and not (made and made < cutoff):
+            continue
+        if r.get("conclusion") == "success":
+            continue
+        cands.append(r)
+    cands.sort(key=lambda r: r.get("run_started_at") or r.get("created_at") or "", reverse=True)
+    return cands[0] if cands else None
+
+
+def check_run(wr, head, run):
+    """Refused unless the named run is one the engine reruns for a builder."""
+    if not _same_head(wr.get("head_sha"), head):
+        raise Refused("run %d is at %s, not at the head you named (%s)"
+                      % (run, (wr.get("head_sha") or "?")[:12], head[:12]))
+    if wr.get("event") not in PR_EVENTS:
+        raise Refused("run %d was triggered by %s, not by the pull request: only its own checks are rerun"
+                      % (run, wr.get("event") or "an unknown event"))
+    name = (wr.get("name") or "").lower()
+    path = os.path.basename(wr.get("path") or "").lower()
+    if DENIED_WORKFLOW_RE.search(name) or DENIED_WORKFLOW_RE.search(path):
+        raise Refused("run %d is the %s workflow (%s): release, deploy and housekeeping runs are never "
+                      "rerun for a builder" % (run, wr.get("name") or "?", wr.get("path") or "?"))
+    if wr.get("status") != "completed" or wr.get("conclusion") != "failure":
+        raise Refused("run %d is %s, not a concluded failure: ask again once it fails"
+                      % (run, wr.get("conclusion") or wr.get("status") or "in flight"), gate=3)
+    if wr.get("run_attempt") != 1:
+        raise Refused("run %d is on attempt %s: one rerun a head, and it was spent"
+                      % (run, wr.get("run_attempt")), gate=4, spends="head")
+
+
+# --------------------------------------------------------------------------
+# the service
+# --------------------------------------------------------------------------
 
 class _RepoLock:
     """The repository's maintain lock, flock'd, as ceremony-maintain's
@@ -184,7 +316,7 @@ class _RepoLock:
             except OSError:
                 if time.time() > end:
                     os.close(self.fd)
-                    raise Refused("the repository's maintain lock was held for %ds; ask again" % self.wait, "error")
+                    raise Refused("the repository's maintain lock was held for %ss; ask again" % self.wait, "error")
                 time.sleep(0.2)
 
     def __exit__(self, *exc):
@@ -199,7 +331,7 @@ def prepare(repo):
     try:
         tok = engine.repo_token(repo)
     except engine.EngineError as e:
-        raise Refused(str(e))
+        raise Refused(str(e), "error")
     if tok is None:
         raise Refused("the engine has no GitHub App, so it cannot rerun anything")
     try:
@@ -218,105 +350,127 @@ def prepare(repo):
     return tok, s, cdir, maintain.write_tree(repo, s["conf"])
 
 
-def outcome_of(rc, out):
-    """{"outcome", "gate", "reason", "attempt", "rerun"} from ci-rerun.sh's
-    exit and output."""
+def outcome_of(rc, out, run):
+    """The outcome dict from ci-rerun.sh's exit and output, for the named RUN."""
     m = STARTED_RE.search(out)
     if m:
-        return {"outcome": "started", "gate": None, "attempt": int(m.group(1)), "rerun": int(m.group(3)),
-                "reason": "attempt %s of %s (run %s) started" % (m.group(1), m.group(2), m.group(3))}
+        chosen = int(m.group(3))
+        if chosen != run:
+            # Checked against pick_run before the script ran; a run that
+            # appeared between that read and the script's is said, never
+            # called the rerun that was asked for.
+            return _res("error", "ceremony started run %d (%s), not the run %d you named: read both before "
+                                 "asking again" % (chosen, m.group(2), run), spends="head", rerun=chosen)
+        return _res("started", "attempt %s of %s (run %s) started" % (m.group(1), m.group(2), m.group(3)),
+                    spends="head", attempt=int(m.group(1)), rerun=chosen)
+    if rc != 0 and (NOT_REMOVED in out or NO_START_COMMENT in out):
+        # The rerun-failed-jobs POST came first and succeeded; only the
+        # bookkeeping after it failed.
+        return _res("started", "the rerun started, but ceremony's bookkeeping after it failed (%s)"
+                    % ("the label was not removed" if NOT_REMOVED in out else "no start comment was posted"),
+                    spends="head", rerun=run)
     m = REFUSED_RE.search(out)
     if m:
         gate = GATES.get(m.group(2))
-        return {"outcome": "refused", "gate": gate, "attempt": None, "rerun": None,
-                "reason": "gate %s (%s): %s; ceremony's comment on the PR says what would service it"
-                          % (gate or m.group(2), m.group(2), GATE_WORDS.get(gate, "refused"))}
-    if rc != 0 and ("%s could not be removed" % LABEL in out or "the start comment could not be posted" in out):
-        # The rerun-failed-jobs POST came first and succeeded; only the
-        # bookkeeping after it failed.
-        return {"outcome": "started", "gate": None, "attempt": None, "rerun": None,
-                "reason": "the rerun started, but ceremony's bookkeeping after it failed (%s)"
-                          % ("the label was not removed" if "could not be removed" in out
-                             else "no start comment was posted")}
+        return _res("refused", "gate %s (%s): %s%s" % (gate or m.group(2), m.group(2), GATE_WORDS.get(gate, "refused"),
+                                                      "; ceremony's comment on the PR says more" if rc == 0
+                                                      else "; ceremony could not post its comment"),
+                    gate=gate, spends="head" if gate == 4 else "box")
     last = [ln for ln in out.splitlines() if ln.strip()][-1:] or ["no output"]
-    return {"outcome": "error", "gate": None, "attempt": None, "rerun": None,
-            "reason": "ci-rerun.sh exited %s: %s" % (rc, last[0][:300])}
+    return _res("error", "ci-rerun.sh exited %s: %s" % (rc, last[0][:300]))
+
+
+def _run_script(script, env, tree, timeout):
+    proc = subprocess.Popen(["bash", script], env=env, cwd=tree, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        return proc.returncode, out or ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, 9)
+        except OSError:
+            proc.kill()
+        out, _ = proc.communicate()
+        return 124, (out or "") + "\nci-rerun.sh killed after %ds\n" % timeout
 
 
 def service(repo, pr, head, run, actor, prepare_fn=None, gh=None, timeout=None):
     """Run the pinned ceremony's ci-rerun.sh for one ask. Returns the
     outcome dict; raises Refused for what the engine will not try."""
     gh = gh or _gh
-    tok, _s, cdir, tree = (prepare_fn or prepare)(repo)
+    tok, s, cdir, tree = (prepare_fn or prepare)(repo)
+    token = tok["token"]
     script = os.path.join(cdir, "actions", "ci-rerun", "ci-rerun.sh")
     if not os.path.isfile(script):
-        raise Refused("ceremony %s has no actions/ci-rerun/ci-rerun.sh" % _s.get("pin"))
-    st, pull = gh("GET", "/repos/%s/pulls/%d" % (repo, pr), tok["token"])
-    if st != 200 or not isinstance(pull, dict):
-        raise Refused("#%d could not be read (%s)" % (pr, st), "error" if st == 0 or st >= 500 else "engine")
-    now_head = ((pull.get("head") or {}).get("sha") or "")
-    if not _same_head(now_head, head):
-        raise Refused("#%d's head is %s, not %s: the head moved, so the evidence no longer holds (gate 2)"
-                      % (pr, now_head[:12] or "?", head[:12]), gate=2)
-    author = ((pull.get("user") or {}).get("login") or "")
-    if author.lower() != actor.lower():
-        raise Refused("#%d is %s's, not yours (%s): a builder asks reruns for its own pull requests"
-                      % (pr, author or "someone else", actor))
-    st, wr = gh("GET", "/repos/%s/actions/runs/%d" % (repo, run), tok["token"])
+        raise Refused("ceremony %s has no actions/ci-rerun/ci-rerun.sh" % s.get("pin"))
+
+    def read_pull():
+        st, pull = gh("GET", "/repos/%s/pulls/%d" % (repo, pr), token)
+        if st != 200 or not isinstance(pull, dict):
+            raise Refused("#%d could not be read (%s)" % (pr, st), _failed(st))
+        author = ((pull.get("user") or {}).get("login") or "")
+        if author.lower() != actor.lower():
+            raise Refused("#%d is %s's, not yours (%s): a builder asks reruns for its own pull requests"
+                          % (pr, author or "someone else", actor))
+        now_head = ((pull.get("head") or {}).get("sha") or "")
+        if not _same_head(now_head, head):
+            raise Refused("#%d's head is %s, not %s: the head moved, so the evidence no longer holds"
+                          % (pr, now_head[:12] or "?", head[:12]), gate=2)
+        return pull, author, now_head
+
+    _pull, author, now_head = read_pull()
+    st, wr = gh("GET", "/repos/%s/actions/runs/%d" % (repo, run), token)
     if st != 200 or not isinstance(wr, dict):
-        raise Refused("run %d could not be read in %s (%s)" % (run, repo, st), "error" if st == 0 or st >= 500 else "engine")
-    if not _same_head(wr.get("head_sha"), head):
-        raise Refused("run %d is at %s, not at the head you named (%s)" % (run, (wr.get("head_sha") or "?")[:12], head[:12]))
+        raise Refused("run %d could not be read in %s (%s)" % (run, repo, st), _failed(st))
+    check_run(wr, now_head, run)
+
     with _RepoLock(repo):
         # Read again under the lock: a pass that held it may have serviced a
-        # label the builder set itself (ceremony-maintain's step_rerun), and
-        # a second service at that head would only be refused at gate 4 with
-        # a second comment on the PR.
-        st, comments = gh("GET", "/repos/%s/issues/%d/comments?per_page=100&since=%s"
-                          % (repo, pr, wr.get("created_at") or "1970-01-01T00:00:00Z"), tok["token"])
-        if st != 200 or not isinstance(comments, list):
-            raise Refused("#%d's comments could not be read (%s)" % (pr, st), "error")
-        for c in comments:
-            first = ((c or {}).get("body") or "").split("\n", 1)[0]
-            if first.startswith(STARTED_MARKER) and head[:7] in first:
-                raise Refused("a rerun already started at this head (ceremony's comment on #%d)" % pr)
-        st, pull = gh("GET", "/repos/%s/pulls/%d" % (repo, pr), tok["token"])
-        if st != 200 or not isinstance(pull, dict):
-            raise Refused("#%d could not be read (%s)" % (pr, st), "error")
-        # ci-rerun.sh removes the label once the rerun starts, and fails when
-        # it is not there to remove: a builder that posted its evidence but
-        # not the label is still served. A label the engine set is taken off
-        # again when nothing answered it, so the timer's pass never services
-        # it as the App's own ask.
+        # label the builder set itself (ceremony-maintain's step_rerun).
+        comments = _pages(gh, "/repos/%s/issues/%d/comments" % (repo, pr), token, "#%d's comments" % pr)
+        if started_here(comments, now_head, tok.get("actor")):
+            raise Refused("a rerun already started at this head (ceremony's comment on #%d)" % pr)
+        named, cutoff = evidence(comments, author)
+        if not named or not _same_head(named, now_head):
+            raise Refused("no comment of yours opens with `%s<full-sha>` naming %s: post the evidence, then ask "
+                          "again" % (OWED_MARKER, now_head[:12]) if not named else
+                          "your newest evidence names %s, not the head %s: evidence this head, then ask again"
+                          % (named[:12], now_head[:12]), gate=2)
+        st, runs = gh("GET", "/repos/%s/actions/runs?head_sha=%s&per_page=100" % (repo, now_head), token)
+        if st != 200 or not isinstance(runs, dict):
+            raise Refused("the runs at %s could not be read (%s)" % (now_head[:12], st), "error")
+        chosen = pick_run(runs.get("workflow_runs") or [], cutoff)
+        if chosen is None:
+            raise Refused("no run at %s before your evidence failed: nothing to rerun" % now_head[:12], gate=3)
+        if chosen.get("id") != run:
+            raise Refused("ceremony's gates would pick run %s (%s, %s), the newest unsuccessful run before your "
+                          "evidence, not run %d: ask for that run, or wait for it to conclude"
+                          % (chosen.get("id"), chosen.get("name") or "?", chosen.get("conclusion") or "in flight",
+                             run), gate=3 if chosen.get("conclusion") is None else None)
+        pull, _a, now_head = read_pull()
         names = [(lb or {}).get("name") for lb in (pull.get("labels") or [])]
         added = LABEL not in names
         if added:
-            st, _js = gh("POST", "/repos/%s/issues/%d/labels" % (repo, pr), tok["token"], {"labels": [LABEL]})
+            st, _js = gh("POST", "/repos/%s/issues/%d/labels" % (repo, pr), token, {"labels": [LABEL]})
             if st not in (200, 201):
                 raise Refused("`%s` could not be set on #%d (%s)" % (LABEL, pr, st), "error")
-        env = maintain.child_env(tok)
-        env.update({"REPO": repo, "PR_NUMBER": str(pr), "ACTOR": actor, "EVENT_LABEL": LABEL,
-                    "LABELS_CONF": os.path.join(tree, ".github", "labels.conf"),
-                    "SELF_WORKFLOW": "housekeeping"})
-        proc = subprocess.Popen(["bash", script], env=env, cwd=tree, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        limit = RUN_TIMEOUT_S if timeout is None else timeout
+        res, out = None, ""
         try:
-            out, _ = proc.communicate(timeout=limit)
-            rc = proc.returncode
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, 9)
-            except OSError:
-                proc.kill()
-            out, _ = proc.communicate()
-            rc = 124
-            out = (out or "") + "\nci-rerun.sh killed after %ds\n" % limit
-        res = outcome_of(rc, out or "")
-        if added and res["outcome"] == "error":
-            gh("DELETE", "/repos/%s/issues/%d/labels/%s" % (repo, pr, LABEL), tok["token"])
-    if res["outcome"] == "started" and res["rerun"] not in (None, run):
-        res["reason"] += "; the run ceremony's gates chose is %d, not the %d you named" % (res["rerun"], run)
+            env = maintain.child_env(tok)
+            env.update({"REPO": repo, "PR_NUMBER": str(pr), "ACTOR": actor, "EVENT_LABEL": LABEL,
+                        "LABELS_CONF": os.path.join(tree, ".github", "labels.conf"),
+                        "SELF_WORKFLOW": SELF_WORKFLOW})
+            rc, out = _run_script(script, env, tree, RUN_TIMEOUT_S if timeout is None else timeout)
+            res = outcome_of(rc, out, run)
+        finally:
+            # The label goes when the script did not take it off itself: one
+            # the engine set and nothing serviced, or one a started rerun's
+            # bookkeeping failed to remove. Never a label the builder set and
+            # a refusal left standing (ceremony's D4).
+            clean_start = res is not None and res["outcome"] == "started"
+            if (added and not clean_start) or (NOT_REMOVED in out):
+                gh("DELETE", "/repos/%s/issues/%d/labels/%s" % (repo, pr, LABEL), token)
     return res
 
 
@@ -325,13 +479,27 @@ def service(repo, pr, head, run, actor, prepare_fn=None, gh=None, timeout=None):
 # --------------------------------------------------------------------------
 
 def _login_of(box):
-    """The sender's GitHub login: the pool's gh entry, then its stored identity."""
+    """The sender's GitHub login from the host's credential pool (its gh
+    entry's members), never from anything the box wrote; "" when unknown."""
     try:
-        from floor import panel
         from floor.pool import pool_snapshot
-        return panel._logins(pool_snapshot()).get(box) or ""
+        snap = pool_snapshot()
     except Exception:                                       # noqa: BLE001
         return ""
+    return logins_from_pool(snap).get(box, "")
+
+
+def logins_from_pool(snap):
+    out = {}
+    if not isinstance(snap, dict) or snap.get("error"):
+        return out
+    for e in snap.get("entries") or []:
+        if e.get("service") != "gh" or not e.get("login"):
+            continue
+        for m in e.get("members") or []:
+            if m.get("box"):
+                out[m["box"]] = e["login"]
+    return out
 
 
 def reply_body(msg_id, res, ask):
@@ -347,13 +515,23 @@ def reply_body(msg_id, res, ask):
     return text
 
 
+def answered(box, msg_id, path=None):
+    from floor import store as fleet_store
+    conn = fleet_store.connect(path)
+    try:
+        return conn.execute("SELECT 1 FROM events WHERE kind='rerun-outcome' AND box=? AND msg_id=?",
+                            (box, msg_id)).fetchone() is not None
+    finally:
+        conn.close()
+
+
 def record(box, msg_id, res, ask, path=None):
     """The outcome in the event log and the reply it owes, in one
     transaction: exactly once on (rerun-outcome, box, message id)."""
     from floor import store as fleet_store
     text = reply_body(msg_id, res, ask)
-    payload = json.dumps(dict(ask, gate=res.get("gate"), attempt=res.get("attempt"), rerun=res.get("rerun")),
-                         sort_keys=True)
+    payload = json.dumps(dict(ask, gate=res.get("gate"), attempt=res.get("attempt"), rerun=res.get("rerun"),
+                              spends=res.get("spends") or "none"), sort_keys=True)
     conn = fleet_store.connect(path)
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -374,8 +552,11 @@ def record(box, msg_id, res, ask, path=None):
 
 def handle(box, msg_id, msg, repos=None, login_of=None, service_fn=None, path=None, now=None):
     """One rerun ask, end to end. Returns the outcome dict (also recorded and
-    replied). Never raises for what the ask or GitHub did."""
+    replied), or None when this ask was already answered. Never raises for
+    what the ask or GitHub did."""
     from floor import store as fleet_store
+    if answered(box, msg_id, path):
+        return None
     now = time.time() if now is None else now
     ask = {}
     try:
@@ -390,24 +571,34 @@ def handle(box, msg_id, msg, repos=None, login_of=None, service_fn=None, path=No
             raise Refused(why, "limited")
         actor = (login_of or _login_of)(box)
         if not actor:
-            raise Refused("the host does not know %s's GitHub login (its gh pool entry or identity)" % box)
+            raise Refused("the host doesn't know %s's GitHub login: no gh entry of the credential pool names "
+                          "this box" % box)
         res = (service_fn or service)(repo, pr, head, run, actor)
     except Refused as e:
-        # Refused before ceremony's gates ran: `refused` when the engine
-        # decided it, `error` when something failed. A malformed or limited
-        # ask is said as refused and recorded apart, so it counts toward no
-        # limit.
-        outcome = {"engine": "refused", "error": "error", "invalid": "invalid", "limited": "limited"}[e.kind]
-        res = {"outcome": outcome, "gate": e.gate, "attempt": None, "rerun": None, "reason": str(e)}
+        res = _res(e.kind, str(e), gate=e.gate, spends=e.spends)
     except Exception as e:                                  # noqa: BLE001
-        res = {"outcome": "error", "gate": None, "attempt": None, "rerun": None,
-               "reason": "%s: %s" % (type(e).__name__, e)}
-    shown = dict(res)
+        res = _res("error", "%s: %s" % (type(e).__name__, e))
+    stored = dict(res)
+    if stored["outcome"] in ("invalid", "limited"):
+        # Said as refused; recorded apart, so it counts toward no limit.
+        stored["reason"] = "%s: %s" % (stored["outcome"], stored["reason"])
+    record(box, msg_id, stored, ask, path=path)
+    shown = dict(stored)
     if shown["outcome"] in ("invalid", "limited"):
-        shown["reason"] = "%s: %s" % (shown["outcome"], shown["reason"])
         shown["outcome"] = "refused"
-    record(box, msg_id, dict(res, reason=shown["reason"]), ask, path=path)
     return shown
+
+
+def _job(box, msg_id, msg, handler):
+    ask = {k: msg.get(k) for k in ("repo", "ref") if isinstance(msg.get(k), str)}
+
+    def job():
+        res = handler(box, msg_id, msg)
+        if res is None:
+            return "%s's rerun %s was already answered" % (box, msg_id)
+        return "%s %s: rerun from %s %s — %s" % (ask.get("repo", "?"), ask.get("ref", "?"), box,
+                                                  res["outcome"], res.get("reason") or "")
+    return job
 
 
 def on_message(box, mtype, msg, msg_id=None, asks=None, handler=None):
@@ -416,11 +607,37 @@ def on_message(box, mtype, msg, msg_id=None, asks=None, handler=None):
     if mtype != TYPE or not isinstance(msg, dict) or not msg_id:
         return False
     asks = asks or maintain.asks()
-    handler = handler or handle
-    ask = {k: msg.get(k) for k in ("repo", "ref") if isinstance(msg.get(k), str)}
+    return asks.submit(("rerun", box, msg_id), _job(box, msg_id, msg, handler or handle),
+                       "%s's rerun %s" % (box, msg_id))
 
-    def job():
-        res = handler(box, msg_id, msg)
-        return "%s %s: rerun from %s %s — %s" % (ask.get("repo", "?"), ask.get("ref", "?"), box,
-                                                  res["outcome"], res.get("reason") or "")
-    return asks.submit(("rerun", box, msg_id), job, "%s's rerun %s" % (box, msg_id))
+
+def recover(asks=None, handler=None, path=None, now=None):
+    """At the floor's start: every accepted rerun ask with no outcome yet is
+    queued again (the worker's queue is memory, and a restart empties it).
+    One older than RECOVER_S is answered `error` instead: its evidence is
+    stale. Returns the number queued."""
+    from floor import store as fleet_store
+    now = time.time() if now is None else now
+    conn = fleet_store.connect(path)
+    try:
+        rows = conn.execute(
+            "SELECT e.at, e.box, e.msg_id, e.payload FROM events e WHERE e.kind='bus-message' AND e.type=?"
+            " AND e.verdict='accepted' AND NOT EXISTS (SELECT 1 FROM events o WHERE o.kind='rerun-outcome'"
+            " AND o.box=e.box AND o.msg_id=e.msg_id) ORDER BY e.seq", (TYPE,)).fetchall()
+    finally:
+        conn.close()
+    oldest = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - RECOVER_S))
+    queued = 0
+    for r in rows:
+        try:
+            msg = json.loads(r["payload"] or "{}")
+        except ValueError:
+            msg = {}
+        if r["at"] < oldest or not isinstance(msg, dict):
+            record(r["box"], r["msg_id"], _res("error", "the floor restarted before this ask was answered, and it "
+                                                        "is now too old to act on: ask again", spends="none"),
+                   {}, path=path)
+            continue
+        if on_message(r["box"], TYPE, msg, r["msg_id"], asks=asks, handler=handler):
+            queued += 1
+    return queued

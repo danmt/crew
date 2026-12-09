@@ -191,7 +191,9 @@ box                                       host (the floor, fleet-floor/server/fl
   shared/docs/host-maintenance.md, "The boards the engine keeps"). A
   `rerun` ask (builders only: `repo`, `ref`, `head`, `run`) runs the pinned
   ceremony's `ci-rerun.sh` instead (`floor/rerun.py`), and its outcome comes
-  back as `inbox/new/<id>.reply`. Hooks get the message id as well. A hook's
+  back as `inbox/new/<id>.reply` (`wait-for.sh reply <id>` waits for it).
+  Hooks get the message id as well. Rerun asks not yet answered are
+  re-queued from the event log when the floor starts. A hook's
   failure is logged and costs nothing else.
 - **Off switch.** `CREW_BUS=0` in the floor's environment turns the
   collector off.

@@ -772,6 +772,11 @@ def serve(bind, port, user, password, interval):
             rerun.register()
             fleet.on_box_up.append(bus.Bus(on_accept=[maintain.asks().from_message,
                                                       rerun.on_message]).start().poke)
+            # Rerun asks accepted before a restart and not yet answered.
+            try:
+                rerun.recover()
+            except Exception as e:                          # noqa: BLE001
+                print("floor: rerun asks could not be recovered: %s: %s" % (type(e).__name__, e), file=sys.stderr)
 
     httpd = ThreadingHTTPServer((bind, port), Handler)
     httpd.daemon_threads = True

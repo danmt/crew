@@ -2967,7 +2967,7 @@ _builder_repo() {
             CHECKS="${red_checks:-unknown}" WT_RULES="$wt_rules" \
             ROUND_RULES="$round_rules" \
             HANDOFF_BLOCK="$red_handoff" WAIT_RULES="$wait_rules" \
-            BIN="$BIN_DIR" DUTY="$DUTY_DIR")"
+            BIN="$BIN_DIR")"
         if [ "${RUN_SESSION_RC:-1}" -eq 0 ]; then
           local settled_json
           settled_json="$(gh pr view "$red_num" -R "$R" \

@@ -4,17 +4,21 @@ answers, and the pinned ceremony's actions/ci-rerun/ci-rerun.sh is a stub
 that records how it was run and prints ceremony 0.8.0's own outcome lines.
 
 Covered: the registry (builders only, every field); reading the ask; the
-limits (one answered ask a head, a box's hour, a pull request's day; a
-malformed or limited ask spends none); the engine's own refusals (not
-driver=crew, not the sender's pull request, the head moved, the run at
-another head); the label set when the builder has not, and taken off when
-nothing answered it; ci-rerun.sh's environment (the App's token, the
-sender's login as ACTOR, no Actions variables); its outcome read (started,
-refused with the gate, error, a started rerun whose bookkeeping failed, a
-script killed at its timeout); the repository's maintain lock; the outcome
-recorded once with its reply in the sender's inbox; the accept hook (a rerun
-ask queued on the engine's one worker, never also a ceremony-maintain pass);
-and the message id the bus hands its hooks.
+limits (a rerun or gate 4 spends the head and the pull request's day; the
+engine's refusals, the retryable gates 2 and 3, and errors spend only the
+sender's hour, so no builder can lock another's pull request out; a
+malformed or limited ask spends nothing); the run ceremony's pick_run would
+choose, and the evidence it reads; the named run verified (at the head, a
+pull-request event, never a release, deploy or housekeeping workflow, a
+concluded first-attempt failure, the one ceremony would pick); a started
+marker read only from a Bot or the App, past the first page; the label set
+when the builder has not, and taken off whenever the script did not (a
+refusal, an error, a timeout, a script that never ran, a start whose
+bookkeeping failed); ci-rerun.sh's environment; its outcome read (a run
+other than the named one is never called started); the repository's
+maintain lock; the sender's login from the host's pool only; the outcome
+recorded once with its reply; the accept hook; the message id the bus hands
+its hooks; and a restart, which re-queues every unanswered ask.
 """
 
 import base64
@@ -84,6 +88,9 @@ case "$(cat "$CI_RERUN_CTL")" in
   verdict) echo "ci-rerun: refused at $(printf a%.0s {1..40}): gate verdict (actor=builder-1 evidence=aaaa run=555 conclusion=cancelled attempt=1)"
            echo "::warning::ci-rerun: refused" ;;
   actor)   echo "ci-rerun: refused at $(printf a%.0s {1..40}): gate actor (actor=builder-1)" ;;
+  allow)   echo "ci-rerun: refused at $(printf a%.0s {1..40}): gate allowance (attempt=2)" ;;
+  nocomm)  echo "ci-rerun: refused at $(printf a%.0s {1..40}): gate verdict (run=555)"
+           echo "ci-rerun: the refusal comment could not be posted" >&2; exit 1 ;;
   nolabel) echo "ci-rerun: rerun-owed could not be removed" >&2; exit 1 ;;
   apifail) echo "ci-rerun: the rerun of 555 could not be started" >&2; exit 1 ;;
   sleep)   exec sleep 30 ;;
@@ -93,31 +100,55 @@ esac
 os.environ["CI_RERUN_LOG"] = LOG
 os.environ["CI_RERUN_CTL"] = CTL
 TOK = {"token": "ghs_APP", "actor": "crew-engine[bot]"}
+EVIDENCE_AT = "2026-12-09T10:00:00Z"
 
 
 def fake_prepare(repo):
     return TOK, {"driver": "crew", "pin": "0.8.0"}, CER, TREE
 
 
-class GH:
-    """GitHub, answered: the pull request, the run, the label writes."""
+def comment(body, login="builder-1", kind="User", at=EVIDENCE_AT):
+    return {"user": {"login": login, "type": kind}, "body": body, "created_at": at}
 
-    def __init__(self, head=HEAD, author="builder-1", labels=(), run_head=HEAD, pr_status=200, run_status=200,
-                 label_status=200, comments=(), comments_status=200):
+
+def wrun(rid=555, name="ci", path=".github/workflows/ci.yml", event="pull_request", conclusion="failure",
+         attempt=1, head=HEAD, made="2026-12-09T09:00:00Z", status="completed"):
+    return {"id": rid, "name": name, "path": path, "event": event, "status": status, "conclusion": conclusion,
+            "run_attempt": attempt, "head_sha": head, "created_at": made, "run_started_at": made}
+
+
+EVID = comment("\U0001f501 rerun owed at head `%s`\n\ninfra: 429 on checkout" % HEAD)
+
+
+class GH:
+    """GitHub, answered: the pull request, the run, the runs at the head,
+    the comments (paged), the label writes."""
+
+    def __init__(self, head=HEAD, author="builder-1", labels=(), run=None, runs=None, comments=None,
+                 pr_status=200, run_status=200, label_status=200, comments_status=200, runs_status=200):
         self.calls = []
-        self.comments, self.comments_status = list(comments), comments_status
-        self.head, self.author, self.labels, self.run_head = head, author, list(labels), run_head
+        self.head, self.author, self.labels = head, author, list(labels)
+        self.run = run or wrun()
+        self.runs = runs if runs is not None else [
+            self.run, wrun(rid=600, name="housekeeping", conclusion=None, status="in_progress",
+                           made="2026-12-09T10:00:05Z"), wrun(rid=400, name="lint", conclusion="success",
+                                                             made="2026-12-09T09:30:00Z")]
+        self.comments = comments if comments is not None else [EVID]
         self.pr_status, self.run_status, self.label_status = pr_status, run_status, label_status
+        self.comments_status, self.runs_status = comments_status, runs_status
 
     def __call__(self, method, path, token, body=None):
         self.calls.append((method, path, token, body))
         if method == "GET" and "/comments?" in path:
-            return self.comments_status, [{"body": b} for b in self.comments]
+            page = int(path.rsplit("page=", 1)[1])
+            return self.comments_status, self.comments[(page - 1) * 100:page * 100]
         if method == "GET" and "/pulls/" in path:
             return self.pr_status, {"head": {"sha": self.head}, "user": {"login": self.author},
                                     "labels": [{"name": n} for n in self.labels]}
+        if method == "GET" and "/actions/runs?" in path:
+            return self.runs_status, {"workflow_runs": self.runs}
         if method == "GET" and "/actions/runs/" in path:
-            return self.run_status, {"id": 555, "head_sha": self.run_head}
+            return self.run_status, self.run
         if method == "POST" and path.endswith("/labels"):
             return self.label_status, []
         if method == "DELETE":
@@ -126,6 +157,10 @@ class GH:
 
     def writes(self):
         return [(m, p) for m, p, _t, _b in self.calls if m != "GET"]
+
+
+ADD = ("POST", "/repos/acme/site/issues/12/labels")
+DEL = ("DELETE", "/repos/acme/site/issues/12/labels/rerun-owed")
 
 
 def ctl(mode):
@@ -144,11 +179,13 @@ def svc(gh=None, **kw):
 
 
 def raised(fn):
+    """(kind, reason, gate, spends) of the Refused FN raised, or a tuple that
+    says it did not: never None, so a test reads a refusal explicitly."""
     try:
-        fn()
+        got = fn()
     except rerun.Refused as e:
-        return (e.kind, str(e), e.gate)
-    return None
+        return (e.kind, str(e), e.gate, e.spends)
+    return ("NOT REFUSED", repr(got), None, None)
 
 
 try:
@@ -170,91 +207,195 @@ try:
     for name, bad in (("foreign-repo", {"repo": "else/where"}), ("an-issue", {"ref": "issue/12"}),
                       ("no-item", {"ref": "main"}), ("short-head", {"head": "abc"}), ("hex-only", {"head": "z" * 40}),
                       ("run-not-digits", {"run": "55a"}), ("run-zero", {"run": "0"}), ("repo-shape", {"repo": "nope"})):
-        t("parse-refuses-%s" % name, "invalid", (raised(lambda: rerun.parse(dict(good, **bad), REPOS)) or [None])[0])
+        t("parse-refuses-%s" % name, ("invalid", "none"),
+          (lambda r: (r[0], r[3]))(raised(lambda: rerun.parse(dict(good, **bad), REPOS))))
 
     # --- the limits --------------------------------------------------------------------------
     now = time.time()
 
-    def row(box="b1", outcome="started", pr=12, head=HEAD, ago=60, repo="acme/site"):
-        return {"at": store.now_iso(now - ago), "box": box, "outcome": outcome, "repo": repo, "pr": pr, "head": head}
+    def row(box="b1", outcome="started", pr=12, head=HEAD, ago=60, repo="acme/site", spends="head"):
+        return {"at": store.now_iso(now - ago), "box": box, "outcome": outcome, "repo": repo, "pr": pr, "head": head,
+                "spends": spends}
 
     t("limit-none-when-fresh", None, rerun.limited([], "b1", "acme/site", 12, HEAD, now))
-    t("limit-one-answered-ask-a-head", True,
-      "already answered" in (rerun.limited([row(outcome="refused")], "b2", "acme/site", 12, HEAD[:9], now) or ""))
-    t("limit-an-error-may-be-asked-again", None, rerun.limited([row(outcome="error")], "b1", "acme/site", 12, HEAD, now))
+    t("limit-one-rerun-a-head", True,
+      "already answered" in (rerun.limited([row()], "b2", "acme/site", 12, HEAD[:9], now) or ""))
+    t("limit-a-box-refusal-never-touches-the-head", None,
+      rerun.limited([row(box="b2", outcome="refused", spends="box")], "b1", "acme/site", 12, HEAD, now))
+    t("limit-an-error-never-touches-the-head", None,
+      rerun.limited([row(outcome="error", spends="box")], "b1", "acme/site", 12, HEAD, now))
     t("limit-a-new-head-may-ask", None, rerun.limited([row()], "b1", "acme/site", 12, OTHER, now))
     t("limit-same-head-other-repo-is-not-it", None,
       rerun.limited([row(repo="acme/else")], "b1", "acme/site", 12, HEAD, now))
-    hour = [row(pr=20 + i, head=str(i) * 40) for i in range(rerun.BOX_PER_HOUR)]
-    t("limit-a-box-an-hour", True, "in the last hour" in (rerun.limited(hour, "b1", "acme/site", 12, HEAD, now) or ""))
+    hour = [row(pr=20 + i, head=str(i) * 40, spends="box", outcome="refused") for i in range(rerun.BOX_PER_HOUR)]
+    t("limit-a-box-an-hour-counts-its-refusals", True,
+      "in the last hour" in (rerun.limited(hour, "b1", "acme/site", 12, HEAD, now) or ""))
     t("limit-the-hour-is-the-box's", None, rerun.limited(hour, "b2", "acme/site", 12, HEAD, now))
     t("limit-the-hour-passes", None,
       rerun.limited([dict(r, at=store.now_iso(now - 3700)) for r in hour], "b1", "acme/site", 12, HEAD, now))
-    day = [row(outcome="error", ago=4000 + i, head=str(i) * 40) for i in range(rerun.PR_PER_DAY)]
+    day = [row(ago=4000 + i, head=str(i) * 40) for i in range(rerun.PR_PER_DAY)]
     t("limit-a-pr-a-day", True, "in the last day" in (rerun.limited(day, "b9", "acme/site", 12, HEAD, now) or ""))
-    junk = [row(outcome=o, head=str(i) * 40) for i, o in enumerate(["invalid", "limited"] * 5)]
+    fakes = [row(box="b2", ago=4000 + i, head=str(i) * 40, outcome="refused", spends="box") for i in range(9)]
+    t("limit-fake-heads-never-burn-the-pr's-day", None, rerun.limited(fakes, "b1", "acme/site", 12, HEAD, now))
+    junk = [row(outcome=o, head=str(i) * 40, spends="none") for i, o in enumerate(["invalid", "limited"] * 5)]
     t("limit-refused-before-work-spends-nothing", None, rerun.limited(junk, "b1", "acme/site", 12, HEAD, now))
+
+    # --- what ceremony would pick -------------------------------------------------------------
+    t("pick-the-newest-unsuccessful-before-the-evidence", 555, rerun.pick_run(GH().runs, EVIDENCE_AT)["id"])
+    t("pick-an-in-flight-run-is-a-candidate", 556, rerun.pick_run(
+        GH().runs + [wrun(rid=556, conclusion=None, status="in_progress", made="2026-12-09T09:30:00Z")],
+        EVIDENCE_AT)["id"])
+    t("pick-never-its-own-workflow", None, rerun.pick_run([wrun(name="housekeeping")], EVIDENCE_AT))
+    t("pick-nothing-after-the-evidence", None, rerun.pick_run([wrun(made="2026-12-09T11:00:00Z")], EVIDENCE_AT))
+    t("pick-no-cutoff-filters-nothing", 555, rerun.pick_run([wrun(made="")], "")["id"])
+    t("evidence-newest-marker-wins", ("b" * 40, "2026-12-09T11:00:00Z"), rerun.evidence(
+        [EVID, comment("\U0001f501 rerun owed at head %s" % OTHER, at="2026-12-09T11:00:00Z"),
+         comment("\U0001f501 rerun owed at head %s" % HEAD, login="reviewer")], "builder-1"))
+    t("evidence-an-abbreviated-sha", "aaaaaaa", rerun.evidence([comment("\U0001f501 rerun owed at head aaaaaaa.")],
+                                                              "builder-1")[0])
 
     # --- the service -------------------------------------------------------------------------
     ctl("started")
     g = GH()
     res = svc(g)
     env = logged()
-    t("service-started", ("started", None, 2, 555), (res["outcome"], res["gate"], res["attempt"], res["rerun"]))
+    t("service-started", ("started", None, 2, 555, "head"),
+      (res["outcome"], res["gate"], res["attempt"], res["rerun"], res["spends"]))
     t("service-runs-in-the-tree", TREE, env.get("PWD"))
     t("service-env", {"REPO": "acme/site", "PR_NUMBER": "12", "ACTOR": "builder-1", "EVENT_LABEL": "rerun-owed",
                       "LABELS_CONF": os.path.join(TREE, ".github", "labels.conf"), "SELF_WORKFLOW": "housekeeping",
                       "GH_TOKEN": "ghs_APP"},
       {k: v for k, v in env.items() if k != "PWD"})
-    t("service-sets-the-label-the-builder-did-not", [("POST", "/repos/acme/site/issues/12/labels")], g.writes())
+    t("service-sets-the-label-the-builder-did-not-and-ceremony-took-it", [ADD], g.writes())
     t("service-with-the-app-token", {"ghs_APP"}, {c[2] for c in g.calls})
     ctl("started")
     g = GH(labels=["rerun-owed"])
     svc(g)
     t("service-a-label-already-there-is-left", [], g.writes())
     ctl("other")
-    t("service-says-another-run-was-chosen", True, "not the 555 you named" in svc()["reason"])
+    g = GH()
+    res = svc(g)
+    t("service-another-run-started-is-never-called-started", ("error", True, "head", 556),
+      (res["outcome"], "not the run 555 you named" in res["reason"], res["spends"], res["rerun"]))
 
     ctl("verdict")
-    res = svc()
-    t("service-refused-names-the-gate", ("refused", 3, True), (res["outcome"], res["gate"], "verdict" in res["reason"]))
+    g = GH()
+    res = svc(g)
+    t("service-refused-names-the-gate", ("refused", 3, True, "box"),
+      (res["outcome"], res["gate"], "verdict" in res["reason"], res["spends"]))
+    t("service-a-refused-label-of-its-own-is-taken-off", [ADD, DEL], g.writes())
+    ctl("verdict")
+    g = GH(labels=["rerun-owed"])
+    svc(g)
+    t("service-the-builder's-label-stays-on-a-refusal", [], g.writes())
     ctl("actor")
-    t("service-refused-gate-1", 1, svc()["gate"])
+    t("service-refused-gate-1", (1, "box"), (lambda r: (r["gate"], r["spends"]))(svc()))
+    ctl("allow")
+    t("service-gate-4-spends-the-head", (4, "head"), (lambda r: (r["gate"], r["spends"]))(svc()))
+    ctl("nocomm")
+    g = GH()
+    res = svc(g)
+    t("service-a-refusal-it-could-not-say-takes-its-label-off", ("refused", True, [ADD, DEL]),
+      (res["outcome"], "could not post" in res["reason"], g.writes()))
     ctl("missing")
     g = GH()
     res = svc(g)
-    t("service-error-says-the-exit", ("error", True), (res["outcome"], "exited 2" in res["reason"]))
-    t("service-an-unanswered-label-of-its-own-is-taken-off",
-      [("POST", "/repos/acme/site/issues/12/labels"), ("DELETE", "/repos/acme/site/issues/12/labels/rerun-owed")],
-      g.writes())
+    t("service-error-says-the-exit", ("error", True, "box"), (res["outcome"], "exited 2" in res["reason"], res["spends"]))
+    t("service-an-unanswered-label-of-its-own-is-taken-off", [ADD, DEL], g.writes())
     ctl("missing")
     g = GH(labels=["rerun-owed"])
     svc(g)
     t("service-the-builder's-label-is-never-taken-off", [], g.writes())
     ctl("nolabel")
-    t("service-started-though-bookkeeping-failed", ("started", True),
-      (lambda r: (r["outcome"], "label was not removed" in r["reason"]))(svc()))
+    g = GH(labels=["rerun-owed"])
+    res = svc(g)
+    t("service-started-though-bookkeeping-failed", ("started", True, "head"),
+      (res["outcome"], "label was not removed" in res["reason"], res["spends"]))
+    t("service-a-label-a-start-left-is-taken-off", [DEL], g.writes())
     ctl("apifail")
     t("service-the-api-refusing-is-an-error", "error", svc()["outcome"])
     ctl("sleep")
     began = time.time()
-    res = svc(timeout=1)
-    t("service-killed-at-its-timeout", ("error", True, True),
-      (res["outcome"], "killed after 1s" in res["reason"], time.time() - began < 10))
-
+    g = GH()
+    res = svc(g, timeout=1)
+    t("service-killed-at-its-timeout", ("error", True, True, [ADD, DEL]),
+      (res["outcome"], "killed after 1s" in res["reason"], time.time() - began < 10, g.writes()))
     ctl("started")
-    t("service-not-the-senders-pr", "engine", (raised(lambda: svc(GH(author="someone"))) or [None])[0])
-    t("service-head-moved-is-gate-2", ("engine", 2), (lambda r: (r[0], r[2]))(raised(lambda: svc(GH(head=OTHER)))))
-    t("service-run-at-another-head", True, "not at the head you named" in raised(lambda: svc(GH(run_head=OTHER)))[1])
-    t("service-run-unknown", "engine", raised(lambda: svc(GH(run_status=404)))[0])
+    g = GH()
+    real_popen = rerun.subprocess.Popen
+
+    def no_popen(*a, **kw):
+        raise OSError("no bash")
+    rerun.subprocess.Popen = no_popen
+    try:
+        boom = None
+        try:
+            svc(g)
+        except OSError as e:
+            boom = str(e)
+    finally:
+        rerun.subprocess.Popen = real_popen
+    t("service-a-script-that-never-ran-takes-its-label-off", ("no bash", [ADD, DEL]), (boom, g.writes()))
+
+    # The engine's own refusals: nothing runs, nothing is written, and they
+    # spend only the sender's hour.
+    ctl("started")
+    t("service-not-the-senders-pr", ("refused", "box", True),
+      (lambda r: (r[0], r[3], "not yours" in r[1]))(raised(lambda: svc(GH(author="someone")))))
+    t("service-head-moved-is-gate-2", ("refused", 2, "box"),
+      (lambda r: (r[0], r[2], r[3]))(raised(lambda: svc(GH(head=OTHER)))))
+    t("service-run-at-another-head", True, "not at the head you named" in raised(lambda: svc(GH(run=wrun(head=OTHER))))[1])
+    t("service-run-not-a-pr-event", True,
+      "triggered by push" in raised(lambda: svc(GH(run=wrun(event="push"))))[1])
+    t("service-a-release-workflow-is-refused", True,
+      "never rerun for a builder" in raised(lambda: svc(GH(run=wrun(name="Release", path=".github/workflows/release.yml"))))[1])
+    t("service-a-deploy-workflow-is-refused-by-file", True,
+      "never rerun for a builder" in raised(lambda: svc(GH(run=wrun(name="preview", path=".github/workflows/deploy-preview.yml"))))[1])
+    t("service-housekeeping-is-refused", True,
+      "never rerun for a builder" in raised(lambda: svc(GH(run=wrun(name="housekeeping", event="pull_request_target"))))[1])
+    t("service-a-word-inside-a-name-is-not-it", "started",
+      svc(GH(run=wrun(name="unpublished-tests", path=".github/workflows/tests.yml")))["outcome"])
+    ctl("started")
+    t("service-run-in-flight-is-gate-3-retryable", ("refused", 3, "box"),
+      (lambda r: (r[0], r[2], r[3]))(raised(lambda: svc(GH(run=wrun(conclusion=None, status="in_progress"))))))
+    t("service-run-cancelled-is-gate-3", 3, raised(lambda: svc(GH(run=wrun(conclusion="cancelled"))))[2])
+    t("service-run-rerun-already-spends-the-head", (4, "head"),
+      (lambda r: (r[2], r[3]))(raised(lambda: svc(GH(run=wrun(attempt=2))))))
+    t("service-run-unknown", "refused", raised(lambda: svc(GH(run_status=404)))[0])
     t("service-github-down-is-an-error", "error", raised(lambda: svc(GH(pr_status=0)))[0])
     t("service-label-write-refused", "error", raised(lambda: svc(GH(label_status=403)))[0])
     t("service-comments-unread-is-an-error", "error", raised(lambda: svc(GH(comments_status=502)))[0])
+    t("service-runs-unread-is-an-error", "error", raised(lambda: svc(GH(runs_status=502)))[0])
+    t("service-no-evidence-is-gate-2-retryable", ("refused", 2, "box", True),
+      (lambda r: (r[0], r[2], r[3], "post the evidence" in r[1]))(raised(lambda: svc(GH(comments=[])))))
+    t("service-evidence-of-another-head-is-gate-2", 2, raised(lambda: svc(GH(comments=[
+        comment("\U0001f501 rerun owed at head %s" % OTHER)])))[2])
+    t("service-a-reviewer's-evidence-is-not-the-author's", 2, raised(lambda: svc(GH(comments=[
+        comment(EVID["body"], login="reviewer")])))[2])
+    sibling = wrun(rid=556, name="e2e", made="2026-12-09T09:30:00Z")
+    t("service-ceremony-would-pick-another-run", ("refused", True),
+      (lambda r: (r[0], "would pick run 556" in r[1]))(raised(lambda: svc(GH(runs=[wrun(), sibling])))))
+    t("service-a-sibling-in-flight-is-gate-3", 3, raised(lambda: svc(GH(runs=[wrun(), dict(
+        sibling, conclusion=None, status="in_progress")])))[2])
+    t("service-no-run-before-the-evidence-is-gate-3", ("refused", 3, "box"),
+      (lambda r: (r[0], r[2], r[3]))(raised(lambda: svc(GH(runs=[wrun(made="2026-12-09T11:00:00Z")])))))
     t("service-refusals-run-nothing", "", open(LOG).read())
+
+    # A started marker blocks only from a Bot or the App, and past page one.
     started = "\U0001f501 rerun started at head `%s`\n\nattempt 2" % HEAD
-    t("service-a-rerun-a-pass-started-is-not-asked-twice", True,
-      "already started" in raised(lambda: svc(GH(comments=["\U0001f501 rerun owed at head " + HEAD, started])))[1])
-    t("service-a-start-at-another-head-is-not-it", "started", svc(GH(comments=[started.replace(HEAD, OTHER)]))["outcome"])
+    t("service-a-bot's-start-is-not-asked-twice", True,
+      "already started" in raised(lambda: svc(GH(comments=[EVID, comment(started, login="crew-engine[bot]",
+                                                                         kind="Bot")])))[1])
+    t("service-the-app's-start-counts-by-login", True,
+      "already started" in raised(lambda: svc(GH(comments=[EVID, comment(started, login="crew-engine[bot]")])))[1])
+    filler = [comment("chatter %d" % i, login="someone") for i in range(150)]
+    t("service-a-start-on-page-two-is-read", True,
+      "already started" in raised(lambda: svc(GH(comments=filler + [EVID, comment(started, login="x", kind="Bot")])))[1])
+    t("service-evidence-on-page-two-is-read", "started", svc(GH(comments=filler + [EVID]))["outcome"])
+    t("service-a-user's-fake-start-blocks-nothing", "started",
+      svc(GH(comments=[EVID, comment(started, login="mallory")]))["outcome"])
+    t("service-a-start-at-another-head-is-not-it", "started",
+      svc(GH(comments=[EVID, comment(started.replace(HEAD, OTHER), login="b", kind="Bot")]))["outcome"])
 
     # The repository's maintain lock: a pass holding it holds the ask off.
     lock = maintain._path("locks", maintain.repo_key("acme/site") + ".lock")
@@ -262,7 +403,7 @@ try:
     fd = os.open(lock, os.O_RDWR | os.O_CREAT)
     fcntl.flock(fd, fcntl.LOCK_EX)
     rerun.LOCK_WAIT_S = 0.5
-    t("service-waits-for-the-maintain-lock", "error", (raised(lambda: svc()) or [None])[0])
+    t("service-waits-for-the-maintain-lock", ("error", "box"), (lambda r: (r[0], r[3]))(raised(lambda: svc())))
     fcntl.flock(fd, fcntl.LOCK_UN)
     os.close(fd)
     t("service-after-the-lock", "started", svc()["outcome"])
@@ -273,21 +414,36 @@ try:
     t("prepare-no-app", True, "no GitHub App" in raised(lambda: rerun.prepare("acme/site"))[1])
     rerun.engine.repo_token = lambda repo, deadline=None: TOK
     maintain.settings = lambda repo, token, deadline=None: {"driver": "actions", "conf": "x", "pin": None}
-    t("prepare-not-driver-crew", True, "driver=actions" in raised(lambda: rerun.prepare("acme/site"))[1])
+    t("prepare-not-driver-crew", ("refused", True, "box"),
+      (lambda r: (r[0], "driver=actions" in r[1], r[3]))(raised(lambda: rerun.prepare("acme/site"))))
     maintain.settings = lambda repo, token, deadline=None: {"driver": "crew", "conf": "driver=crew\n", "pin": "0.8.0"}
     maintain.ensure_ceremony = lambda tag, log=None, deadline=None: CER
     p = rerun.prepare("acme/site")
     t("prepare-writes-the-tree", "driver=crew\n", open(os.path.join(p[3], ".github", "labels.conf")).read())
     rerun.engine.repo_token, maintain.settings, maintain.ensure_ceremony = saved
 
+    # --- the sender's login: the host's pool only ---------------------------------------------
+    pool = {"entries": [{"service": "gh", "login": "builder-1", "members": [{"box": "b1"}]},
+                        {"service": "claude", "login": "x", "members": [{"box": "b2"}]}]}
+    t("login-from-the-pool", {"b1": "builder-1"}, rerun.logins_from_pool(pool))
+    t("login-a-pool-in-error-names-nobody", {}, rerun.logins_from_pool(dict(pool, error="crew creds failed")))
+    conn = store.connect()
+    conn.execute("INSERT OR REPLACE INTO state_files(box, name, content) VALUES('b2', '.identity', 'builder-1\n')")
+    conn.close()
+    real_snapshot = __import__("floor.pool", fromlist=["pool_snapshot"]).pool_snapshot
+    import floor.pool
+    floor.pool.pool_snapshot = lambda: pool
+    t("login-a-box's-own-identity-is-never-taken", ("builder-1", ""), (rerun._login_of("b1"), rerun._login_of("b2")))
+    floor.pool.pool_snapshot = real_snapshot
+
     # --- the handler: recorded once, replied ------------------------------------------------
-    def handle(box, mid, msg, outcome="started", login="builder-1", boom=None):
+    def handle(box, mid, msg, outcome="started", login="builder-1", boom=None, spends="head", gate=None):
         def fake(repo, pr, head, run, actor):
             if boom:
                 raise boom
             seen.append((repo, pr, head, run, actor))
-            return {"outcome": outcome, "gate": 3 if outcome == "refused" else None, "attempt": None,
-                    "rerun": None, "reason": "said"}
+            return {"outcome": outcome, "gate": gate, "attempt": None, "rerun": None, "reason": "said",
+                    "spends": spends}
         return rerun.handle(box, mid, msg, repos=REPOS, login_of=lambda b: login, service_fn=fake)
 
     def inbox(box, mid):
@@ -309,25 +465,45 @@ try:
     t("handle-the-same-head-twice-is-limited", ("refused", True),
       (res["outcome"], inbox("b1", "m2")["reason"].startswith("limited: this head was already answered")))
     t("handle-a-limited-ask-runs-nothing", 1, len(seen))
+    t("handle-an-answered-ask-is-not-run-again", None, handle("b1", "m1", ask))
     res = handle("b1", "m3", dict(ask, head="nothex"))
     t("handle-a-malformed-ask-is-refused", ("refused", True), (res["outcome"], res["reason"].startswith("invalid: ")))
     res = handle("b1", "m4", dict(ask, ref="pr/13"), login="")
-    t("handle-an-unknown-login-is-refused", ("refused", True), (res["outcome"], "GitHub login" in res["reason"]))
+    t("handle-an-unknown-login-is-refused", ("refused", True), (res["outcome"], "doesn't know b1's GitHub login" in res["reason"]))
     res = handle("b1", "m5", dict(ask, ref="pr/14"), boom=RuntimeError("kaput"))
     t("handle-a-crash-is-an-error", ("error", "RuntimeError: kaput"), (res["outcome"], inbox("b1", "m5")["reason"]))
-    res = handle("b1", "m6", dict(ask, ref="pr/15"), outcome="refused")
-    t("handle-a-gate-refusal-carries-the-gate", 3, inbox("b1", "m6")["gate"])
+    res = handle("b3", "m6", dict(ask, ref="pr/15"), outcome="refused", gate=3, spends="box")
+    t("handle-a-gate-refusal-carries-the-gate", 3, inbox("b3", "m6")["gate"])
+    t("handle-a-retryable-gate-may-be-asked-again", "started",
+      handle("b3", "m6b", dict(ask, ref="pr/15"))["outcome"])
     rerun.record("b1", "m1", {"outcome": "error", "reason": "again"}, {})
     t("handle-recorded-once", "started", inbox("b1", "m1")["outcome"])
     conn = store.connect()
     rows = conn.execute("SELECT msg_id, verdict FROM events WHERE kind='rerun-outcome' ORDER BY seq").fetchall()
     conn.close()
     t("handle-the-event-log", [("m1", "started"), ("m2", "limited"), ("m3", "invalid"), ("m4", "refused"),
-                               ("m5", "error"), ("m6", "refused")], [(r[0], r[1]) for r in rows])
+                               ("m5", "error"), ("m6", "refused"), ("m6b", "started")], [(r[0], r[1]) for r in rows])
     t("handle-limits-read-the-log", True,
       "already answered" in (rerun.limited(rerun.recent(store.connect(), time.time()), "b2", "acme/site", 12, HEAD,
                                            time.time()) or ""))
-    t("reply-fits-the-bus", True, bus.reply_fits(rerun.reply_body("m", {"outcome": "error", "reason": "\u00e9" * 5000},
+
+    # Blocker 1, end to end through the real service: b2 asks for b1's PR,
+    # then fakes heads; b1's real ask still runs.
+    ctl("started")
+
+    def via_service(box, mid, login, msg, gh):
+        return rerun.handle(box, mid, msg, repos=REPOS, login_of=lambda b: login,
+                            service_fn=lambda *a: rerun.service(*a, prepare_fn=fake_prepare, gh=gh))
+    pr20 = dict(ask, ref="pr/20")
+    t("e2e-another-builder's-ask-is-refused", "refused",
+      via_service("b2", "x1", "builder-2", pr20, GH())["outcome"])
+    for i, h in enumerate(("c" * 40, "d" * 40, "e" * 40)):
+        via_service("b2", "x%d" % (i + 2), "builder-2", dict(pr20, head=h), GH())
+    t("e2e-the-author's-ask-still-runs", "started", via_service("b1", "x9", "builder-1", pr20, GH())["outcome"])
+    t("e2e-the-squatter-spent-only-its-own-hour", True,
+      "in the last hour" in (rerun.limited(rerun.recent(store.connect(), time.time()), "b2", "acme/site", 99, OTHER,
+                                           time.time()) or ""))
+    t("reply-fits-the-bus", True, bus.reply_fits(rerun.reply_body("m", {"outcome": "error", "reason": "é" * 5000},
                                                                   {"repo": "acme/site"})))
 
     # --- the accept hook ------------------------------------------------------------------------
@@ -355,6 +531,21 @@ try:
                      on_accept=[lambda box, mtype, m, mid: hooked.append((box, mtype, mid))])
     proc.wait()
     t("bus-hands-the-hook-the-message-id", [("b1", "rerun", "m11")], hooked)
+
+    # --- a restart drops nothing ----------------------------------------------------------------
+    # m11 was accepted above and never answered (the hook only listed it);
+    # an old one is answered `error`; an answered one is left.
+    old = json.dumps(dict(ask, ref="pr/30")).encode()
+    bus.collect("b4", "old1", old, roles=["builder"], now=time.time() - rerun.RECOVER_S - 60)
+    bus.collect("b1", "m1", json.dumps(ask).encode(), roles=["builder"])
+    again = []
+    asks2 = maintain.Asks(repos=lambda: REPOS, run_item=lambda *a: "a pass ran", log=logs.append)
+    n = rerun.recover(asks=asks2, handler=lambda box, mid, msg: again.append((box, mid)) or {"outcome": "started"})
+    asks2.drain()
+    t("recover-requeues-the-unanswered", (1, [("b1", "m11")]), (n, again))
+    t("recover-an-old-ask-is-answered", ("error", True),
+      (lambda r: (r["outcome"], "floor restarted" in r["reason"]))(inbox("b4", "old1")))
+    t("recover-queues-only-what-is-still-unanswered", 1, rerun.recover(asks=asks2, handler=lambda *a: None))
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

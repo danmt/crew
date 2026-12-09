@@ -6611,6 +6611,16 @@ t wait-for-a-pending-run-runs-out-the-budget 1 "$(H760_ROLLUP='1 1' WAIT_FOR_POL
 t wait-for-every-poller-counts-requested-and-expected-as-pending 3 "$(grep -l '"REQUESTED" or (.status // "") == "EXPECTED"' "$SHARED/bin/wait-for.sh" "$SHARED/lib/host/wake.sh" "$SHARED/lib/duty-builder.sh" | wc -l | tr -d ' ')"
 t wait-for-pending-checks-run-out-the-budget 1 "$(H760_ROLLUP=2 PATH="$h760_gh:$PATH" bash "$SHARED/bin/wait-for.sh" checks o/r 7 --timeout 0 >/dev/null 2>&1; echo $?)"
 t wait-for-a-gone-pid-returns-0 0 "$(bash "$SHARED/bin/wait-for.sh" pid 999999999 --timeout 5 >/dev/null 2>&1; echo $?)"
+# The host's answer to an outbox message (#985): printed once it lands in
+# inbox/new/<id>.reply, a bounded wait otherwise, and an id that is not a
+# message id is a usage error (no path out of the inbox).
+h985="$TMP/h985"; mkdir -p "$h985/inbox/new"
+t wait-for-reply-runs-out-the-budget 1 "$(DUTY_DIR="$h985" WAIT_FOR_POLL_S=0 bash "$SHARED/bin/wait-for.sh" reply m.1 --timeout 2 >/dev/null 2>&1; echo $?)"
+printf '{"outcome":"started"}' >"$h985/inbox/new/m.1.reply"
+t wait-for-reply-prints-the-answer '{"outcome":"started"}' "$(DUTY_DIR="$h985" WAIT_FOR_POLL_S=0 bash "$SHARED/bin/wait-for.sh" reply m.1 --timeout 2)"
+t wait-for-reply-id-is-a-message-id 2 "$(DUTY_DIR="$h985" bash "$SHARED/bin/wait-for.sh" reply ../x --timeout 1 >/dev/null 2>&1; echo $?)"
+t wait-for-reply-needs-an-id 2 "$(DUTY_DIR="$h985" bash "$SHARED/bin/wait-for.sh" reply >/dev/null 2>&1; echo $?)"
+t prompts-ci-red-waits-for-the-reply-with-the-helper 1 "$(grep -c '{{BIN}}/wait-for.sh reply <the printed id>' "$SHARED/prompts/ci-red.txt")"
 t park-until-writes-the-park "o/r 7 h1" "$(DUTY_DIR="$H760" PATH="$h760_gh:$PATH" bash "$SHARED/bin/park-until.sh" checks o/r 7 >/dev/null; cut -d' ' -f1-3 "$H760/.wait-o_r-7")"
 t park-until-tells-the-session-to-end 1 "$(DUTY_DIR="$H760" PATH="$h760_gh:$PATH" bash "$SHARED/bin/park-until.sh" checks o/r 7 | grep -c 'End your session now')"
 t park-until-usage-is-2 2 "$(bash "$SHARED/bin/park-until.sh" checks >/dev/null 2>&1; echo $?)"
