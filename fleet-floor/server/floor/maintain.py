@@ -1,0 +1,806 @@
+"""The engine runs each driver=crew repository's pinned ceremony (#985).
+
+WHAT IT IS. Ceremony states the board's rules; a driver runs them. A
+repository whose `.github/labels.conf` says `driver=crew` hands its
+bookkeeping and housekeeping to crew's engine, which runs ceremony's
+`bin/ceremony-maintain` for it (ceremony docs/CONSUMERS.md, "Engine tools: the
+driver and ceremony-maintain"; the engine-tools design, "The engine side
+(crew)"). This module is that runner:
+
+  - WHEN. Every host tick (`crew tick`, five minutes) runs a `--repo` pass for
+    each driver=crew repository of the fleet, resuming from the cursor the
+    last pass printed: incremental, and full when there is no cursor, or once
+    an hour, which ceremony decides from the cursor itself. An outbox message
+    that names one item runs `--pr N` or `--issue N` at once, from the floor
+    (`Asks`).
+  - WHICH CEREMONY. The repository's own pin: the ref of its
+    `uses: heavy-duty/ceremony/.github/workflows/release.yml@<ref>` line, the
+    single pin ceremony's docs name ("Version pinning"). A pin older than
+    0.8.0, or one that is not a release tag, is refused and said: there is no
+    ceremony-maintain below 0.8.0. Each tag is fetched once into a cached
+    checkout (`ceremony/<tag>/`) and reused; a tag no repository has used for
+    PRUNE_AFTER_S is pruned.
+  - WITH WHAT. The engine's App, through `engine.repo_token`: an installation
+    token scoped to the one repository, with the write set ceremony needs.
+    `CEREMONY_ACTOR` is the App's bot login. No App, no pass: a person's
+    login is never borrowed for the engine's writes.
+  - ON WHAT. ceremony-maintain takes a token and the checked-out default
+    branch, and reads only `.github/labels.conf` from it (labeler.yml and
+    every PR fact come through the API, and no PR head is ever checked out).
+    So the tree is that one file, read through the API at the default branch
+    on every pass (`trees/<owner>.<name>/.github/labels.conf`), never a clone.
+  - THE CURSOR is ceremony's opaque token, kept per repository in
+    `cursors/<owner>.<name>` and handed back. A pass that exits 0 or 1 prints
+    the next one; any other exit keeps the old one.
+  - ONE AT A TIME. Every invocation names the same lock file per repository
+    (`locks/<owner>.<name>.lock`), so a floor `--pr` pass and a tick's `--repo`
+    pass on one repository never overlap: ceremony-maintain itself waits.
+  - THE COST of each pass is logged: the installation's core and GraphQL
+    budget used across it (from /rate_limit, which costs nothing), its wall
+    time, and its exit, as one JSON line in `passes.log`, with the whole
+    output of the repository's last pass in `last/`. The installation's budget
+    is shared with the board reads, so a number measured while another
+    process reads the same installation is an upper bound.
+
+Everything lives under the host state dir's `maintain/`. Stdlib only.
+"""
+
+import base64
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+
+if __name__ == "__main__":  # run as a script by cli/crew: make `floor.` importable
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from floor import engine  # noqa: E402
+
+CEREMONY_REPO = "heavy-duty/ceremony"
+MIN_PIN = (0, 8, 0)
+PIN_RE = re.compile(
+    r"""^[ \t-]*uses:[ \t]*['"]?heavy-duty/ceremony/\.github/workflows/release\.ya?ml@([^\s'"#]+)""",
+    re.M | re.I)
+TAG_RE = re.compile(r"\A(\d{1,4})\.(\d{1,4})\.(\d{1,4})\Z")
+RE_REPO = engine.RE_REPO
+DRIVER_RE = re.compile(r"^driver=(.*)$", re.M)
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+# A tick's pass waits this long for the repository's lock (a floor --pr pass
+# holding it); past it ceremony-maintain exits 4 and the next tick retries.
+TICK_LOCK_WAIT_S = _env_int("CREW_MAINTAIN_TICK_LOCK_WAIT_S", 60)
+# An outbox ask waits longer: it is one item, and the tick holding the lock
+# will be done within its own pass.
+ITEM_LOCK_WAIT_S = _env_int("CREW_MAINTAIN_ITEM_LOCK_WAIT_S", 600)
+# A pass that runs past this is killed (its lock goes with it) and failed.
+PASS_TIMEOUT_S = _env_int("CREW_MAINTAIN_PASS_TIMEOUT_S", 1800)
+# A cached ceremony tag no pass has used for this long is removed.
+PRUNE_AFTER_S = _env_int("CREW_MAINTAIN_PRUNE_AFTER_S", 86400)
+# Fetching a tag needs at least this much free disk under the state dir.
+MIN_FREE_BYTES = _env_int("CREW_MAINTAIN_MIN_FREE_BYTES", 256 * 1024 * 1024)
+# A tag's checkout past this many bytes is refused (ceremony 0.8.0 is ~3.5 MB).
+MAX_TREE_BYTES = 64 * 1024 * 1024
+PASSES_LOG_MAX = 1024 * 1024
+
+_FETCH_LOCK = threading.Lock()
+
+
+class Refused(Exception):
+    """A repository the engine will not run, said to the operator."""
+
+
+# --------------------------------------------------------------------------
+# where it lives
+# --------------------------------------------------------------------------
+
+def state_dir():
+    return os.environ.get("CREW_MAINTAIN_DIR") or os.path.join(engine.host_state_dir(), "maintain")
+
+
+def repo_key(repo):
+    """owner.name, lowercased: GitHub names are case-insensitive."""
+    return repo.lower().replace("/", ".")
+
+
+def _path(*parts):
+    return os.path.join(state_dir(), *parts)
+
+
+def _write_atomic(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# --------------------------------------------------------------------------
+# the repository's settings, read at its default branch
+# --------------------------------------------------------------------------
+
+def read_file(repo, path, token):
+    """A file's text at the default branch, or None when it does not exist.
+    Raises Refused on anything else: an unread file is never read as absent."""
+    st, js = engine._request("GET", "/repos/%s/contents/%s" % (repo, path), bearer=token)
+    if st == 404:
+        return None
+    if st != 200 or not isinstance(js, dict) or js.get("type") != "file":
+        raise Refused("could not read %s at its default branch (%s: %s)"
+                      % (path, st, engine._gh_message(js)))
+    try:
+        return base64.b64decode(js.get("content") or "").decode("utf-8")
+    except ValueError:
+        raise Refused("%s at its default branch is not UTF-8 text" % path)
+
+
+def driver_of(conf):
+    """crew | actions | another word, from labels.conf's text; actions with no
+    line. ceremony-maintain validates the line itself (a typo or a second line
+    fails its run); this only decides whether the engine runs it at all."""
+    vals = [v.strip() for v in DRIVER_RE.findall(conf or "")]
+    return vals[-1] if vals else "actions"
+
+
+def pin_of(release_yml):
+    """The ceremony tag a repository pins, from its release caller's text.
+    Raises Refused when there is none, or two disagree."""
+    refs = sorted(set(PIN_RE.findall(release_yml or "")))
+    if not refs:
+        raise Refused("no ceremony pin: .github/workflows/release.yml has no "
+                      "`uses: heavy-duty/ceremony/.github/workflows/release.yml@<tag>` line")
+    if len(refs) > 1:
+        raise Refused("its release callers pin ceremony at %s; one pin governs a repository" % ", ".join(refs))
+    return refs[0]
+
+
+def check_pin(ref):
+    """None when REF is a ceremony the engine runs; else why not."""
+    m = TAG_RE.match(ref)
+    if not m:
+        return "ceremony pin %r is not a release tag (X.Y.Z); the engine runs only released ceremony" % ref
+    if tuple(int(x) for x in m.groups()) < MIN_PIN:
+        return ("ceremony pin %s is older than %s: ceremony-maintain ships at %s — "
+                "bump the pin (ceremony-upgrade) before setting driver=crew"
+                % (ref, ".".join(map(str, MIN_PIN)), ".".join(map(str, MIN_PIN))))
+    return None
+
+
+def settings(repo, token):
+    """{"driver", "conf", "pin"} for REPO. `pin` is read only for driver=crew.
+    Raises Refused when it cannot be run."""
+    conf = read_file(repo, ".github/labels.conf", token)
+    if conf is None:
+        return {"driver": "actions", "conf": None, "pin": None}
+    driver = driver_of(conf)
+    if driver != "crew":
+        return {"driver": driver, "conf": conf, "pin": None}
+    rel = read_file(repo, ".github/workflows/release.yml", token)
+    pin = pin_of(rel)
+    why = check_pin(pin)
+    if why:
+        raise Refused(why)
+    return {"driver": driver, "conf": conf, "pin": pin}
+
+
+def write_tree(repo, conf):
+    """The tree ceremony-maintain is given: the default branch's labels.conf."""
+    tree = _path("trees", repo_key(repo))
+    _write_atomic(os.path.join(tree, ".github", "labels.conf"), conf)
+    return tree
+
+
+# --------------------------------------------------------------------------
+# a cached checkout per ceremony tag
+# --------------------------------------------------------------------------
+
+def ceremony_dir(tag):
+    return _path("ceremony", tag)
+
+
+def _touch(path):
+    try:
+        with open(path, "a"):
+            pass
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def _safe_members(tar):
+    """Regular files and directories under the archive's one top directory,
+    with that directory stripped. Links, devices and paths that climb out are
+    refused: a tarball is data, and none of ceremony's needs them."""
+    out, total = [], 0
+    for m in tar.getmembers():
+        parts = m.name.split("/", 1)
+        if len(parts) < 2 or not parts[1]:
+            continue
+        rel = parts[1]
+        if rel.startswith("/") or ".." in rel.split("/"):
+            raise Refused("the ceremony archive holds a path outside it (%r)" % m.name)
+        if m.issym() or m.islnk():
+            continue
+        if not (m.isfile() or m.isdir()):
+            continue
+        total += m.size
+        if total > MAX_TREE_BYTES:
+            raise Refused("the ceremony archive is larger than %d bytes" % MAX_TREE_BYTES)
+        out.append((m, rel))
+    return out
+
+
+def fetch_tarball(tag, token):
+    """The tag's source archive, as bytes. The engine's own token reads it:
+    ceremony is public, and the App is installed there too."""
+    import urllib.request
+    import urllib.error
+    req = urllib.request.Request("%s/repos/%s/tarball/%s" % (engine.API, CEREMONY_REPO, tag))
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("User-Agent", "crew-engine")
+    if token:
+        # Unredirected: the API answers with a redirect to codeload, and the
+        # token goes to the API host alone.
+        req.add_unredirected_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            data = r.read(MAX_TREE_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        raise Refused("ceremony %s could not be fetched (%s) — is it a published tag?" % (tag, e.code))
+    except OSError as e:
+        raise Refused("ceremony %s could not be fetched (%s)" % (tag, getattr(e, "reason", e)))
+    if len(data) > MAX_TREE_BYTES:
+        raise Refused("the ceremony %s archive is larger than %d bytes" % (tag, MAX_TREE_BYTES))
+    return data
+
+
+def ensure_ceremony(tag, token, log=None):
+    """The cached checkout of ceremony TAG, fetched once. Its `.used` stamp is
+    touched on every call, which is what pruning reads."""
+    if check_pin(tag):
+        raise Refused(check_pin(tag))
+    final = ceremony_dir(tag)
+    marker = os.path.join(final, ".crew-complete")
+    with _FETCH_LOCK:
+        if not os.path.isfile(marker):
+            root = _path("ceremony")
+            os.makedirs(root, exist_ok=True)
+            free = shutil.disk_usage(root).free
+            if free < MIN_FREE_BYTES:
+                raise Refused("only %d MB free under %s; fetching ceremony %s needs %d MB"
+                              % (free // 2**20, root, tag, MIN_FREE_BYTES // 2**20))
+            data = fetch_tarball(tag, token)
+            tmp = tempfile.mkdtemp(dir=root, prefix=".tmp-%s-" % tag)
+            try:
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+                    for m, rel in _safe_members(tar):
+                        dest = os.path.join(tmp, rel)
+                        if m.isdir():
+                            os.makedirs(dest, exist_ok=True)
+                            continue
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        src = tar.extractfile(m)
+                        with open(dest, "wb") as f:
+                            shutil.copyfileobj(src, f)
+                        os.chmod(dest, 0o755 if m.mode & 0o111 else 0o644)
+                if not os.path.isfile(os.path.join(tmp, "bin", "ceremony-maintain")):
+                    raise Refused("ceremony %s has no bin/ceremony-maintain" % tag)
+                with open(os.path.join(tmp, ".crew-complete"), "w") as f:
+                    f.write("%s fetched %s\n" % (tag, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+                if os.path.isdir(final):
+                    shutil.rmtree(final)      # an incomplete leftover
+                os.rename(tmp, final)
+                tmp = None
+                if log:
+                    log("ceremony %s fetched into %s" % (tag, final))
+            except (tarfile.TarError, EOFError, OSError) as e:
+                raise Refused("the ceremony %s archive did not unpack (%s)" % (tag, e))
+            finally:
+                if tmp:
+                    shutil.rmtree(tmp, ignore_errors=True)
+        _touch(os.path.join(final, ".used"))
+    return final
+
+
+def _dir_bytes(d):
+    total = 0
+    for root, _dirs, files in os.walk(d):
+        for fn in files:
+            try:
+                total += os.lstat(os.path.join(root, fn)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def prune(keep=(), now=None):
+    """Remove each cached tag not in KEEP whose last use is older than
+    PRUNE_AFTER_S, and any unpack leftover older than an hour. Returns
+    [(tag, bytes freed)]. A tag in use by a pass right now was touched when
+    that pass began, so it is never past the age."""
+    now = time.time() if now is None else now
+    root = _path("ceremony")
+    out = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return out
+    with _FETCH_LOCK:
+        for name in sorted(names):
+            d = os.path.join(root, name)
+            if not os.path.isdir(d) or name in keep:
+                continue
+            if name.startswith(".tmp-"):
+                age = now - os.stat(d).st_mtime
+                if age > 3600:
+                    out.append((name, _dir_bytes(d)))
+                    shutil.rmtree(d, ignore_errors=True)
+                continue
+            try:
+                used = os.stat(os.path.join(d, ".used")).st_mtime
+            except OSError:
+                used = os.stat(d).st_mtime
+            if now - used > PRUNE_AFTER_S:
+                out.append((name, _dir_bytes(d)))
+                shutil.rmtree(d, ignore_errors=True)
+    return out
+
+
+def cache_bytes():
+    return _dir_bytes(_path("ceremony"))
+
+
+# --------------------------------------------------------------------------
+# the cursor
+# --------------------------------------------------------------------------
+
+def cursor_get(repo):
+    try:
+        with open(_path("cursors", repo_key(repo)), encoding="utf-8") as f:
+            v = f.read().strip()
+    except OSError:
+        return ""
+    return v if re.match(r"\A[A-Za-z0-9._:-]{1,200}\Z", v) else ""
+
+
+def cursor_put(repo, token):
+    _write_atomic(_path("cursors", repo_key(repo)), token + "\n")
+
+
+# --------------------------------------------------------------------------
+# one pass
+# --------------------------------------------------------------------------
+
+def rate(token):
+    """{"core": (used, reset), "graphql": (used, reset)}, or None unread.
+    GitHub does not count a /rate_limit call against the limit."""
+    try:
+        st, js = engine._request("GET", "/rate_limit", bearer=token)
+    except engine.EngineError:
+        return None
+    if st != 200 or not isinstance(js, dict):
+        return None
+    res = js.get("resources") or {}
+    out = {}
+    for k in ("core", "graphql"):
+        r = res.get(k) or {}
+        if "used" in r and "reset" in r:
+            out[k] = (int(r["used"]), int(r["reset"]))
+    return out or None
+
+
+def cost(before, after):
+    """{"core": n, "graphql": n} used between two rate() reads; a bucket whose
+    window reset in between, or that either read missed, is None."""
+    out = {}
+    for k in ("core", "graphql"):
+        b, a = (before or {}).get(k), (after or {}).get(k)
+        out[k] = a[0] - b[0] if a and b and a[1] == b[1] and a[0] >= b[0] else None
+    return out
+
+
+def child_env(tok):
+    """ceremony-maintain's environment: the App's token, its bot login, and
+    nothing that says Actions (ceremony reads an empty GITHUB_WORKFLOW as
+    "outside Actions")."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GITHUB_") and k not in ("GH_TOKEN", "GH_ENTERPRISE_TOKEN", "CEREMONY_ACTOR")}
+    env.update({"GH_TOKEN": tok["token"], "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1",
+                "GH_NO_UPDATE_NOTIFIER": "1", "CEREMONY_ACTOR": tok.get("actor") or ""})
+    return env
+
+
+def parse_output(text):
+    """{"mode", "cursor", "failed": [steps]} from ceremony-maintain's
+    `maintain:` lines, the ones its stable interface lets a driver parse."""
+    mode, cur, failed = None, None, []
+    for line in text.splitlines():
+        if not line.startswith("maintain: "):
+            continue
+        rest = line[len("maintain: "):]
+        m = re.match(r"pass (full|incremental) ", rest)
+        if m:
+            mode = m.group(1)
+        m = re.match(r"cursor (\S+)\s*$", rest)
+        if m:
+            cur = m.group(1)
+        m = re.match(r"step (\S+) failed", rest)
+        if m:
+            failed.append(m.group(1))
+    return {"mode": mode, "cursor": cur, "failed": failed}
+
+
+def _log_pass(rec):
+    path = _path("passes.log")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        if os.path.getsize(path) > PASSES_LOG_MAX:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+
+
+EXIT_WORDS = {0: "ok", 1: "a step failed", 2: "usage or configuration error", 3: "driver is not crew",
+              4: "the repository's lock was held"}
+
+
+def run(repo, pr=None, issue=None, lock_wait=None, dry_run=False, full=False):
+    """One ceremony-maintain pass over REPO: the whole board, or one item.
+    Returns the pass record (also appended to passes.log). Raises Refused
+    when the repository cannot be run (no App, not installed, a missing
+    grant, an old or missing pin, an unreadable labels.conf)."""
+    if not RE_REPO.match(repo or ""):
+        raise Refused("%r is not OWNER/NAME" % (repo,))
+    try:
+        tok = engine.repo_token(repo)
+    except engine.EngineError as e:
+        raise Refused(str(e))
+    if tok is None:
+        raise Refused("the engine has no GitHub App: ceremony-maintain writes as the App, never as a person "
+                      "(crew engine set, or the floor's Credentials → Engine)")
+    s = settings(repo, tok["token"])
+    if s["driver"] != "crew":
+        return {"repo": repo, "skipped": "driver=%s" % s["driver"]}
+    cdir = ensure_ceremony(s["pin"], tok["token"])
+    tree = write_tree(repo, s["conf"])
+    scope = "pr:%s" % pr if pr else "issue:%s" % issue if issue else "repo"
+    argv = ["bash", os.path.join(cdir, "bin", "ceremony-maintain"), "--repo", repo, "--tree", tree,
+            "--lock", _path("locks", repo_key(repo) + ".lock"),
+            "--lock-wait", str(lock_wait if lock_wait is not None else
+                               (ITEM_LOCK_WAIT_S if (pr or issue) else TICK_LOCK_WAIT_S))]
+    cursor_in = ""
+    if pr:
+        argv += ["--pr", str(int(pr))]
+    elif issue:
+        argv += ["--issue", str(int(issue))]
+    else:
+        cursor_in = cursor_get(repo)
+        if cursor_in:
+            argv += ["--cursor", cursor_in]
+        if full:
+            argv.append("--full")
+    if dry_run:
+        argv.append("--dry-run")
+    os.makedirs(_path("locks"), exist_ok=True)
+    before = rate(tok["token"])
+    t0 = time.time()
+    proc = subprocess.Popen(argv, env=child_env(tok), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, cwd=tree, start_new_session=True)
+    try:
+        out, _ = proc.communicate(timeout=PASS_TIMEOUT_S)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        # The whole group: ceremony-maintain's gh children too, and with
+        # them the repository's lock.
+        try:
+            os.killpg(proc.pid, 9)
+        except OSError:
+            proc.kill()
+        out, _ = proc.communicate()
+        rc = 124
+        out = (out or "") + "\nmaintain-runner: killed after %ds\n" % PASS_TIMEOUT_S
+    out = out or ""
+    secs = round(time.time() - t0, 1)
+    after = rate(tok["token"])
+    parsed = parse_output(out)
+    cursor_out = None
+    if not (pr or issue) and rc in (0, 1) and parsed["cursor"] and not dry_run:
+        cursor_put(repo, parsed["cursor"])
+        cursor_out = parsed["cursor"]
+    c = cost(before, after)
+    rec = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "repo": repo, "scope": scope,
+           "mode": parsed["mode"], "ceremony": s["pin"], "exit": rc,
+           "result": EXIT_WORDS.get(rc, "killed" if rc == 124 else "exit %d" % rc),
+           "failed_steps": parsed["failed"], "secs": secs,
+           "api_core": c["core"], "api_graphql": c["graphql"],
+           "cursor_kept": bool(cursor_out), "lost": tok.get("lost") or [], "dry_run": bool(dry_run)}
+    _log_pass(rec)
+    last = _path("last", "%s.%s.log" % (repo_key(repo), "repo" if scope == "repo" else "item"))
+    _write_atomic(last, out)
+    return rec
+
+
+def describe(rec):
+    """One line for the tick's log and the floor's."""
+    if rec.get("skipped"):
+        return "%s: not maintained — %s" % (rec["repo"], rec["skipped"])
+    api = []
+    for k in ("core", "graphql"):
+        v = rec.get("api_" + k)
+        api.append("%s %s" % (k, "?" if v is None else v))
+    line = "%s: maintain %s %s (ceremony %s) %s in %ss — API %s" % (
+        rec["repo"], rec.get("mode") or "?", rec["scope"], rec["ceremony"], rec["result"],
+        rec["secs"], ", ".join(api))
+    if rec.get("failed_steps"):
+        line += "; failed: %s" % " ".join(rec["failed_steps"])
+    if rec.get("lost"):
+        line += "; degraded: %s" % "; ".join(engine.MAINTAIN_LOSS.get(p, p) for p in rec["lost"])
+    if rec.get("dry_run"):
+        line += " [dry run]"
+    return line
+
+
+# --------------------------------------------------------------------------
+# the tick: every driver=crew repository of the fleet
+# --------------------------------------------------------------------------
+
+def tick(repos, dry_run=False, out=None):
+    """A --repo pass for each of REPOS that is driver=crew, then a prune of
+    the tags none of them pinned. Prints one line per repository. Returns
+    1 when a repository failed or was refused, else 0."""
+    out = out or sys.stdout
+    rc, keep, all_read = 0, set(), True
+    for repo in repos:
+        repo = repo.strip()
+        if not repo:
+            continue
+        try:
+            if dry_run:
+                tok = engine.repo_token(repo)
+                if tok is None:
+                    raise Refused("the engine has no GitHub App")
+                s = settings(repo, tok["token"])
+                if s["driver"] != "crew":
+                    print("  %s: not maintained — driver=%s" % (repo, s["driver"]), file=out)
+                    continue
+                keep.add(s["pin"])
+                print("  %s: would run ceremony %s's ceremony-maintain --repo (%s)" % (
+                    repo, s["pin"], "cursor %s" % cursor_get(repo) if cursor_get(repo) else "full: no cursor"),
+                    file=out)
+                continue
+            rec = run(repo)
+            if rec.get("ceremony"):
+                keep.add(rec["ceremony"])
+            print("  " + describe(rec), file=out)
+            if rec.get("exit") not in (None, 0, 3, 4):
+                rc = 1
+        except Refused as e:
+            all_read = False
+            rc = 1
+            print("  %s: not maintained — %s" % (repo, e), file=out)
+        except Exception as e:                              # noqa: BLE001
+            all_read = False
+            rc = 1
+            print("  %s: not maintained — %s: %s" % (repo, type(e).__name__, e), file=out)
+    if not dry_run and all_read:
+        # Only a tick that read every repository may judge a tag unused; and
+        # a tag stays for PRUNE_AFTER_S past its last use whatever this says.
+        for tag, freed in prune(keep):
+            print("  maintain: pruned ceremony %s (%d KB)" % (tag, freed // 1024), file=out)
+    return rc
+
+
+# --------------------------------------------------------------------------
+# an outbox message: the item it names, at once (the floor)
+# --------------------------------------------------------------------------
+
+REF_RE = re.compile(r"\A(?:(pr|pull|issue|issues)[/:#]?|#)?([1-9][0-9]{0,9})\Z", re.I)
+
+
+def parse_ref(ref):
+    """("pr" | "issue" | None, number) from a message's `ref`: `pr/12`,
+    `pull/12`, `issue/7`, `pr:12`, or a bare `#12` / `12` (kind read from
+    GitHub); None when it names no item."""
+    m = REF_RE.match((ref or "").strip())
+    if not m:
+        return None
+    kind = (m.group(1) or "").lower()
+    return ("pr" if kind in ("pr", "pull") else "issue" if kind in ("issue", "issues") else None,
+            int(m.group(2)))
+
+
+def item_kind(repo, n):
+    """pr | issue for #N, read with the maintainer's token; None unread."""
+    tok = engine.repo_token(repo)
+    if not tok:
+        return None
+    st, js = engine._request("GET", "/repos/%s/issues/%d" % (repo, n), bearer=tok["token"])
+    if st != 200 or not isinstance(js, dict):
+        return None
+    return "pr" if js.get("pull_request") else "issue"
+
+
+def fleet_repos():
+    """The fleet's own work registry, as the tick reads it."""
+    from floor import registry
+    path, _own = registry._fleet_source("work")
+    return [e.split()[0] for e in registry.read_entries(path) if e.split()]
+
+
+class Asks:
+    """The floor's half: one worker that runs the item an accepted outbox
+    message names, at once. Asks for the same item while one is queued
+    collapse into it; a repository outside this fleet's registry is ignored
+    (one repo, one fleet). `run_item` is the pass, replaceable in tests."""
+
+    def __init__(self, repos=None, run_item=None, log=None):
+        self._repos = repos or fleet_repos
+        self._run_item = run_item or self._run
+        self._log = log or _floor_log
+        self._queue = []
+        self._cv = threading.Condition()
+        self._started = False
+        self._running = False
+
+    def _run(self, repo, kind, n):
+        if kind is None:
+            kind = item_kind(repo, n)
+            if kind is None:
+                raise Refused("#%d could not be read" % n)
+        rec = run(repo, **{kind: n})
+        return describe(rec)
+
+    def from_message(self, box, mtype, msg):
+        """The bus's accept hook: a message whose `repo` and `ref` name an
+        item queues that item. Anything else is not an ask for a pass."""
+        if not isinstance(msg, dict):
+            return False
+        repo, ref = msg.get("repo"), msg.get("ref")
+        if not isinstance(repo, str) or not RE_REPO.match(repo) or not isinstance(ref, str):
+            return False
+        item = parse_ref(ref)
+        if item is None:
+            return False
+        if repo.lower() not in [r.lower() for r in self._repos()]:
+            self._log("maintain: %s's %s names %s, which is not this fleet's — not run" % (box, mtype, repo))
+            return False
+        return self.ask(repo, item[0], item[1], "%s from %s" % (mtype, box))
+
+    def ask(self, repo, kind, n, why=""):
+        # An ask collapses into one still QUEUED for the same item, never into
+        # one already running: that pass may have read the item before the
+        # change this ask is about.
+        key = (repo.lower(), kind, n)
+        with self._cv:
+            if any(k == key for k, _ in self._queue):
+                return True
+            self._queue.append((key, (repo, kind, n, why)))
+            self._cv.notify()
+            if not self._started:
+                self._started = True
+                threading.Thread(target=self._worker, daemon=True, name="maintain-asks").start()
+        return True
+
+    def pending(self):
+        """Asks queued or running."""
+        with self._cv:
+            return len(self._queue) + (1 if self._running else 0)
+
+    def drain(self, timeout=30):
+        """Wait until nothing is queued or running (tests)."""
+        end = time.time() + timeout
+        with self._cv:
+            while (self._queue or self._running) and time.time() < end:
+                self._cv.wait(0.05)
+            return not (self._queue or self._running)
+
+    def _worker(self):
+        while True:
+            with self._cv:
+                while not self._queue:
+                    self._cv.wait()
+                _key, (repo, kind, n, why) = self._queue.pop(0)
+                self._running = True
+            try:
+                self._log("maintain: %s" % self._run_item(repo, kind, n))
+            except Refused as e:
+                self._log("maintain: %s #%d (%s) not run — %s" % (repo, n, why, e))
+            except Exception as e:                          # noqa: BLE001
+                self._log("maintain: %s #%d (%s) failed — %s: %s" % (repo, n, why, type(e).__name__, e))
+            finally:
+                with self._cv:
+                    self._running = False
+                    self._cv.notify_all()
+
+
+def _floor_log(msg):
+    try:
+        from floor.ping import log
+    except Exception:                                       # noqa: BLE001
+        print(msg, file=sys.stderr)
+        return
+    log(msg)
+
+
+_ASKS = None
+
+
+def asks():
+    """The floor process's one Asks."""
+    global _ASKS
+    if _ASKS is None:
+        _ASKS = Asks()
+    return _ASKS
+
+
+# --------------------------------------------------------------------------
+# the CLI's door
+#   maintain.py tick [--dry-run] REPO...       the host tick's step
+#   maintain.py pass REPO [--pr N | --issue N] [--full] [--dry-run]
+#   maintain.py prune                          drop tags unused past the age
+# --------------------------------------------------------------------------
+
+def main(argv):
+    args = argv[1:]
+    verb = args.pop(0) if args else ""
+    try:
+        if verb == "tick":
+            dry = "--dry-run" in args
+            return tick([a for a in args if a != "--dry-run"], dry_run=dry)
+        if verb == "pass" and args:
+            repo, opts = args[0], args[1:]
+            kw, i = {}, 0
+            while i < len(opts):
+                o = opts[i]
+                if o in ("--pr", "--issue") and i + 1 < len(opts) and opts[i + 1].isdigit():
+                    kw[o[2:]] = int(opts[i + 1])
+                    i += 2
+                elif o == "--full":
+                    kw["full"] = True
+                    i += 1
+                elif o == "--dry-run":
+                    kw["dry_run"] = True
+                    i += 1
+                else:
+                    raise Refused("unknown argument %r" % o)
+            rec = run(repo, **kw)
+            print(describe(rec))
+            return 0 if rec.get("exit") in (None, 0) else 1
+        if verb == "prune" and not args:
+            for tag, freed in prune():
+                print("maintain: pruned ceremony %s (%d KB)" % (tag, freed // 1024))
+            print("maintain: %d KB of cached ceremony" % (cache_bytes() // 1024))
+            return 0
+    except Refused as e:
+        sys.stderr.write("maintain: %s\n" % e)
+        return 1
+    sys.stderr.write("usage: maintain.py tick [--dry-run] REPO... | pass REPO [--pr N | --issue N] [--full] "
+                     "[--dry-run] | prune\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

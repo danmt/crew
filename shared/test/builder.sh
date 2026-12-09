@@ -1103,6 +1103,34 @@ t head-unrelated-failure-survives-superseded-cancel red \
   "$(state_of "$CHK_SUPERSEDED_CANCEL_AND_FAILURE")"
 t head-unrelated-failure-is-named "test (FAILURE)" \
   "$(hc '[]' "$(mk_prc "$CHK_SUPERSEDED_CANCEL_AND_FAILURE")" | cut -f6)"
+# The label machine's own runs are not head evidence (#982), as ceremony's
+# lib/checks.sh reads them: a red `ci-rerun / service` under the housekeeping
+# caller, left newest at the head because a later label event skips the job
+# under its bare id, beside a green `ci` is green. The guards in that caller
+# (ceremony's SELF_GRADED) are verdicts about the PR and stay graded; a
+# SKIPPED guard is no verdict and is dropped, never read as passing.
+CHK_HK_SERVICE_RED='[
+  {"__typename":"CheckRun","name":"ci-rerun / service","workflowName":"housekeeping","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-01T10:00:00Z","completedAt":"2026-12-01T10:00:30Z"},
+  {"__typename":"CheckRun","name":"ci","workflowName":"ci","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-01T09:58:00Z","completedAt":"2026-12-01T10:05:00Z"}]'
+CHK_HK_GUARD_RED='[
+  {"__typename":"CheckRun","name":"refs-not-closing","workflowName":"housekeeping","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-01T10:00:00Z","completedAt":"2026-12-01T10:00:10Z"},
+  {"__typename":"CheckRun","name":"ci","workflowName":"ci","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-01T09:58:00Z","completedAt":"2026-12-01T10:05:00Z"}]'
+CHK_HK_RELEASE_LABEL_RED="$(printf '%s' "$CHK_HK_GUARD_RED" | jq -c '.[0].name = "release-label"')"
+CHK_HK_GUARD_SKIPPED_OVER_RED='[
+  {"__typename":"CheckRun","name":"refs-not-closing","workflowName":"housekeeping","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-01T10:00:00Z","completedAt":"2026-12-01T10:00:10Z"},
+  {"__typename":"CheckRun","name":"refs-not-closing","workflowName":"housekeeping","status":"COMPLETED","conclusion":"SKIPPED","startedAt":"2026-12-01T10:02:00Z","completedAt":"2026-12-01T10:02:00Z"},
+  {"__typename":"CheckRun","name":"ci","workflowName":"ci","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-01T09:58:00Z","completedAt":"2026-12-01T10:05:00Z"}]'
+CHK_HK_ONLY='[{"__typename":"CheckRun","name":"labels / reconcile","workflowName":"housekeeping","status":"COMPLETED","conclusion":"FAILURE"}]'
+CHK_OTHER_WORKFLOW_SERVICE_RED="$(printf '%s' "$CHK_HK_SERVICE_RED" | jq -c '.[0].workflowName = "ci-rerun"')"
+t head-housekeeping-service-red-beside-green-ci-is-green green "$(state_of "$CHK_HK_SERVICE_RED")"
+t head-housekeeping-service-is-not-named "-" "$(hc '[]' "$(mk_prc "$CHK_HK_SERVICE_RED")" | cut -f6)"
+t head-housekeeping-refs-guard-red-is-red red "$(state_of "$CHK_HK_GUARD_RED")"
+t head-housekeeping-refs-guard-is-named "refs-not-closing (FAILURE)" \
+  "$(hc '[]' "$(mk_prc "$CHK_HK_GUARD_RED")" | cut -f6)"
+t head-housekeeping-release-label-red-is-red red "$(state_of "$CHK_HK_RELEASE_LABEL_RED")"
+t head-housekeeping-skipped-guard-drops-not-masks red "$(state_of "$CHK_HK_GUARD_SKIPPED_OVER_RED")"
+t head-housekeeping-only-is-none none "$(state_of "$CHK_HK_ONLY")"
+t head-another-workflows-service-red-is-red red "$(state_of "$CHK_OTHER_WORKFLOW_SERVICE_RED")"
 # A rerun in progress is the latest word and therefore pending, not the stale
 # failure from the earlier run.
 t head-running-rerun-supersedes-failure pending "$(state_of "$CHK_FAILURE_THEN_RUNNING")"

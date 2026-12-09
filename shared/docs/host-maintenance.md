@@ -583,6 +583,93 @@ so it is read again once the lane opens even if nothing moves. A breaker tripped
 lane only while the box runs: a stopped box is started for the work and its
 own gate — the one thing that can clear the breaker — decides.
 
+## The boards the engine keeps — `driver=crew` (#985)
+
+A repository whose `.github/labels.conf` says `driver=crew` hands its
+bookkeeping and housekeeping to crew's engine: labels and the board, gated
+reruns, merges under the repository's own policy, and the `release-label`
+check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
+`0.8.0` and later); the engine runs them, on the host, as its GitHub App.
+
+- **On every tick**, before the board reads, each `driver=crew` repository
+  of the fleet gets one `ceremony-maintain --repo` pass, resumed from the
+  cursor the last pass printed: incremental, and full when there is no
+  cursor or once an hour (ceremony decides from the cursor). A fleet off the
+  host schedule (`HOST_SCHEDULE=off`) is not walked, so its repositories are
+  not maintained by the tick.
+- **At once, for an outbox ask**: an accepted bus message whose `repo` and
+  `ref` (`pr/N`, `issue/N`, or `#N`) name an item of this fleet's registry
+  runs `--pr N` or `--issue N` from the floor within seconds. A repository
+  outside the fleet's registry is not run.
+- **Which ceremony**: the repository's own pin, the ref on its
+  `uses: heavy-duty/ceremony/.github/workflows/release.yml@<tag>` line. A pin
+  below `0.8.0`, or one that is not a release tag, is refused and named on
+  every tick (`ceremony pin 0.7.14 is older than 0.8.0`). Each tag is fetched
+  once into a cached checkout and reused; a tag no pass has used for a day is
+  pruned by a tick that read every repository.
+- **One pass per repository at a time**: every pass names the same lock
+  file, so an outbox pass and a tick's pass never overlap. A tick waits 60 s
+  for it and then retries next tick; an outbox pass waits ten minutes.
+
+Each pass is one line in the tick's log, with its cost:
+
+```text
+  heavy-duty/crew: maintain incremental repo (ceremony 0.8.0) ok in 14.2s — API core 38, graphql 6
+  heavy-duty/gig: not maintained — ceremony pin 0.7.14 is older than 0.8.0: ceremony-maintain ships at 0.8.0 — …
+```
+
+The API numbers are what the App's installation used across the pass, read
+from `/rate_limit` (free). The installation's budget is shared with the board
+reads, so a pass measured while the floor also reads is an upper bound.
+
+Under the host state dir (`~/.local/state/crew`, or the service's
+`/var/lib/crew/state`), `maintain/` holds:
+
+| path | what |
+| --- | --- |
+| `passes.log` | one JSON line per pass: repository, scope, mode, ceremony tag, exit, failed steps, seconds, API core and GraphQL used (rotated at 1 MB) |
+| `last/<owner>.<name>.{repo,item}.log` | the whole output of the repository's last pass of each kind |
+| `cursors/<owner>.<name>` | ceremony's opaque cursor; delete it to force the next pass full |
+| `ceremony/<tag>/` | the cached checkout of each pinned tag (~4 MB each) |
+| `trees/<owner>.<name>/.github/labels.conf` | the default branch's labels.conf, re-read every pass: the only file ceremony-maintain reads from its tree |
+| `locks/` | the per-repository lock |
+
+By hand: `python3 <crew>/fleet-floor/server/floor/maintain.py pass
+<owner/name> [--pr N | --issue N] [--full] [--dry-run]` runs one pass,
+`… tick --dry-run <owner/name>...` says what a tick would run, and `… prune`
+drops unused tags. `crew tick --dry-run` runs no pass.
+
+### Operator setup
+
+The App is the engine's App above (Credentials → Engine, or `crew engine
+set`); ceremony-maintain never runs as a person. Its private key stays on the
+engine host (`maintain/`'s sibling `engine/app.pem`, 0600, never read back),
+and its installation tokens are minted there, one per repository, kept in
+memory until five minutes before they expire, and never written anywhere.
+
+1. **Extend the App's permissions** on its settings page (Permissions &
+   events), then accept them on each installation. The maintainer's token
+   asks for: Issues, Pull requests and Checks — read and write; Contents
+   and Actions — read at least (write for merges and reruns); Metadata —
+   read; Commit statuses — read, if you can. A missing required grant
+   refuses the pass and names it; a missing write on Contents or Actions, or
+   no Commit statuses, runs the pass degraded and says what it cannot do on
+   every line.
+2. **Install the App** on every `driver=crew` repository and on
+   `heavy-duty/ceremony` (its tags are fetched with the App's token).
+3. **Give the engine the App** if it has none: `sudo crew engine set
+   <app-id> < key.pem`. The installation is looked up per repository; to pin
+   one, add `--installation <owner>=<id>` (the number in the installation's
+   settings URL), once per owner.
+4. **Check a repository** before moving it: `python3 …/maintain.py tick
+   --dry-run <owner/name>` says whether it is `driver=crew`, which ceremony it
+   pins, and whether the App can mint for it.
+5. **Move the repository** to ceremony `0.8.0` and `driver=crew` (ceremony's
+   docs, "Moving a repository to `driver=crew`"). The next tick maintains it.
+
+The engine needs `bash`, `gh`, `jq`, `flock` and `openssl` on the host, as
+ceremony-maintain and the App's JWT do.
+
 ## The host's scheduler and its policy (#934)
 
 A host carries more members than it keeps awake. Who wakes is decided once

@@ -57,6 +57,8 @@ source "$CREW_ROOT/shared/lib/common/tick-health.sh"
 source "$CREW_ROOT/shared/lib/host/engine.sh"
 # shellcheck source=shared/lib/host/wake.sh
 source "$CREW_ROOT/shared/lib/host/wake.sh"
+# shellcheck source=shared/lib/host/maintain.sh
+source "$CREW_ROOT/shared/lib/host/maintain.sh"
 # shellcheck source=shared/lib/host/pause.sh
 source "$CREW_ROOT/shared/lib/host/pause.sh"
 # A member's intent, and the logins the operator removed (#898).
@@ -765,7 +767,7 @@ CMDS=(
   "logout^<box> gh|agent|tg^Remove a member's login from its box; it cannot work until one is set again^cmd_logout"
   "login^<box> gh|agent [<kind>]^Set a member's GitHub or agent credential from stdin: write-only, never read back^cmd_login"
   "creds^list [--json] | add gh <name> | add agent <name> <agent> [<kind>] | add tg <name> | chat [<chat-id>] | rotate <entry> | rm <entry> | assign <box> <entry>[,<entry>] | unassign <box> [<entry>] | push <box> [--entries <entry>,...]^The host credential pool: set once, assigned per member, carried to every box by the system; write-only^cmd_creds"
-  "engine^[set <app-id> | remove]^The engine's GitHub App: what reads the boards from the host; set takes the private key on stdin, write-only^cmd_engine"
+  "engine^[set <app-id> [--installation <owner>=<id>]... | remove]^The engine's GitHub App: what reads the boards and runs each driver=crew repository's ceremony from the host; set takes the private key on stdin, write-only^cmd_engine"
   "usage^[--since 24h|7d] [--by member|pool|kind] | --json^Sessions, minutes and cost over a window, from the host's store alone^cmd_usage"
   "drain^<box>^Pull a box's evidence and memory into the host's store: a full probe, ingested^cmd_drain"
   "versions^^List installed host versions and mark the current and running trees^cmd_versions"
@@ -5684,6 +5686,10 @@ tick_run() { # DRY_RUN
     echo "  the engine has no GitHub App and gh is not logged in on this host — no board can be read, so this tick wakes nothing and stops nothing (the floor: Credentials → Engine)"
     blind=1
   fi
+  # 0. The boards the engine keeps (#985): each driver=crew repository's
+  # pinned ceremony-maintain, before the reads below, so a wake is decided on
+  # labels this tick made true.
+  tick_maintain "$dry"
   # 1. One read per repository, for the whole fleet.
   while IFS= read -r repo; do
     [ -n "$repo" ] || continue
@@ -6079,10 +6085,24 @@ cmd_engine() {
         printf '%s' "$js" | python3 -c 'import json,sys; s=json.load(sys.stdin); print("  its page:    %s\n  install it:  %s" % (s.get("html_url") or "-", s.get("install_url") or "-"))'
       fi ;;
     set)
-      [ "$#" -eq 2 ] || usage_error "usage: crew engine set <app-id> < private-key.pem"
+      # --installation OWNER=ID pins the installation the maintainer's token
+      # is minted from (#985); without one it is looked up per repository.
+      local set_usage="usage: crew engine set <app-id> [--installation <owner>=<id>]... < private-key.pem"
+      [ "$#" -ge 2 ] || usage_error "$set_usage"
+      local app_id="$2" a
+      local -a pins=()
+      shift 2
+      while [ "$#" -gt 0 ]; do
+        a="$1"
+        case "$a" in
+          --installation) [ "$#" -ge 2 ] || usage_error "$set_usage"; pins+=(--installation "$2"); shift 2 ;;
+          --installation=*) pins+=(--installation "${a#--installation=}"); shift ;;
+          *) usage_error "$set_usage" ;;
+        esac
+      done
       command -v python3 >/dev/null 2>&1 || die "python3 is required for the engine's App"
-      [ ! -t 0 ] || die "the App's private key is read from stdin: crew engine set $2 < private-key.pem"
-      engine_py set "$2" || exit 1 ;;
+      [ ! -t 0 ] || die "the App's private key is read from stdin: crew engine set $app_id < private-key.pem"
+      engine_py set "$app_id" ${pins[@]+"${pins[@]}"} || exit 1 ;;
     remove)
       [ "$#" -eq 1 ] || usage_error "usage: crew engine remove"
       engine_py remove || exit 1 ;;
