@@ -611,6 +611,9 @@ command.
 | `TRUSTED_MINTERS` | none | logins every triage treats as its own (the planner's) |
 | `MECHANIC_AUTONOMY` | `propose` | the mechanic's remedies wait for approval, or ring 1 runs at once (`ring1`) |
 | `FLEET_DAILY_TOKENS` | none | `<fleet>=<tokens> …`: a daily token ceiling per fleet |
+| `DISK_WARN_PCT` | `75` | the storage pool's warn mark: the disk guard prunes snapshots (#993) |
+| `DISK_CRITICAL_PCT` | `90` | its critical mark: nothing admitted, no snapshot cut, the operator told (#993) |
+| `DISK_TRIM_HOURS` | `24` | running guests are trimmed this often; `0` is off (#993) |
 
 **Admission.** A candidate starts when, with it awake, the memory limits of
 every awake box — running or frozen, every fleet — fit the budget, CPUs fit the
@@ -729,6 +732,39 @@ hold's own sentence. A member paused before #898 (the old
 `crew resume` on it lifts it as `crew start` does. `crew up` and `crew
 hire-all` leave every held member alone. `crew tick --dry-run` prints every
 decision and changes nothing.
+
+## The disk guard (#993)
+
+A stopped box keeps its whole disk, and a full btrfs pool takes every box on
+the host down with it. Every host pass reads the pool (`incus storage info`)
+against two marks in the policy:
+
+| Level | At | What the guard does |
+| --- | --- | --- |
+| warn | `DISK_WARN_PCT`, 75% | prunes each member's snapshots but `armed` and `gold-*`; the sentinel opens `disk-warn` |
+| critical | `DISK_CRITICAL_PCT`, 90% | the host pass admits nothing (every candidate is held, `disk:`); `crew reset --cut` and `crew gold` refuse; the sentinel opens `disk-critical`, which alerts and lands in Needs you |
+
+Running members are trimmed (`fstrim -av` as the guest's root, through the
+host's `box incus` exec) every `DISK_TRIM_HOURS` and before every snapshot crew
+cuts, so space a guest freed reaches the pool. `crew disk trim <box>` trims one
+now.
+
+`crew disk` (and the disk block of `crew status`, `crew host`, and `crew host
+--json`, which the floor reads) shows the pool, its level, and the **gap**: pool
+used less every box's disk and its snapshots. A large gap is space nothing crew
+sees accounts for. Itemize it as root, read-only:
+
+    sudo bash /opt/crew/current/shared/lib/host/pool-holders.sh [--json] [--record <state>/disk]
+
+It lists every instance, snapshot, image, custom volume and orphaned volume
+with what it references and what deleting it alone gives back, the untrimmed
+bytes in each running VM, the filesystem's allocated-but-unfilled chunks, and
+what is left unexplained. `--record` writes `holders.json` where `crew disk`
+picks up snapshot sizes incus cannot give.
+
+The real-host drill is `sudo bash drill/disk-guard.sh [--trim-box <box>]`: it
+fills a 4GiB test pool through ok, warn and critical and checks the readings,
+the sentinel's findings and the held admission, then removes the pool.
 
 ## Backups (#984)
 

@@ -86,6 +86,9 @@ source "$CREW_ROOT/shared/lib/host/service.sh"
 # Off-host backups with restic (#984): run, prune, check, restore, status.
 # shellcheck source=shared/lib/host/backup.sh
 source "$CREW_ROOT/shared/lib/host/backup.sh"
+# The disk guard (#993): pool watermarks, trims, prunes, the disk survey.
+# shellcheck source=shared/lib/host/disk.sh
+source "$CREW_ROOT/shared/lib/host/disk.sh"
 ROLES_DIR="$CREW_ROOT/shared/conf/roles"
 AGENTS_DIR="$CREW_ROOT/shared/conf/agents"
 
@@ -746,6 +749,7 @@ CMDS=(
   "restart^<box>... | --all [--force-after <hours>]^Drain and cycle selected boxes; busy boxes are skipped^cmd_restart"
   "resize^<box> [--size s|m|l|xl|default] [--cpu <n>] [--memory <size>] [--disk <size>] [--restart [--force-after <hours>]] [--force] [--dry-run]^Change a member's box size: its roster line, applied stopped or at a graceful restart^cmd_resize"
   "host^[--json]^The host's CPUs, memory and pool beside what every box is allotted^cmd_host"
+  "disk^[--json] | trim <box>... | trim --all^The storage pool against its warn and critical marks, each box's disk, snapshots and last trim, and the gap no instance accounts for; trim a guest now^cmd_disk"
   "operator^list | add <name> [--generate] | rm <name>^The floor's logins, one per person: the password on stdin, stored hashed, never read back^cmd_operator"
   "planner^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--login <gh-login>]]^The host's planner of fleets: make its reserved fleet and member, or say where it stands^cmd_planner"
   "sentinel^[--json] | init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl]^The sentinel: its instruments' open findings, or make the chair that diagnoses them; it never acts^cmd_sentinel"
@@ -1316,6 +1320,31 @@ On a service host every subcommand but status runs as root; crew-backup.timer
 runs 'run' daily, crew-backup-check.timer 'prune' then 'check' weekly. A
 failure or a stale backup opens a sentinel finding: alerted once, and listed
 in Needs you.
+EOF
+      ;;
+    disk) cat <<'EOF'
+
+The storage pool the boxes live on, read against two marks in the host
+policy: DISK_WARN_PCT (75) and DISK_CRITICAL_PCT (90). Every host pass reads
+it. Past the warn mark the guard prunes every member's snapshots but its
+'armed' checkpoint and its gold images; past the critical mark the host pass
+admits nothing, no snapshot is cut ('crew reset --cut', 'crew gold'), and the
+sentinel opens a critical finding: alerted once, and listed in Needs you.
+
+Running guests are trimmed (fstrim -av, as the guest's root) every
+DISK_TRIM_HOURS (24; 0 is off) and before every snapshot crew cuts, so space a
+guest freed reaches the pool.
+
+  (none)      the pool, its level and the GAP (pool used less every box's
+              disk and its snapshots), then each box: its disk, its cap, its
+              snapshots with their size, and its last trim. --json is the
+              same reading the floor's host view carries
+  trim        trim the named running boxes now (--all: the roster's)
+
+What the gap is made of — snapshots incus cannot size, VM disks never
+trimmed, cached images, subvolumes no instance owns — is root's to read:
+shared/lib/host/pool-holders.sh, run with sudo, itemizes it, and --record
+leaves it where this reading and 'crew status' pick it up.
 EOF
       ;;
     profiles) cat <<'EOF'
@@ -3908,7 +3937,8 @@ cmd_host() {
   pool="$(host_pool_bytes)"; read -r pt pu pn <<<"$pool"
   caps="$(host_grant_caps)"
   if [ "$json" -eq 1 ]; then
-    jq -n --arg rows "$rows" --argjson cpus "${cpus:-0}" --argjson mt "${mt:-0}" --argjson ma "${ma:-0}" \
+    local disk; disk="$(disk_survey_json 2>/dev/null)"; [ -n "$disk" ] || disk=null
+    jq -n --arg rows "$rows" --argjson disk "$disk" --argjson cpus "${cpus:-0}" --argjson mt "${mt:-0}" --argjson ma "${ma:-0}" \
       --arg pt "${pt:-}" --arg pu "${pu:-}" --arg pn "${pn:-}" --arg caps "$caps" '
       def bytes: if . == null or . == "?" or . == "-" then null else
         (capture("^(?<n>[0-9]+)(?<u>[A-Za-z]*)$") // null) as $m
@@ -3926,6 +3956,7 @@ cmd_host() {
          presets: {s: {cpu: 2, memory: "4GiB", disk: "30GiB"}, m: {cpu: 4, memory: "8GiB", disk: "60GiB"},
                    l: {cpu: 8, memory: "16GiB", disk: "120GiB"}, xl: {cpu: 16, memory: "32GiB", disk: "240GiB"}},
          boxes: $boxes,
+         disk: $disk,
          allotted: {all: {cpu: ([$boxes[].cpu // 0] | add // 0), memory_bytes: ([$boxes[].memory_bytes // 0] | add // 0), disk_bytes: ([$boxes[].disk_bytes // 0] | add // 0)},
                     running: {cpu: ([$boxes[] | select(.state == "running") | .cpu // 0] | add // 0), memory_bytes: ([$boxes[] | select(.state == "running") | .memory_bytes // 0] | add // 0)}}}'
     return 0
@@ -3956,6 +3987,51 @@ cmd_host() {
   echo "allotted, every box:  cpu $ac of $cpus · memory $(size_human "$am") of $(size_human "$mt") · disk $(size_human "$ad")$( [ -n "$pt" ] && echo " of a $(size_human "$pt") pool")"
   echo "allotted, running:    cpu $rc · memory $(size_human "$rm") of $(size_human "$mt")"
   echo "(allotted is not used: incus reserves neither a VM's memory nor its disk up front, so the sums can pass the host; memory is the one that kills — a host out of it OOM-kills qemu)"
+  # What the pool holds beside what the boxes use (#993): the gap is the
+  # line to read — a figure no instance accounts for.
+  echo
+  disk_report "$(disk_survey_json)" 2>/dev/null | head -3 || true
+}
+
+# crew disk — the storage pool, its gap, every box's disk, and a trim now
+# (#993). The reading and the guard are shared/lib/host/disk.sh.
+
+cmd_disk() {
+  local json=0 sub="${1:-}"
+  case "$sub" in
+    trim)
+      shift
+      need_box
+      require_operator_config "crew disk trim"
+      local -a trim_targets=()
+      if [ "${1:-}" = --all ]; then
+        [ "$#" -eq 1 ] || usage_error "usage: $(synopsis_of disk)"
+        mapfile -t trim_targets < <(roster_names)
+      else
+        [ "$#" -gt 0 ] || usage_error "usage: $(synopsis_of disk)"
+        trim_targets=("$@")
+      fi
+      local b rc=0
+      for b in "${trim_targets[@]}"; do
+        box_exists "$b" || { echo "  $b: no such box — not trimmed"; rc=1; continue; }
+        if [ "$(box_state "$b")" != running ]; then echo "  $b: not running — a trim runs in the guest; skipped"; continue; fi
+        disk_trim "$b" || rc=1
+      done
+      return "$rc" ;;
+    --json) json=1; shift; [ "$#" -eq 0 ] || usage_error "usage: $(synopsis_of disk)" ;;
+    "") : ;;
+    -h|--help) show_help disk; return 0 ;;
+    *) usage_error "unknown argument '$sub' (usage: $(synopsis_of disk))" ;;
+  esac
+  need_box
+  local s
+  s="$(disk_survey)"
+  [ -n "$s" ] || die "the disk survey could not be written to $(disk_dir)"
+  if [ "$json" -eq 1 ]; then printf '%s\n' "$s"; return 0; fi
+  disk_report "$s"
+  echo
+  echo "what holds the gap (snapshots, untrimmed VM disks, cached images, orphans) is root's to itemize:"
+  echo "  sudo bash $CREW_ROOT/shared/lib/host/pool-holders.sh [--pool $(jq -r '.pool.name' <<<"$s")] [--json] [--record $(disk_dir)]"
 }
 
 # crew planner — the host's planner (#938). `init` makes the reserved
@@ -4753,6 +4829,9 @@ cut_box() { # NAME
     echo "      whatever is in an $RESET_LABEL image is the floor every later reset returns to; clear it before cutting"
     return 1
   fi
+  # The disk guard (#993): no snapshot past the pool's critical mark — and
+  # asked BEFORE the old checkpoint is removed, so a refusal leaves it whole.
+  disk_snapshot_gate "$name" || return 1
   # A re-cut REPLACES: D5 names `--cut` as the repair after every upgrade, so
   # it has to work unattended, and `incus snapshot create` refuses a label that
   # already exists. box has no delete-a-snapshot row, and its own doctrine
@@ -4782,6 +4861,10 @@ cut_box() { # NAME
   # win the lock first and run a session with no ledgers, and the write-back
   # never lands over what such a session wrote. Touched into the LIVE box for
   # exactly the snapshot's duration, and removed on every path out of it.
+  # The trim every snapshot is owed (#993): blocks the guest freed and never
+  # discarded would be pinned by the checkpoint for as long as it lives. Here,
+  # past every refusal, so a cut that refuses runs nothing in the box.
+  disk_trim_before_snapshot "$name"
   bxn "$name" 'mkdir -p ~/duty && touch ~/duty/.memory-pending' >/dev/null 2>&1 \
     || echo "  $name: NOTE — .memory-pending could not be written; a box restored from this checkpoint ticks before its memory is back (shared/docs/host-maintenance.md)"
   if ! box snapshot "$name" "$RESET_LABEL" </dev/null >/dev/null; then
@@ -6868,6 +6951,8 @@ cmd_status() {
       case "$peak_kib" in -|'') echo "peak memory: no session reported one in 7d" ;;
         *) echo "peak memory: $((peak_kib / 1024)) MiB over $peak_n session(s) in 7d (store) — minted with $(box_memory_of "$b")" ;; esac
     fi
+    # Its disk, the snapshots holding pool space, and its last trim (#993).
+    disk_status_box "$b" 2>/dev/null || true
     case "$state" in
       current)
         echo "integrity: current — every engine file is what ${recorded:-this install} shipped" ;;
@@ -7407,6 +7492,11 @@ cmd_status() {
     # shellcheck disable=SC2059
     printf "$fmt" "$name" "$state" "$host" "$hired" "$edisplay" "$ghs_d" "$vs_d" "$note"
   done < <(read_roster)
+  # The disk (#993): the pool against its marks, the gap no instance accounts
+  # for, and each member's disk, snapshots and last trim. A read: nothing
+  # is written.
+  echo
+  disk_report "$(disk_survey_json)" 1 2>/dev/null || echo "disk — the survey could not be read"
   fleet_rules_report
 }
 
@@ -7586,6 +7676,10 @@ cmd_gold() {
   stamp="${stamp:-crew@unknown}"
   ver="$(stamp_version "$stamp" 2>/dev/null || echo unknown)"
   ver="${ver//[^A-Za-z0-9_.-]/-}"
+  # The disk guard (#993): no snapshot past the pool's critical mark, and a
+  # trim first so the gold does not pin blocks the guest already freed.
+  disk_snapshot_gate "$name" >&2 || exit 1
+  disk_trim_before_snapshot "$name"
   box snapshot "$name" "gold-crew-$ver"
   echo "gold cut: $name @ $stamp"
 }

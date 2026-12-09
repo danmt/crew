@@ -1,0 +1,370 @@
+# shellcheck shell=bash
+# shared/lib/host/disk.sh — the disk guard (#993): the storage pool the boxes
+# live on must never fill.
+#
+# Sourced by cli/crew. Host-side only: nothing here runs inside a box, and the
+# boxes are reached only through the box CLI's own doors (`box info --json`,
+# `box incus <box> -- …`).
+#
+# WHY. A stopped box keeps its whole disk, disks only grow between resets, and
+# a full btrfs pool does not fail one box: every box on the host, and the host
+# itself, can go down with it. So the pool is a host finding with two marks,
+# read every host pass (the operator's ruling D9):
+#
+#   warn      DISK_WARN_PCT, 75     snapshots beyond each member's `armed`
+#                                   are pruned; the sentinel opens a warn
+#   critical  DISK_CRITICAL_PCT, 90 the host pass admits nothing, no snapshot
+#                                   is cut, and the sentinel opens a critical
+#                                   finding, which alerts and lands in Needs you
+#
+# Deep-sleeping the longest-idle members at the warn mark is #993's second
+# half: it builds on the drain-and-remove path that half adds.
+#
+# RECLAIM. A VM guest that deletes a file frees nothing on the pool until the
+# guest discards those blocks, so running members are trimmed (`fstrim -av`,
+# as the guest's root, through the host's box incus exec) every
+# DISK_TRIM_HOURS, and before every snapshot crew cuts.
+#
+# VISIBILITY. disk_survey reads the pool, every box's own disk and the
+# snapshots it holds, the last trim, and the GAP: pool used less what the
+# instances account for. It lands in $HOST_STATE_DIR/disk/survey.json, which
+# the sentinel reads (floor/disk.py), and in `crew disk`, `crew status` and
+# `crew host --json` (the floor's host reading). What the gap is made of is
+# root's to itemize: shared/lib/host/pool-holders.sh, run by the operator.
+#
+# CREW_DISK_POOL names the pool outright (the drill's test pool, a fixture);
+# otherwise the one box-profile roots its boxes on, as host_pool_bytes reads.
+
+disk_dir() { printf '%s/disk\n' "$HOST_STATE_DIR"; }
+
+# disk_pool_name — the pool the boxes live on.
+disk_pool_name() {
+  local p="${CREW_DISK_POOL:-}"
+  [ -n "$p" ] || p="$(incus profile device get box-profile root pool </dev/null 2>/dev/null || true)"
+  printf '%s\n' "${p:-default}"
+}
+
+# disk_amount_bytes TEXT — bytes for a figure incus prints: a bare byte count
+# (--bytes), or a human one with a fraction ("483.50GiB"), which size_bytes
+# does not take. Returns 1 when it does not parse.
+disk_amount_bytes() {
+  local v="${1// /}"
+  [[ "$v" =~ ^[0-9]+$ ]] && { echo "$v"; return 0; }
+  awk -v v="$v" 'BEGIN {
+    if (match(v, /^[0-9]+(\.[0-9]+)?/) == 0) exit 1
+    n = substr(v, 1, RLENGTH) + 0; u = substr(v, RLENGTH + 1)
+    m["B"] = 1; m["kB"] = 1e3; m["KB"] = 1e3; m["MB"] = 1e6; m["GB"] = 1e9; m["TB"] = 1e12
+    m["KiB"] = 1024; m["MiB"] = 1024 ^ 2; m["GiB"] = 1024 ^ 3; m["TiB"] = 1024 ^ 4
+    if (!(u in m)) exit 1
+    printf "%.0f\n", n * m[u]
+  }'
+}
+
+# disk_pool_read — "total used pool" in bytes, or rc 1 when this account
+# cannot read the pool (a restricted grant may not). --bytes first; an incus
+# that predates it prints human figures, which are parsed with their fraction.
+disk_pool_read() {
+  local pool info total used
+  pool="$(disk_pool_name)"
+  info="$(incus storage info "$pool" --bytes </dev/null 2>/dev/null)" \
+    || info="$(incus storage info "$pool" </dev/null 2>/dev/null)" || return 1
+  total="$(awk -F': *' 'tolower($1) ~ /total space/ { print $2; exit }' <<<"$info")"
+  used="$(awk -F': *' 'tolower($1) ~ /space used/ { print $2; exit }' <<<"$info")"
+  total="$(disk_amount_bytes "$total" 2>/dev/null)" || return 1
+  used="$(disk_amount_bytes "$used" 2>/dev/null)" || return 1
+  [ "$total" -gt 0 ] || return 1
+  echo "$total $used $pool"
+}
+
+# disk_marks — "warn critical" percentages, from the host policy. A warn mark
+# at or past the critical one is read as the critical one: there is no warn
+# band then, and the guard never acts at warn for a pool it should stop at.
+disk_marks() {
+  local w c
+  w="$(policy_value DISK_WARN_PCT)"; c="$(policy_value DISK_CRITICAL_PCT)"
+  [ "$w" -lt "$c" ] || w="$c"
+  echo "$w $c"
+}
+
+# disk_level USED TOTAL — ok | warn | critical, and the whole percentage.
+disk_level() {
+  local pct w c
+  pct=$(( $1 * 100 / $2 ))
+  read -r w c <<<"$(disk_marks)"
+  if [ "$pct" -ge "$c" ]; then echo "critical $pct"
+  elif [ "$pct" -ge "$w" ]; then echo "warn $pct"
+  else echo "ok $pct"; fi
+}
+
+# disk_level_now — "level pct" read from the pool this moment, or "unknown -".
+disk_level_now() {
+  local t u _p
+  read -r t u _p <<<"$(disk_pool_read || true)"
+  [ -n "${t:-}" ] || { echo "unknown -"; return 0; }
+  disk_level "$u" "$t"
+}
+
+# disk_snapshot_gate NAME — rc 1, with the refusal printed, when the pool is
+# at or past the critical mark: a snapshot pins blocks the pool needs back.
+# An unreadable pool does not refuse — the guard cannot see, and the existing
+# per-box ceiling still stands — but says so.
+disk_snapshot_gate() {
+  local level pct c
+  read -r level pct <<<"$(disk_level_now)"
+  [ "$level" = critical ] || return 0
+  read -r _ c <<<"$(disk_marks)"
+  echo "  $1: REFUSED — the storage pool $(disk_pool_name) is ${pct}% used, at or over the ${c}% critical mark: no snapshot is cut until it is back under (crew disk)"
+  return 1
+}
+
+# --- trim ----------------------------------------------------------------------
+
+disk_trim_file() { printf '%s/trim/%s\n' "$(disk_dir)" "$1"; }
+
+# disk_trim_last BOX — "epoch iso bytes rc" of BOX's last trim, or nothing.
+disk_trim_last() { head -1 "$(disk_trim_file "$1")" 2>/dev/null || true; }
+
+# disk_trim BOX — `fstrim -av` in BOX's guest, as root through the host's box
+# incus exec (the tenant has no sudo). Records when, what it gave back and its
+# exit status. rc is fstrim's: a guest whose filesystem refuses a discard is
+# said, never retried in a loop — the next one is due a period later.
+DISK_TRIM_TIMEOUT_S="${CREW_DISK_TRIM_TIMEOUT_S:-300}"
+disk_trim() {
+  local box="$1" out rc=0 bytes f
+  out="$(timeout "$DISK_TRIM_TIMEOUT_S" box incus "$box" -- exec "{}" -- fstrim -av </dev/null 2>&1)" || rc=$?
+  # "/: 12.3 GiB (13207024640 bytes) trimmed on /dev/sda2" — one per mount.
+  bytes="$(grep -oE '\(([0-9]+) bytes\)' <<<"$out" | tr -dc '0-9\n' | awk '{ s += $1 } END { printf "%d", s }')"
+  f="$(disk_trim_file "$box")"
+  mkdir -p "${f%/*}" 2>/dev/null || true
+  printf '%s %s %s %s\n' "$(date +%s)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${bytes:-0}" "$rc" >"$f" 2>/dev/null || true
+  if [ "$rc" -eq 0 ]; then
+    echo "  $box: trimmed — $(size_human "${bytes:-0}") discarded to the pool"
+  else
+    echo "  $box: trim FAILED (rc $rc) — $(tail -1 <<<"$out")"
+  fi
+  return "$rc"
+}
+
+# disk_trim_due BOX — rc 0 when BOX's last trim is older than DISK_TRIM_HOURS
+# (0 turns the schedule off), or it has none.
+disk_trim_due() {
+  local hours at
+  hours="$(policy_value DISK_TRIM_HOURS)"
+  [ "$hours" -gt 0 ] || return 1
+  read -r at _ <<<"$(disk_trim_last "$1")"
+  [[ "${at:-}" =~ ^[0-9]+$ ]] || return 0
+  [ $(( $(date +%s) - at )) -ge $(( hours * 3600 )) ]
+}
+
+# disk_trim_before_snapshot BOX — the trim every snapshot crew cuts is owed:
+# blocks the guest freed and never discarded would be pinned by the snapshot
+# for as long as it lives. A failed trim is said and does not stop the cut.
+disk_trim_before_snapshot() {
+  disk_trim "$1" >/dev/null 2>&1 \
+    || echo "  $1: NOTE — the trim before the snapshot did not complete ($(awk '{print "rc " $4}' <<<"$(disk_trim_last "$1")")); blocks the guest freed may be held by it"
+  return 0
+}
+
+# --- prune ---------------------------------------------------------------------
+
+# disk_prunable LABELS — the labels a prune removes: every one but the reset
+# checkpoint (`armed`, one per box: it is the newest by construction) and the
+# gold images (`gold-*`, the bake cache `crew new --from` clones).
+disk_prunable() { grep -vxE -- "$RESET_LABEL|gold-.*" <<<"$1" | grep . || true; }
+
+# disk_prune BOX DRY — delete BOX's prunable snapshots. One line per label.
+disk_prune() {
+  local box="$1" dry="$2" labels label n=0
+  labels="$(box_snapshot_labels "$box")" || { echo "  $box: snapshots unreadable — nothing pruned"; return 0; }
+  while read -r label; do
+    [ -n "$label" ] || continue
+    if [ "$dry" -eq 1 ]; then echo "  $box: would prune snapshot $label"; continue; fi
+    if box incus "$box" -- snapshot delete "{}" "$label" </dev/null >/dev/null 2>&1; then
+      echo "  $box: pruned snapshot $label"; n=$((n + 1))
+    else
+      echo "  $box: prune of snapshot $label FAILED"
+    fi
+  done <<<"$(disk_prunable "$labels")"
+  DISK_PRUNED=$((DISK_PRUNED + n))
+}
+
+# --- the survey ----------------------------------------------------------------
+
+# disk_box_json BOX — {box, state, used_bytes, cap_bytes, snapshots:[{name,
+# created_at, size_bytes}]} from `box info --json` (incus list's own JSON:
+# state.disk.root.usage and the snapshots' size, -1 where the driver cannot
+# say). Fields that do not read are null, never zero.
+disk_box_json() {
+  box info "$1" --json 2>/dev/null | jq -c --arg b "$1" '
+    (if type == "array" then (.[0] // {}) else . end) as $i
+    | def n: if type == "number" and . >= 0 then . else null end;
+    {box: $b,
+     state: (($i.status // ($i.state | if type == "object" then .status else . end) // "?") | ascii_downcase),
+     used_bytes: (($i.state // {}) | if type == "object" then (.disk.root.usage // null | n) else null end),
+     cap: ((($i.expanded_devices // $i.devices // {}).root // {}).size // null),
+     snapshots: [($i.snapshots // [])[] | {name: (.name | split("/") | last), created_at: (.created_at // null), size_bytes: (.size // null | n)}]}' 2>/dev/null \
+    || jq -cn --arg b "$1" '{box: $b, state: "?", used_bytes: null, cap: null, snapshots: []}'
+}
+
+# disk_members — "box fleet role" for every member of every fleet on the host.
+disk_members() {
+  local id dir
+  while IFS=$'\t' read -r id dir; do
+    [ -n "$dir" ] || continue
+    awk -v f="$id" '!/^[[:space:]]*(#|$)/ && NF >= 3 { print $1, f, $3 }' "$dir/fleet.roster" 2>/dev/null
+  done < <(sched_fleets)
+}
+
+# disk_survey — the whole reading as one JSON document, written to
+# $HOST_STATE_DIR/disk/survey.json (what the sentinel reads) and printed.
+disk_survey() {
+  local f s
+  f="$(disk_dir)/survey.json"
+  s="$(disk_survey_json)" || return 1
+  mkdir -p "$(disk_dir)" 2>/dev/null || true
+  { printf '%s\n' "$s" >"$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"; } 2>/dev/null || rm -f "$f.tmp.$$" 2>/dev/null
+  printf '%s\n' "$s"
+}
+
+# disk_survey_json — the reading, printed and written nowhere: what the read
+# verbs (`crew status`, `crew host --json`) show. The holders the operator's
+# root itemizer last recorded (disk/holders.json) ride along, with their age,
+# and fill a snapshot's size where incus could not give one.
+disk_survey_json() {
+  local t="" u="" p level="unknown" pct="" w c b rows="" members trims="" line holders
+  read -r t u p <<<"$(disk_pool_read || true)"
+  [ -n "$t" ] && read -r level pct <<<"$(disk_level "$u" "$t")"
+  [ -n "$p" ] || p="$(disk_pool_name)"
+  read -r w c <<<"$(disk_marks)"
+  members="$(disk_members)"
+  while read -r b; do
+    [ -n "$b" ] || continue
+    rows="$rows$(disk_box_json "$b")"$'\n'
+    line="$(disk_trim_last "$b")"
+    [ -z "$line" ] || trims="$trims$b $line"$'\n'
+  done < <(box_names)
+  holders="$(disk_dir)/holders.json"
+  [ -f "$holders" ] && jq -e . "$holders" >/dev/null 2>&1 || holders=/dev/null
+  jq -n --arg rows "$rows" --arg members "$members" --arg trims "$trims" \
+    --arg t "$t" --arg u "$u" --arg p "$p" --arg level "$level" --arg pct "$pct" \
+    --argjson w "$w" --argjson c "$c" --argjson now "$(date +%s)" \
+    --slurpfile h "$holders" '
+    def num: if . == "" then null else tonumber end;
+    def bytes: if . == null then null else
+      (capture("^(?<n>[0-9]+)(?<u>[A-Za-z]*)$") // null) as $m
+      | if $m == null then null else ($m.n | tonumber) * ({"":1,"B":1,"KiB":1024,"MiB":1048576,"GiB":1073741824,"TiB":1099511627776,"kB":1000,"KB":1000,"MB":1000000,"GB":1000000000,"TB":1000000000000}[$m.u] // 0) end end;
+    ($h[0] // null) as $held
+    | ($members | split("\n") | map(select(length > 0) | split(" ") | {key: .[0], value: {fleet: .[1], role: .[2]}}) | from_entries) as $m
+    | ($trims | split("\n") | map(select(length > 0) | split(" ") | {key: .[0], value: {at: .[2], bytes: (.[3] | tonumber), rc: (.[4] | tonumber)}}) | from_entries) as $tr
+    | [$rows | split("\n")[] | select(length > 0) | fromjson
+       | . as $r
+       | .snapshots |= map(. as $s | .size_bytes = ($s.size_bytes // ((($held // {}).snapshots // {})[$r.box + "/" + $s.name] // null)))
+       | .snapshot_bytes = (if (.snapshots | length) == 0 then 0
+                            elif all(.snapshots[]; .size_bytes != null) then ([.snapshots[].size_bytes] | add)
+                            else null end)
+       | .cap_bytes = (.cap | bytes)
+       | .member = ($m[.box] != null) | .fleet = ($m[.box].fleet // null) | .role = ($m[.box].role // null)
+       | .last_trim = ($tr[.box] // null)] as $boxes
+    | ([$boxes[].used_bytes // 0] | add // 0) as $inst
+    | ([$boxes[].snapshot_bytes // 0] | add // 0) as $snaps
+    | {at: $now, pool: (if $t == "" then {name: $p, readable: false} else
+         {name: $p, readable: true, total_bytes: ($t | num), used_bytes: ($u | num), pct: ($pct | num)} end),
+       level: $level, marks: {warn_pct: $w, critical_pct: $c},
+       instances_bytes: $inst, snapshots_bytes: $snaps,
+       gap_bytes: (if $t == "" then null else (($u | num) - $inst - $snaps) end),
+       unknown_snapshot_sizes: ([$boxes[] | select(.snapshot_bytes == null) | .box]),
+       holders: (if $held == null then null else {at: $held.at, total_held_bytes: $held.total_held_bytes} end),
+       boxes: $boxes}'
+}
+
+# disk_status_box BOX — the one line `crew status <box>` gives the disk.
+disk_status_box() {
+  local j line
+  j="$(disk_box_json "$1")"
+  line="$(disk_trim_last "$1")"
+  jq -r --arg trim "$line" '
+    def h: if . == null then "?" elif . >= 1073741824 then "\((. / 1073741824 * 10 | floor) / 10)GiB"
+      elif . >= 1048576 then "\(. / 1048576 | floor)MiB" else "\(.)B" end;
+    ($trim | split(" ")) as $t
+    | "disk: \(.used_bytes | h) used of a \(.cap // "?") cap · snapshots: \(if (.snapshots | length) == 0 then "none" else (.snapshots | map(.name + " " + (.size_bytes | h)) | join(", ")) end) · last trim: \(if $trim == "" then "never" elif $t[3] != "0" then "\($t[1]) FAILED (rc \($t[3]))" else "\($t[1]), \($t[2] | tonumber | h) discarded" end)"' <<<"$j"
+}
+
+# disk_human BYTES|null — a human figure with at most one decimal (cut, not
+# rounded: the jq reports print the same figure), "?" for null.
+disk_human() {
+  [[ "${1:-}" =~ ^-?[0-9]+$ ]] || { echo "?"; return 0; }
+  awk -v b="$1" 'BEGIN { s = b < 0 ? "-" : ""; b = b < 0 ? -b : b
+    split("B KiB MiB GiB TiB", u, " "); i = 1
+    while (b >= 1024 && i < 5) { b /= 1024; i++ }
+    if (i == 1) { printf "%s%d%s\n", s, b, u[i]; exit }
+    v = sprintf("%.1f", int(b * 10) / 10); sub(/\.0$/, "", v)
+    printf "%s%s%s\n", s, v, u[i] }'
+}
+
+# disk_report SURVEY [MEMBERS_ONLY] — the survey as the operator reads it: the
+# pool and its gap, then one row per box (or per member).
+disk_report() {
+  local s="$1" only="${2:-0}"
+  jq -r --argjson only "$only" '
+    def h: if . == null then "?" else
+      (if . < 0 then "-" else "" end) as $s | (if . < 0 then -. else . end) as $b
+      | if $b >= 1099511627776 then "\($s)\(($b / 1099511627776 * 10 | floor) / 10)TiB"
+        elif $b >= 1073741824 then "\($s)\(($b / 1073741824 * 10 | floor) / 10)GiB"
+        elif $b >= 1048576 then "\($s)\(($b / 1048576 | floor))MiB" else "\($s)\($b)B" end end;
+    (if .pool.readable then
+      "disk — pool \(.pool.name): \(.pool.used_bytes | h) of \(.pool.total_bytes | h) (\(.pool.pct)%) · \(.level | ascii_upcase) (warn \(.marks.warn_pct)% · critical \(.marks.critical_pct)%)",
+      "  instances \(.instances_bytes | h) · snapshots \(.snapshots_bytes | h)\(if (.unknown_snapshot_sizes | length) > 0 then " (+ unsized on \(.unknown_snapshot_sizes | join(", ")))" else "" end) · GAP \(.gap_bytes | h) held by nothing an instance accounts for"
+     else "disk — pool \(.pool.name): not readable from this account; the guard is blind (incus storage info)" end),
+    (if .holders != null then "  the gap itemized by root at \(.holders.at) (pool-holders.sh --record)" else empty end),
+    "",
+    "  \("BOX" | .[0:26] + (" " * (26 - length))) \("STATE" + " " * 4) \("DISK" + " " * 5) \("CAP" + " " * 4) \("SNAPSHOTS" + " " * 21) LAST TRIM",
+    (.boxes[] | select($only == 0 or .member)
+      | (.snapshots | map(.name + "=" + (.size_bytes | h)) | join(",")) as $sn
+      | "  \(.box | .[0:26] + (" " * ([26 - length, 0] | max))) \(.state | .[0:8] + (" " * ([8 - length, 0] | max))) \((.used_bytes | h) + (" " * ([8 - ((.used_bytes | h) | length), 0] | max))) \(((.cap // "?")) + (" " * ([7 - ((.cap // "?") | length), 0] | max))) \((if $sn == "" then "-" else $sn end) + (" " * ([30 - (if $sn == "" then 1 else ($sn | length) end), 0] | max))) \(if .last_trim == null then "never" elif .last_trim.rc != 0 then "\(.last_trim.at) FAILED rc \(.last_trim.rc)" else "\(.last_trim.at) (\(.last_trim.bytes | h))" end)")' <<<"$s"
+}
+
+# --- the guard -----------------------------------------------------------------
+
+# disk_guard_pass DRY — run at the top of every host pass. Reads the pool;
+# trims the running members that are due; past the warn mark prunes; past the
+# critical mark says the host stops growing. Leaves DISK_LEVEL and DISK_PCT
+# for the host pass's admission. Quiet on an ok pool: a trim is the only line.
+DISK_LEVEL=unknown
+DISK_PCT=""
+DISK_PRUNED=0
+disk_guard_pass() {
+  local dry="${1:-0}" t u p w c b _f _r
+  DISK_LEVEL=unknown; DISK_PCT=""; DISK_PRUNED=0
+  read -r t u p <<<"$(disk_pool_read || true)"
+  [ -z "${t:-}" ] || read -r DISK_LEVEL DISK_PCT <<<"$(disk_level "$u" "$t")"
+  read -r w c <<<"$(disk_marks)"
+  if [ "$DISK_LEVEL" = warn ] || [ "$DISK_LEVEL" = critical ]; then
+    echo "disk: pool $p is ${DISK_PCT}% used ($(disk_human "$u") of $(disk_human "$t")) — ${DISK_LEVEL^^} (warn ${w}% · critical ${c}%)"
+  fi
+  while read -r b _f _r; do
+    [ -n "$b" ] || continue
+    [ "$(box_state "$b")" = running ] || continue
+    disk_trim_due "$b" || continue
+    if [ "$dry" -eq 1 ]; then echo "  $b: trim due"; continue; fi
+    disk_trim "$b" || true
+  done <<<"$(disk_members)"
+  if [ "$DISK_LEVEL" = warn ] || [ "$DISK_LEVEL" = critical ]; then
+    while read -r b _f _r; do
+      [ -n "$b" ] || continue
+      box_exists "$b" || continue
+      disk_prune "$b" "$dry"
+    done <<<"$(disk_members)"
+  fi
+  if [ "$DISK_LEVEL" = critical ]; then
+    echo "  the pool is past its critical mark: nothing is admitted and no snapshot is cut until it is back under ${c}%; the sentinel tells the operator"
+  fi
+  [ "$dry" -eq 1 ] || disk_survey >/dev/null 2>&1 || true
+}
+
+# disk_admission_hold — the reason the host pass holds a candidate for the
+# disk, or nothing. Every candidate: a box that wakes writes to its disk.
+disk_admission_hold() {
+  [ "$DISK_LEVEL" = critical ] || return 0
+  local c; read -r _ c <<<"$(disk_marks)"
+  echo "disk: the storage pool is ${DISK_PCT}% used, at or over the ${c}% critical mark — nothing that grows disk is admitted"
+}

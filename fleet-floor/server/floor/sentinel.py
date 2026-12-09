@@ -29,6 +29,9 @@ Detectors, each from an incident the operator had to dig out by hand:
                         when it last hit its limit
     backup              the host backup failed, went stale (no success in
                         26 h), or its check or prune failed (#984; floor/backup.py)
+    disk-warn           the storage pool past its warn mark (#993; floor/disk.py)
+    disk-critical       the storage pool past its critical mark: nothing is
+                        admitted and no snapshot cut
 """
 
 import json
@@ -42,7 +45,7 @@ SERVER = os.path.dirname(HERE)
 if SERVER not in sys.path:
     sys.path.insert(0, SERVER)
 
-from floor import backup, store  # noqa: E402
+from floor import backup, disk, store  # noqa: E402
 
 DYING_MIN = 5
 SILENT_S = 15 * 60
@@ -210,6 +213,8 @@ def detect(fleets, state_dir, policy, now=None):
                      {"tokens_7d": used, "at_last_limit": ll["tokens_7d_before"], "last_limit": ll["at"]})
     for b in backup.findings(state_dir, now):
         flag(b["kind"], b["subject"], b["severity"], b["what"], b["evidence"], human=b.get("human", False))
+    for d in disk.findings(state_dir, now):
+        flag(d["kind"], d["subject"], d["severity"], d["what"], d["evidence"], human=d.get("human", False))
     return found
 
 

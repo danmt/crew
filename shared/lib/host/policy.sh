@@ -32,8 +32,13 @@
 #                                     or the host runs ring-1 actions at once (ring1)
 #   FLEET_DAILY_TOKENS        (none) "<fleet>=<tokens> …": a fleet past it in 24 h has
 #                                     its candidates held, but attention (off by default)
+#   DISK_WARN_PCT             75     the storage pool's warn mark: snapshots past
+#                                     each member's `armed` are pruned (#993 D9)
+#   DISK_CRITICAL_PCT         90     its critical mark: nothing admitted, no
+#                                     snapshot cut, the operator told (#993 D9)
+#   DISK_TRIM_HOURS           24     running guests are trimmed this often; 0 is off
 
-POLICY_KEYS="HOST_MEMORY_RESERVE HOST_MEMORY_RESERVE_PCT HOST_CPU_RATIO_PCT HOST_DISK_RESERVE HOST_MAX_RUNNING HOST_SHARES HOST_AGING_TICKS HOST_MIN_STAY_TICKS HOST_LIMITED_RETRY_S PLANNER_AUTONOMY PLANNER_PLAN_HOUR TRUSTED_MINTERS MECHANIC_AUTONOMY FLEET_DAILY_TOKENS"
+POLICY_KEYS="HOST_MEMORY_RESERVE HOST_MEMORY_RESERVE_PCT HOST_CPU_RATIO_PCT HOST_DISK_RESERVE HOST_MAX_RUNNING HOST_SHARES HOST_AGING_TICKS HOST_MIN_STAY_TICKS HOST_LIMITED_RETRY_S PLANNER_AUTONOMY PLANNER_PLAN_HOUR TRUSTED_MINTERS MECHANIC_AUTONOMY FLEET_DAILY_TOKENS DISK_WARN_PCT DISK_CRITICAL_PCT DISK_TRIM_HOURS"
 
 policy_file() {
   if [ -n "${CREW_HOST_CONF:-}" ]; then printf '%s\n' "$CREW_HOST_CONF"
@@ -53,6 +58,9 @@ policy_default() {
     PLANNER_AUTONOMY) echo propose ;;
     MECHANIC_AUTONOMY) echo propose ;;
     PLANNER_PLAN_HOUR) echo 06 ;;
+    DISK_WARN_PCT) echo 75 ;;
+    DISK_CRITICAL_PCT) echo 90 ;;
+    DISK_TRIM_HOURS) echo 24 ;;
     *) echo "" ;;
   esac
 }
@@ -78,6 +86,8 @@ policy_valid() {
         [[ "$pair" =~ ^[a-z0-9][a-z0-9-]{0,39}=[1-9][0-9]{0,11}$ ]] || return 1
       done ;;
     PLANNER_PLAN_HOUR) [[ "$v" =~ ^([01][0-9]|2[0-3])$ ]] ;;
+    DISK_WARN_PCT|DISK_CRITICAL_PCT) [[ "$v" =~ ^[1-9][0-9]?$ ]] ;;
+    DISK_TRIM_HOURS) [[ "$v" =~ ^[0-9]{1,4}$ ]] ;;
     TRUSTED_MINTERS) [ -z "$v" ] || [[ "$v" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?(,[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?)*$ ]] ;;
     HOST_SHARES)
       [ -n "$v" ] || return 0
@@ -154,6 +164,8 @@ policy_hint() {
     MECHANIC_AUTONOMY) echo "propose or ring1" ;;
     FLEET_DAILY_TOKENS) echo "'<fleet>=<tokens> …', empty for none" ;;
     PLANNER_PLAN_HOUR) echo "00 to 23" ;;
+    DISK_WARN_PCT|DISK_CRITICAL_PCT) echo "1 to 99, percent of the storage pool used" ;;
+    DISK_TRIM_HOURS) echo "a whole number of hours, 0 for off" ;;
     TRUSTED_MINTERS) echo "GitHub logins, comma-separated" ;;
     HOST_SHARES) echo "'<fleet>=<weight> …', weights 1 to 999" ;;
   esac

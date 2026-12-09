@@ -1,0 +1,375 @@
+#!/usr/bin/env bash
+# shared/test/cli-disk.sh — the disk guard (#993), offline.
+#
+# Three halves. The pure rules, sourced beside stand-ins: a pool figure read
+# in either of incus's spellings, the level against the marks (the operator's
+# D9: 75 and 90), what a prune keeps, when a trim is due, the snapshot gate.
+# Then `crew disk`, `crew host --json`, `crew status` and the host pass against
+# a fixture fleet with shims for box and incus: the survey and its gap, a trim
+# recorded, a prune past the warn mark that keeps `armed` and the golds, the
+# sentinel's two findings, and the critical mark holding every candidate.
+# Last, the operator's root itemizer (pool-holders.sh) over a fixture pool
+# tree with btrfs and incus stubbed, and its record feeding the survey.
+# shellcheck disable=SC2030,SC2031,SC2016  # the pure half runs in its own subshell on purpose; the greps match literal $name
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=shared/test/lib.sh
+source "$HERE/lib.sh"
+unset CREW_CONFIG_DIR CREW_EXPECT_OPERATOR_CONFIG CREW_DISK_POOL
+unset CREW_FLEET CREW_FLEETS_DIR CREW_ROSTER CREW_FLOOR_STORE CREW_FLEET_WALK CREW_SCHED_RUN CREW_SCHED_INTERNAL
+TMP="$(mktemp -d)"
+trap '[ -n "${KEEP_TMP:-}" ] || rm -rf "$TMP"' EXIT
+export XDG_CONFIG_HOME="$TMP/xdg-empty"
+mkdir -p "$XDG_CONFIG_HOME"
+CLI="$ROOT/cli/crew"
+G=$((1024 ** 3))
+
+# The incus stand-in: the pool's figures from $DS/pool ("total used"), in
+# --bytes or, with $DS/human, in the human spelling an older incus prints.
+SHIM="$TMP/shim"; DS="$TMP/ds"; mkdir -p "$SHIM" "$DS"
+export DS
+cat >"$SHIM/incus" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "profile device get box-profile root pool") echo default ;;
+  "storage info "*)
+    [ -f "$DS/pool" ] || exit 1
+    read -r total used <"$DS/pool"
+    case "$*" in
+      *--bytes*) [ -f "$DS/human" ] && { echo "Error: unknown flag: --bytes" >&2; exit 1; }
+                 printf 'info:\n  description: ""\n  driver: btrfs\n  name: %s\n  space used: %s\n  total space: %s\nused by: {}\n' "$3" "$used" "$total" ;;
+      *) printf 'info:\n  driver: btrfs\n  space used: %s\n  total space: %s\n' "$(cat "$DS/human")" "700.00GiB" ;;
+    esac ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$SHIM/incus"
+
+# ── the pure rules ─────────────────────────────────────────────────────────
+(
+  PASS=0 FAIL=0
+  HOST_STATE_DIR="$TMP/pure"; SERVICE_ON=0; CREW_DATA_DIR="$TMP/pure-data"
+  export CREW_HOST_CONF="$TMP/pure/host.conf"
+  mkdir -p "$HOST_STATE_DIR"
+  RESET_LABEL=armed
+  PATH="$SHIM:$PATH"
+  # shellcheck source=shared/lib/host/size.sh
+  source "$ROOT/shared/lib/host/size.sh"
+  # shellcheck source=shared/lib/host/policy.sh
+  source "$ROOT/shared/lib/host/policy.sh"
+  # shellcheck source=shared/lib/host/disk.sh
+  source "$ROOT/shared/lib/host/disk.sh"
+
+  t amount-bytes-bare 519156736000 "$(disk_amount_bytes 519156736000)"
+  t amount-bytes-with-a-fraction "$((48350 * G / 100))" "$(disk_amount_bytes '483.50GiB')"
+  t amount-bytes-decimal-unit 2500000000 "$(disk_amount_bytes '2.5GB')"
+  disk_amount_bytes 'lots' >/dev/null 2>&1
+  t amount-bytes-refuses-junk 1 "$?"
+
+  t policy-warn-default 75 "$(policy_value DISK_WARN_PCT)"
+  t policy-critical-default 90 "$(policy_value DISK_CRITICAL_PCT)"
+  t policy-trim-default 24 "$(policy_value DISK_TRIM_HOURS)"
+  t policy-refuses-a-mark-of-100 2 "$(policy_set DISK_CRITICAL_PCT=100 2>/dev/null; echo $?)"
+  t level-ok "ok 69" "$(disk_level $((4835 * G / 10)) $((700 * G)))"
+  t level-warn-at-the-mark "warn 75" "$(disk_level 75 100)"
+  t level-warn-below-critical "warn 89" "$(disk_level 89 100)"
+  t level-critical-at-the-mark "critical 90" "$(disk_level 90 100)"
+  policy_set DISK_WARN_PCT=95 >/dev/null
+  t level-a-warn-past-critical-is-no-band "critical 92" "$(disk_level 92 100)"
+  t level-a-warn-past-critical-is-no-band-below "ok 89" "$(disk_level 89 100)"
+  policy_set DISK_WARN_PCT=75 >/dev/null
+
+  echo "1000 690" >"$DS/pool"
+  t pool-read-bytes "1000 690 default" "$(disk_pool_read)"
+  t pool-level-now "ok 69" "$(disk_level_now)"
+  CREW_DISK_POOL=drillpool
+  t pool-name-override drillpool "$(disk_pool_name)"
+  unset CREW_DISK_POOL
+  touch "$DS/human"; echo '483.50GiB' >"$DS/human"
+  t pool-read-human-figures "$((700 * G)) $((48350 * G / 100)) default" "$(disk_pool_read)"
+  rm -f "$DS/human" "$DS/pool"
+  t pool-unreadable-is-unknown "unknown -" "$(disk_level_now)"
+  t gate-unreadable-pool-does-not-refuse 0 "$(disk_snapshot_gate b >/dev/null; echo $?)"
+  echo "100 95" >"$DS/pool"
+  t gate-critical-refuses 1 "$(disk_snapshot_gate b >/dev/null; echo $?)"
+  t gate-says-why 1 "$(disk_snapshot_gate b | grep -c '^  b: REFUSED — the storage pool default is 95% used, at or over the 90% critical mark')"
+  echo "100 80" >"$DS/pool"
+  t gate-warn-cuts 0 "$(disk_snapshot_gate b >/dev/null; echo $?)"
+
+  t prune-keeps-armed-and-golds $'pre-upgrade\nmanual' "$(disk_prunable $'armed\ngold-crew-1.2.0\npre-upgrade\nmanual')"
+  t prune-nothing-left "" "$(disk_prunable $'armed\ngold-crew-1.2.0')"
+
+  t trim-due-when-never 0 "$(disk_trim_due b; echo $?)"
+  mkdir -p "$(disk_dir)/trim"
+  echo "$(date +%s) 2026-12-09T00:00:00Z 0 0" >"$(disk_trim_file b)"
+  t trim-not-due-when-recent 1 "$(disk_trim_due b; echo $?)"
+  echo "$(( $(date +%s) - 25 * 3600 )) 2026-12-08T00:00:00Z 0 0" >"$(disk_trim_file b)"
+  t trim-due-past-the-period 0 "$(disk_trim_due b; echo $?)"
+  policy_set DISK_TRIM_HOURS=0 >/dev/null
+  t trim-schedule-off 1 "$(disk_trim_due b; echo $?)"
+
+  DISK_LEVEL=warn
+  t admission-free-below-critical "" "$(disk_admission_hold)"
+  DISK_LEVEL=critical DISK_PCT=93
+  t admission-held-at-critical "disk: the storage pool is 93% used, at or over the 90% critical mark — nothing that grows disk is admitted" "$(disk_admission_hold)"
+  t human-figure 22.5GiB "$(disk_human $((22 * G + G / 2)))"
+  t human-null "?" "$(disk_human null)"
+  echo "pure $PASS $FAIL"
+) >"$TMP/pure.out"
+grep -v '^pure ' "$TMP/pure.out"
+read -r _ p f < <(grep '^pure ' "$TMP/pure.out")
+PASS=$((PASS + ${p:-0})); FAIL=$((FAIL + ${f:-1}))
+
+# ── the CLI against a fixture fleet ────────────────────────────────────────
+# shellcheck source=shared/lib/platform.sh
+source "$ROOT/shared/lib/platform.sh"
+export CREW_PLATFORM_BOX_MIN
+export CREW_DATA_DIR="$TMP/data" CREW_HOST_STATE_DIR="$TMP/data/state" CREW_FLEETS_DIR="$TMP/data/fleets"
+export CREW_HOST_CONF="$TMP/data/host.conf"
+export CREW_HOST_CPUS=32 CREW_HOST_MEM_BYTES=$((64 * G)) CREW_HOST_MEM_AVAILABLE_BYTES=$((60 * G))
+STATE="$CREW_HOST_STATE_DIR"
+FLEETS="$CREW_FLEETS_DIR"
+mkdir -p "$STATE"
+# The boxes: <box>.state (stopped when absent), <box>.snaps "name size" lines
+# (size -1: incus cannot say), <box>.used the root disk's usage. Every
+# mutating call lands in $DS/calls.
+cat >"$SHIM/box" <<'EOF'
+#!/usr/bin/env bash
+set -u
+cmd="${1:-}"; shift || true
+boxes="a-build a-tri stray"
+state_of() { cat "$DS/$1.state" 2>/dev/null || echo stopped; }
+case "$cmd" in
+  --version|-V) printf 'box %s (/opt/box/versions/%s)\n' "$CREW_PLATFORM_BOX_MIN" "$CREW_PLATFORM_BOX_MIN" ;;
+  list)
+    if [ "${1:-}" = --json ]; then
+      printf '['; sep=""; for n in $boxes; do printf '%s{"name":"%s","status":"%s"}' "$sep" "$n" "$(state_of "$n")"; sep=,; done; printf ']\n'
+    else printf 'NAME\n'; printf '%s\n' $boxes; fi ;;
+  info)
+    name="$1"
+    if [ "${2:-}" = --json ]; then
+      snaps="$(awk '{ printf "%s{\"name\":\"%s\",\"created_at\":\"2026-12-01T00:00:00Z\",\"size\":%s}", (NR > 1 ? "," : ""), $1, $2 }' "$DS/$name.snaps" 2>/dev/null)"
+      printf '[{"name":"%s","status":"%s","expanded_config":{"limits.cpu":"2","limits.memory":"4GiB"},"expanded_devices":{"root":{"size":"30GiB"}},"state":{"status":"%s","disk":{"root":{"usage":%s}}},"snapshots":[%s]}]\n' \
+        "$name" "$(state_of "$name")" "$(state_of "$name")" "$(cat "$DS/$name.used" 2>/dev/null || echo 0)" "$snaps"
+    else
+      printf 'NAME %s\n\nSNAPSHOTS\n' "$name"; awk '{ print "  " $1 }' "$DS/$name.snaps" 2>/dev/null
+      printf '\nClone one: box new --name <new> --from %s/<label>\n' "$name"
+    fi ;;
+  incus)
+    name="$1"; shift; [ "${1:-}" = -- ] && shift
+    case "$*" in
+      "snapshot delete {} "*) echo "delete $name ${*: -1}" >>"$DS/calls"; sed -i "/^${*: -1} /d" "$DS/$name.snaps" ;;
+      "exec {} -- fstrim -av") echo "trim $name" >>"$DS/calls"
+        [ -f "$DS/$name.trimfail" ] && { echo "fstrim: /: the discard operation is not supported" >&2; exit 1; }
+        printf '/boot/efi: 0 B (0 bytes) trimmed on /dev/sda15\n/: 1 GiB (1073741824 bytes) trimmed on /dev/sda1\n' ;;
+      *) exit 0 ;;
+    esac ;;
+  exec) cat >/dev/null 2>&1 || true; exit 1 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$SHIM/box"
+export PATH="$SHIM:$PATH"
+capture() { OUT="$(bash "$CLI" "$@" 2>&1)"; RC=$?; [ -z "${DBG:-}" ] || printf "### crew %s (rc %s)\n%s\n" "$*" "$RC" "$OUT" >>"$DBG"; }
+calls() { grep -c "^$1" "$DS/calls" 2>/dev/null || true; }
+
+bash "$CLI" init --fleet a >/dev/null 2>&1
+printf 'a-build claude builder\na-tri claude triage\n' >>"$FLEETS/a/fleet.roster"
+echo o/a >"$FLEETS/a/repos.txt"
+printf 'FLEET_MAX_RUNNING=4\nIDLE_TICKS_BEFORE_STOP=3\nHOST_TICK_READY_S=1\n' >>"$FLEETS/a/fleet.conf"
+: >"$DS/calls"
+echo running >"$DS/a-build.state"
+echo $((23 * G)) >"$DS/a-build.used"; echo $((3 * G)) >"$DS/a-tri.used"; echo $((1 * G)) >"$DS/stray.used"
+printf 'armed %s\ngold-crew-1.2.0 %s\nmanual %s\n' $((2 * G)) $((1 * G)) -1 >"$DS/a-build.snaps"
+printf 'armed %s\n' $((1 * G)) >"$DS/a-tri.snaps"
+echo "$((100 * G)) $((60 * G))" >"$DS/pool"
+
+capture disk --json
+t disk-json-exits-0 0 "$RC"
+t disk-json-level-ok ok "$(jq -r .level <<<"$OUT")"
+t disk-json-pool-pct 60 "$(jq -r .pool.pct <<<"$OUT")"
+t disk-json-marks "75 90" "$(jq -r '"\(.marks.warn_pct) \(.marks.critical_pct)"' <<<"$OUT")"
+t disk-json-instances-sum-every-box $((27 * G)) "$(jq -r .instances_bytes <<<"$OUT")"
+t disk-json-a-snapshot-incus-cannot-size-is-unknown null "$(jq -r '.boxes[] | select(.box == "a-build") | .snapshot_bytes' <<<"$OUT")"
+t disk-json-snapshots-sum-what-is-known $((1 * G)) "$(jq -r .snapshots_bytes <<<"$OUT")"
+t disk-json-names-the-unsized a-build "$(jq -r '.unknown_snapshot_sizes | join(",")' <<<"$OUT")"
+t disk-json-gap $((32 * G)) "$(jq -r .gap_bytes <<<"$OUT")"
+t disk-json-members-carry-their-fleet "a builder" "$(jq -r '.boxes[] | select(.box == "a-build") | "\(.fleet) \(.role)"' <<<"$OUT")"
+t disk-json-a-stray-box-is-no-member false "$(jq -r '.boxes[] | select(.box == "stray") | .member' <<<"$OUT")"
+t disk-json-cap $((30 * G)) "$(jq -r '.boxes[] | select(.box == "a-tri") | .cap_bytes' <<<"$OUT")"
+t disk-json-is-the-survey-written "$(jq -c 'del(.at)' <<<"$OUT")" "$(jq -c 'del(.at)' "$STATE/disk/survey.json")"
+
+capture disk
+t disk-text-pool-line 1 "$(grep -c '^disk — pool default: 60GiB of 100GiB (60%) · OK (warn 75% · critical 90%)$' <<<"$OUT")"
+t disk-text-gap-line 1 "$(grep -c 'GAP 32GiB held by nothing an instance accounts for' <<<"$OUT")"
+t disk-text-a-row-per-box 3 "$(grep -cE '^  (a-build|a-tri|stray) ' <<<"$OUT")"
+t disk-text-sizes-the-snapshots 1 "$(grep -c 'armed=2GiB,gold-crew-1.2.0=1GiB,manual=?' <<<"$OUT")"
+t disk-text-names-the-itemizer 1 "$(grep -c 'pool-holders.sh' <<<"$OUT")"
+
+capture disk trim a-build
+t trim-exits-0 0 "$RC"
+t trim-runs-fstrim-in-the-guest 1 "$(calls 'trim a-build')"
+t trim-says-what-it-gave-back 1 "$(grep -c '^  a-build: trimmed — 1GiB discarded to the pool$' <<<"$OUT")"
+t trim-is-recorded "1073741824 0" "$(awk '{print $3, $4}' "$STATE/disk/trim/a-build")"
+capture disk trim a-tri
+t trim-skips-a-stopped-box 1 "$(grep -c 'not running' <<<"$OUT")"
+touch "$DS/a-build.trimfail"
+capture disk trim a-build
+t trim-failure-exits-1 1 "$RC"
+t trim-failure-is-recorded 1 "$(awk '{print $4}' "$STATE/disk/trim/a-build")"
+rm -f "$DS/a-build.trimfail"
+capture disk trim
+t trim-without-a-box-is-a-usage-error 2 "$RC"
+
+capture host --json
+t host-json-carries-the-disk ok "$(jq -r .disk.level <<<"$OUT")"
+t host-json-disk-gap $((32 * G)) "$(jq -r .disk.gap_bytes <<<"$OUT")"
+capture host
+t host-text-shows-the-gap 1 "$(grep -c 'GAP 32GiB' <<<"$OUT")"
+capture status
+t status-shows-the-pool 1 "$(grep -c '^disk — pool default: ' <<<"$OUT")"
+t status-lists-members-only 0 "$(grep -c '^  stray ' <<<"$OUT")"
+t status-shows-the-last-trim 1 "$(grep -E '^  a-build ' <<<"$OUT" | grep -c 'FAILED rc 1')"
+capture status a-tri
+t status-box-disk-line 1 "$(grep -c '^disk: 3GiB used of a 30GiB cap · snapshots: armed 1GiB · last trim: never$' <<<"$OUT")"
+
+# The host pass runs the guard: a board with a triage item makes a-tri a
+# candidate, so the pass (and the guard at its top) runs every tick.
+cat >"$SHIM/gh" <<'GH'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "issue list") printf 'I 7 2026-12-04T08:00:00Z needs-triage -\n'; exit 0 ;;
+  "pr list"|"api graphql") exit 0 ;;
+  *) exit 1 ;;
+esac
+GH
+chmod +x "$SHIM/gh"
+for b in a-build a-tri; do
+  CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" init >/dev/null
+  printf '::engine 9.9.9\n::now 2026-12-04T09:00:00Z\n::statefiles .identity\n::filestart .identity\n%s\n::fileend\n::logstart\n::logend\n' "$b-bot" \
+    | CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" ingest --box "$b" >/dev/null
+done
+
+# ok, dry: the due trim is said and not run; nothing is pruned or held.
+rm -f "$STATE/disk/trim/a-build"; : >"$DS/calls"
+capture tick --dry-run
+t guard-dry-run-says-the-trim-due 1 "$(grep -c '^  a-build: trim due$' <<<"$OUT")"
+t guard-dry-run-trims-nothing 0 "$(calls trim)"
+t guard-ok-is-quiet 0 "$(grep -c '^disk:' <<<"$OUT")"
+t admission-ok-starts-the-candidate 1 "$(grep -c '^  a-tri: starting why=' <<<"$OUT")"
+
+# Past the warn mark, for real: the prune keeps armed and the gold, the due
+# member is trimmed, the survey is written.
+echo "$((100 * G)) $((80 * G))" >"$DS/pool"
+capture tick
+t guard-warn-is-said 1 "$(grep -c '^disk: pool default is 80% used (80GiB of 100GiB) — WARN (warn 75% · critical 90%)$' <<<"$OUT")"
+t guard-warn-prunes-the-manual-snapshot 1 "$(calls 'delete a-build manual')"
+t guard-warn-keeps-armed 0 "$(calls 'delete a-build armed')"
+t guard-warn-keeps-the-gold 0 "$(calls 'delete a-build gold-')"
+t guard-warn-trims-the-due-member 1 "$(calls 'trim a-build')"
+t guard-warn-trims-no-stopped-member 0 "$(calls 'trim a-tri')"
+t guard-warn-writes-the-survey warn "$(jq -r .level "$STATE/disk/survey.json")"
+t guard-warn-still-admits 1 "$(grep -c '^  a-tri: starting why=' <<<"$OUT")"
+
+# Past the critical mark: every candidate held, for the disk, and no room made.
+echo stopped >"$DS/a-tri.state"
+echo "$((100 * G)) $((95 * G))" >"$DS/pool"
+capture tick --dry-run
+t guard-critical-says-growth-stops 1 "$(grep -c 'past its critical mark: nothing is admitted and no snapshot is cut' <<<"$OUT")"
+t admission-critical-holds-the-candidate 1 "$(grep -c '^  a-tri: held — disk: the storage pool is 95% used, at or over the 90% critical mark' <<<"$OUT")"
+t admission-critical-starts-nothing 0 "$(grep -c 'starting why=' <<<"$OUT")"
+
+# The sentinel: warn opens disk-warn alone; critical opens disk-critical
+# beside it, needing a human; back to warn clears only the critical.
+sentinel() { python3 "$ROOT/fleet-floor/server/floor/sentinel.py" run --state "$STATE" --store "a=$FLEETS/a"; }
+rm -rf "$STATE/sentinel"
+echo "$((100 * G)) $((80 * G))" >"$DS/pool"; bash "$CLI" disk --json >/dev/null 2>&1
+S="$(sentinel)"
+t sentinel-warn-opens-disk-warn 1 "$(grep -c '^opened	warn	disk-warn:default	' <<<"$S")"
+t sentinel-warn-no-critical 0 "$(grep -c 'disk-critical' <<<"$S")"
+echo "$((100 * G)) $((93 * G))" >"$DS/pool"; bash "$CLI" disk --json >/dev/null 2>&1
+S="$(sentinel)"
+t sentinel-critical-opens-disk-critical 1 "$(grep -c '^opened	critical	disk-critical:default	' <<<"$S")"
+t sentinel-critical-needs-a-human true "$(jq -r '."disk-critical:default".needs_human' "$STATE/sentinel/findings.json")"
+t sentinel-critical-names-the-gap 1 "$(jq -r '."disk-critical:default".what' "$STATE/sentinel/findings.json" | grep -c 'is a gap')"
+t sentinel-warn-stays-open 0 "$(grep -c 'disk-warn' <<<"$S")"
+echo "$((100 * G)) $((80 * G))" >"$DS/pool"; bash "$CLI" disk --json >/dev/null 2>&1
+S="$(sentinel)"
+t sentinel-back-under-clears-the-critical 1 "$(grep -c '^cleared	critical	disk-critical:default	' <<<"$S")"
+t sentinel-back-under-keeps-the-warn true "$(jq -r 'has("disk-warn:default")' "$STATE/sentinel/findings.json")"
+jq '.at = 1' "$STATE/disk/survey.json" >"$STATE/disk/survey.tmp" && mv "$STATE/disk/survey.tmp" "$STATE/disk/survey.json"
+S="$(sentinel)"
+t sentinel-a-stale-survey-says-nothing 1 "$(grep -c '^cleared	warn	disk-warn:default	' <<<"$S")"
+
+# The snapshot gate in both cutting verbs, ahead of their snapshot.
+t gate-in-reset-cut-and-gold 2 "$(grep -c 'disk_snapshot_gate "\$name"' "$CLI")"
+t trim-before-both-snapshots 2 "$(grep -c 'disk_trim_before_snapshot "\$name"' "$CLI")"
+
+# ── pool-holders.sh: the operator's root itemizer ─────────────────────────
+MNT="$TMP/pool"; HB="$TMP/hbin"; mkdir -p "$HB"
+mkdir -p "$MNT/virtual-machines/a-build" "$MNT/virtual-machines/user-1000_a-tri" "$MNT/virtual-machines/gone" \
+  "$MNT/virtual-machines-snapshots/a-build/armed" "$MNT/virtual-machines-snapshots/a-build/manual" \
+  "$MNT/images/abc123" "$MNT/images/dead00" "$MNT/custom/default_scratch"
+dd if=/dev/zero of="$MNT/virtual-machines/a-build/root.img" bs=1M count=2 status=none
+cat >"$HB/btrfs" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "filesystem du")
+    p="${*: -1}"; p="${p%/}"
+    case "$p" in
+      */virtual-machines/a-build) t=$((23 << 30)) e=$((20 << 30)) ;;
+      */virtual-machines/user-1000_a-tri) t=$((3 << 30)) e=$((3 << 30)) ;;
+      */virtual-machines/gone) t=$((9 << 30)) e=$((9 << 30)) ;;
+      */a-build/armed) t=$((22 << 30)) e=$((2 << 30)) ;;
+      */a-build/manual) t=$((21 << 30)) e=$((5 << 30)) ;;
+      */images/abc123) t=$((1 << 30)) e=$((1 << 30)) ;;
+      */images/dead00) t=$((4 << 30)) e=$((4 << 30)) ;;
+      */custom/default_scratch) t=$((1 << 30)) e=$((1 << 30)) ;;
+      *) t=$((50 << 30)) e=$((45 << 30)) ;;
+    esac
+    printf '     Total   Exclusive  Set shared  Filename\n%s %s - %s\n' "$t" "$e" "$p" ;;
+  "filesystem usage") printf 'Overall:\n    Device size:\t\t%s\n    Device allocated:\t\t%s\n    Used:\t\t\t%s\n' $((100 << 30)) $((70 << 30)) $((60 << 30)) ;;
+esac
+EOF
+cat >"$HB/incus" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "profile device get box-profile root pool") echo default ;;
+  "storage info default --bytes") printf 'info:\n  driver: btrfs\n  space used: %s\n  total space: %s\n' $((60 << 30)) $((100 << 30)) ;;
+  "list --all-projects --format json") printf '[{"name":"a-build","project":"default","status":"Running"},{"name":"a-tri","project":"user-1000","status":"Stopped"}]\n' ;;
+  "image list --all-projects --format json") printf '[{"fingerprint":"abc123"}]\n' ;;
+  "exec a-build --project default -- df -B1 --output=used /") printf '  Used\n4096\n' ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$HB/btrfs" "$HB/incus"
+H="$(PATH="$HB:$PATH" CREW_POOL_HOLDERS_NOROOT=1 bash "$ROOT/shared/lib/host/pool-holders.sh" --mount "$MNT" --json --record "$STATE/disk")"
+t holders-exits-0 0 "$?"
+t holders-names-the-instances "a-build a-tri" "$(jq -r '[.items[] | select(.category == "instance") | .instance] | sort | join(" ")' <<<"$H")"
+t holders-reads-the-project-prefix user-1000 "$(jq -r '.items[] | select(.instance == "a-tri") | .project' <<<"$H")"
+t holders-snapshots-by-exclusive $((5 << 30)) "$(jq -r '.snapshots["a-build/manual"]' <<<"$H")"
+t holders-orphans "images/dead00 virtual-machines/gone" "$(jq -r '[.items[] | select(.category == "orphan") | .name] | sort | join(" ")' <<<"$H")"
+t holders-images 1 "$(jq -r '.by_category.image.n' <<<"$H")"
+t holders-custom-volumes 1 "$(jq -r '.by_category.custom.n' <<<"$H")"
+t holders-untrimmed-is-allocated-past-the-guests-use 1 "$(jq -r '.items[] | select(.instance == "a-build") | (.untrimmed_bytes > 0 and .guest_used_bytes == 4096)' <<<"$H" | grep -c true)"
+t holders-a-stopped-vm-has-no-untrimmed-figure null "$(jq -r '.items[] | select(.instance == "a-tri") | .untrimmed_bytes' <<<"$H")"
+t holders-chunk-slack $((10 << 30)) "$(jq -r .filesystem.chunk_slack_bytes <<<"$H")"
+t holders-unexplained $((10 << 30)) "$(jq -r .unexplained_bytes <<<"$H")"
+t holders-record-is-world-readable 644 "$(stat -c %a "$STATE/disk/holders.json")"
+HT="$(PATH="$HB:$PATH" CREW_POOL_HOLDERS_NOROOT=1 bash "$ROOT/shared/lib/host/pool-holders.sh" --mount "$MNT")"
+t holders-text-names-the-largest-first 1 "$(grep -m1 -E '^  (instance|orphan|snapshot|image|custom) ' <<<"$HT" | grep -c 'a-build ')"
+t holders-text-unexplained-line 1 "$(grep -c '^UNEXPLAINED: 10GiB' <<<"$HT")"
+HR="$(PATH="$HB:$PATH" bash "$ROOT/shared/lib/host/pool-holders.sh" --mount "$MNT" 2>&1)"
+t holders-refuses-without-root "$([ "$(id -u)" -eq 0 ] && echo 0 || echo 1)" "$(grep -c 'run as root' <<<"$HR")"
+
+# The record fills the snapshot incus could not size (the warn tick above
+# pruned it from the box; it is back, still unsized by incus).
+echo "manual -1" >>"$DS/a-build.snaps"
+echo "$((100 * G)) $((60 * G))" >"$DS/pool"
+capture disk --json
+t survey-takes-the-recorded-snapshot-size $((5 << 30)) "$(jq -r '.boxes[] | select(.box == "a-build") | .snapshots[] | select(.name == "manual") | .size_bytes' <<<"$OUT")"
+t survey-no-unsized-snapshot-left "" "$(jq -r '.unknown_snapshot_sizes | join(",")' <<<"$OUT")"
+t survey-says-when-root-itemized 1 "$(jq -r '.holders.at' <<<"$OUT" | grep -c '^20')"
+
+suite_finish
