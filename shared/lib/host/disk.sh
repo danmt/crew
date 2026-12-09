@@ -119,14 +119,14 @@ disk_release_log() { printf '%s/release.log\n' "$(disk_dir)"; }
 #
 # PROOF THE TICK IS BLIND, not the caller. The operator's shell may read the
 # pool differently from the service's (its own CREW_DISK_POOL, its own grant),
-# so its failing to read proves nothing about the tick. The level file is
-# rewritten by every host pass that reads the pool, so a level last written
-# more than DISK_RELEASE_MIN_AGE_S ago (two 5-minute ticks) is the tick's own
-# blindness; a fresher one is refused — the tick still reads the pool, and its
-# hysteresis holds the level for a reason.
-DISK_RELEASE_MIN_AGE_S="${CREW_DISK_RELEASE_MIN_AGE_S:-600}"
+# so its failing to read proves nothing about the tick. Nor does an old level
+# file: a tick SKIPPED for the maintenance lock (restart --all, reset --all, a
+# resize) never reads the pool and looks the same. The proof is the guard's
+# own record (disk_blind_file): DISK_RELEASE_BLIND_PASSES consecutive host
+# passes that ran and could not read the pool, with no reading between.
+DISK_RELEASE_BLIND_PASSES=2
 disk_release() {
-  local actor="$1" f line t _u _p at age
+  local actor="$1" f line t _u _p since n
   f="$(disk_level_file)"
   read -r t _u _p <<<"$(disk_pool_read || true)"
   if [ -n "${t:-}" ]; then
@@ -138,11 +138,9 @@ disk_release() {
     return 0
   fi
   line="$(head -1 "$f" 2>/dev/null || true)"
-  at="$(awk '{print $3}' <<<"$line")"
-  [[ "${at:-}" =~ ^[0-9]+$ ]] || at=0
-  age=$(( $(date +%s) - at ))
-  if [ "$age" -lt "$DISK_RELEASE_MIN_AGE_S" ]; then
-    echo "  REFUSED — the host tick read the pool ${age}s ago (held at ${line%% *} by its own reading): this shell cannot read it, but the tick can. Nothing released; a release needs the tick blind for ${DISK_RELEASE_MIN_AGE_S}s (two passes) — check CREW_DISK_POOL and the grant here, or wait"
+  read -r since n <<<"$(disk_blind_read)"
+  if [ "${n:-0}" -lt "$DISK_RELEASE_BLIND_PASSES" ]; then
+    echo "  REFUSED — the host tick has not itself been blind for $DISK_RELEASE_BLIND_PASSES passes in a row (${n:-0} so far): this shell cannot read the pool, but that proves nothing about the tick. Nothing released — check CREW_DISK_POOL and the grant here, or release after the tick has failed to read it twice"
     return 1
   fi
   printf '%s %s by=%s held=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" "$actor" "${line// /,}" \
@@ -159,6 +157,26 @@ disk_released() {
   read -r at _ by _ <<<"$l"
   [ ! -s "$(disk_level_file)" ] || return 0
   echo "$at ${by#by=}"
+}
+
+# disk_blind_file — "SINCE COUNT": the consecutive host passes that ran and
+# could not read the pool, and when the first was. Written by disk_guard_pass
+# alone (never a dry run, never a skipped tick); removed by its next reading.
+disk_blind_file() { printf '%s/blind\n' "$(disk_dir)"; }
+disk_blind_read() {
+  local since n
+  read -r since n _ <"$(disk_blind_file)" 2>/dev/null || true
+  if ! [[ "${since:-}" =~ ^[0-9]+$ ]] || ! [[ "${n:-}" =~ ^[0-9]+$ ]]; then echo "0 0"; return 0; fi
+  echo "$since $n"
+}
+disk_blind_note() { # one more blind pass
+  local f since n
+  f="$(disk_blind_file)"
+  read -r since n <<<"$(disk_blind_read)"
+  [ "$n" -gt 0 ] || since="$(date +%s)"
+  mkdir -p "${f%/*}" 2>/dev/null || return 0
+  { printf '%s %s\n' "$since" "$((n + 1))" >"$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"; } 2>/dev/null \
+    || rm -f "$f.tmp.$$" 2>/dev/null || true
 }
 
 disk_level_record() { # LEVEL PCT
@@ -460,9 +478,10 @@ disk_guard_pass() {
   prev="$(disk_level_prev)"
   read -r t u p <<<"$(disk_pool_read || true)"
   read -r w c <<<"$(disk_marks)"
+  [ -n "${t:-}" ] || [ "$dry" -eq 1 ] || disk_blind_note
   if [ -n "${t:-}" ]; then
     read -r DISK_LEVEL DISK_PCT <<<"$(disk_level "$u" "$t" "$prev")"
-    [ "$dry" -eq 1 ] || disk_level_record "$DISK_LEVEL" "$DISK_PCT"
+    [ "$dry" -eq 1 ] || { disk_level_record "$DISK_LEVEL" "$DISK_PCT"; rm -f "$(disk_blind_file)" 2>/dev/null || true; }
     if [ "$DISK_LEVEL" = warn ] || [ "$DISK_LEVEL" = critical ]; then
       echo "disk: pool $p is ${DISK_PCT}% used ($(disk_human "$u") of $(disk_human "$t")) — ${DISK_LEVEL^^} (warn ${w}% · critical ${c}%)"
     fi

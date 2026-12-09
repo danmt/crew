@@ -439,16 +439,42 @@ S="$(sentinel)"
 t held-sentinel-opens-disk-critical 1 "$(grep -c '^opened	critical	disk-critical:default	' <<<"$S")"
 t held-sentinel-opens-disk-blind 1 "$(grep -c '^opened	warn	disk-blind:default	' <<<"$S")"
 t held-disk-py-cli-shows-disk-blind 1 "$(python3 "$ROOT/fleet-floor/server/floor/disk.py" findings --state "$STATE" | jq '[.[] | select(.kind == "disk-blind")] | length')"
-# THE ESCAPE HATCH: crew disk release clears it, logs who and when.
-# The tick read the pool moments ago (its level file is fresh): this shell's
-# blindness proves nothing, so the release is refused.
+# THE ESCAPE HATCH: crew disk release clears it, logs who and when — but
+# only on the tick's OWN proof that it is blind: two host passes in a row that
+# ran and could not read the pool. This shell's blindness proves nothing.
 CREW_ACTOR=op-tester capture disk release
-t release-refused-while-the-tick-reads 1 "$RC"
-t release-refused-says-why 1 "$(grep -c '^  REFUSED — the host tick read the pool [0-9]*s ago' <<<"$OUT")"
+t release-refused-without-blind-passes 1 "$RC"
+t release-refused-says-why 1 "$(grep -c '^  REFUSED — the host tick has not itself been blind for 2 passes in a row (0 so far)' <<<"$OUT")"
 t release-refused-keeps-the-level critical "$(awk '{print $1}' "$STATE/disk/level")"
 t release-refused-logs-nothing 0 "$([ -s "$STATE/disk/release.log" ] && echo 1 || echo 0)"
-# Two tick intervals with no reading: the tick is blind too, and it releases.
-read -r lv lp _ <"$STATE/disk/level"; echo "$lv $lp $(( $(date +%s) - 700 ))" >"$STATE/disk/level"
+# Ticks SKIPPED for the maintenance lock never read the pool: an old level
+# file and skipped ticks are not blindness.
+read -r lv lp _ <"$STATE/disk/level"; echo "$lv $lp $(( $(date +%s) - 3600 ))" >"$STATE/disk/level"
+exec {LOCKFD}>>"$STATE/.host-maintenance.lock"; flock "$LOCKFD"   # this shell holds the lock
+capture tick; t skipped-tick-is-skipped 1 "$(grep -c '^tick: SKIPPED — the host maintenance lock is held' <<<"$OUT")"
+capture tick
+flock -u "$LOCKFD"; exec {LOCKFD}>&-
+t skipped-ticks-note-no-blind-pass 0 "$([ -e "$STATE/disk/blind" ] && echo 1 || echo 0)"
+CREW_ACTOR=op-tester capture disk release
+t release-refused-after-skipped-ticks-and-an-old-level 1 "$RC"
+# One real blind pass is not two.
+capture tick
+t blind-pass-is-counted 1 "$(awk '{print $2}' "$STATE/disk/blind")"
+CREW_ACTOR=op-tester capture disk release
+t release-refused-after-one-blind-pass 1 "$RC"
+# A reading between clears the count (95%: still critical, freshly read).
+echo "$((100 * G)) $((95 * G))" >"$DS/pool"
+capture tick
+t a-reading-clears-the-blind-count 0 "$([ -e "$STATE/disk/blind" ] && echo 1 || echo 0)"
+rm -f "$DS/pool"
+capture tick
+CREW_ACTOR=op-tester capture disk release
+t release-refused-after-a-reading-between 1 "$RC"
+t release-refused-after-a-reading-says-1 1 "$(grep -c '(1 so far)' <<<"$OUT")"
+# Two blind passes in a row: the tick itself is blind, and the release goes.
+capture tick
+t blind-passes-two-in-a-row 2 "$(awk '{print $2}' "$STATE/disk/blind")"
+echo stopped >"$DS/a-tri.state"
 CREW_ACTOR=op-tester capture disk release
 t release-exits-0 0 "$RC"
 t release-says-released 1 "$(grep -c '^  released: the critical level held since 20.* is cleared, by op-tester' <<<"$OUT")"

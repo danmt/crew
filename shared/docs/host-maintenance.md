@@ -775,11 +775,15 @@ release: its level is read from it.
 
 A release needs proof that **the host tick itself** is blind, not just the
 shell running it: your shell may read the pool differently from the service
-(its own `CREW_DISK_POOL`, its own incus grant). Every tick that reads the
-pool rewrites `<state>/disk/level`, so `crew disk release` refuses while that
-file is younger than two tick intervals (600 s, `CREW_DISK_RELEASE_MIN_AGE_S`).
-A tick that still reads the pool, at 89% for example (still critical under
-hysteresis), keeps its hold.
+(its own `CREW_DISK_POOL`, its own incus grant). An old level file is no
+proof either, because a tick SKIPPED for the maintenance lock (`restart
+--all`, `reset --all`, a resize) never reads the pool and leaves the file
+just as old. The guard therefore counts its own blind passes in
+`<state>/disk/blind`: every host pass that runs and cannot read the pool adds
+one, the next pass that reads it removes the file, and a skipped tick or a dry
+run touches nothing. `crew disk release` refuses until there are two blind
+passes in a row. This counts passes, not seconds, so it does not depend on the
+timer's interval.
 
 `crew disk gate <box>` answers what the gates would: rc 1 and a line with
 `REFUSED`. The floor asks it before it starts a box itself (Restart of a
