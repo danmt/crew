@@ -143,7 +143,7 @@ disk_release() {
   read -r since n <<<"$(disk_blind_read)"
   # Inverted on purpose: anything that is not a count of at least two refuses.
   if ! [ "${n:-0}" -ge "$DISK_RELEASE_BLIND_PASSES" ] 2>/dev/null; then
-    echo "  REFUSED — the service tick has not itself been blind for $DISK_RELEASE_BLIND_PASSES passes in a row (${n:-0} so far): this shell cannot read the pool, but that proves nothing about the service. Nothing released — check CREW_DISK_POOL and the grant here; release after the service tick has failed to read it twice"
+    echo "  REFUSED — the service tick has not itself been blind for $DISK_RELEASE_BLIND_PASSES passes in a row (${n:-0} so far): this shell cannot read the pool, but that proves nothing about the service. Nothing released — check CREW_DISK_POOL and the grant here; release after the service tick has failed to read it twice$([ "${n:-0}" != 0 ] || echo ". An older crew-tick unit never counts blind passes: run \`sudo crew service check\` (and \`sudo crew service setup\` if it drifted)")"
     return 1
   fi
   printf '%s %s by=%s held=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date +%s)" "$actor" "${line// /,}" \

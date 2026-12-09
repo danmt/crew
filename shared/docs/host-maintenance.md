@@ -778,8 +778,11 @@ shell running it: your shell may read the pool differently from the service
 (its own `CREW_DISK_POOL`, its own incus grant). An old level file is no
 proof either, because a tick SKIPPED for the maintenance lock (`restart
 --all`, `reset --all`, a resize) never reads the pool and leaves the file
-just as old. Nor is a `crew tick` run from that same shell, because it reads
-the pool the way that shell does. The guard therefore counts only the
+just as old. A `crew tick` typed in a shell doesn't count either. For a
+member of the crew group it re-runs as the service account through sudo,
+with a reset environment, so it reads the pool as the service would. But it
+is a pass someone chose to run, as often as they like, and run as root it
+keeps that shell's own environment (`CREW_DISK_POOL` included). The guard therefore counts only the
 **service timer's** own blind passes in `<state>/disk/blind`: the
 `crew-tick` unit sets `CREW_TICK_SOURCE=timer`, and each of its passes that
 cannot read the pool adds one. A pass from any source that reads the pool
@@ -788,6 +791,14 @@ tick or a dry run touches nothing. `crew disk release` refuses until there
 are two timer blind passes in a row. Anything else in that file, an overlong
 count included, refuses. This counts passes, not seconds, so it does not
 depend on the timer's interval.
+
+**After upgrading crew, re-run `sudo crew service setup`** (or check with
+`sudo crew service check`, which exits 1 on drift). Unit files are written
+only by `service setup`; install and upgrade don't rewrite them. A host whose
+`crew-tick` unit predates this line never counts a blind pass, so `crew disk
+release` refuses with "(0 so far)" and names this check. A root operator who
+sets `CREW_TICK_SOURCE=timer` on purpose bypasses the count. That is by
+design: root can already rewrite the unit, or the state directory itself.
 
 `crew disk gate <box>` answers what the gates would: rc 1 and a line with
 `REFUSED`. The floor asks it before it starts a box itself (Restart of a

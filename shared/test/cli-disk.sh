@@ -445,6 +445,7 @@ t held-disk-py-cli-shows-disk-blind 1 "$(python3 "$ROOT/fleet-floor/server/floor
 CREW_ACTOR=op-tester capture disk release
 t release-refused-without-blind-passes 1 "$RC"
 t release-refused-says-why 1 "$(grep -c '^  REFUSED — the service tick has not itself been blind for 2 passes in a row (0 so far)' <<<"$OUT")"
+t release-refused-at-0-names-the-unit-check 1 "$(grep -c 'An older crew-tick unit never counts blind passes: run `sudo crew service check`' <<<"$OUT")"
 t release-refused-keeps-the-level critical "$(awk '{print $1}' "$STATE/disk/level")"
 t release-refused-logs-nothing 0 "$([ -s "$STATE/disk/release.log" ] && echo 1 || echo 0)"
 # Ticks SKIPPED for the maintenance lock never read the pool: an old level
@@ -485,6 +486,7 @@ CREW_TICK_SOURCE=timer capture tick
 CREW_ACTOR=op-tester capture disk release
 t release-refused-after-a-reading-between 1 "$RC"
 t release-refused-after-a-reading-says-1 1 "$(grep -c '(1 so far)' <<<"$OUT")"
+t release-refused-at-1-does-not-blame-the-unit 0 "$(grep -c 'An older crew-tick unit' <<<"$OUT")"
 # A count too long to be a number refuses (never an error that lets it through).
 cp "$STATE/disk/blind" "$TMP/blind.keep"
 echo "1 99999999999999999999 timer" >"$STATE/disk/blind"
