@@ -148,7 +148,7 @@ TARS = {"0.8.0": tarball("heavy-duty-ceremony-abc1234"), "0.9.1": tarball("heavy
 COMMITS = {"0.8.0": SHA_A, "0.9.1": SHA_B}
 TAR_DELAY = {"s": 0}
 API_DELAY = {"s": 0}
-DRIP = {"s": 0}
+DRIP = {"s": 0, "stall": 0}
 HITS = []
 MINTS = []
 RATE = {"used": 1000}
@@ -207,10 +207,14 @@ class GitHub(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", "application/gzip")
                     self.send_header("Content-Length", str(len(raw)))
                     self.end_headers()
-                    for i in range(0, len(raw), 64):
-                        self.wfile.write(raw[i:i + 64])
+                    began = time.time()
+                    step = 16 if DRIP["stall"] else 64
+                    for i in range(0, len(raw), step):
+                        self.wfile.write(raw[i:i + step])
                         self.wfile.flush()
                         time.sleep(DRIP["s"])
+                        if DRIP["stall"] and time.time() - began > 2.5:
+                            time.sleep(DRIP["stall"])     # a drip, then nothing
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 return
@@ -849,6 +853,9 @@ try:
     t("moved-the-superseded-commit-is-pruned-after-any-pass-could-run", (False, True),
       (os.path.isdir(os.path.join(MD, "ceremony", was)), os.path.isdir(os.path.join(MD, "ceremony", newer))))
     t("superseded-prune-outlasts-the-longest-pass", True, maintain.SUPERSEDED_PRUNE_S > maintain.PASS_TIMEOUT_S)
+    maintain.prune(set(), now=time.time() + maintain.SUPERSEDED_PRUNE_S + 60)
+    t("prune-keeps-a-pinned-unused-commit-past-the-superseded-window", True,
+      os.path.isdir(os.path.join(MD, "ceremony", newer)))
     a_day_on = time.time() + maintain.PRUNE_AFTER_S + 60
     maintain.prune({"0.8.0"}, now=a_day_on)
     t("prune-keeps-a-commit-a-read-repository-pins", True, os.path.isdir(os.path.join(MD, "ceremony", newer)))
@@ -887,7 +894,27 @@ try:
     took = time.time() - t0
     t("a-dripping-download-ends-at-the-deadline", (True, True), (kind in ("OutOfTime", "Refused"), took < 3 + 1.5))
     t("a-dripping-download-leaves-no-checkout", False, os.path.isdir(os.path.join(MD, "ceremony", SHA_B)))
-    DRIP["s"] = 0
+    # A drip, then a stall: the read that waits on the stall is held to what
+    # is left of the deadline, not the whole of it again.
+    DRIP["s"], DRIP["stall"] = 0.1, 30
+    for budget in (4, None):
+        if budget is None:
+            # No deadline: the 120 s cap would make this test slow; the same
+            # rule holds at any cap, so it is shortened for the test.
+            orig_tl = maintain.time_left
+            maintain.time_left = lambda d, cap=None, need=1.0: orig_tl(d, 4 if cap == 120 else cap, need)
+        t0 = time.time()
+        try:
+            maintain.ensure_ceremony("0.9.1", deadline=None if budget is None else time.time() + budget)
+            kind = "fetched"
+        except Exception as e:                          # noqa: BLE001
+            kind = type(e).__name__
+        took = time.time() - t0
+        if budget is None:
+            maintain.time_left = orig_tl
+        t("a-drip-then-stall-ends-at-the-%s" % ("deadline" if budget else "cap"), (True, True),
+          (kind in ("OutOfTime", "Refused"), took < 4 + 1.5))
+    DRIP["s"], DRIP["stall"] = 0, 0
 
     # --- yq: mikefarah v4 on the PATH, or no pass ----------------------------------------------
     maintain._YQ_OK.clear()

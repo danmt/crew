@@ -3,7 +3,7 @@
 # pinned ceremony (#985), offline.
 #
 # The runner itself (fleet-floor/server/floor/maintain.py: the maintainer's
-# App token, the pin, the cached checkout per tag, a pass and its cursor, the
+# App token, the pin, the cached checkout per commit, a pass and its cursor, the
 # tick, an outbox ask, the bus's accept hook) is tested by
 # fleet-floor/test/maintain.py against a stub GitHub and a stub
 # ceremony-maintain; this suite runs it, then the tick's door to it

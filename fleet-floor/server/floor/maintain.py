@@ -288,6 +288,15 @@ def _safe_members(tar):
     return out, top
 
 
+def _sock_of(resp):
+    """The socket under an http.client response, or None: reached through
+    its buffered reader's raw SocketIO, which CPython has kept for years but
+    does not promise, so every step is looked up and may be missing."""
+    raw = getattr(getattr(resp, "fp", None), "raw", None)
+    sock = getattr(raw, "_sock", None)
+    return sock if hasattr(sock, "settimeout") else None
+
+
 def fetch_tarball(tag, sha, deadline=None):
     """The source archive of commit SHA (what TAG resolved to), as bytes,
     fetched by that SHA rather than the tag's name, so a tag moved in between
@@ -304,12 +313,21 @@ def fetch_tarball(tag, sha, deadline=None):
         t_end = time.time() + limit
         with urllib.request.urlopen(req, timeout=limit) as r:
             # The socket timeout is per read: the whole download is held to
-            # the deadline too, a chunk at a time.
+            # the deadline too, a chunk at a time, and each read's timeout is
+            # what is left of it, so a server that drips and then stalls
+            # cannot hold one read past the end.
+            sock = _sock_of(r)
             buf = io.BytesIO()
             while buf.tell() <= MAX_TREE_BYTES:
-                if time.time() > t_end:
+                left = t_end - time.time()
+                if left <= 0:
                     time_left(deadline)
                     raise Refused("ceremony %s could not be fetched in %ds" % (tag, limit))
+                if sock is not None:
+                    try:
+                        sock.settimeout(max(0.1, left))
+                    except OSError:
+                        sock = None
                 # read1: what has arrived, not a block until 64 KB or the end
                 # (read(n) waits for all n, so a dripping server would run
                 # the whole download before the clock was looked at).
