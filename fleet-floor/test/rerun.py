@@ -257,6 +257,12 @@ try:
         [wrun(rid=100, made=same), wrun(rid=101, made=same)], EVIDENCE_AT)["id"])
     t("service-a-same-second-sibling-ceremony-would-pick-is-refused", True, "would pick run 554" in raised(
         lambda: svc(GH(runs=[wrun(), wrun(rid=554, name="e2e")])))[1])
+    late_start = dict(wrun(rid=200, made="2026-12-09T08:00:00Z"), run_started_at="2026-12-09T09:40:00Z")
+    t("pick-a-later-start-wins-over-a-later-creation", 200, rerun.pick_run(
+        [wrun(rid=201, made="2026-12-09T09:20:00Z"), late_start], EVIDENCE_AT)["id"])
+    no_start = dict(wrun(rid=300, made="2026-12-09T09:50:00Z"), run_started_at=None)
+    t("pick-no-start-falls-back-to-creation", 300, rerun.pick_run(
+        [wrun(rid=301, made="2026-12-09T09:20:00Z"), no_start], EVIDENCE_AT)["id"])
     t("pick-never-its-own-workflow", None, rerun.pick_run([wrun(name="housekeeping")], EVIDENCE_AT))
     t("pick-nothing-after-the-evidence", None, rerun.pick_run([wrun(made="2026-12-09T11:00:00Z")], EVIDENCE_AT))
     t("pick-no-cutoff-filters-nothing", 555, rerun.pick_run([wrun(made="")], "")["id"])
@@ -325,9 +331,18 @@ try:
       (res["outcome"], "label was not removed" in res["reason"], res["spends"], res["rerun"]))
     t("service-a-label-a-start-left-is-taken-off", [DEL], g.writes())
     ctl("nolabel")
-    res = svc(GH(labels=["rerun-owed"], runs_after=[wrun(), wrun(rid=556, name="e2e", attempt=2)]))
+    late = wrun(rid=556, name="e2e", made="2026-12-09T10:30:00Z")
+    res = svc(GH(labels=["rerun-owed"], runs=[wrun(), late], runs_after=[wrun(), dict(late, run_attempt=2)]))
     t("service-an-unlogged-start-of-another-run-is-an-error", ("error", True, "head", 556),
       (res["outcome"], "not the run 555 you named" in res["reason"], res["spends"], res["rerun"]))
+    ctl("nolabel")
+    human = wrun(rid=557, name="docs", attempt=2, made="2026-12-09T08:00:00Z")
+    res = svc(GH(labels=["rerun-owed"], runs=[wrun(), human], runs_after=[wrun(attempt=2), human]))
+    t("service-an-earlier-rerun-sibling-is-not-ceremony's", ("started", 555), (res["outcome"], res["rerun"]))
+    ctl("nolabel")
+    res = svc(GH(labels=["rerun-owed"], runs=[wrun(), human], runs_after=[wrun(), human]))
+    t("service-only-a-risen-attempt-counts", ("error", True, None),
+      (res["outcome"], "not known" in res["reason"], res["rerun"]))
     ctl("nolabel")
     res = svc(GH(labels=["rerun-owed"], runs_after=[wrun()]))
     t("service-an-unlogged-start-nobody-can-see-is-an-error", ("error", True, "head"),

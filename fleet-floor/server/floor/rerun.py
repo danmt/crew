@@ -390,15 +390,19 @@ def outcome_of(rc, out, run):
     return _res("error", "ci-rerun.sh exited %s: %s" % (rc, last[0][:300]))
 
 
-def rerun_seen(gh, repo, head, run, token, res):
-    """After a start whose log line is missing: the run now on a second
-    attempt at HEAD. The named run there is `started`; another, or none
-    readable, stays `error` (spends the head either way)."""
+def rerun_seen(gh, repo, head, run, token, res, before):
+    """After a start whose log line is missing: the run whose attempt rose
+    at HEAD since BEFORE (the runs read under the lock, before the script).
+    The named run is `started`; another, or none readable, stays `error`
+    (spends the head either way). A run already past attempt 1 before the
+    script ran (a human's rerun) is not one ceremony touched."""
     st, js = gh("GET", "/repos/%s/actions/runs?head_sha=%s&per_page=100" % (repo, head), token)
     runs = (js or {}).get("workflow_runs") if st == 200 and isinstance(js, dict) else None
     if not isinstance(runs, list):
         return res
-    again = [r for r in runs if isinstance(r.get("run_attempt"), int) and r["run_attempt"] >= 2]
+    was = {r.get("id"): r.get("run_attempt") for r in before if isinstance(r.get("run_attempt"), int)}
+    again = [r for r in runs if isinstance(r.get("run_attempt"), int) and r.get("id") in was
+             and r["run_attempt"] > was[r.get("id")]]
     if any(r.get("id") == run for r in again):
         return _res("started", "run %d is on attempt 2 (ceremony's bookkeeping after the start failed: %s)"
                     % (run, res["reason"].split("(", 1)[1].split(")", 1)[0]), spends="head", rerun=run)
@@ -497,7 +501,7 @@ def service(repo, pr, head, run, actor, prepare_fn=None, gh=None, timeout=None, 
             rc, out = _run_script(script, env, tree, RUN_TIMEOUT_S if timeout is None else timeout)
             res = outcome_of(rc, out, run)
             if res.pop("verify", False):
-                res = rerun_seen(gh, repo, now_head, run, token, res)
+                res = rerun_seen(gh, repo, now_head, run, token, res, runs.get("workflow_runs") or [])
         finally:
             # The label goes when the script did not take it off itself: one
             # the engine set and nothing serviced, or one a started rerun's
