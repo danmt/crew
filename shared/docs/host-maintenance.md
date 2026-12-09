@@ -611,6 +611,9 @@ command.
 | `TRUSTED_MINTERS` | none | logins every triage treats as its own (the planner's) |
 | `MECHANIC_AUTONOMY` | `propose` | the mechanic's remedies wait for approval, or ring 1 runs at once (`ring1`) |
 | `FLEET_DAILY_TOKENS` | none | `<fleet>=<tokens> …`: a daily token ceiling per fleet |
+| `DISK_WARN_PCT` | `75` | the storage pool's warn mark: the disk guard prunes snapshots (#993) |
+| `DISK_CRITICAL_PCT` | `90` | its critical mark: nothing admitted, no snapshot cut, the operator told (#993) |
+| `DISK_TRIM_HOURS` | `24` | running guests are trimmed this often; `0` is off (#993) |
 
 **Admission.** A candidate starts when, with it awake, the memory limits of
 every awake box — running or frozen, every fleet — fit the budget, CPUs fit the
@@ -729,6 +732,110 @@ hold's own sentence. A member paused before #898 (the old
 `crew resume` on it lifts it as `crew start` does. `crew up` and `crew
 hire-all` leave every held member alone. `crew tick --dry-run` prints every
 decision and changes nothing.
+
+## The disk guard (#993)
+
+A stopped box keeps its whole disk, and a full btrfs pool takes every box on
+the host down with it. #993 keeps two problems apart (D14). **Box rules** (A)
+are one box's own disk: its cap, cleanup inside it, reset, and trim, which is
+how space a box frees reaches the pool. **Host rules** (B) are the pool's
+capacity, climbed as a ladder from the step that loses nothing: B1 reclaim
+what nobody needs, B2 deep sleep, B3 run less, B4 tell the operator.
+
+Every host pass reads the pool (`incus storage info`) against two marks in the
+policy:
+
+| Level | At | What the guard does |
+| --- | --- | --- |
+| warn | `DISK_WARN_PCT`, 75% | **B1, host reclaim:** deletes each member's snapshots outside the keep list (`armed`, `bootstrapped`, `pristine` and every `gold-*`). This is the host taking back pool space, not a cleanup inside the box. The sentinel opens `disk-warn` |
+| critical | `DISK_CRITICAL_PCT`, 90% | **B3, run less:** the host pass admits nothing and makes no room (every candidate is held, `disk:`); `crew reset --cut` and `crew gold` refuse; `crew new`, `crew create-all` and `crew up` create no box; `crew up`, `crew start`, `crew resume`, `crew restart` and `crew upgrade` start no stopped box, nor do the floor's Restart and wake (a running one is left running; `crew up` and `create-all` hold that box and go on with the rest). Two verbs start a stopped box at critical **on purpose**, because they help recovery: `crew reset` (a restore only shrinks a disk) and `crew unhire` (it starts the box to hand its claims back, then stops it). **B4, tell the operator:** the sentinel opens `disk-critical`, which alerts and lands in Needs you |
+
+B1 here deletes snapshots only. Orphaned volumes and unused cached images are
+itemized by `pool-holders.sh` (below) and left for the operator to delete,
+because finding them needs root. B2 (deep sleep, D8) is #993's second part.
+
+A level clears only two points under its mark (critical at 90% holds until
+the pool reads under 88%), so a pool at the edge does not flap. A pool that
+cannot be read is not back under: a critical level stays in force, the open
+disk findings stay open, and `disk-blind` opens beside them.
+
+A critical level held that way is shown as **HELD** — in `crew disk` ("held
+at critical since <time>: pool unreadable"), in `crew host --json` and `crew
+disk --json` (`held: true`, `held_since`), and in every refusal. If the pool
+stays unreadable for a reason that is not a full pool (it was renamed,
+`CREW_DISK_POOL` is wrong, the incus grant changed), fix that, or release the
+hold:
+
+    crew disk release
+
+It clears the held level and logs who and when in `<state>/disk/release.log`;
+the gates pass until the pool can be read again, and the sentinel keeps
+`disk-blind` open, saying who released it. A pool that reads needs no
+release: its level is read from it.
+
+A release needs proof that **the host tick itself** is blind, not just the
+shell running it: your shell may read the pool differently from the service
+(its own `CREW_DISK_POOL`, its own incus grant). An old level file is no
+proof either, because a tick SKIPPED for the maintenance lock (`restart
+--all`, `reset --all`, a resize) never reads the pool and leaves the file
+just as old. A `crew tick` typed in a shell doesn't count either. For a
+member of the crew group it re-runs as the service account through sudo,
+with a reset environment, so it reads the pool as the service would. But it
+is a pass someone chose to run, as often as they like, and run as root it
+keeps that shell's own environment (`CREW_DISK_POOL` included). The guard therefore counts only the
+**service timer's** own blind passes in `<state>/disk/blind`: the
+`crew-tick` unit sets `CREW_TICK_SOURCE=timer`, and each of its passes that
+cannot read the pool adds one. A pass from any source that reads the pool
+removes the file. A manual blind pass neither adds nor clears, and a skipped
+tick or a dry run touches nothing. `crew disk release` refuses until there
+are two timer blind passes in a row. Anything else in that file, an overlong
+count included, refuses. This counts passes, not seconds, so it does not
+depend on the timer's interval.
+
+**After upgrading crew, re-run `sudo crew service setup`** (or check with
+`sudo crew service check`, which exits 1 on drift). Unit files are written
+only by `service setup`; install and upgrade don't rewrite them. A host whose
+`crew-tick` unit predates this line never counts a blind pass, so `crew disk
+release` refuses with "(0 so far)" and names this check. A root operator who
+sets `CREW_TICK_SOURCE=timer` on purpose bypasses the count. That is by
+design: root can already rewrite the unit, or the state directory itself.
+
+`crew disk gate <box>` answers what the gates would: rc 1 and a line with
+`REFUSED`. The floor asks it before it starts a box itself (Restart of a
+stopped box, the wake-silent start). The floor **fails open**: only rc 1 with
+`REFUSED` blocks. A gate that times out, crashes or answers anything else
+lets the start go ahead, because a gate that hangs means `box start` would
+hang too, and each box's own disk cap and the reset ceiling still apply. The
+CLI's verbs ask the gate in-process and never fail open that way.
+
+**Trim (A, the bridge to the host).** Running members are trimmed (`fstrim
+-av` as the guest's root, through the host's `box incus` exec) every
+`DISK_TRIM_HOURS` and before every snapshot crew cuts, so space a guest freed
+reaches the pool. At most two are trimmed per host pass, the longest untrimmed
+first; the rest are taken in the passes after. `crew disk trim <box>` trims one
+now. The trim after a box cleanup comes with that cleanup, in #993's second
+part.
+
+**Visibility (C).** `crew disk` (and the disk block of `crew status`, `crew host`, and `crew host
+--json`, which the floor reads) shows the pool, its level, and the **gap**: pool
+used less every box's disk and its snapshots. `crew disk` and `crew status`
+read it live. `crew host` carries the survey the last host pass wrote (at
+most one pass old, with its own `at`), because the floor polls it and a live
+survey asks every box again on each poll. The gates always read the pool
+live. A large gap is space nothing crew
+sees accounts for. Itemize it as root, read-only:
+
+    sudo bash /opt/crew/current/shared/lib/host/pool-holders.sh [--json] [--record <state>/disk]
+
+It lists every instance, snapshot, image, custom volume and orphaned volume
+with what it references and what deleting it alone gives back, the untrimmed
+bytes in each running VM, the filesystem's allocated-but-unfilled chunks, and
+what is left unexplained. `--record` writes `holders.json` where `crew disk`
+picks up snapshot sizes incus cannot give.
+
+The real-host drill is `sudo bash drill/disk-guard.sh [--trim-box <box>]`: it
+fills a 4GiB test pool through ok, warn and critical and checks the readings,
+the sentinel's findings and the held admission, then removes the pool.
 
 ## Backups (#984)
 

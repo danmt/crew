@@ -33,6 +33,10 @@
 # never one the operator started by hand. The same, without a candidate, when
 # the host is over its budget (an operator's Start past it, #935 D4).
 #
+# THE DISK (#993) comes before all of it: the host pass opens with the disk
+# guard (disk.sh), and a pool past its critical mark holds every candidate,
+# chairs too, and makes no room for any.
+#
 # THE PLANNER (#938) is the reserved fleet `planner`: admitted first, never stopped
 # for room, its memory taken off the budget before the fleets'.
 #
@@ -238,6 +242,9 @@ sched_host_pass() {
     while IFS=$'\t' read -r fl line; do [ -n "$fl" ] && FTOK[$fl]="$line"; done < <(sched_fleet_tokens_24h)
   fi
   local decisions="$run/decisions"; : >"$decisions"
+  # The disk guard (#993) first: the trims and prunes it owes, and the level
+  # this pass admits under.
+  disk_guard_pass "$dry"
   echo "host: memory $(size_human "$amem") of $(size_human "$budget") awake ($arun boxes) · cpu $acpu of $cpub${cap:+ · at most $cap boxes}"
 
   # Over the budget with nothing asked for (an operator's Start past it):
@@ -269,7 +276,9 @@ sched_host_pass() {
     eff="$(sched_effective_prio "$cpr" "$waited" "$aging")"
     local frun=$(( ${FRUN[$cf]:-0} ))
     [ "$frun" -ge "$crun" ] || frun="$crun"
-    if sched_is_chair "$cf"; then
+    if [ -n "$(disk_admission_hold)" ]; then
+      why_held="$(disk_admission_hold)"   # past the critical mark: every candidate, chairs too
+    elif sched_is_chair "$cf"; then
       why_held=""   # a chair's slot is reserved
     elif [ "$frun" -ge "$ccap" ]; then
       why_held="$frun of $ccap boxes running"
@@ -285,7 +294,7 @@ sched_host_pass() {
       why_held="the host has $(size_human "$(host_mem_bytes available)") available, short of $(size_human "$cmem") and its reserve"
     fi
     # Not enough room on resources: stop idle boxes ranked clearly below.
-    if [ -n "$why_held" ] && ! sched_is_chair "$cf" && [ "$frun" -lt "$ccap" ]; then
+    if [ -n "$why_held" ] && [ "$DISK_LEVEL" != critical ] && ! sched_is_chair "$cf" && [ "$frun" -lt "$ccap" ]; then
       local need=0
       [ $((amem + cmem)) -le "$budget" ] || need=$((amem + cmem - budget))
       if [ "$need" -gt 0 ] || { [ -n "$cap" ] && [ "$arun" -ge "$cap" ]; }; then

@@ -115,6 +115,9 @@ t unit-restart-daily-04-10 1 "$(grep -cx 'OnCalendar=\*-\*-\* 04:10:00' "$CREW_S
 t unit-reset-sunday-05-10 1 "$(grep -cx 'OnCalendar=Sun \*-\*-\* 05:10:00' "$CREW_SYSTEMD_DIR/crew-reset.timer")"
 t unit-jobs-run-as-the-account 3 "$(cat "$CREW_SYSTEMD_DIR"/crew-{tick,restart,reset}.service | grep -cx 'User=crew')"
 t unit-tick-runs-the-cli "ExecStart=$CLI tick" "$(grep '^ExecStart=' "$CREW_SYSTEMD_DIR/crew-tick.service")"
+# #993: the disk guard counts a blind pass only from this timer's own runs.
+t unit-tick-marks-the-timer-source 1 "$(grep -cx 'Environment=CREW_TICK_SOURCE=timer' "$CREW_SYSTEMD_DIR/crew-tick.service")"
+t unit-only-the-tick-marks-the-timer-source 0 "$(cat "$CREW_SYSTEMD_DIR"/crew-{restart,reset}.service | grep -c 'CREW_TICK_SOURCE' || true)"
 t unit-restart-is-all "ExecStart=$CLI restart --all" "$(grep '^ExecStart=' "$CREW_SYSTEMD_DIR/crew-restart.service")"
 t unit-skips-and-nothing-are-not-failures 3 "$(cat "$CREW_SYSTEMD_DIR"/crew-{tick,restart,reset}.service | grep -cx 'SuccessExitStatus=3 4')"
 # #984: the backup units run as root — backup.env is root's — daily and weekly.

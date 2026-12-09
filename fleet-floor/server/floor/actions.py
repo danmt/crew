@@ -19,7 +19,7 @@ from floor.panel import set_panel
 from floor.inflight import INFLIGHT, busy_reply
 from floor.boxentry import box_exec
 from floor import intent as member_intent
-from floor.member import member_row
+from floor.member import member_row, run_verb
 
 ACTION_TIMEOUT_S = int(os.environ.get("CREW_FLOOR_ACTION_TIMEOUT", "120"))
 # Fleet-wide controls share the host with evidence and heartbeat fan-outs.
@@ -476,7 +476,24 @@ def _do_command(fleet, body, actor=""):
     # back on any failure (round 13): left standing while the box boots, the
     # host tick could reach it in that window and drain and stop the very box
     # being woken. A box this could not wake is paused again, both halves.
+    # THE DISK GUARD (#993) is the CLI's, asked here before every `box start`
+    # this module fires itself: past the pool's critical mark (or held there
+    # while it cannot be read) a stopped box is not started, and the row says
+    # why. `crew start` and `crew up` ask the same gate; the floor's Start is
+    # `crew start` already. Only an explicit REFUSED refuses: a CLI that
+    # cannot answer is the guard blind, which does not refuse there either.
+    def disk_gate(name):
+        rc, lines = run_verb(["disk", "gate", name, "it is not started"], actor, run)
+        if rc == 1 and any("REFUSED" in x for x in lines):
+            log("%s %s (disk) -> refused" % (action, name))
+            return {"box": name, "ok": False, "step": "disk", "refused": True,
+                    "out": " ".join(lines)[-400:]}
+        return None
+
     def wake_start(name, unpause=False):
+        refused = disk_gate(name)
+        if refused:
+            return refused
         if unpause:
             _paused_marker(name, False)
         row = one(name, ["box", "start", name], step="start")
@@ -604,9 +621,10 @@ def _do_command(fleet, body, actor=""):
                 "verdict": verdict,
                 "error": "%s %s. Nothing was done — confirm again." % (box, became),
             }
+        was_stopped = box_states().get(box) == "stopped"
         if verdict == "force":
             stop = one(box, force_stop_argv(box), step="force-stop")
-        elif box_states().get(box) == "stopped":
+        elif was_stopped:
             # NOTHING TO STOP IS NOT A FAILED STOP, and once the start is
             # conditional on the stop row the difference is the whole action.
             # `box down` is not idempotent on the single-box path: it is
@@ -648,7 +666,11 @@ def _do_command(fleet, body, actor=""):
         # could not stop the box has failed at the first of its two steps, and
         # the second one is not a repair for it.
         if stop["ok"]:
-            results.append(one(box, ["box", "start", box], step="start"))
+            # A restart of a box that was stopped is a start, and the disk
+            # guard is asked first (#993); a running box's is a cycle, its
+            # disk already the pool's — the CLI's restart draws the same line.
+            refused = disk_gate(box) if was_stopped else None
+            results.append(refused or one(box, ["box", "start", box], step="start"))
         else:
             # `ok: None`, the value #77 gave a row that is named in the detail
             # and excluded from the verdict. The action is ALREADY failed by the

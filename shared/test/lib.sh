@@ -23,7 +23,7 @@ SUITES=(common common/logging common/operating-limits common/conf common/checkou
         common/detached-run common/breaker common/ledger common/identity common/tick-health
         triage builder review hygiene reaper release model-prices conf cli-lifecycle cli-reset cli-store cli-fleets cli-world box-entry service drill drill-provision drill-creds vitals boot-gate host-tick host-sched
         credentials pool engine
-        rehearsal-legs rehearsal-notify host-engine drill-install builder-flow cli-host install-manifest bus cli-backup)
+        rehearsal-legs rehearsal-notify host-engine drill-install builder-flow cli-host install-manifest bus cli-backup cli-disk)
 PASS=0 FAIL=0
 
 t() {  # t <name> <expected> <actual>

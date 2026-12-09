@@ -257,6 +257,28 @@ t room-the-idle-p3-box-is-stopped "drain b-build|down b-build" "$(grep -E '^(dra
 t room-the-p0-candidate-starts 1 "$(calls 'start a-build')"
 t room-is-counted 1 "$(grep -c '^host: started 1, held [0-9]*, stopped for room 1;' <<<"$OUT")"
 t room-the-stopped-box-forgets-its-note 0 "$([ -e "$CREW_HOST_STATE_DIR/sched/awake/b-build" ] && echo 1 || echo 0)"
+# ...and never past the disk's critical mark (#993): the same world with the
+# pool at 95% holds the p0 candidate for the disk and stops nobody for it —
+# the stopped box's room would only go to a box that grows the pool.
+cat >"$SHIM/incus" <<'INCUSEOF'
+#!/usr/bin/env bash
+case "$*" in
+  "profile device get box-profile root pool") echo default ;;
+  "storage info default --bytes") printf 'info:\n  space used: 95\n  total space: 100\n' ;;
+  *) exit 1 ;;
+esac
+INCUSEOF
+chmod +x "$SHIM/incus"
+reset_world
+echo running >"$STATE/b-build.state"
+mkdir -p "$CREW_HOST_STATE_DIR/sched/awake"
+printf '%s b 2 3 ready#o/b#9\n' "$(( $(date +%s) - 3600 ))" >"$CREW_HOST_STATE_DIR/sched/awake/b-build"
+printf 'I 8 2026-12-04T08:00:00Z ready,priority:p0 -\n' >"$STATE/board.o_a"
+capture tick
+t disk-critical-makes-no-room "" "$(grep -E '^(drain|down) b-build' "$STATE/calls" | paste -sd'|' -)"
+t disk-critical-holds-the-p0-candidate 1 "$(grep -c '^  a-build: held — disk: the storage pool is 95% used' <<<"$OUT")"
+t disk-critical-starts-nothing 0 "$(calls 'start a-build')"
+rm -f "$SHIM/incus"; rm -rf "$CREW_HOST_STATE_DIR/disk"
 
 # ...never a box in a session,
 reset_world
