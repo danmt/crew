@@ -269,12 +269,12 @@ t trim-without-a-box-is-a-usage-error 2 "$RC"
 # the host reading: host --json still answers, with the disk in it.
 cp "$STATE/disk/trim/a-build" "$TMP/trim.keep"
 printf '1733700000 2026-12-09T' >"$STATE/disk/trim/a-build"
+capture disk --json
+t truncated-trim-disk-json-exits-0 0 "$RC"
+t truncated-trim-reads-as-unknown "null null" "$(jq -r '.boxes[] | select(.box == "a-build") | "\(.last_trim.bytes) \(.last_trim.rc)"' <<<"$OUT")"
 capture host --json
 t truncated-trim-host-json-exits-0 0 "$RC"
 t truncated-trim-host-json-carries-the-disk ok "$(jq -r .disk.level <<<"$OUT")"
-t truncated-trim-reads-as-unknown "null null" "$(jq -r '.disk.boxes[] | select(.box == "a-build") | "\(.last_trim.bytes) \(.last_trim.rc)"' <<<"$OUT")"
-capture disk --json
-t truncated-trim-disk-json-exits-0 0 "$RC"
 capture status a-build
 t truncated-trim-status-exits-0 0 "$RC"
 printf 'garbage\n' >"$STATE/disk/trim/a-build"
@@ -284,11 +284,25 @@ cp "$TMP/trim.keep" "$STATE/disk/trim/a-build"
 # The record is written whole: no temporary is left beside it.
 t trim-record-leaves-no-temporary 0 "$(find "$STATE/disk/trim" -name '*.tmp.*' | wc -l | tr -d ' ')"
 
+# crew host carries the last survey a pass (or crew disk) wrote — no live
+# survey, so it asks no box again — and null when there is none, or it is not
+# JSON.
 capture host --json
 t host-json-carries-the-disk ok "$(jq -r .disk.level <<<"$OUT")"
 t host-json-disk-gap $((32 * G)) "$(jq -r .disk.gap_bytes <<<"$OUT")"
+t host-json-disk-is-the-written-survey "$(jq -c . "$STATE/disk/survey.json")" "$(jq -c .disk <<<"$OUT")"
+mv "$STATE/disk/survey.json" "$TMP/survey.keep"
+capture host --json
+t host-json-without-a-survey-is-null "0 null" "$RC $(jq -c .disk <<<"$OUT")"
+echo '{"at": 1, "boxes": [' >"$STATE/disk/survey.json"
+capture host --json
+t host-json-with-a-broken-survey-is-null "0 null" "$RC $(jq -c .disk <<<"$OUT")"
+capture host
+t host-text-without-a-readable-survey-says-so 1 "$(grep -c '^disk — no survey yet' <<<"$OUT")"
+mv "$TMP/survey.keep" "$STATE/disk/survey.json"
 capture host
 t host-text-shows-the-gap 1 "$(grep -c 'GAP 32GiB' <<<"$OUT")"
+t host-text-says-whose-survey 1 "$(grep -c "^  (the last host pass's survey, at 20" <<<"$OUT")"
 capture status
 t status-shows-the-pool 1 "$(grep -c '^disk — pool default: ' <<<"$OUT")"
 t status-lists-members-only 0 "$(grep -c '^  stray ' <<<"$OUT")"

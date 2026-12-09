@@ -343,6 +343,18 @@ disk_members() {
 
 # disk_survey — the whole reading as one JSON document, written to
 # $HOST_STATE_DIR/disk/survey.json (what the sentinel reads) and printed.
+# disk_survey_last — the survey the last host pass (or `crew disk`) wrote, or
+# nothing. What `crew host` carries: the host reading is the floor's, polled
+# often, and a live survey asks incus and every box again on each poll (a
+# `box info` per box) — the floor's member page waited on it. The level the
+# gates act on is always read live; this is the picture, at most a pass old,
+# with its own `at`. `crew disk` is the live reading.
+disk_survey_last() {
+  local f; f="$(disk_dir)/survey.json"
+  [ -s "$f" ] && jq -e 'type == "object"' "$f" >/dev/null 2>&1 || return 0
+  cat "$f"
+}
+
 disk_survey() {
   local f s
   f="$(disk_dir)/survey.json"
@@ -362,8 +374,8 @@ disk_survey_json() {
   # The level the gates act on, read the way they read it (disk_level_now):
   # the floor and the sentinel are never told a level the gates do not hold.
   read -r level pct <<<"$(disk_level_now)"
-  [ "$pct" != "?" ] || { held=true; pct=""; }
-  [ "$pct" != "-" ] || pct=""
+  if [ "$pct" = "?" ]; then held=true; pct=""; fi   # held: no figure, the last reading is in last_readable
+  if [ "$pct" = "-" ]; then pct=""; fi              # unreadable and not held: no figure
   read -r t u p <<<"$(disk_pool_read || true)"
   [ -n "$t" ] || released="$(disk_released)"
   [ -n "$p" ] || p="$(disk_pool_name)"

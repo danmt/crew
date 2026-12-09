@@ -818,7 +818,11 @@ part.
 
 **Visibility (C).** `crew disk` (and the disk block of `crew status`, `crew host`, and `crew host
 --json`, which the floor reads) shows the pool, its level, and the **gap**: pool
-used less every box's disk and its snapshots. A large gap is space nothing crew
+used less every box's disk and its snapshots. `crew disk` and `crew status`
+read it live. `crew host` carries the survey the last host pass wrote (at
+most one pass old, with its own `at`), because the floor polls it and a live
+survey asks every box again on each poll. The gates always read the pool
+live. A large gap is space nothing crew
 sees accounts for. Itemize it as root, read-only:
 
     sudo bash /opt/crew/current/shared/lib/host/pool-holders.sh [--json] [--record <state>/disk]

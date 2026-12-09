@@ -3987,10 +3987,11 @@ cmd_host() {
   pool="$(host_pool_bytes)"; read -r pt pu pn <<<"$pool"
   caps="$(host_grant_caps)"
   if [ "$json" -eq 1 ]; then
-    # The disk reading never costs the host reading (#993): a survey that
-    # fails, or answers what is not JSON, rides along as null.
-    local disk; disk="$(disk_survey_json 2>/dev/null)" || disk=null
-    jq -e . >/dev/null 2>&1 <<<"$disk" || disk=null
+    # The disk reading never costs the host reading (#993): the last survey
+    # a host pass wrote (cheap — no incus, no box asked again), and null when
+    # there is none or it does not read as JSON. `crew disk --json` is live.
+    local disk; disk="$(disk_survey_last 2>/dev/null)" || disk=null
+    [ -n "$disk" ] && jq -e . >/dev/null 2>&1 <<<"$disk" || disk=null
     jq -n --arg rows "$rows" --argjson disk "$disk" --argjson cpus "${cpus:-0}" --argjson mt "${mt:-0}" --argjson ma "${ma:-0}" \
       --arg pt "${pt:-}" --arg pu "${pu:-}" --arg pn "${pn:-}" --arg caps "$caps" '
       def bytes: if . == null or . == "?" or . == "-" then null else
@@ -4043,7 +4044,13 @@ cmd_host() {
   # What the pool holds beside what the boxes use (#993): the gap is the
   # line to read — a figure no instance accounts for.
   echo
-  disk_report "$(disk_survey_json)" 2>/dev/null | head -3 || true
+  local last; last="$(disk_survey_last 2>/dev/null)"
+  if [ -n "$last" ]; then
+    disk_report "$last" 2>/dev/null | head -3 || true
+    echo "  (the last host pass's survey, at $(jq -r '.at | todate' <<<"$last" 2>/dev/null); crew disk reads it now)"
+  else
+    echo "disk — no survey yet (the host tick writes one each pass; crew disk reads it now)"
+  fi
 }
 
 # crew disk — the storage pool, its gap, every box's disk, and a trim now
