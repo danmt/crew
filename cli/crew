@@ -83,6 +83,9 @@ source "$CREW_ROOT/shared/lib/host/pool.sh"
 # crew as a system service (#822): setup, check and teardown.
 # shellcheck source=shared/lib/host/service.sh
 source "$CREW_ROOT/shared/lib/host/service.sh"
+# Off-host backups with restic (#984): run, prune, check, restore, status.
+# shellcheck source=shared/lib/host/backup.sh
+source "$CREW_ROOT/shared/lib/host/backup.sh"
 ROLES_DIR="$CREW_ROOT/shared/conf/roles"
 AGENTS_DIR="$CREW_ROOT/shared/conf/agents"
 
@@ -178,6 +181,9 @@ FLEET_ID="${FLEET_ARG:-${CREW_FLEET:-}}"
 # travels as --fleet, because sudo resets the environment.
 case "${1:-}" in
   service|help|-h|--help|-V|--version|versions|use|uninstall) : ;;
+  # crew backup's credentials are root's (#984): root runs it as root, and
+  # status reads a world-readable file as whoever asks.
+  backup) : ;;
   *)
     # A run pointed at a fixture (CREW_CONFIG_DIR, CREW_FLEETS_DIR — the suites
     # and the drill's own fleets) is not the service's and is never re-run.
@@ -768,6 +774,7 @@ CMDS=(
   "upgrade^<box> | --all [--ref <version-or-git-ref>] [--force]^Ship the engine from this host and re-install it in place^cmd_upgrade"
   "gold^<box> [--force]^Snapshot a box as a gold image — cut PRE-login, credential-free^cmd_gold"
   "floor^[--port <n>] [--bind <a>] [--local] [--user <u>] [--pass <p>] [--roster <path>] [--interval <s>]^Serve the fleet-floor console on IP:PORT^cmd_floor"
+  "backup^run | prune | check | snapshots | restore --to <dir> [--snapshot <id> | --host <name>] | status [--json]^Off-host backups of the host's stores and config with restic: take, thin, check, restore and verify, and when the last one succeeded^cmd_backup"
   "service^setup [options] | check | teardown [--purge]^Make this machine's crew service (account, box grant, units), read it back, or remove it — as root^cmd_service"
   "init^[config-dir] | --fleet <id> [--repo <owner/repo>]^Scaffold a new operator fleet definition, or a new empty fleet in the index^cmd_init"
   "box^rm <box> [--logout] [--yes]^Discharge a member: unhire it, stop it, delete its box and everything belonging to it but its history^cmd_box"
@@ -1281,6 +1288,34 @@ a box is stopped, so the box's last session, held claim and ledgers are
 reportable while it is off ('crew status' and the floor then read the store
 and say so). A box that does not answer records a failed pull and leaves
 every stored row where it was.
+EOF
+      ;;
+    backup) cat <<'EOF'
+
+Backs up the whole host, every fleet at once: each fleet's definition and
+store, the host's state (the scheduler's history, the sentinel) and
+host.conf, to the restic repository named in /etc/crew/backup.env (a file
+only root reads; shared/docs/host-maintenance.md, Backups). Each SQLite
+database is copied with SQLite's online backup, never as a live file.
+Credential pools, the engine's App key and floor.env are left out.
+
+  run       stage and snapshot; the first run creates the repository
+  prune     forget all but 7 daily, 4 weekly and 6 monthly snapshots, then prune
+  check     restic check of the repository
+  snapshots list the repository's snapshots: id, time and host
+  restore   restore this host's latest snapshot into --to <dir> (a new or empty
+            directory of yours, not a symlink, outside the live data), then
+            verify every database: integrity_check, and the row counts it was
+            backed up with. --host <name> takes another host's latest (the old
+            machine, restoring onto a new one); --snapshot <id> one snapshot
+  status    the last success and its age, and each operation's last outcome;
+            exits 1 when the sentinel would alert (a failure, or no success
+            in 26 h)
+
+On a service host every subcommand but status runs as root; crew-backup.timer
+runs 'run' daily, crew-backup-check.timer 'prune' then 'check' weekly. A
+failure or a stale backup opens a sentinel finding: alerted once, and listed
+in Needs you.
 EOF
       ;;
     profiles) cat <<'EOF'
@@ -8085,6 +8120,43 @@ from floor import queue
 sys.exit(queue.main(sys.argv[2:]))' "$CREW_ROOT/fleet-floor/server" "$@"
 }
 
+# crew backup — off-host backups with restic (#984); the verbs live in
+# shared/lib/host/backup.sh.
+cmd_backup() {
+  local sub="${1:-}" to="" snap="" host="" json=0
+  [ "$#" -eq 0 ] || shift
+  command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew backup'"
+  case "$sub" in
+    run|prune|check|snapshots)
+      [ "$#" -eq 0 ] || usage_error "usage: $(synopsis_of backup)"
+      backup_needs_root "$sub"
+      command -v jq >/dev/null 2>&1 || die "jq is required for 'crew backup'"
+      "backup_$sub" ;;
+    restore)
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --to) need_value "$@"; to="$2"; shift 2 ;;
+          --snapshot) need_value "$@"; snap="$2"; shift 2 ;;
+          --host) need_value "$@"; host="$2"; shift 2 ;;
+          *) usage_error "unknown argument '$1' (usage: $(synopsis_of backup))" ;;
+        esac
+      done
+      [ -n "$to" ] || usage_error "backup restore needs --to <dir> (usage: $(synopsis_of backup))"
+      case "$snap" in -*) usage_error "--snapshot takes a snapshot id" ;; esac
+      case "$host" in -*) usage_error "--host takes a host name" ;; esac
+      [ -z "$snap" ] || [ -z "$host" ] || usage_error "backup restore: --snapshot names one snapshot already; --host is for the latest"
+      backup_needs_root restore
+      command -v jq >/dev/null 2>&1 || die "jq is required for 'crew backup'"
+      backup_restore "$to" "$snap" "$host" ;;
+    status)
+      case "${1:-}" in '') ;; --json) json=1 ;; *) usage_error "usage: $(synopsis_of backup)" ;; esac
+      [ "$#" -le 1 ] || usage_error "usage: $(synopsis_of backup)"
+      if [ "$json" -eq 1 ]; then backup_py status --state "$HOST_STATE_DIR" --json
+      else backup_py status --state "$HOST_STATE_DIR"; fi ;;
+    *) usage_error "usage: $(synopsis_of backup)" ;;
+  esac
+}
+
 # --- dispatch: driven by the table, not by a hand-written case --------------
 
 cmd="${1:-help}"; shift || true
@@ -8105,7 +8177,7 @@ fi
 # and the rest read nothing fleet-wide.
 if [ -n "$FLEET_AUTO_MANY" ]; then
   case "$cmd" in
-    floor|operator|policy|pressure|flow|planner|sentinel|mechanic|help|profiles|versions|use|uninstall|init|service|box|fleet|queue) : ;;
+    floor|operator|policy|pressure|flow|planner|sentinel|mechanic|help|profiles|versions|use|uninstall|init|service|box|fleet|queue|backup) : ;;
     *) usage_error "$FLEET_AUTO_MANY fleets on this host ($(fleet_dirs | cut -f1 | paste -sd' ' -)): name one with --fleet <id>" ;;
   esac
 fi

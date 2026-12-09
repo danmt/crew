@@ -27,6 +27,8 @@ Detectors, each from an incident the operator had to dig out by hand:
     spend-spike         a member's 24 h tokens > 3x its 7-day daily median, > 1M
     account-near-limit  an account's 7-day tokens >= 90% of what it had used
                         when it last hit its limit
+    backup              the host backup failed, went stale (no success in
+                        26 h), or its check or prune failed (#984; floor/backup.py)
 """
 
 import json
@@ -40,7 +42,7 @@ SERVER = os.path.dirname(HERE)
 if SERVER not in sys.path:
     sys.path.insert(0, SERVER)
 
-from floor import store  # noqa: E402
+from floor import backup, store  # noqa: E402
 
 DYING_MIN = 5
 SILENT_S = 15 * 60
@@ -206,6 +208,8 @@ def detect(fleets, state_dir, policy, now=None):
                      "account %s has used %.1fM tokens this week; it hit its limit at %.1fM (%s)"
                      % (a["account"], used / 1e6, ll["tokens_7d_before"] / 1e6, ll["at"]),
                      {"tokens_7d": used, "at_last_limit": ll["tokens_7d_before"], "last_limit": ll["at"]})
+    for b in backup.findings(state_dir, now):
+        flag(b["kind"], b["subject"], b["severity"], b["what"], b["evidence"], human=b.get("human", False))
     return found
 
 

@@ -17,7 +17,10 @@
 #   6. systemd units: <prefix>-floor.service, and <prefix>-tick, -restart and
 #      -reset as oneshot services on timers — the schedule of the old
 #      host-crontab.example, with Persistent= so a run missed while the host
-#      was down runs at boot.
+#      was down runs at boot; and <prefix>-backup (daily) and -backup-check
+#      (weekly prune, then check), run as ROOT because the backup's
+#      credentials are root's (#984) — enabled only once /etc/crew/backup.env
+#      exists, so a host nobody set backups up on is not alerted daily.
 #
 # NO FLEET (#831): a crew server starts with none. The floor serves the world
 # in its builder (#932): the operator places the host's buildings, then a room
@@ -77,10 +80,32 @@ EOF
     tick) verb="tick"; when="*:0/5" ;;
     restart) verb="restart --all"; when="*-*-* 04:10:00" ;;
     reset) verb="reset --all"; when="Sun *-*-* 05:10:00" ;;
+    # Off the tick's five-minute grid, so a run does not start beside a tick.
+    backup) verb="backup run"; when="*-*-* 03:32:00" ;;
+    backup-check) verb="backup prune"; when="Sun *-*-* 03:50:00" ;;
     *) return 1 ;;
   esac
-  case "${7:-service}" in
-    service)
+  case "${7:-service}:$kind" in
+    service:backup|service:backup-check)
+      # As root, with no User=: backup.env and its password file are root's.
+      # backup-check prunes, then checks the pruned repository.
+      cat <<EOF
+# Written by \`crew service setup\` (#984). Configure /etc/crew/backup.env, not this.
+[Unit]
+Description=crew $verb — the host's off-host backups
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=CREW_ETC_DIR=$etc
+ExecStart=$cli $verb
+EOF
+      [ "$kind" != backup-check ] || echo "ExecStart=$cli backup check"
+      echo "# 4 is \"another crew backup is running\": reported, not a failure."
+      echo "SuccessExitStatus=4"
+      ;;
+    service:*)
       cat <<EOF
 # Written by \`crew service setup\` (#822).
 [Unit]
@@ -98,7 +123,7 @@ ExecStart=$cli $verb
 SuccessExitStatus=3 4
 EOF
       ;;
-    timer)
+    timer:*)
       cat <<EOF
 # Written by \`crew service setup\` (#822).
 [Unit]
@@ -118,8 +143,11 @@ EOF
 # service_units PREFIX — every unit file name setup writes, one per line.
 service_units() {
   printf '%s\n' "$1-floor.service" "$1-tick.service" "$1-tick.timer" \
-    "$1-restart.service" "$1-restart.timer" "$1-reset.service" "$1-reset.timer"
+    "$1-restart.service" "$1-restart.timer" "$1-reset.service" "$1-reset.timer" \
+    "$1-backup.service" "$1-backup.timer" "$1-backup-check.service" "$1-backup-check.timer"
 }
+# service_backup_configured ETC — backups are set up once backup.env exists.
+service_backup_configured() { [ -f "${CREW_BACKUP_ENV:-$1/backup.env}" ]; }
 service_unit_body() { # NAME PREFIX USER GROUP CLI ETC DATA
   local name="$1" prefix="$2" kind type
   kind="${name#"$prefix"-}"; type="${kind##*.}"; kind="${kind%.*}"
@@ -245,6 +273,13 @@ service_setup() { # args: [--user U] [--group G] [--cli PATH] [--unit-prefix P] 
       die "systemctl enable --now failed"
     echo "  started: $prefix-floor.service and the tick, restart and reset timers"
     service_floor_current "$prefix"
+    if service_backup_configured "$etc"; then
+      systemctl enable --now "$prefix-backup.timer" "$prefix-backup-check.timer" ||
+        die "systemctl enable --now the backup timers failed"
+      echo "  started: the backup timers (daily run, weekly prune and check)"
+    else
+      echo "  backups: not set up — write $etc/backup.env (shared/docs/host-maintenance.md, Backups), then re-run setup"
+    fi
   else
     echo "  not started (--no-start): systemctl enable --now $prefix-floor.service $prefix-{tick,restart,reset}.timer"
   fi
@@ -313,6 +348,14 @@ service_check() { # [--unit-prefix P] — read-only; exit 1 on drift
   for u in "$prefix-floor.service" "$prefix-tick.timer" "$prefix-restart.timer" "$prefix-reset.timer"; do
     if systemctl is-active --quiet "$u" 2>/dev/null; then ck ok "$u active"; else ck no "$u is not active"; fi
   done
+  # The backup timers are owed once backups are set up (#984), and said otherwise.
+  if service_backup_configured "$etc"; then
+    for u in "$prefix-backup.timer" "$prefix-backup-check.timer"; do
+      if systemctl is-active --quiet "$u" 2>/dev/null; then ck ok "$u active"; else ck no "$u is not active"; fi
+    done
+  else
+    echo "  note   backups: not set up ($etc/backup.env is missing)"
+  fi
   if runuser -u "$user" -- box list </dev/null >/dev/null 2>&1; then ck ok "box grant: $user reaches its project"
   else ck no "$user cannot reach a box project (box grant --service $user)"; fi
   # The engine's GitHub App (#864): said, never drift — a fresh host has none

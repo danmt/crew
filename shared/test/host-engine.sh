@@ -296,13 +296,16 @@ t install-triage-notify-seed fixture/wide "$(cat "$RDUTY/notify-repos.txt")"
 # A third is the world's ASSET manifest (#932: fleet-floor/assets/manifest.json,
 # the built models' names, sizes and hashes), which the drill reads off the
 # floor; it names no role.
+# A fourth is the backup's MANIFEST.json (#984: each database's row counts at
+# backup time, written into every snapshot by `crew backup run`); it names no
+# role, and is subtracted by its file name, case-sensitive.
 # A `manifest` that is neither is still a duplicated registry, and the
 # subtraction is per LINE, so the qualified phrase has to be written out every
 # time it appears in these files.
 manifest_hits="$(grep -Rsinw 'manifest' "$SHARED/docs" "$SHARED/README.md" "$SHARED/conf" \
     "$SHARED/lib" "$SHARED/install.sh" "$ROOT/examples/fleet.roster" "$ROOT/cli/crew" \
     "$ROOT/drill" 2>/dev/null \
-    | grep -vi 'engine[ ._-]manifest' | grep -vi 'rig[ /._-]manifest' | grep -vi 'assets\?[ /._-]manifest' || true)"
+    | grep -vi 'engine[ ._-]manifest' | grep -vi 'rig[ /._-]manifest' | grep -vi 'assets\?[ /._-]manifest' | grep -v 'MANIFEST\.json' || true)"
 if [ -n "$manifest_hits" ]; then
   r1="DUPLICATED: $manifest_hits"
 else
