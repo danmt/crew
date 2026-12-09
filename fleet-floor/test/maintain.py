@@ -55,6 +55,15 @@ PEM = open(KEY).read()
 APP_ID = "4242"
 STUB_LOG = os.path.join(TMP, "stub.log")
 STUB_CTL = os.path.join(TMP, "stub.ctl")
+YQBIN = os.path.join(TMP, "yqbin")
+os.makedirs(YQBIN)
+with open(os.path.join(YQBIN, "yq"), "w") as f:
+    f.write("#!/bin/sh\necho 'yq (https://github.com/mikefarah/yq/) version v4.44.1'\n")
+os.chmod(os.path.join(YQBIN, "yq"), 0o755)
+SYS_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Never this box's own ~/.local/bin yq: the suite's PATH is the system's plus
+# a stub mikefarah yq, and the yq tests take even that away.
+os.environ["PATH"] = YQBIN + ":" + SYS_PATH
 os.environ["STUB_LOG"] = STUB_LOG
 os.environ["STUB_CTL"] = STUB_CTL
 
@@ -90,12 +99,15 @@ STUB = r'''#!/usr/bin/env bash
   printf 'CONF %s\n' "$(tr '\n' '|' < "$tree/.github/labels.conf")"
 } >>"$STUB_LOG"
 rc="$(cat "$STUB_CTL" 2>/dev/null || echo 0)"
-if [ "$rc" = sleep ]; then echo "maintain: pass full repo=x scope=repo"; sleep 31.4159 & wait; exit 0; fi
+if [ "$rc" = sleep ]; then echo "maintain: pass full repo=x scope=repo"; ( echo "$BASHPID" >"$STUB_LOG.grandchild"; exec sleep 31.4159 ) & wait; exit 0; fi
 case "$*" in *--pr*|*--issue*) scope=item ;; *) scope=repo ;; esac
 echo "maintain: pass full repo=x scope=$scope"
 echo "labels: something happened"
 [ "$rc" = 1 ] && echo "maintain: step labels failed — exit 1" || echo "maintain: step labels ok"
-case "$rc" in 0|1) [ "$scope" = repo ] && echo "maintain: cursor v1.$(date +%s%N | cut -c1-12).100" ;; esac
+# A cursor line on EVERY exit, every scope and dry runs too: what the
+# runner keeps is decided by the runner, and the tests prove it.
+echo "maintain: cursor v1.$(date +%s%N | cut -c1-12).100"
+case "$rc" in slow*) sleep "${rc#slow}"; rc=0 ;; esac
 exit "$rc"
 '''
 
@@ -118,7 +130,11 @@ def tarball(top):
     return buf.getvalue()
 
 
+SHA_A = "abc1234" + "0" * 33
+SHA_B = "def5678" + "1" * 33
 TARS = {"0.8.0": tarball("heavy-duty-ceremony-abc1234"), "0.9.1": tarball("heavy-duty-ceremony-def5678")}
+COMMITS = {"0.8.0": SHA_A, "0.9.1": SHA_B}
+TAR_DELAY = {"s": 0}
 HITS = []
 MINTS = []
 RATE = {"used": 1000}
@@ -165,7 +181,13 @@ class GitHub(BaseHTTPRequestHandler):
         p = self.path
         if p.startswith("/codeload/"):
             tag = p.rsplit("/", 1)[1]
+            time.sleep(TAR_DELAY["s"])
             return self.reply(200, None, raw=TARS[tag], ctype="application/gzip")
+        if p.startswith("/repos/heavy-duty/ceremony/commits/"):
+            tag = p.rsplit("/", 1)[1]
+            if tag not in COMMITS:
+                return self.reply(404, {"message": "No commit found"})
+            return self.reply(200, {"sha": COMMITS[tag]})
         if p.startswith("/repos/heavy-duty/ceremony/tarball/"):
             tag = p.rsplit("/", 1)[1]
             if tag not in TARS:
@@ -382,7 +404,8 @@ try:
     tar_gets = [h for h in HITS if h[1].startswith("/repos/heavy-duty/ceremony/tarball/")]
     code_gets = [h for h in HITS if h[1].startswith("/codeload/")]
     t("ceremony-fetched-once-per-tag", 1, len(tar_gets))
-    t("ceremony-token-not-sent-past-the-redirect", [""], [a for _m, _p, a in code_gets])
+    t("ceremony-fetched-without-a-token", ([""], [""]), ([a for _m, _p, a in tar_gets], [a for _m, _p, a in code_gets]))
+    t("ceremony-tag-pinned-to-its-commit-on-first-fetch", SHA_A, maintain.pins()["0.8.0"]["sha"])
     cdir = os.path.join(MD, "ceremony", "0.8.0")
     t("ceremony-checkout-complete", True, os.path.isfile(os.path.join(cdir, ".crew-complete"))
       and os.access(os.path.join(cdir, "bin", "ceremony-maintain"), os.X_OK))
@@ -405,17 +428,30 @@ try:
     rec = maintain.run("acme/site")
     t("pass-exit-1-stores-the-printed-cursor", (1, ["labels"], True), (rec["exit"], rec["failed_steps"], rec["cursor_kept"]))
 
-    reset_stub("sleep")
-    saved_timeout = maintain.PASS_TIMEOUT_S
-    maintain.PASS_TIMEOUT_S = 1
+    reset_stub(0)
     held = open(os.path.join(MD, "cursors", "acme.site")).read()
-    rec = maintain.run("acme/site")
-    maintain.PASS_TIMEOUT_S = saved_timeout
+    rec = maintain.run("acme/site", dry_run=True)
+    t("dry-run-pass-keeps-no-cursor", (held, False),
+      (open(os.path.join(MD, "cursors", "acme.site")).read(), rec["cursor_kept"]))
+
+    reset_stub("sleep")
+    held = open(os.path.join(MD, "cursors", "acme.site")).read()
+    t0 = time.time()
+    rec = maintain.run("acme/site", timeout=1)
+    took = time.time() - t0
     t("pass-past-its-time-is-killed", (124, "killed", held), (rec["exit"], rec["result"],
                                                               open(os.path.join(MD, "cursors", "acme.site")).read()))
-    time.sleep(0.2)
-    left = subprocess.run(["pgrep", "-f", "sleep 31.4159"], capture_output=True, text=True).stdout.strip()
-    t("pass-killed-with-its-children", "", left)
+    t("pass-killed-returns-promptly-not-after-its-children", True, took < 10)
+    time.sleep(0.3)
+    gc = int(open(STUB_LOG + ".grandchild").read().strip())
+
+    def alive(pid):
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                return f.read().split()[2] != "Z"
+        except OSError:
+            return False
+    t("pass-killed-with-its-grandchildren", False, alive(gc))
 
     # --- one item ---------------------------------------------------------------------
     reset_stub(0)
@@ -427,6 +463,8 @@ try:
     t("item-pass-leaves-the-cursor", before, open(os.path.join(MD, "cursors", "acme.site")).read())
     rec = maintain.run("acme/site", issue=7)
     t("item-pass-issue", "pr:12 then issue:7", "pr:12 then " + rec["scope"])
+    t("item-pass-issue-leaves-the-cursor", (before, False),
+      (open(os.path.join(MD, "cursors", "acme.site")).read(), rec["cursor_kept"]))
 
     # --- refusals -----------------------------------------------------------------------
     t("refused-below-0.8.0", True, "older than 0.8.0" in raises(lambda: maintain.run("acme/old"), maintain.Refused))
@@ -471,13 +509,176 @@ try:
     # --- disk ---------------------------------------------------------------------------
     saved = maintain.MIN_FREE_BYTES
     maintain.MIN_FREE_BYTES = 1 << 62
-    err = raises(lambda: maintain.ensure_ceremony("0.9.1", "ghs_x"), maintain.Refused)
+    err = raises(lambda: maintain.ensure_ceremony("0.9.1"), maintain.Refused)
     maintain.MIN_FREE_BYTES = saved
     t("a-full-disk-refuses-a-fetch", True, "MB free" in err and not os.path.isdir(os.path.join(MD, "ceremony", "0.9.1")))
-    t("an-unpublished-tag-is-said", True, "published tag" in raises(
-        lambda: maintain.ensure_ceremony("0.8.9", "ghs_x"), maintain.Refused))
+    t("an-unpublished-tag-is-said", True, "could not be resolved" in raises(
+        lambda: maintain.ensure_ceremony("0.8.9"), maintain.Refused))
     t("a-cached-tag-is-refused-below-the-floor-too", True, "older than" in raises(
-        lambda: maintain.ensure_ceremony("0.7.14", "ghs_x"), maintain.Refused))
+        lambda: maintain.ensure_ceremony("0.7.14"), maintain.Refused))
+
+    # --- the tick's exit, its budget and its rotation -----------------------------------------
+    for prc, want in ((1, 1), (2, 1), (4, 0), (0, 0)):
+        reset_stub(prc)
+        t("tick-exit-when-a-pass-exits-%d" % prc, want, maintain.tick(["acme/site"], out=io.StringIO()))
+
+    reset_stub("slow3")
+    os.remove(os.path.join(MD, "attempts.json"))
+    saved = (maintain.TICK_PASS_MIN_S,)
+    maintain.TICK_PASS_MIN_S = 2
+    out = io.StringIO()
+    t0 = time.time()
+    rc = maintain.tick(["acme/site", "nostat/x"], out=out, budget=4)
+    took = time.time() - t0
+    t("tick-budget-is-enforced", True, took < 4 + 3)
+    t("tick-budget-defers-the-rest", True, "nostat/x deferred to the next tick" in out.getvalue())
+    t("tick-budget-runs-the-first", 1, len(stub_lines("ARGS")))
+    t("tick-budget-caps-the-pass-and-the-lock-wait", True, int(stub_lines("ARGS")[0].split()[
+        stub_lines("ARGS")[0].split().index("--lock-wait") + 1]) <= 4)
+    t("tick-rotation-puts-the-deferred-first", ["nostat/x", "acme/site"], maintain.rotation(["acme/site", "nostat/x"]))
+    reset_stub("slow3")
+    out = io.StringIO()
+    maintain.tick(["acme/site", "nostat/x"], out=out, budget=4)
+    t("tick-rotation-runs-the-starved-repository-next", True,
+      "nostat/x: maintain" in out.getvalue() and "acme/site deferred" in out.getvalue())
+    t("tick-rotation-alternates", ["acme/site", "nostat/x"], maintain.rotation(["acme/site", "nostat/x"]))
+    t("tick-deferred-prunes-nothing", False, "pruned" in out.getvalue())
+    reset_stub("slow20")
+    out = io.StringIO()
+    t0 = time.time()
+    maintain.tick(["acme/site"], out=out, budget=4)
+    took = time.time() - t0
+    t("tick-a-pass-never-outlives-the-budget", (True, True), (took < 4 + 3, "killed" in out.getvalue()))
+    maintain.TICK_PASS_MIN_S = saved[0]
+
+    reset_stub(0)
+    with maintain._TickLock() as held_lock:
+        out = io.StringIO()
+        rc = maintain.tick(["acme/site"], out=out)
+    t("tick-while-the-last-still-runs-is-skipped", (True, 0, []),
+      (held_lock.held and "still running — skipped" in out.getvalue(), rc, stub_lines("ARGS")))
+
+    # --- staggered full passes ---------------------------------------------------------------
+    slots = {maintain.full_slot("acme/r%d" % i) for i in range(40)}
+    t("full-slots-spread-repositories", True, len(slots) >= 8)
+    slot = maintain.full_slot("acme/site")
+    in_slot = 3600 * 1000 + slot * 300 + 10
+    os.remove(os.path.join(MD, "full", "acme.site")) if os.path.exists(os.path.join(MD, "full", "acme.site")) else None
+    t("full-due-in-its-own-slot", (True, False), (maintain.full_due("acme/site", in_slot),
+                                                  maintain.full_due("acme/site", in_slot + 400)))
+    with open(os.path.join(MD, "full", "acme.site") if os.path.isdir(os.path.join(MD, "full")) else os.devnull, "w") as f:
+        f.write("%d\n" % (in_slot - 600))
+    t("full-not-due-soon-after-the-last", False, maintain.full_due("acme/site", in_slot))
+    reset_stub(0)
+    maintain.run("acme/site", full=True)
+    args = stub_lines("ARGS")[0].split()
+    t("full-is-asked-with---full", True, "--full" in args)
+    t("full-pass-recorded", True, maintain.last_full("acme/site") is not None
+      and time.time() - maintain.last_full("acme/site") < 60)
+
+    # --- the archive is data ------------------------------------------------------------------
+    def evil_tar(names, top="heavy-duty-ceremony-abc1234", size=10):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for nm in names:
+                ti = tarfile.TarInfo(nm)
+                ti.size = size
+                tar.addfile(ti, io.BytesIO(b"x" * size))
+        return buf.getvalue()
+
+    def members_of(data):
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            return maintain._safe_members(tar)
+
+    t("archive-dotdot-inside-is-refused", True, "outside it" in raises(
+        lambda: members_of(evil_tar(["top/../../etc/x"])), maintain.Refused))
+    t("archive-dotdot-top-is-refused", True, "outside it" in raises(
+        lambda: members_of(evil_tar(["../x"])), maintain.Refused))
+    t("archive-absolute-is-refused", True, "outside it" in raises(
+        lambda: members_of(evil_tar(["/etc/x"])), maintain.Refused))
+    t("archive-two-tops-is-refused", True, "more than one top" in raises(
+        lambda: members_of(evil_tar(["a/x", "b/y"])), maintain.Refused))
+    saved_cap = maintain.MAX_TREE_BYTES
+    maintain.MAX_TREE_BYTES = 15
+    t("archive-size-cap-is-enforced", True, "larger than" in raises(
+        lambda: members_of(evil_tar(["top/a", "top/b"])), maintain.Refused))
+    maintain.MAX_TREE_BYTES = saved_cap
+    t("archive-within-the-cap-passes", 2, len(members_of(evil_tar(["top/a", "top/b"]))[0]))
+
+    # --- trust on first use: a moved tag is refused ---------------------------------------------
+    shutil.rmtree(os.path.join(MD, "ceremony", "0.9.1"), ignore_errors=True)
+    TARS["0.9.1"] = tarball("heavy-duty-ceremony-fff0000")
+    t("archive-of-another-commit-is-refused", True, "not def5678" in raises(
+        lambda: maintain.ensure_ceremony("0.9.1"), maintain.Refused))
+    t("archive-mismatch-leaves-no-checkout", False, os.path.isdir(os.path.join(MD, "ceremony", "0.9.1")))
+    TARS["0.9.1"] = tarball("heavy-duty-ceremony-def5678")
+    maintain.ensure_ceremony("0.9.1")
+    t("tofu-records-the-first-commit", SHA_B, maintain.pins()["0.9.1"]["sha"])
+    shutil.rmtree(os.path.join(MD, "ceremony", "0.9.1"))
+    COMMITS["0.9.1"] = "fff0000" + "2" * 33
+    TARS["0.9.1"] = tarball("heavy-duty-ceremony-fff0000")
+    err = raises(lambda: maintain.ensure_ceremony("0.9.1"), maintain.Refused)
+    t("tofu-a-refetch-of-a-moved-tag-is-refused-loudly", True, "CEREMONY TAG MOVED" in err and "def5678" in err)
+    t("tofu-a-moved-tag-stays-refused", True, "CEREMONY TAG MOVED" in raises(
+        lambda: maintain.ensure_ceremony("0.9.1"), maintain.Refused))
+    COMMITS["0.8.0"] = "abc9999" + "3" * 33
+    p_ = maintain.pins()
+    p_["0.8.0"]["verified"] = 0
+    maintain._pins_put(p_)
+    moved = maintain.verify_pins()
+    t("tofu-verify-finds-a-cached-tag-moved", ["0.8.0"], [tg for tg, _m in moved])
+    t("tofu-a-cached-moved-tag-is-refused-before-running", True, "CEREMONY TAG MOVED" in raises(
+        lambda: maintain.run("acme/site"), maintain.Refused))
+    t("tofu-verify-is-hourly", [], maintain.verify_pins())
+    COMMITS["0.8.0"] = SHA_A
+    p_ = maintain.pins()
+    p_["0.8.0"].pop("moved")
+    maintain._pins_put(p_)
+    t("tofu-cleared-by-the-operator-runs-again", 0, maintain.run("acme/site")["exit"])
+
+    # --- two processes, one tag ---------------------------------------------------------------
+    shutil.rmtree(os.path.join(MD, "ceremony", "0.8.0"))
+    TAR_DELAY["s"] = 1.0
+    HITS.clear()
+    racer = os.path.join(TMP, "racer.py")
+    with open(racer, "w") as f:
+        f.write("import os, sys\nsys.path.insert(0, %r)\nfrom floor import maintain\n"
+                "d = maintain.ensure_ceremony('0.8.0')\n"
+                "print(os.stat(os.path.join(d, 'bin', 'ceremony-maintain')).st_ino)\n" % SERVER_DIR)
+    ps = [subprocess.Popen([sys.executable, racer], stdout=subprocess.PIPE, text=True) for _ in range(2)]
+    inos = [p.communicate(timeout=60)[0].strip() for p in ps]
+    TAR_DELAY["s"] = 0
+    final_ino = str(os.stat(os.path.join(MD, "ceremony", "0.8.0", "bin", "ceremony-maintain")).st_ino)
+    t("two-processes-fetch-a-tag-once", 1, len([h for h in HITS if "/tarball/" in h[1]]))
+    t("two-processes-share-one-checkout", [final_ino, final_ino], inos)
+    t("a-complete-checkout-is-never-replaced", final_ino,
+      str(os.stat(maintain.ensure_ceremony("0.8.0") + "/bin/ceremony-maintain").st_ino))
+
+    # --- yq: mikefarah v4 on the PATH, or no pass ----------------------------------------------
+    maintain._YQ_OK.clear()
+    t("yq-v4-passes", None, maintain.yq_check())
+    t("yq-missing-is-refused-by-name", True, "needs mikefarah yq v4 for labels-scope" in (maintain.yq_check(SYS_PATH) or "")
+      and "no yq on the PATH" in (maintain.yq_check(SYS_PATH) or ""))
+    other = os.path.join(TMP, "pyyq")
+    os.makedirs(other)
+    with open(os.path.join(other, "yq"), "w") as f:
+        f.write("#!/bin/sh\necho 'yq 3.4.1'\n")
+    os.chmod(os.path.join(other, "yq"), 0o755)
+    t("yq-the-python-one-is-refused", True, "found 'yq 3.4.1'" in (maintain.yq_check(other + ":" + SYS_PATH) or ""))
+    v3 = os.path.join(TMP, "yq3")
+    os.makedirs(v3)
+    with open(os.path.join(v3, "yq"), "w") as f:
+        f.write("#!/bin/sh\necho 'yq (https://github.com/mikefarah/yq/) version 3.4.1'\n")
+    os.chmod(os.path.join(v3, "yq"), 0o755)
+    t("yq-mikefarah-v3-is-refused", True, bool(maintain.yq_check(v3 + ":" + SYS_PATH)))
+    os.environ["PATH"] = SYS_PATH
+    reset_stub(0)
+    err = raises(lambda: maintain.run("acme/site"), maintain.Refused)
+    t("yq-missing-refuses-the-pass-and-runs-nothing", (True, []), ("mikefarah yq v4" in err, stub_lines("ARGS")))
+    out = io.StringIO()
+    maintain.tick(["acme/site"], out=out)
+    t("yq-missing-is-said-on-the-tick", True, "acme/site: not maintained — the engine host needs mikefarah yq v4" in out.getvalue())
+    os.environ["PATH"] = YQBIN + ":" + SYS_PATH
 
     # --- an outbox ask ---------------------------------------------------------------------
     t("ref-forms", [("pr", 12), ("pr", 12), ("issue", 7), ("pr", 3), (None, 9), (None, 9), None, None],

@@ -964,4 +964,31 @@ capture tick
 t unstaged-sets-nothing-aside 0 "$(grep -c 'alpha: veto .*:passed' <<<"$OUT")"
 t unstaged-says-why 1 "$(grep -c 'alpha: its box was staged without o/r — its work there is not set aside; a wake re-stages it' <<<"$OUT")"
 
+# ── #985: the maintain step runs after the host lock is released ─────────────
+# A stub runner probes the host maintenance lock while it runs: a step still
+# inside host_job would find it held. An App on file makes the engine
+# "configured" (its key does not sign, so the board reads fail; that is not
+# what this asks).
+ENG="$TMP/engine-app"
+mkdir -p "$ENG"
+printf '{"id": 1, "slug": "x"}\n' >"$ENG/app.json"
+: >"$ENG/app.pem"
+cat >"$TMP/maintain-stub.py" <<'PY'
+import fcntl, os, sys
+fd = os.open(os.path.join(os.environ["CREW_HOST_STATE_DIR"], ".host-maintenance.lock"), os.O_RDWR | os.O_CREAT)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    r = "free"
+except OSError:
+    r = "HELD"
+with open(os.environ["MAINT_PROBE"], "a") as f:
+    f.write("%s %s\n" % (r, " ".join(sys.argv[1:])))
+PY
+: >"$TMP/maint-probe"
+MAINT_PROBE="$TMP/maint-probe" CREW_ENGINE_DIR="$ENG" CREW_MAINTAIN_PY="$TMP/maintain-stub.py" capture tick
+t tick-maintain-runs-with-the-host-lock-free "free tick o/r" "$(cat "$TMP/maint-probe")"
+# The job log's last two lines: the tick's own end, then the maintain step's.
+t tick-maintain-logs-after-the-tick-ends "tick run end|maintain run start" \
+  "$(grep -oE '(tick run end|maintain run start)' "$CREW_HOST_STATE_DIR/host-maintenance.log" | tail -n 2 | paste -sd'|' -)"
+
 suite_finish

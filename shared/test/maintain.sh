@@ -26,39 +26,61 @@ t runner-suite-ran-its-assertions 1 "$(grep -c '^maintain: passed [1-9][0-9]*, f
 
 # --- the tick's door ------------------------------------------------------------------
 HOST_STATE_DIR="$TMP/state"
+HOST_JOB_LOG="$TMP/host-maintenance.log"
 CREW_ROOT="$ROOT"
 # shellcheck source=shared/lib/host/maintain.sh
 source "$ROOT/shared/lib/host/maintain.sh"
 CALLS="$TMP/calls"
-REGISTRY=""
 APP=1
-# shellcheck disable=SC2086  # the fixture's registry is word-split on purpose
-production_registry() { [ -z "$REGISTRY" ] || printf '%s\n' $REGISTRY; }
 engine_configured() { [ "$APP" -eq 1 ]; }
 maintain_py() { echo "$*" >>"$CALLS"; [ -z "${PY_FAIL:-}" ] || return 1; echo "  acme/site: maintain ..."; }
 
-: >"$CALLS"; REGISTRY=""
-t tick-no-repositories-runs-nothing "" "$(tick_maintain 0; cat "$CALLS")"
-: >"$CALLS"; REGISTRY="acme/site acme/old"; APP=0
-out="$(tick_maintain 0)"
+: >"$CALLS"
+t tick-no-repositories-runs-nothing "" "$(tick_maintain 0 </dev/null; cat "$CALLS")"
+: >"$CALLS"; APP=0
+out="$(printf 'acme/site\nacme/old\n' | tick_maintain 0)"
 t tick-no-app-is-said 1 "$(grep -c 'no GitHub App — no driver=crew repository is maintained' <<<"$out")"
 t tick-no-app-runs-nothing "" "$(cat "$CALLS")"
 : >"$CALLS"; APP=1
-tick_maintain 0 >/dev/null
-t tick-runs-every-fleet-repository "tick acme/site acme/old" "$(cat "$CALLS")"
+printf 'acme/site\n# a comment\nacme/old  # trailing\n\nacme/site\n' | tick_maintain 0 >/dev/null
+t tick-runs-every-repository-once "tick acme/site acme/old" "$(cat "$CALLS")"
 : >"$CALLS"
-tick_maintain 1 >/dev/null
-t tick-dry-run-is-passed-on "tick --dry-run acme/site acme/old" "$(cat "$CALLS")"
+printf 'acme/site\n' | tick_maintain 1 >/dev/null
+t tick-dry-run-is-passed-on "tick --dry-run acme/site" "$(cat "$CALLS")"
 : >"$CALLS"; PY_FAIL=1
-tick_maintain 0 >/dev/null; rc=$?
+printf 'acme/site\n' | tick_maintain 0 >/dev/null; rc=$?
 t tick-a-failed-maintain-never-fails-the-tick 0 "$rc"
 unset PY_FAIL
+: >"$HOST_JOB_LOG"
+printf 'acme/site\n' | tick_maintain_logged 0 >/dev/null
+t tick-logged-into-the-host-job-log 1 "$(grep -c 'acme/site: maintain' "$HOST_JOB_LOG")"
+t tick-logged-start-and-end 2 "$(grep -cE 'maintain run (start|end)$' "$HOST_JOB_LOG")"
 
-# --- wired into the host tick, before the board reads -----------------------------------
-t tick-run-calls-maintain 1 "$(grep -c '^  tick_maintain "\$dry"$' "$ROOT/cli/crew")"
-maint_line="$(grep -n '^  tick_maintain "\$dry"$' "$ROOT/cli/crew" | cut -d: -f1)"
-read_line="$(grep -n '^  # 1. One read per repository, for the whole fleet.$' "$ROOT/cli/crew" | cut -d: -f1)"
-t tick-maintains-before-it-reads yes "$([ -n "$maint_line" ] && [ -n "$read_line" ] && [ "$maint_line" -lt "$read_line" ] && echo yes || echo no)"
+# --- yq: the host check, never this machine's own yq -------------------------------------
+mkdir -p "$TMP/yq4" "$TMP/yq3" "$TMP/pyyq"
+printf '#!/bin/sh\necho "yq (https://github.com/mikefarah/yq/) version v4.44.1"\n' >"$TMP/yq4/yq"
+printf '#!/bin/sh\necho "yq (https://github.com/mikefarah/yq/) version 3.4.1"\n' >"$TMP/yq3/yq"
+printf '#!/bin/sh\necho "yq 3.4.1"\n' >"$TMP/pyyq/yq"
+chmod +x "$TMP/yq4/yq" "$TMP/yq3/yq" "$TMP/pyyq/yq"
+SYS=/usr/sbin:/usr/bin:/sbin:/bin
+t yq-v4-ok "" "$(maintain_yq_ok "$TMP/yq4:$SYS")"
+t yq-missing-said "no yq on the PATH" "$(maintain_yq_ok "$TMP/empty:$SYS")"
+maintain_yq_ok "$TMP/yq3:$SYS" >/dev/null; t yq-mikefarah-v3-refused 1 "$?"
+t yq-python-yq-refused "found 'yq 3.4.1'" "$(maintain_yq_ok "$TMP/pyyq:$SYS")"
+t service-setup-warns-without-yq 1 "$(grep -c 'maintain_yq_ok "\$SERVICE_UNIT_PATH"' "$ROOT/shared/lib/host/service.sh")"
+
+# --- outside the host lock: after host_job, never inside tick_run -------------------------
+tick_run_body="$(awk '/^tick_run\(\) \{/,/^}/' "$ROOT/cli/crew")"
+t tick-run-holds-no-maintain 0 "$(grep -c tick_maintain <<<"$tick_run_body")"
+cmd_tick_body="$(awk '/^cmd_tick\(\) \{/,/^}/' "$ROOT/cli/crew")"
+hj="$(grep -n '  host_job tick tick_run "\$dry"' <<<"$cmd_tick_body" | cut -d: -f1)"
+tm="$(grep -n 'tick_maintain_logged "\$dry" < <(production_registry)' <<<"$cmd_tick_body" | cut -d: -f1)"
+t tick-maintains-after-the-host-lock-is-released yes "$([ -n "$hj" ] && [ -n "$tm" ] && [ "$hj" -lt "$tm" ] && echo yes || echo no)"
+t tick-in-a-walk-leaves-it-to-the-walker 1 "$(grep -c '\[ -n "\${CREW_FLEET_WALK:-}" \] || tick_maintain_logged' <<<"$cmd_tick_body")"
+walk_body="$(awk '/^fleet_walk\(\) \{/,/^}/' "$ROOT/cli/crew")"
+hp="$(grep -n 'host_job tick-host sched_then_sentinel' <<<"$walk_body" | cut -d: -f1)"
+wm="$(grep -n 'tick_maintain_logged "\$dry" < <(fleet_walk_registries)' <<<"$walk_body" | cut -d: -f1)"
+t walk-maintains-once-after-the-host-pass yes "$([ -n "$hp" ] && [ -n "$wm" ] && [ "$hp" -lt "$wm" ] && echo yes || echo no)"
 t crew-sources-the-door 1 "$(grep -c '^source "\$CREW_ROOT/shared/lib/host/maintain.sh"$' "$ROOT/cli/crew")"
 t floor-hands-accepted-messages-to-the-runner 1 "$(grep -c 'bus.Bus(on_accept=\[maintain.asks().from_message\])' "$ROOT/fleet-floor/server/floor/server.py")"
 

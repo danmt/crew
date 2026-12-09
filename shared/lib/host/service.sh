@@ -208,6 +208,14 @@ service_setup() { # args: [--user U] [--group G] [--cli PATH] [--unit-prefix P] 
     PATH="$SERVICE_UNIT_PATH" command -v "$tool" >/dev/null 2>&1 ||
       die "crew service setup needs '$tool' installed system-wide, on the PATH its units run with ($SERVICE_UNIT_PATH): the engine reads GitHub with gh, minting its App's token with python3 and openssl — install it from the distribution (apt-get install $tool) and re-run"
   done
+  # The engine runs each driver=crew repository's ceremony-maintain (#985),
+  # whose labels-scope reads labeler.yml with mikefarah's yq v4. Said, not
+  # refused: a host whose repositories are all driver=actions never needs it,
+  # and every pass on a host without it is refused by name.
+  local yq_said
+  if ! yq_said="$(maintain_yq_ok "$SERVICE_UNIT_PATH")"; then
+    echo "  WARNING: no mikefarah yq v4 on the units' PATH ($yq_said) — driver=crew repositories are not maintained until it is installed system-wide (https://github.com/mikefarah/yq)"
+  fi
   need_box
   [ "$BOX_ENTRY_MODE_CACHED" = user ] ||
     die "crew service setup needs box 0.11.0 or later (its service grants, box#281); this host's box is older"

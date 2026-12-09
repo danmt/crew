@@ -591,12 +591,20 @@ reruns, merges under the repository's own policy, and the `release-label`
 check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
 `0.8.0` and later); the engine runs them, on the host, as its GitHub App.
 
-- **On every tick**, before the board reads, each `driver=crew` repository
-  of the fleet gets one `ceremony-maintain --repo` pass, resumed from the
+- **After every tick**, once the host maintenance lock is released (a walk
+  over every fleet does it once, after the host pass), each `driver=crew`
+  repository gets one `ceremony-maintain --repo` pass, resumed from the
   cursor the last pass printed: incremental, and full when there is no
-  cursor or once an hour (ceremony decides from the cursor). A fleet off the
-  host schedule (`HOST_SCHEDULE=off`) is not walked, so its repositories are
-  not maintained by the tick.
+  cursor or once an hour. The step never holds the host lock, so a slow pass
+  never holds up waking, stopping, the daily restart or the weekly reset.
+  It has a **budget of 4 minutes** under the five-minute timer: repositories
+  run least recently attempted first, a pass gets at most 3 minutes and never
+  more than what is left, and a repository the budget cut off goes first next
+  tick (`deferred to the next tick, first in line`). A step that finds the
+  last one still running skips. Each repository's hourly full pass is asked
+  for (`--full`) in its own five-minute slot of the hour, so they do not all
+  land on one tick. A fleet off the host schedule (`HOST_SCHEDULE=off`) is
+  not walked, so its repositories are not maintained by the tick.
 - **At once, for an outbox ask**: an accepted bus message whose `repo` and
   `ref` (`pr/N`, `issue/N`, or `#N`) name an item of this fleet's registry
   runs `--pr N` or `--issue N` from the floor within seconds. A repository
@@ -605,8 +613,17 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   `uses: heavy-duty/ceremony/.github/workflows/release.yml@<tag>` line. A pin
   below `0.8.0`, or one that is not a release tag, is refused and named on
   every tick (`ceremony pin 0.7.14 is older than 0.8.0`). Each tag is fetched
-  once into a cached checkout and reused; a tag no pass has used for a day is
-  pruned by a tick that read every repository.
+  once, without a token (ceremony is public), into a cached checkout and
+  reused; a tag no pass has used for a day is pruned by a tick that read
+  every repository. One fetch at a time across the tick's and the floor's
+  processes, and a complete checkout is never replaced under a running pass.
+- **A tag is the commit it first named.** The first fetch records tag →
+  commit in `maintain/ceremony/.pins.json` and checks that the archive is
+  that commit; the tag is re-resolved hourly and on every re-fetch. A tag
+  that now names another commit is refused on every pass with
+  `CEREMONY TAG MOVED: …` (ceremony's code runs as the account that holds
+  the App's key). Check the tag on heavy-duty/ceremony, then delete its entry
+  from `.pins.json` to accept the new commit.
 - **One pass per repository at a time**: every pass names the same lock
   file, so an outbox pass and a tick's pass never overlap. A tick waits 60 s
   for it and then retries next tick; an outbox pass waits ten minutes.
@@ -631,6 +648,8 @@ Under the host state dir (`~/.local/state/crew`, or the service's
 | `last/<owner>.<name>.{repo,item}.log` | the whole output of the repository's last pass of each kind |
 | `cursors/<owner>.<name>` | ceremony's opaque cursor; delete it to force the next pass full |
 | `ceremony/<tag>/` | the cached checkout of each pinned tag (~4 MB each) |
+| `ceremony/.pins.json` | tag → commit, recorded on first fetch; a `moved` entry is a refused tag |
+| `attempts.json`, `full/` | the tick's rotation order, and each repository's last full pass |
 | `trees/<owner>.<name>/.github/labels.conf` | the default branch's labels.conf, re-read every pass: the only file ceremony-maintain reads from its tree |
 | `locks/` | the per-repository lock |
 
@@ -655,8 +674,9 @@ memory until five minutes before they expire, and never written anywhere.
    refuses the pass and names it; a missing write on Contents or Actions, or
    no Commit statuses, runs the pass degraded and says what it cannot do on
    every line.
-2. **Install the App** on every `driver=crew` repository and on
-   `heavy-duty/ceremony` (its tags are fetched with the App's token).
+2. **Install the App** on every `driver=crew` repository. Ceremony's tags are
+   fetched without a token, because heavy-duty/ceremony is public: the App
+   need not be installed there for this.
 3. **Give the engine the App** if it has none: `sudo crew engine set
    <app-id> < key.pem`. The installation is looked up per repository; to pin
    one, add `--installation <owner>=<id>` (the number in the installation's
@@ -667,8 +687,12 @@ memory until five minutes before they expire, and never written anywhere.
 5. **Move the repository** to ceremony `0.8.0` and `driver=crew` (ceremony's
    docs, "Moving a repository to `driver=crew`"). The next tick maintains it.
 
-The engine needs `bash`, `gh`, `jq`, `flock` and `openssl` on the host, as
-ceremony-maintain and the App's JWT do.
+The engine needs `bash`, `gh`, `jq`, `flock`, `openssl` and **mikefarah's
+`yq` v4** on the host, on the PATH the service runs with: ceremony's
+labels-scope reads `.github/labeler.yml` with `yq -o=json` (the Python `yq`
+of the same name will not do). Without it every pass is refused, by name
+(`the engine host needs mikefarah yq v4 for labels-scope`), and `crew
+service setup` warns.
 
 ## The host's scheduler and its policy (#934)
 

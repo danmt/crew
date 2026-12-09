@@ -5686,10 +5686,6 @@ tick_run() { # DRY_RUN
     echo "  the engine has no GitHub App and gh is not logged in on this host — no board can be read, so this tick wakes nothing and stops nothing (the floor: Credentials → Engine)"
     blind=1
   fi
-  # 0. The boards the engine keeps (#985): each driver=crew repository's
-  # pinned ceremony-maintain, before the reads below, so a wake is decided on
-  # labels this tick made true.
-  tick_maintain "$dry"
   # 1. One read per repository, for the whole fleet.
   while IFS= read -r repo; do
     [ -n "$repo" ] || continue
@@ -6150,7 +6146,13 @@ cmd_tick() {
   [ -f "$ROSTER" ] || die "no roster at $ROSTER"
   require_operator_config "crew tick"
   command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew tick' (the store)"
-  host_job tick tick_run "$dry"
+  local rc=0
+  host_job tick tick_run "$dry" || rc=$?
+  # The boards the engine keeps (#985), AFTER the host lock is released and
+  # under a budget: a walk over every fleet runs them once, after its last
+  # fleet (fleet_walk); a tick for one fleet runs its own here.
+  [ -n "${CREW_FLEET_WALK:-}" ] || tick_maintain_logged "$dry" < <(production_registry)
+  return "$rc"
 }
 
 # --- a member's lifecycle: stop / start / pause / resume / unhire (#898) -------
@@ -7893,6 +7895,10 @@ fleet_walk() { # VERB ARGS...
     host_job tick-host sched_then_sentinel "$run" "$dry" || rc=$?
     rm -rf -- "$run"
     case "$rc" in 0) worst=0 ;; "$EXIT_NOTHING_TO_DO") : ;; *) worst="$rc" ;; esac
+    # The boards the engine keeps (#985): every walked fleet's repositories in
+    # one budgeted step, outside the host lock, after the host pass.
+    echo "== maintain"
+    tick_maintain_logged "$dry" < <(fleet_walk_registries)
   fi
   if [ "$n" -eq 0 ]; then
     # A crew server starts with no fleets (#831): the timers fire anyway, and
