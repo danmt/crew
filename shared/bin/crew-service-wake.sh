@@ -4,7 +4,7 @@
 #   crew-service-wake.sh <role> <fleet> [--timeout S] [--model M] [--autonomy propose|ring1]
 #
 # Run AS THE ROLE'S OWN USER (shared/lib/services.sh: crew-svc-<role>-<fleet>),
-# e.g. by root in the box: runuser -u crew-svc-mechanic-host -- crew-service-wake.sh mechanic host
+# e.g. by root in the box: env -i runuser -u crew-svc-mechanic-host -- crew-service-wake.sh mechanic host
 #
 # It is the same headless CLI call every member makes, with these things
 # different (rulings D1, D2):
@@ -112,7 +112,7 @@ OWNER_UID="${CREW_SERVICES_OWNER_UID:-0}"
 [[ "$OWNER_UID" =~ ^[0-9]{1,10}$ ]] || die "CREW_SERVICES_OWNER_UID is not a uid" 2
 
 # --- who, and where -----------------------------------------------------------
-[ "$EUID" -ne 0 ] || die "refusing to run the $ROLE as root: run it as $USER_NAME (runuser -u $USER_NAME -- $SELF $ROLE $FLEET)"
+[ "$EUID" -ne 0 ] || die "refusing to run the $ROLE as root: run it as $USER_NAME (env -i runuser -u $USER_NAME -- $SELF $ROLE $FLEET)"
 MY_GID="$(id -g)"
 want() { local why; why="$(service_want_dir "$@")" || die "$why"; }
 [ -d "$DIR" ] || die "$DIR does not exist (service_provision $ROLE $FLEET, as root)"
@@ -211,7 +211,11 @@ START="$(date +%s.%N)"
 # while any process of this wake lives — the wake killed -9 included — a
 # second wake is refused. And the wake does not leave them behind when it can
 # help it: TERM, INT or HUP to the wake ends the CLI's process group (timeout
-# makes one of its own, with timeout's pid) before the wake exits.
+# makes one of its own, with timeout's pid) before the wake exits. timeout
+# itself passes a TERM on to that group, so the wake's own group kill counts
+# once timeout is gone and its group is not: the CLI exited and left a child
+# behind (a server it did not stop). That is ended too, by the trap or after
+# the CLI returns, so nothing of the wake outlives it holding the lock.
 (
   cd "$DIR/work" || exit 1
   # shellcheck disable=SC2016  # the inner script's expansions are its own
@@ -220,9 +224,10 @@ START="$(date +%s.%N)"
     crew-service-cli "$DIR/credential" "$CRED_ENV" "$TIMEOUT_BIN" -k 10 "$TIMEOUT" "${BOT_CLI_SERVICE_CMD[@]}"
 ) <"$RUN/prompt" >"$RUN/last-wake.out" 2>"$RUN/last-wake.err" &
 CLI_PID=$!
-trap 'kill -TERM -- "-$CLI_PID" "$CLI_PID" 2>/dev/null; wait "$CLI_PID"; exit 143' TERM INT HUP
+trap 'kill -TERM -- "-$CLI_PID" "$CLI_PID" 2>/dev/null; wait "$CLI_PID"; kill -TERM -- "-$CLI_PID" 2>/dev/null; exit 143' TERM INT HUP
 wait "$CLI_PID"; RC=$?
 trap - TERM INT HUP
+kill -TERM -- "-$CLI_PID" 2>/dev/null
 END="$(date +%s.%N)"
 FIRST="$(find "$DIR/outbox/new" "$DIR/outbox/cur" -type f -newermt "@$START" -printf '%T@\n' 2>/dev/null | sort -n | head -1)"
 COUNT="$(find "$DIR/outbox/new" "$DIR/outbox/cur" -type f -newermt "@$START" 2>/dev/null | wc -l | tr -d ' ')"

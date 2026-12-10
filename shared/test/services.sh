@@ -217,6 +217,10 @@ put("argv.json", sys.argv[1:])
 put("env.json", dict(os.environ))
 put("cwd.txt", os.getcwd())
 put("stdin.txt", sys.stdin.read())
+if os.path.exists(os.path.join(home, "linger")):
+    # a child left in the CLI's process group when the CLI itself exits
+    import subprocess
+    put("linger.pid", str(subprocess.Popen(["sleep", "60"]).pid))
 if os.path.exists(os.path.join(home, "sleep")):
     put("stub.pid", str(os.getpid()))
     import time; time.sleep(60); sys.exit(0)
@@ -342,8 +346,20 @@ kill -TERM "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null
 rm -f "$W/home/sleep"
 STUB="$(cat "$W/home/stub.pid" 2>/dev/null)"
 for _ in $(seq 1 30); do if [ -z "$STUB" ] || ! kill -0 "$STUB" 2>/dev/null; then break; fi; sleep 0.1; done
+t "wake: the wake's guidance starts it clean (env -i runuser)" "1 1" \
+  "$(grep -c '^# e.g. by root in the box: env -i runuser -u ' "$TWAKE") $(grep -c 'run it as \$USER_NAME (env -i runuser -u ' "$TWAKE")"
 t "wake: TERM to the wake ends its CLI too" gone "$([ -n "$STUB" ] && kill -0 "$STUB" 2>/dev/null && echo alive || echo gone)"
 [ -z "$STUB" ] || kill -9 "$STUB" 2>/dev/null
+# The CLI exits and leaves a child in its process group; timeout is gone, its
+# group is not. The wake ends it before it returns.
+touch "$W/home/linger"; rm -f "$W/home/linger.pid"
+env CREW_SERVICE_CLI="$TMP/clibin/claude" "$TWAKE" mechanic host >/dev/null 2>&1
+rm -f "$W/home/linger"
+LINGER="$(cat "$W/home/linger.pid" 2>/dev/null)"
+for _ in $(seq 1 30); do if [ -z "$LINGER" ] || ! kill -0 "$LINGER" 2>/dev/null; then break; fi; sleep 0.1; done
+t "wake: a child the CLI left in its group does not outlive the wake" "started gone" \
+  "$([ -n "$LINGER" ] && echo started || echo none) $([ -n "$LINGER" ] && kill -0 "$LINGER" 2>/dev/null && echo alive || echo gone)"
+[ -z "$LINGER" ] || kill -9 "$LINGER" 2>/dev/null
 
 refuse_wake() { # NAME EXPECTED-RC [MESSAGE] — the wake refused, and the CLI never ran
   local rc err
@@ -362,6 +378,7 @@ if [ "${#ROOTRUN[@]}" -gt 0 ]; then
   ERR="$("${ROOTRUN[@]}" env CREW_SERVICES_DIR="$CREW_SERVICES_DIR" CREW_SERVICES_OWNER_UID=0 CREW_SERVICE_CLI="$TMP/clibin/claude" \
     bash "$TWAKE" mechanic host 2>&1 >/dev/null)"; RC=$?
   t "wake refuses: as root" "1 no-cli 1" "$RC $([ -e "$W/home/argv.json" ] && echo cli-ran || echo no-cli) $(grep -c 'refusing to run the mechanic as root' <<<"$ERR")"
+  t "wake refuses: ...and says how to start it clean" 1 "$(grep -c '(env -i runuser -u crew-svc-mechanic-host -- ' <<<"$ERR")"
 else
   echo "SKIP wake refuses: as root — neither a user namespace nor sudo -n here"
 fi
@@ -459,6 +476,9 @@ t "services: the engine stages only its own files" 2 "$(service_stage_file mecha
 # The checks themselves, against owners this suite cannot make: a file of this
 # user's, read-only in a read-only folder, is still not root's.
 mkdir -p "$TMP/ro"; printf x >"$TMP/ro/f"; chmod 0444 "$TMP/ro/f"; chmod 0555 "$TMP/ro"
+OUT="$(service_want_dir "$TMP/ro" "$(id -u)" 555 4294967294)"; RC=$?
+t "services: a folder of another group is not the role's folder" "1 $TMP/ro is not group 4294967294's" "$RC $OUT"
+t "services: ...and is, of its own" 0 "$(service_want_dir "$TMP/ro" "$(id -u)" 555 "$(id -g)"; echo $?)"
 OUT="$(service_safe_file "$TMP/ro/f" 0)"; RC=$?
 t "services: a file that is not root's is not safe, read-only or not" "1 $TMP/ro/f is not root's" "$RC $OUT"
 t "services: ...and is, owned by the services owner" "$TMP/ro/f" "$(service_safe_file "$TMP/ro/f" "$(id -u)")"
@@ -496,7 +516,7 @@ case "\$1" in
           *) echo "\$a" >&2; exit 1 ;;
         esac ;;
   new) [ -z "\${DRILL_NEW_FAILS:-}" ] || { echo "box: already exists" >&2; exit 1; } ;;
-  root) cat >/dev/null; exit 1 ;;
+  root) cat >/dev/null; [ ! -e "$DR/slow" ] || { touch "$DR/converging"; sleep 3; }; exit 1 ;;
 esac
 exit 0
 EOF
@@ -527,6 +547,14 @@ if [ "${#DRILLRUN[@]}" -gt 0 ]; then
   t "drill: a box info answers stops it, untouched" "2 0 1" "$(drill '[]' ok) $(told 'crew-drill-hostbox exists')"
   t "drill: box new failed: nothing removed, even if a box by that name now answers" "1 0" "$(DRILL_NEW_FAILS=1 drill '[]' nosuch ok)"
   t "drill: box new made it and the converge failed: it is removed" "1 1" "$(drill '[]' nosuch ok)"
+  # TERM mid-converge: box_mint_fresh never returned, yet box new made the box.
+  printf '[]\n' >"$DR/list"; printf 'nosuch\nok\n' >"$DR/answers"; : >"$DR/calls"; rm -f "$DR/n" "$DR/converging"; touch "$DR/slow"
+  "${DRILLRUN[@]}" env PATH="$DR/bin:$PATH" CREW_BOX_ENTRY_MODE=user \
+    bash "$ROOT/drill/mechanic-service.sh" --token-file "$DR/token" >"$DR/out" 2>&1 &
+  DPID=$!
+  for _ in $(seq 1 100); do [ -e "$DR/converging" ] && break; sleep 0.1; done
+  kill -TERM "$DPID" 2>/dev/null; wait "$DPID"; RC=$?; rm -f "$DR/slow"
+  t "drill: TERM during the converge still removes the box it made" "143 1" "$RC $(grep -c '^rm ' "$DR/calls")"
 else
   echo "SKIP drill: removes only a box it made — neither a user namespace nor sudo -n here"
 fi

@@ -101,9 +101,12 @@ INFO_ERR="$(box info "$HB" 2>&1 >/dev/null </dev/null)"; INFO_RC=$?
 [ "$INFO_RC" -eq 1 ] && grep -qx -- "box: no such box: $HB (see 'box list')" <<<"$INFO_ERR" \
   || die2 "cannot tell whether $HB exists (box info, rc $INFO_RC: $(head -c 200 <<<"$INFO_ERR")); nothing was made"
 CREATED=0
+BOX_MINT_CREATED=0
 cleanup() {
   local rc=$?
-  if [ "$CREATED" != 1 ]; then :
+  # BOX_MINT_CREATED too: interrupted mid-converge, box_mint_fresh never
+  # returned, but `box new` had already made the box.
+  if [ "$CREATED" != 1 ] && [ "${BOX_MINT_CREATED:-0}" != 1 ]; then :
   elif [ "$KEEP" = 1 ]; then echo "teardown: $HB KEPT (--keep) — box rm --force $HB when done"
   else
     box rm --force "$HB" </dev/null >/dev/null 2>&1 && echo "teardown: removed $HB" || echo "teardown: WARNING — could not remove $HB" >&2
