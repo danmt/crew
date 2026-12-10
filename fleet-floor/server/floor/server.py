@@ -783,6 +783,12 @@ def serve(bind, port, user, password, interval):
                 except Exception as e:                      # noqa: BLE001
                     print("floor: %s asks could not be recovered: %s: %s" % (kind.TYPE, type(e).__name__, e),
                           file=sys.stderr)
+        # A push or a `release` label change on a pull request of a
+        # repository on `driver=crew` runs its pass at once, so the release
+        # guard's check run never waits for the five-minute tick (#985,
+        # floor/releaseguard.py).
+        from floor import releaseguard
+        releaseguard.Watch().start()
 
     httpd = ThreadingHTTPServer((bind, port), Handler)
     httpd.daemon_threads = True

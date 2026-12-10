@@ -14,7 +14,10 @@ driver and ceremony-maintain"; the engine-tools design, "The engine side
     cursor or once an hour; each repository's hourly full pass is asked for
     in its own slot of the hour. The step has a deadline under the timer,
     least recently attempted repository first (see `tick`). An outbox message that names one item runs `--pr N` or
-    `--issue N` at once, from the floor (`Asks`).
+    `--issue N` at once, from the floor (`Asks`). A push or a `release`
+    label change on a pull request runs its `--pr N` at once too, from the
+    floor's watch (floor/releaseguard.py), so the release guard's check run
+    never waits for the tick.
   - WHICH CEREMONY. The repository's own pin: the ref of its
     `uses: heavy-duty/ceremony/.github/workflows/release.yml@<ref>` line, the
     single pin ceremony's docs name ("Version pinning"). A pin older than

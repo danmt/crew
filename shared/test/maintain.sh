@@ -34,6 +34,11 @@ if out="$(python3 "$ROOT/fleet-floor/test/merge.py" 2>&1)"; then r=ok; else r=FA
 t merge-suite ok "$r"
 t merge-suite-ran-its-assertions 1 "$(grep -c '^merge: passed [1-9][0-9]*, failed 0$' <<<"$out")"
 
+# --- the release guard between ticks (fleet-floor/server/floor/releaseguard.py) -----
+if out="$(python3 "$ROOT/fleet-floor/test/releaseguard.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
+t releaseguard-suite ok "$r"
+t releaseguard-suite-ran-its-assertions 1 "$(grep -c '^releaseguard: passed [1-9][0-9]*, failed 0$' <<<"$out")"
+
 # --- the tick's door ------------------------------------------------------------------
 HOST_STATE_DIR="$TMP/state"
 HOST_JOB_LOG="$TMP/host-maintenance.log"
@@ -96,5 +101,7 @@ t floor-hands-merge-approvals-to-their-hook 1 "$(grep -c '^ *merge.on_message\])
 t floor-registers-the-rerun-type 1 "$(grep -c '^ *rerun.register()$' "$ROOT/fleet-floor/server/floor/server.py")"
 t floor-registers-the-merge-approved-type 1 "$(grep -c '^ *merge.register()$' "$ROOT/fleet-floor/server/floor/server.py")"
 t floor-recovers-both-kinds-of-ask 1 "$(grep -c '^ *for kind in (rerun, merge):$' "$ROOT/fleet-floor/server/floor/server.py")"
+
+t floor-starts-the-release-guard-watch 1 "$(grep -c '^ *releaseguard.Watch().start()$' "$ROOT/fleet-floor/server/floor/server.py")"
 
 suite_finish

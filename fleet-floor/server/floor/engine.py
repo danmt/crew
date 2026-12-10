@@ -268,6 +268,33 @@ def _request(method, path, bearer=None, body=None, timeout=None):
         return st, None
 
 
+def get_if_changed(path, bearer, etag=None, timeout=None):
+    """(status, json-or-None, etag) for a conditional GET: 304 and no body
+    when ETAG still names what GitHub would send. An authorized 304 costs no
+    rate limit, so a poll that mostly finds nothing new is free. Raises
+    EngineError as _request does."""
+    req = urllib.request.Request(API + path, method="GET")
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("X-GitHub-Api-Version", "2022-11-28")
+    req.add_header("User-Agent", "crew-engine")
+    req.add_header("Authorization", "Bearer " + bearer)
+    if etag:
+        req.add_header("If-None-Match", etag)
+    try:
+        with urllib.request.urlopen(req, timeout=_cap(timeout, HTTP_TIMEOUT_S)) as r:
+            raw, st, tag = r.read(), r.status, r.headers.get("ETag")
+    except urllib.error.HTTPError as e:
+        raw, st, tag = e.read() or b"", e.code, e.headers.get("ETag") if e.headers else None
+    except (urllib.error.URLError, socket.timeout, OSError) as e:
+        raise EngineError("GitHub could not be reached (%s)" % getattr(e, "reason", e))
+    if st == 304:
+        return st, None, tag or etag
+    try:
+        return st, json.loads(raw.decode("utf-8")) if raw else None, tag
+    except ValueError:
+        return st, None, tag
+
+
 def _gh_message(js):
     return ((js or {}).get("message") if isinstance(js, dict) else "") or "no message"
 
