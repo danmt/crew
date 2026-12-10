@@ -889,31 +889,50 @@ itemized by `pool-holders.sh` (below) and left for the operator to delete,
 because finding them needs root.
 
 **B2, deep sleep (D8).** A member idle past `DEEP_SLEEP_AFTER` (7 days; a
-roster line's `sleep=<n>d`, `sleep=<n>h` or `sleep=never` overrides it) is put
-into cold storage on every pass, at any level:
+roster line's `sleep=<n>d` or `sleep=<n>h` overrides it, and `sleep=never`,
+`sleep=0` or `DEEP_SLEEP_AFTER=0` turns it off for that member, warn-ahead
+sleeps included) is put into cold storage on every pass, at any level. The
+sleep puts the disk back to the checkpoint, so **nothing may live only on
+that disk first**:
 
-1. Its memory is already in the store: the host tick drains a box before every
-   stop it makes. The store **holds** it, the same hold a reset takes.
-2. While the box is stopped, its disk goes back to its own `armed` checkpoint.
-   On btrfs that re-clones the instance from the snapshot, copy-on-write, so
-   every block written since the cut goes back to the pool.
-3. A record under `<state>/sleep/asleep/<box>` says since when and why.
+1. **Its memory and its work are somewhere else.** If the box's last stop was
+   one crew made right after a drain that counted no tree holding work
+   nowhere else (the drain reports that count), and the box has not started
+   since (incus's `last_used_at`), the store already has everything. Otherwise
+   (`crew down --force`, a host reboot, a crashed guest, a drain that found
+   dirty trees), the box is **started** first. In the guest, every worktree
+   with uncommitted or untracked changes, or with commits no remote has, is
+   pushed to a `wip/` ref (the builder's own preservation) and recorded in
+   `~/duty/.sleep-preserved`. Then the box is drained and stopped. That start
+   is not asked of the disk guard: it grows nothing, and it is the way to
+   the sleep that frees the disk. If any step fails (a push, the drain, a
+   merge or rebase in progress in some tree, a duty that took the lock), the
+   member is **not** slept, and the reason is said.
+2. The store **holds** its memory, the same hold a reset takes.
+3. While the box is stopped (read again just before), its disk goes back to
+   its own `armed` checkpoint. On btrfs that re-clones the instance from the
+   snapshot, copy-on-write, so every block written since the cut goes back to
+   the pool.
+4. A record under `<state>/sleep/asleep/<box>` says since when and why.
 
 The box itself is kept. Removing the instance would free nothing more,
 because the checkpoint it would be re-cloned from has to stay and holds the
 same blocks. It would also destroy the snapshots the keep list protects.
 
 A member sleeps only if all of these hold: it is on duty, its box is stopped,
-it is not a chair, its `armed` checkpoint passes the reset's own checks (the
-label is there, and the version recorded beside it is a version and not
-stale), its store holds its memory, and no reset write-back is owed. Idleness
-counts from the latest of: its newest session in the store, its last wake,
-and the first pass that saw it.
+it is not a chair, it has no work in this very pass (a candidate is left be),
+its `armed` checkpoint passes the reset's own checks (the label is there, and
+the version recorded beside it is a version and not stale), its store holds
+its memory, and no reset write-back is owed. Idleness counts from the latest
+of: its newest session in the store, its last wake, and the first pass that
+saw it. A per-box lock under `<state>/sleep/lock/` keeps a sleep and a start
+of the same box from crossing: the tick's admission and `crew start` wait
+for it, and the floor's starts are refused while it is held.
 
 **Past the warn mark** the longest-idle members sleep first, ahead of their
 own threshold, down to `DEEP_SLEEP_WARN_AFTER` (24h). These warn-ahead sleeps
 stop once the pool reads back under the mark's margin. A `sleep=never` line is
-named and kept. At most `DEEP_SLEEP_PER_PASS` (2) members sleep per pass. This
+named and kept, and so is a member deep sleep is off for. At most `DEEP_SLEEP_PER_PASS` (2) members sleep per pass. This
 runs **ahead of the B1 prune**: a sleep loses nothing, while a prune deletes a
 rollback point. A sleep only shrinks a disk, so it also runs at critical and
 on a blind pool.
@@ -921,18 +940,27 @@ on a blind pool.
 **Waking needs no separate decision.** The tick reads the board for a sleeper
 as for any stopped member. The host pass admits at most
 `DEEP_SLEEP_WAKES_PER_PASS` (1) sleepers per pass, so a fleet that wakes all at
-once is spread out. Once the guest answers, and before its first duty:
+once is spread out. A sleeper's stored waits and due release cuts are read
+like any stopped member's (its store copy was drained just before it slept),
+so it is woken for them on time. Once the guest answers, and before its first
+duty:
 
 1. its pool credentials go back;
 2. its memory is written back from the store under its duty lock. This is the
    reset's own write-back. The checkpoint carries `.memory-pending`, so the
-   box's cron holds until it is done.
+   box's cron holds until it is done. The write-back applies only while that
+   marker still stands. A box whose own duty already ran past the marker's
+   grace has newer state than the store's. Its state is kept, the store's
+   copy is set aside on the host under `<state>/sleep/superseded/`, and it
+   wakes with what it has.
 
-Any start does this: the tick's, `crew start`, and a reset, which wakes a
-sleeper. A sleeper found running by some other route is finished by the next
-tick. A write-back that fails stops the box again, still asleep. A wake grows
-a disk, so at critical the host pass holds it and `crew start` refuses, like
-any other start.
+Only the tick's admission, `crew start` (the floor's Start) and `crew reset`
+wake a sleeper. Starts that would not write its memory back refuse one:
+`crew restart`, the floor's Restart and wake (both ask `crew disk gate`), and
+`crew upgrade`, which skips it. `crew up` leaves it asleep. A sleeper found
+running by some other route is finished by the next tick. A write-back that
+fails stops the box again, still asleep. A wake grows a disk, so at critical
+the host pass holds it and `crew start` refuses, like any other start.
 
 A sleeper shows as `deep-sleep` in `crew status`, with a `deep sleep:` line in
 `crew status <box>`. `crew host --json` lists sleepers under `asleep`, and each
@@ -1003,7 +1031,7 @@ first; the rest are taken in the passes after. `crew disk trim <box>` trims one
 now.
 
 After a box cleanup, the engine writes `~/duty/.trim-owed` ("epoch bytes"),
-which reaches the store with every pull. A box whose `.trim-owed` is newer
+which reaches the store with every full pull (`probe.sh` carries it). A box whose `.trim-owed` is newer
 than its last trim is trimmed first, whether or not it is due.
 
 **Cleanup inside the box (A).** The engine cleans up what its own sessions
@@ -1014,13 +1042,14 @@ leave behind:
   leftover. A *dirty* one, though, was moved to `kept-review-<N>-<sha>` and
   kept for as long as it stayed dirty, along with its `node_modules` and build
   output. This is the likeliest filler of the 35 GiB reviewer. Now every
-  reviewer tick removes a checkout that is done: its PR is closed or merged,
-  the reviewer's verdict stands at the PR's current head, or it is older than
-  `REVIEW_WT_MAX_HOURS` (24). Removal follows the builder's order: the clean
-  removal first; only where that refuses, the dirt is recorded under
-  `~/duty/.review-kept` (the diff and the untracked list); and only once that
-  record is written, the forced removal. A live detached run protects its
-  repository's checkouts.
+  reviewer tick removes a checkout that is done and **clean**: its PR is
+  closed or merged, the reviewer's verdict stands at the PR's current head, or
+  it is older than `REVIEW_WT_MAX_HOURS` (24). A done checkout that is
+  **dirty is never removed** (D3 stands). It is kept and said once, with its
+  size, so the operator can look at it and remove it by hand. A deep sleep
+  pushes its dirt to a `wip/` ref before the disk goes back. A live detached
+  run protects its repository's checkouts, and a git operation in progress
+  protects its own.
 - **Parked-run outputs.** A `run_detached` stamp and log that no park owns
   (the session never declared one) and that is not running goes once it is
   older than the same cap.
@@ -1031,7 +1060,12 @@ leave behind:
 - **The daily reaper.** On top of transcripts and caches by last use, it now
   covers bun's, pnpm's and yarn's stores, caps every cache root together at
   `REAPER_CACHE_MAX_MB` (8192), least recently used first, and removes session
-  logs older than `REAPER_LOG_DAYS` (14).
+  logs older than `REAPER_LOG_DAYS` (14). The cap evicts by unit: a cache
+  root's child, or, for one bigger than an eighth of the cap (pnpm's
+  `store/v3`, npm's `_cacache`, `ms-playwright`), its own children, down to
+  shards, packages or browser versions. It holds while a session is live,
+  while a detached run (a parked test run) may still be running, and on a root
+  whose atimes do not advance.
 
 **Visibility (C).** `crew disk` (and the disk block of `crew status`, `crew host`, and `crew host
 --json`, which the floor reads) shows the pool, its level, and the **gap**: pool

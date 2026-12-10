@@ -517,20 +517,46 @@ _reaper_entry_last_use() {
   find "$1" -type f -printf '%A@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
 }
 
+# _reaper_cap_rows DIR SPLIT DEPTH — "last_use bytes path" for the units the
+# cap evicts under DIR. A child larger than SPLIT bytes is not one unit but
+# its own children, down to depth 4: the big stores are one directory each
+# (pnpm's store/v3, npm's _cacache, ms-playwright), and evicting one of
+# those whole for a cap it overshot by a little would empty a store for
+# nothing (#993 r1). Its shards, packages or browser versions go one by one.
+_reaper_cap_rows() {
+  local dir="$1" split="$2" depth="$3" entry bytes used
+  for entry in "$dir"/* "$dir"/.[!.]*; do
+    [ -e "$entry" ] || continue
+    [ ! -L "$entry" ] || continue
+    bytes="$(printf '%s\n' "$entry" | _reaper_bytes)"
+    if [ -d "$entry" ] && [ "$bytes" -gt "$split" ] && [ "$depth" -lt 4 ]; then
+      _reaper_cap_rows "$entry" "$split" $((depth + 1))
+      continue
+    fi
+    used="$(_reaper_entry_last_use "$entry")"
+    [[ "$used" =~ ^[0-9]+$ ]] || used=0
+    printf '%s %s %s\n' "$used" "$bytes" "$entry"
+  done
+}
+
 # _reaper_cap_caches — the size cap (#993 A): past REAPER_CACHE_MAX_MB across
-# every cache root, the least recently USED entries go first until the caches
+# every cache root, the least recently USED units go first until the caches
 # are back under it, however recently each was used. The age sweep bounds what
-# is spare; this bounds what is too much. It holds on everything the age sweep
-# holds on (a root whose atimes do not advance, a scan that did not finish),
-# and while a session is live: a live build is reading its cache right now.
+# is spare; this bounds what is too much. A unit is a cache root's child, or a
+# piece of one that is big (above an eighth of the cap): see _reaper_cap_rows.
+# It holds on everything the age sweep holds on (a root whose atimes do not
+# advance, a scan that did not finish), while a session is live, and while a
+# detached run (a parked test run, run_detached) may still be running: either
+# is reading its cache right now.
 _reaper_cap_caches() {
-  local cap_mb cap total root entry used live=0 bytes
+  local cap_mb cap total root used live=0 bytes split runs=0 row
   local -a rows=() doomed=()
   REAPER_RECLAIMED_BYTES=0
   _reaper_whole REAPER_CACHE_MAX_MB "${REAPER_CACHE_MAX_MB:-$REAPER_CACHE_MAX_MB_DEFAULT}" "$REAPER_CACHE_MAX_MB_DEFAULT"
   cap_mb="$REAPER_WHOLE"
   [ "$cap_mb" -gt 0 ] || { log "reaper: cache cap off (REAPER_CACHE_MAX_MB=0)"; return 0; }
   cap=$((cap_mb * 1048576))
+  split=$((cap / 8)); [ "$split" -ge 1048576 ] || split=1048576
   total=0
   while IFS= read -r root; do
     [ -d "$root" ] || continue
@@ -538,14 +564,12 @@ _reaper_cap_caches() {
       log "reaper: cache cap — held on $root (its atimes do not advance, so last use cannot be read)"
       continue
     fi
-    for entry in "$root"/* "$root"/.[!.]*; do
-      [ -e "$entry" ] || continue
-      bytes="$(printf '%s\n' "$entry" | _reaper_bytes)"
-      used="$(_reaper_entry_last_use "$entry")"
-      [[ "$used" =~ ^[0-9]+$ ]] || used=0
+    while IFS= read -r row; do
+      [ -n "$row" ] || continue
+      read -r used bytes _ <<<"$row"
       total=$((total + bytes))
-      rows+=("$used $bytes $entry")
-    done
+      rows+=("$row")
+    done < <(_reaper_cap_rows "$root" "$split" 1)
   done < <(_reaper_cache_roots)
   if [ "$total" -le "$cap" ]; then
     log "reaper: caches hold $total bytes — under the ${cap_mb} MiB cap"
@@ -556,7 +580,12 @@ _reaper_cap_caches() {
     log "reaper: caches hold $total bytes, past the ${cap_mb} MiB cap — held, $([ "$live" -eq 0 ] && echo "a session is live on this box" || echo "cannot tell whether a session is live")"
     return 0
   fi
-  local over=$((total - cap)) line
+  if declare -F detached_runs_live >/dev/null; then detached_runs_live || runs=$?; else runs=2; fi
+  if [ "$runs" -ne 1 ]; then
+    log "reaper: caches hold $total bytes, past the ${cap_mb} MiB cap — held, $([ "$runs" -eq 0 ] && echo "a detached run is still running on this box" || echo "cannot tell whether a detached run is running")"
+    return 0
+  fi
+  local over=$((total - cap)) line entry
   while IFS= read -r line; do
     [ "$over" -gt 0 ] || break
     read -r _ bytes entry <<<"$line"

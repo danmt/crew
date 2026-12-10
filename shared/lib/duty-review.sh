@@ -306,14 +306,15 @@ review_cleanup_mutation_copies() { # $1=review-worktree parent $2=repo
 # The prompt's instruction stays; the ENGINE now enforces it. A checkout is
 # DONE when its PR is closed or merged, when this reviewer's verdict stands at
 # the PR's current head, or when it is older than REVIEW_WT_MAX_HOURS — and a
-# done checkout is released in the builder's order (_wt_release): the clean
-# removal first; only where it refuses, its dirt is recorded (the diff and the
-# untracked list, under $DUTY_DIR/.review-kept, kept REAPER_TRANSCRIPT_DAYS);
-# only once that record is written, the forced removal. A live detached run
-# protects a checkout of its repository exactly as it does for the reclaim.
+# done checkout that is CLEAN is removed. A done checkout that is DIRTY is
+# never removed here (D3 stands: a dirty review checkout is not deleted): it
+# is kept, and said once in .review-dirty-said's ledger, so the operator sees
+# what holds the disk. Only its parked-run outputs go. A deep sleep pushes
+# such a tree's dirt to a wip/ ref before the disk goes back (#993 r1). A
+# live detached run protects a checkout of its repository exactly as it does
+# for the reclaim, and so does a git operation in progress.
 REVIEW_WT_MAX_HOURS_DEFAULT=24
 REVIEW_RECLAIM_LOOKUPS_DEFAULT=10
-REVIEW_KEPT_RECORD_MAX=1048576
 
 # _review_pr_done REPO N — why REPO#N's checkout is done ("its PR is closed",
 # "its PR is merged", "its verdict stands at the head"), or nothing (open and
@@ -336,33 +337,20 @@ _review_pr_done() {
   return 0
 }
 
-# _review_release_checkout CAND COMMON REPO N HEAD WHY — the builder's order,
-# for a review checkout. rc 0 when it is gone.
+# _review_release_checkout CAND COMMON REPO N HEAD WHY — a done checkout:
+# removed when clean, kept and said (once) when dirty. rc 0 when it is gone.
 _review_release_checkout() {
-  local cand="$1" common_dir="$2" repo="$3" n="$4" head="$5" why="$6" dir rec tmp
+  local cand="$1" common_dir="$2" repo="$3" n="$4" head="$5" why="$6" ledger id
   if git --git-dir="$common_dir" worktree remove "$cand" >/dev/null 2>&1; then
     log "review: removed review checkout $cand ($repo#$n at ${head:0:12}): $why"
     return 0
   fi
-  dir="$DUTY_DIR/.review-kept"
-  rec="$dir/${repo//\//__}-$n-${head:0:12}.patch"
-  tmp="$rec.tmp.$$"
-  if ! mkdir -p "$dir" 2>/dev/null || ! {
-      printf '# review checkout %s (%s#%s at %s) was dirty when it was removed: %s\n' "$cand" "$repo" "$n" "$head" "$why"
-      printf '# untracked and modified, as git status read them:\n'
-      git -C "$cand" status --porcelain --untracked-files=all 2>/dev/null | sed 's/^/#   /'
-      printf '# the tracked changes, as a patch (cut at %s bytes):\n' "$REVIEW_KEPT_RECORD_MAX"
-      git -C "$cand" diff HEAD --binary 2>/dev/null
-    } 2>/dev/null | head -c "$REVIEW_KEPT_RECORD_MAX" >"$tmp" || ! mv -f "$tmp" "$rec" 2>/dev/null; then
-    rm -f "$tmp" 2>/dev/null
-    warn "review: $cand is done ($why) but its dirt could not be recorded under $dir; kept"
-    return 1
+  ledger="$DUTY_DIR/.review-dirty-said"
+  id="$repo#$n@${head:0:12} $cand"
+  if ! grep -qxF -- "$id" "$ledger" 2>/dev/null; then
+    printf '%s\n' "$id" >>"$ledger" 2>/dev/null || true
+    warn "review: $cand is done ($why) but DIRTY — kept, never force-removed; it holds $(tree_bytes "$cand") bytes. Look at it (git -C $cand status) and remove it by hand once nothing in it is wanted"
   fi
-  if git --git-dir="$common_dir" worktree remove --force "$cand" >/dev/null 2>&1; then
-    log "review: removed dirty review checkout $cand ($repo#$n at ${head:0:12}): $why — its dirt is recorded in $rec"
-    return 0
-  fi
-  warn "review: $cand survived a forced removal ($why); its dirt is recorded in $rec"
   return 1
 }
 
@@ -399,14 +387,12 @@ _review_prune_detached_outputs() {
 # review_reclaim_done_checkouts — run every reviewer tick, after the sessions.
 review_reclaim_done_checkouts() {
   local max_h max_s lookups=0 cap parent cand base n top head git_dir common_dir
-  local repo why age bytes freed=0 now days
+  local repo why age bytes freed=0 now
   max_h="${REVIEW_WT_MAX_HOURS:-$REVIEW_WT_MAX_HOURS_DEFAULT}"
   [[ "$max_h" =~ ^[1-9][0-9]{0,3}$ ]] || { warn "review: REVIEW_WT_MAX_HOURS=$max_h is not a whole number of hours; using $REVIEW_WT_MAX_HOURS_DEFAULT"; max_h="$REVIEW_WT_MAX_HOURS_DEFAULT"; }
   cap="${REVIEW_RECLAIM_LOOKUPS:-$REVIEW_RECLAIM_LOOKUPS_DEFAULT}"
   [[ "$cap" =~ ^[0-9]{1,3}$ ]] || cap="$REVIEW_RECLAIM_LOOKUPS_DEFAULT"
   max_s=$((max_h * 3600)); now="$(date +%s)"
-  days="${REAPER_TRANSCRIPT_DAYS:-14}"; [[ "$days" =~ ^[0-9]+$ ]] || days=14
-  find "$DUTY_DIR/.review-kept" -maxdepth 1 -type f -name '*.patch' -mtime "+$days" -delete 2>/dev/null || true
   for parent in "$TREES_DIR"/*/; do
     parent="${parent%/}"
     if [ ! -d "$parent" ] || [ -L "$parent" ]; then continue; fi

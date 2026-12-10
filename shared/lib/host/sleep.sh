@@ -7,11 +7,14 @@
 # everything it wrote since its `armed` checkpoint stays on the pool. Deep
 # sleep is the step that gives that back, and loses nothing on the way:
 #
-#   SLEEP  The member's memory is in the store already: the host tick drains a
-#          box before every stop it makes (idle, evicted, held by the
-#          operator). The store HOLDS it (memory-hold, the hold a reset takes),
-#          and the box's disk goes back to its own `armed` checkpoint while it
-#          is stopped. On btrfs that is the instance re-cloned from the
+#   SLEEP  Nothing may live only on the box's disk first. A stop crew made
+#          right after a drain that counted no dirty tree, with no start since,
+#          is the proof the store has it all (sleep_drain_fresh). Anything
+#          else and tick_sleep starts the box, pushes every tree holding work
+#          to a wip/ ref (sleep-preserve.sh, in the guest), drains it and
+#          stops it — or does not sleep it. Then the store HOLDS its memory
+#          (memory-hold, the hold a reset takes), and the box's disk goes back
+#          to its own `armed` checkpoint while it is stopped. On btrfs that is the instance re-cloned from the
 #          snapshot, copy-on-write: every block written since the cut goes
 #          back to the pool. The box itself is KEPT. Removing the instance
 #          would free nothing more (the checkpoint it would be re-cloned from
@@ -79,6 +82,94 @@ sleep_clear() {
 }
 sleep_note_woke() { mkdir -p "$(sleep_dir)/woke" 2>/dev/null && date +%s >"$(sleep_dir)/woke/$1"; }
 
+# --- a fresh, clean drain (#993 r1) ---------------------------------------------
+# A sleep restores the disk to the checkpoint, so it may go straight from the
+# box's last drain only when nothing ran since that drain and that drain
+# counted no tree holding work nowhere else. A stop without a drain (crew
+# down --force, a host reboot, a guest that crashed) leaves no such proof,
+# and tick_sleep then starts the box to drain and preserve first.
+#
+# drain/<box>   "epoch dirtytrees", written by every crew drain (its record's
+#               ::dirtytrees; -1 when it has none: an older engine, or could
+#               not tell).
+# clean/<box>   "epoch", written right AFTER a stop that followed a drain
+#               counting 0 dirty trees, within SLEEP_CLEAN_DRAIN_S. Any other
+#               stop removes it.
+SLEEP_CLEAN_DRAIN_S=900
+sleep_note_drain() { # BOX DIRTYTREES
+  local d="${2:-}"
+  [[ "$d" =~ ^-?[0-9]+$ ]] || d=-1
+  mkdir -p "$(sleep_dir)/drain" 2>/dev/null && printf '%s %s\n' "$(date +%s)" "$d" >"$(sleep_dir)/drain/$1"
+}
+# sleep_note_stop BOX DRAINED — a stop crew made just now. DRAINED=1 when the
+# drain before it succeeded.
+sleep_note_stop() {
+  local at d now
+  now="$(date +%s)"
+  rm -f "$(sleep_dir)/clean/$1" 2>/dev/null || true
+  [ "${2:-0}" = 1 ] || return 0
+  read -r at d <"$(sleep_dir)/drain/$1" 2>/dev/null || return 0
+  [[ "${at:-}" =~ ^[0-9]+$ ]] && [ "${d:-}" = 0 ] || return 0
+  [ $((now - at)) -le "$SLEEP_CLEAN_DRAIN_S" ] || return 0
+  mkdir -p "$(sleep_dir)/clean" 2>/dev/null && echo "$now" >"$(sleep_dir)/clean/$1"
+}
+# sleep_last_used BOX — epoch of the box's last start (incus last_used_at), or
+# nothing when it cannot be read.
+sleep_last_used() {
+  local iso
+  iso="$(box info "$1" --json 2>/dev/null </dev/null \
+    | jq -r '(if type == "array" then .[0] else . end) | .last_used_at // empty' 2>/dev/null)"
+  [ -n "$iso" ] || return 0
+  case "$iso" in 0001-*) echo 0; return 0 ;; esac
+  date -u -d "$iso" +%s 2>/dev/null || true
+}
+# sleep_drain_fresh BOX — rc 0 when the box's last stop was a clean drain and
+# it has not started since.
+sleep_drain_fresh() {
+  local clean used
+  clean="$(head -1 "$(sleep_dir)/clean/$1" 2>/dev/null || true)"
+  [[ "$clean" =~ ^[0-9]+$ ]] || return 1
+  used="$(sleep_last_used "$1")"
+  [[ "$used" =~ ^[0-9]+$ ]] || return 1
+  [ "$clean" -gt "$used" ]
+}
+
+# sleep_lock BOX — fd of a per-box lock held for a sleep, or for a start that
+# would race one (#993 r1). Waits up to $2 seconds (0 = not at all); rc 1
+# when it is held elsewhere. The holder closes the fd with: exec {fd}>&-
+SLEEP_LOCK_FD=""
+sleep_lock() {
+  local fd
+  mkdir -p "$(sleep_dir)/lock" 2>/dev/null || return 1
+  exec {fd}>>"$(sleep_dir)/lock/$1" || return 1
+  if [ "${2:-0}" -gt 0 ]; then flock -w "$2" "$fd" || { exec {fd}>&-; return 1; }
+  else flock -n "$fd" || { exec {fd}>&-; return 1; }; fi
+  SLEEP_LOCK_FD="$fd"
+}
+sleep_unlock() { [ -z "${SLEEP_LOCK_FD:-}" ] || exec {SLEEP_LOCK_FD}>&-; SLEEP_LOCK_FD=""; }
+# sleep_start_refusal BOX WHAT — the refusal a start that does not wake (no
+# write-back of its memory follows it) gives a sleeper, or a box whose sleep
+# is in progress; rc 1 with the line, rc 0 and nothing otherwise. Only the
+# tick's admission and `crew start` (the floor's Start) wake a sleeper: they
+# write its memory back before its first duty (#993 r1).
+sleep_start_refusal() {
+  local line since
+  if sleep_locked "$1"; then
+    echo "  $1: REFUSED — a deep sleep of it is in progress: $2; try again in a minute"
+    return 1
+  fi
+  sleep_is_asleep "$1" || return 0
+  line="$(sleep_line "$1")"; since="${line%% *}"
+  echo "  $1: REFUSED — deep asleep since $(date -u -d "@$since" +%Y-%m-%dT%H:%MZ 2>/dev/null || echo '?'): $2 this way, which would not write its memory back; crew start $1 (the floor's Start) or the host tick, on work, wakes it"
+  return 1
+}
+
+# sleep_locked BOX — rc 0 when a sleep holds BOX's lock right now.
+sleep_locked() {
+  [ -e "$(sleep_dir)/lock/$1" ] || return 1
+  ! flock -n "$(sleep_dir)/lock/$1" true 2>/dev/null
+}
+
 # sleep_seconds SPEC — seconds for 7d / 36h / 0; "never" and anything else
 # that is not a duration are rc 1 (never sleeps).
 sleep_seconds() {
@@ -99,18 +190,22 @@ sleep_token_of() {
     }' "$1" 2>/dev/null
 }
 
-# sleep_after_of ROSTER BOX — BOX's threshold in seconds; 0 is off, and
-# "never" (its line says so, or says what is not a duration: said by the
-# caller, never read as a shorter one) is rc 1.
+# sleep_after_of ROSTER BOX — BOX's threshold in seconds. Off is rc 1: its
+# line says never or 0, or says what is not a duration (said by the caller,
+# never read as a shorter one), or it has no token and DEEP_SLEEP_AFTER is 0.
+# Off means off everywhere, the warn-ahead sleep of a pressed pool included
+# (#993 r1).
 sleep_after_of() {
-  local tok
+  local tok s
   tok="$(sleep_token_of "$1" "$2")"
   if [ -n "$tok" ]; then
     [ "$tok" != never ] || return 1
-    sleep_seconds "$tok" || return 1
-    return 0
+    s="$(sleep_seconds "$tok")" || return 1
+  else
+    s="$(sleep_seconds "$(policy_value DEEP_SLEEP_AFTER)")" || return 1
   fi
-  sleep_seconds "$(policy_value DEEP_SLEEP_AFTER)"
+  [ "$s" -gt 0 ] || return 1
+  echo "$s"
 }
 
 # sleep_iso_epoch ISO — epoch seconds, or nothing.
@@ -145,7 +240,7 @@ sleep_human() {
 
 # sleep_candidates DRY — one line per member that may sleep, the longest idle
 # first: "idle_seconds after_seconds box fleet dir". after_seconds is -1 for a
-# member whose line says never (it is listed so the warn pass can say it held
+# member deep sleep is off for (it is listed so the warn pass can say it held
 # it). Running, held by the operator, a chair's, asleep already, or with a
 # write-back owed: not listed.
 sleep_candidates() {
@@ -157,6 +252,8 @@ sleep_candidates() {
     while read -r name; do
       [ -n "$name" ] || continue
       sleep_is_asleep "$name" && continue
+      # A candidate of this very pass has work (sched_host_pass sets it).
+      ! grep -qxF -- "$name" <<<"${SLEEP_SKIP_BOXES:-}" || continue
       # </dev/null on every outside call: this loop reads its own stdin (#48).
       [ "$(CONFIG_DIR="$dir" intent_of "$name" </dev/null)" = on-duty ] || continue
       [ "$(box_state "$name" </dev/null)" = stopped ] || continue
@@ -191,7 +288,7 @@ sleep_pass() {
       why="idle"
     elif [ "$pressed" -eq 1 ] && [ "$warn_after" -gt 0 ] && [ "$idle" -ge "$warn_after" ]; then
       if [ "$after" -lt 0 ]; then
-        echo "  $box: idle $(sleep_human "$idle"), but its roster line says sleep=never — not deep-slept for the pool"
+        echo "  $box: idle $(sleep_human "$idle"), but deep sleep is off for it (sleep=never or 0 on its line, or DEEP_SLEEP_AFTER=0) — not deep-slept for the pool"
         continue
       fi
       why="pool-$level"

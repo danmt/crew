@@ -621,13 +621,38 @@ t reaper-cap-under-says-so 1 "$(grep -c 'under the 8 MiB cap' <<<"$OUTC0")"
 OUTCH="$(REAP_CAP_MB=5 reaper_run "$HC" "")"
 t reaper-cap-held-when-liveness-unknown present "$(state "$HC/.cache/a/f")"
 t reaper-cap-held-says-why 1 "$(grep -c 'past the 5 MiB cap — held, cannot tell whether a session is live' <<<"$OUTCH")"
+# A root whose atimes do not advance cannot be ranked by last use: held.
+OUTCA="$(REAP_CAP_MB=5 REAP_ATIME_RC=1 reaper_run "$HC" "$DEAD_CLI")"
+t reaper-cap-held-when-atimes-do-not-advance present "$(state "$HC/.cache/a/f")"
+t reaper-cap-atime-hold-says-why 1 "$(grep -c "cache cap — held on $HC/.cache (its atimes do not advance" <<<"$OUTCA")"
+# A detached run (a parked test run) still running is reading a cache: held.
+sleep 60 & REAP_RUN_PID=$!
+mkdir -p "$TMP/.detached-runs/o__r/1/h"
+printf 'version=1\nstate=running\npid=%s\n' "$REAP_RUN_PID" >"$TMP/.detached-runs/o__r/1/h/d.stamp"
+OUTCR="$(REAP_CAP_MB=5 reaper_run "$HC" "$DEAD_CLI")"
+kill "$REAP_RUN_PID" 2>/dev/null; wait "$REAP_RUN_PID" 2>/dev/null
+rm -rf "$TMP/.detached-runs"
+t reaper-cap-held-while-a-detached-run-runs present "$(state "$HC/.cache/a/f")"
+t reaper-cap-detached-hold-says-why 1 "$(grep -c 'past the 5 MiB cap — held, a detached run is still running on this box' <<<"$OUTCR")"
 rm -f "$TMP/.trim-owed"
 OUTC="$(REAP_CAP_MB=5 reaper_run "$HC" "$DEAD_CLI")"
-t reaper-cap-least-recently-used-goes absent "$(state "$HC/.cache/a")"
+t reaper-cap-least-recently-used-goes absent "$(state "$HC/.cache/a/f")"
 t reaper-cap-stops-once-under present "$(state "$HC/.cache/b/f")"
 t reaper-cap-keeps-the-most-recent present "$(state "$HC/.bun/install/cache/c/f")"
 t reaper-cap-says-what-it-did 1 "$(grep -c 'past the 5 MiB cap — the 1 least recently used entries reclaimed' <<<"$OUTC")"
 t reaper-cap-notes-the-trim-owed 1 "$(awk '$2 >= 2097152' "$TMP/.trim-owed" 2>/dev/null | grep -c .)"
+
+# A big store is not one unit: past the cap, its least recently used
+# shards go one by one, and the store itself stays.
+HG="$(reaper_home h-grain)"
+for sh in 00 01 02; do mkdir -p "$HG/.local/share/pnpm/store/v3/files/$sh"; head -c 1048576 /dev/zero >"$HG/.local/share/pnpm/store/v3/files/$sh/f"; done
+touch -a -d '9 days ago' "$HG/.local/share/pnpm/store/v3/files/00/f"
+touch -a -d '5 days ago' "$HG/.local/share/pnpm/store/v3/files/01/f"
+touch -a -d '1 day ago' "$HG/.local/share/pnpm/store/v3/files/02/f"
+reaper_run_grain() { REAP_CAP_MB=2 reaper_run "$HG" "$DEAD_CLI"; }
+reaper_run_grain >/dev/null
+t reaper-cap-big-store-oldest-shard-goes absent "$(state "$HG/.local/share/pnpm/store/v3/files/00/f")"
+t reaper-cap-big-store-recent-shards-stay "present present" "$(state "$HG/.local/share/pnpm/store/v3/files/01/f") $(state "$HG/.local/share/pnpm/store/v3/files/02/f")"
 
 # Session logs past REAPER_LOG_DAYS go; a recent one and a non-log stay.
 HL="$(reaper_home h-logs)"

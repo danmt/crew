@@ -244,6 +244,9 @@ sched_host_pass() {
   local decisions="$run/decisions"; : >"$decisions"
   # The disk guard (#993) first: the trims and prunes it owes, and the level
   # this pass admits under.
+  # A member that is a candidate this pass has work: the deep sleep inside
+  # the guard leaves it be (#993 r1).
+  SLEEP_SKIP_BOXES="$(cut -f3 "$run/candidates" 2>/dev/null || true)"
   disk_guard_pass "$dry"
   echo "host: memory $(size_human "$amem") of $(size_human "$budget") awake ($arun boxes) · cpu $acpu of $cpub${cap:+ · at most $cap boxes}"
 

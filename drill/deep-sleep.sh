@@ -14,6 +14,9 @@
 #    the state a member is in when the tick stopped it for idleness).
 # 2. Sleeps it now, through the guard's own hand (crew tick --sleep, the
 #    internal verb the host pass runs), instead of waiting DEEP_SLEEP_AFTER.
+#    The drill's own `box down` is no clean-stop proof, so the sleep takes the
+#    safe path: it starts the box, pushes any tree holding work to a wip/ ref,
+#    drains it and stops it before the restore (the drill checks it said so).
 #    Checks: the record, `deep-sleep` in crew status, `asleep` in crew host
 #    --json, the store's hold, and the disk back near its checkpoint (the fill
 #    is gone from what the box holds).
@@ -77,6 +80,7 @@ BEFORE="$(used)"
 OUT="$(CREW_SCHED_INTERNAL=1 CREW_FLEET_WALK=1 crewf tick --sleep "$BOX" drill 0 2>&1)"; RC=$?
 indent "$OUT"
 [ "$RC" -eq 0 ] && grep -q "deep-slept (drill" <<<"$OUT" && pass slept || { fail slept "rc $RC"; exit "$FAILS"; }
+grep -q "its last stop was not a clean drain" <<<"$OUT" && pass safe-path-drained-first || fail safe-path-drained-first "a stop the drill made by hand must not count as a clean drain"
 crewf status 2>/dev/null | grep -E "^$BOX +deep-sleep " >/dev/null && pass status-says-deep-sleep || fail status-says-deep-sleep
 crewf host --json 2>/dev/null | jq -e --arg b "$BOX" 'any(.asleep[]; .box == $b)' >/dev/null && pass host-json-asleep || fail host-json-asleep
 # The dry-run tick reads the store's hold (read-only: nothing is started).

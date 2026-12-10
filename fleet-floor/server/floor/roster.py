@@ -335,7 +335,14 @@ def _roster_validate(members, before=None):
         creds = str(m.get("creds", "") or "").strip()
         model = str(m.get("model", "") or "").strip()
         size = str(m.get("size", "") or "").strip()
-        sleep = str(m.get("sleep", "") or "").strip()
+        # A save that does not carry `sleep` at all keeps the line's token
+        # (#993 r1): the editors that predate it write every member without
+        # one, and a save from them must not wake a `sleep=never` member's
+        # policy back to the host's default. An explicit "" clears it.
+        if "sleep" in m:
+            sleep = str(m.get("sleep") or "").strip()
+        else:
+            sleep = str(((before or {}).get(box) or {}).get("sleep", "") or "").strip()
         if not RE_BOX.match(box):
             return None, ("box name %r is refused: lowercase letters, digits and hyphens, "
                           "a letter first, 63 at most (incus's own rule)" % box)

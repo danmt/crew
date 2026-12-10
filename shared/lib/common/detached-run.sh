@@ -257,6 +257,24 @@ detached_run_read() {
   return 0
 }
 
+# detached_runs_live — rc 0 when any detached run on this box may still be
+# running, rc 1 when none is, rc 2 when that cannot be told (#993 r1: the
+# reaper's cache cap holds while a parked test run may be reading a cache).
+# Conservative by construction: a stamp that says running and whose pid is
+# alive counts, whether or not its boot id and start time still match.
+detached_runs_live() {
+  local root="$DUTY_DIR/.detached-runs" stamp pid
+  [ -d "$root" ] || return 1
+  [ -r "$root" ] && [ -x "$root" ] || return 2
+  while IFS= read -r -d '' stamp; do
+    [ "$(_detached_field "$stamp" state)" = running ] || continue
+    pid="$(_detached_field "$stamp" pid)"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 2
+    if kill -0 "$pid" 2>/dev/null; then return 0; fi
+  done < <(find "$root" -type f -name '*.stamp' -print0 2>/dev/null)
+  return 1
+}
+
 detached_run_abandon() {
   local repo="$1" pr="$2" head="$3" digest="$4" stamp log pid pid_start boot_id state
   _detached_valid_subject "$repo" "$pr" "$head" || return 0

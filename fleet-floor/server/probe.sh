@@ -360,11 +360,39 @@ if [ "${PROBE_FULL:-0}" = 1 ]; then
             "$DUTY_DIR"/.identity "$DUTY_DIR"/.idle-ticks \
             "$DUTY_DIR"/.handoff-* "$DUTY_DIR"/.wait-* "$DUTY_DIR"/.session-continue.* \
             "$DUTY_DIR"/.release-* "$DUTY_DIR"/.panel-sized-* \
-            "$DUTY_DIR"/.memory-pending "$DUTY_DIR"/.mentions-since; do
+            "$DUTY_DIR"/.memory-pending "$DUTY_DIR"/.mentions-since \
+            "$DUTY_DIR"/.trim-owed "$DUTY_DIR"/.sleep-preserved; do
     [ -f "$sf" ] || continue
     statefiles="$statefiles ${sf##*/}"
   done
   emit statefiles "${statefiles# }"
+  # Worktrees holding work nowhere else (#993): uncommitted or untracked
+  # changes, or a branch with commits no remote ref has. A deep sleep restores
+  # the disk to its checkpoint, so the host sleeps a box straight from its
+  # last drain only when that drain counted none. -1 is "could not tell",
+  # which the host reads as dirty.
+  dirty=0
+  if command -v git >/dev/null 2>&1; then
+    for wt in "$DUTY_DIR"/trees/*/*; do
+      [ -e "$wt/.git" ] || continue
+      if ! st="$(git -C "$wt" status --porcelain 2>/dev/null)"; then dirty=-1; break; fi
+      if [ -n "$st" ]; then dirty=$((dirty + 1)); continue; fi
+      # A merge, rebase, cherry-pick or revert in progress is work in flight
+      # whatever the tree looks like.
+      for op in MERGE_HEAD rebase-merge rebase-apply CHERRY_PICK_HEAD REVERT_HEAD; do
+        # From inside the tree: --git-path may answer relative to it.
+        if (cd "$wt" 2>/dev/null && p="$(git rev-parse --git-path "$op" 2>/dev/null)" && [ -e "$p" ]); then st=op; break; fi
+      done
+      if [ -n "$st" ]; then dirty=$((dirty + 1)); continue; fi
+      if git -C "$wt" symbolic-ref -q HEAD >/dev/null 2>&1 \
+         && [ -n "$(git -C "$wt" rev-list -1 HEAD --not --remotes 2>/dev/null || echo unknown)" ]; then
+        dirty=$((dirty + 1))
+      fi
+    done
+  elif [ -d "$DUTY_DIR/trees" ]; then
+    dirty=-1
+  fi
+  emit dirtytrees "$dirty"
   for name in $statefiles; do
     probe_file "$name" "$DUTY_DIR/$name"
   done

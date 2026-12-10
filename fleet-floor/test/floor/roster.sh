@@ -285,6 +285,11 @@ t "roster-set: a sleep threshold that is none is refused" "400 1" \
   "$(rs_set '[{"box":"rs-working","agent":"claude","roles":["builder"],"sleep":"soon"}]' | tail -1) $(rs_set_body '[{"box":"rs-working","agent":"claude","roles":["builder"],"sleep":"7w"}]' | jqf "d['error']" | grep -c "sleep '7w' is not a deep-sleep threshold")"
 t "roster-set: clearing the sleep threshold drops the token" "200 0" \
   "$(rs_set_status "${RS_SLEEP_MEMBERS/\"sleep\":\"36h\"/\"sleep\":\"\"}") $(grep -c 'sleep=' "$RS_ROSTER")"
+# An editor that does not know `sleep` (every one before #993) sends members
+# without the key: the line's token is kept, never dropped by the save.
+sed -i 's/^\(rs-working  *claude  *builder\).*$/\1  sleep=never/' "$RS_ROSTER"
+t "roster-set: a save without the sleep key keeps the line's token" "200 1" \
+  "$(rs_set_status '[{"box":"rs-working","agent":"claude","roles":["builder"],"from":"","size":"l"},{"box":"rs-idle","agent":"codex","roles":["reviewer","triage"],"from":""},{"box":"rs-new","agent":"grok","roles":["reviewer"],"from":"rs-working/armed"}]') $(grep -cE '^rs-working +claude +builder +size=l +sleep=never$' "$RS_ROSTER")"
 # The host's room (#922): the CLI's own reading, served for the member page.
 t "host: the floor serves crew host --json, every box with its size and whether it is a member" "True True True" \
   "$(rs_body GET '/api/host?fresh=1' | jqf "str(d['host']['cpus'] > 0)+' '+str(any(b['box']=='rs-working' and b['member'] for b in d['boxes']))+' '+str('xl' in d['presets'])")"

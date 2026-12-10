@@ -1253,10 +1253,10 @@ t review-reclaim-dead-call-mutation-reds AFTER \
 # --- #993 A: done review checkouts and parked-run outputs ---------------------
 # The engine enforces what review.txt asks: a checkout whose PR is closed or
 # merged, whose verdict by this reviewer stands at the head, or which is older
-# than REVIEW_WT_MAX_HOURS goes — dirty ones included, in the builder's order
-# (clean removal, else record the dirt, and only then force). An open PR owed
-# a verdict keeps its checkout; a live detached run keeps every checkout of its
-# repository (the reclaim's own guard, reused).
+# than REVIEW_WT_MAX_HOURS goes when it is CLEAN. A dirty one is never
+# removed (D3): it is kept, and said once. An open PR owed a verdict keeps its
+# checkout; a live detached run keeps every checkout of its repository, and a
+# git operation in progress keeps its own (the reclaim's guards, reused).
 DC="$TMP/done-checkouts"
 mkdir -p "$DC/work/repo" "$DC/trees/repo"
 git -C "$DC/work/repo" init -q -b main
@@ -1268,18 +1268,21 @@ git -C "$DC/work/repo" add seed
 git -C "$DC/work/repo" commit -qm seed
 DC_HEAD="$(git -C "$DC/work/repo" rev-parse HEAD)"
 DC_OLD="dddddddddddddddddddddddddddddddddddddddd"
-for n in 50 51 52 53 54; do
+for n in 50 51 52 53 54 58; do
   git -C "$DC/work/repo" worktree add --detach "$DC/trees/repo/kept-review-$n-${DC_HEAD:0:7}" HEAD >/dev/null 2>&1
-  printf 'scratch %s\n' "$n" >"$DC/trees/repo/kept-review-$n-${DC_HEAD:0:7}/scratch.out"
 done
+# 50 and 52 are dirty; the rest clean.
+printf 'scratch\n' >"$DC/trees/repo/kept-review-50-${DC_HEAD:0:7}/scratch.out"
 printf 'changed\n' >"$DC/trees/repo/kept-review-50-${DC_HEAD:0:7}/seed"
-mkdir -p "$DC/trees/repo/kept-review-50-${DC_HEAD:0:7}/node_modules/pkg"
-printf 'x\n' >"$DC/trees/repo/kept-review-50-${DC_HEAD:0:7}/node_modules/pkg/index.js"
+printf 'scratch\n' >"$DC/trees/repo/kept-review-52-${DC_HEAD:0:7}/scratch.out"
 git -C "$DC/work/repo" worktree add --detach "$DC/trees/repo/review-55" HEAD >/dev/null 2>&1
 git -C "$DC/work/repo" worktree add --detach "$DC/trees/repo/review-57" HEAD >/dev/null 2>&1
 git -C "$DC/work/repo" worktree add -b build/56 "$DC/trees/repo/review-56" HEAD >/dev/null 2>&1
 # 53 is older than the cap; nobody is asked about it.
 touch -d '30 hours ago' "$DC/trees/repo/kept-review-53-${DC_HEAD:0:7}/.git"
+# 58 is closed and clean, but a merge is in progress in it.
+DC_58_GITDIR="$(git -C "$DC/trees/repo/kept-review-58-${DC_HEAD:0:7}" rev-parse --absolute-git-dir)"
+printf '%s\n' "$DC_HEAD" >"$DC_58_GITDIR/MERGE_HEAD"
 DC_GH="$DC/gh-calls"; : >"$DC_GH"
 # shellcheck disable=SC2317  # reached only through the library under test
 gh() {
@@ -1287,52 +1290,59 @@ gh() {
   case "$1 $2" in
     "api repos/fixture/repo/pulls/50") echo "closed true $DC_HEAD" ;;
     "api repos/fixture/repo/pulls/51") echo "open false $DC_HEAD" ;;
-    "api repos/fixture/repo/pulls/52") echo "open false $DC_HEAD" ;;
-    "api repos/fixture/repo/pulls/54") echo "$DC_54_STATE false $DC_HEAD" ;;
+    "api repos/fixture/repo/pulls/52") echo "closed false $DC_HEAD" ;;
+    "api repos/fixture/repo/pulls/54") echo "open false $DC_HEAD" ;;
     "api repos/fixture/repo/pulls/55") echo "open false $DC_HEAD" ;;
+    "api repos/fixture/repo/pulls/58") echo "closed false $DC_HEAD" ;;
     "api repos/fixture/repo/pulls/51/reviews") echo "$DC_HEAD APPROVED" ;;
-    "api repos/fixture/repo/pulls/52/reviews") echo "$DC_OLD CHANGES_REQUESTED" ;;
+    "api repos/fixture/repo/pulls/54/reviews") echo "$DC_OLD CHANGES_REQUESTED" ;;
     "api repos/fixture/repo/pulls/55/reviews") echo "$DC_HEAD APPROVED" ;;
     "api repos/fixture/repo/pulls/57") echo "open false $DC_HEAD" ;;
     "api repos/fixture/repo/pulls/57/reviews") echo "$DC_HEAD COMMENTED" ;;
     *) return 1 ;;
   esac
 }
-# 54 is open (owed a verdict) for the first run; closed for the second, when
-# its record cannot be written (the record dir is a file for that run).
-DC_54_STATE=open
 # shellcheck disable=SC2030,SC2031  # an earlier fixture subshell cannot change this caller
 DC_OLD_TREES="$TREES_DIR"; TREES_DIR="$DC/trees"
 ME=rev-a
-rm -rf "$TMP/.review-kept" "$TMP/.trim-owed"
+rm -f "$TMP/.trim-owed" "$TMP/.review-dirty-said"
 DC_OUT="$(review_reclaim_done_checkouts 2>&1)"
 DC_K() { printf '%s' "$DC/trees/repo/kept-review-$1-${DC_HEAD:0:7}"; }
-t done-checkout-merged-pr-goes gone "$([ ! -e "$(DC_K 50)" ] && printf gone || printf PRESENT)"
-t done-checkout-merged-pr-says-why 1 "$(grep -cF "removed dirty review checkout $(DC_K 50) (fixture/repo#50 at ${DC_HEAD:0:12}): its PR is merged" <<<"$DC_OUT")"
-DC_REC="$TMP/.review-kept/fixture__repo-50-${DC_HEAD:0:12}.patch"
-t done-checkout-dirt-recorded-first 1 "$(grep -c 'scratch.out' "$DC_REC" 2>/dev/null)"
-t done-checkout-record-carries-the-diff 1 "$(grep -c '^+changed$' "$DC_REC" 2>/dev/null)"
+t done-checkout-dirty-merged-is-kept present "$([ -e "$(DC_K 50)/scratch.out" ] && [ "$(cat "$(DC_K 50)/seed")" = changed ] && printf present || printf MISSING)"
+t done-checkout-dirty-is-said 1 "$(grep -cF "$(DC_K 50) is done (its PR is merged) but DIRTY — kept, never force-removed" <<<"$DC_OUT")"
+t done-checkout-dirty-closed-is-kept present "$([ -e "$(DC_K 52)/scratch.out" ] && printf present || printf MISSING)"
 t done-checkout-verdict-at-head-goes gone "$([ ! -e "$(DC_K 51)" ] && printf gone || printf PRESENT)"
 t done-checkout-verdict-at-head-says-why 1 "$(grep -c 'fixture/repo#51 .*its verdict stands at the head' <<<"$DC_OUT")"
-t done-checkout-verdict-at-an-old-head-stays present "$([ -e "$(DC_K 52)/scratch.out" ] && printf present || printf MISSING)"
+t done-checkout-verdict-at-an-old-head-stays present "$([ -d "$(DC_K 54)" ] && printf present || printf MISSING)"
 t done-checkout-older-than-the-cap-goes gone "$([ ! -e "$(DC_K 53)" ] && printf gone || printf PRESENT)"
 t done-checkout-older-asks-nobody 0 "$(grep -c 'pulls/53' "$DC_GH")"
-t done-checkout-clean-one-goes-without-a-record gone "$([ ! -e "$DC/trees/repo/review-55" ] && [ ! -e "$TMP/.review-kept/fixture__repo-55-${DC_HEAD:0:12}.patch" ] && printf gone || printf PRESENT)"
+t done-checkout-clean-verdict-goes gone "$([ ! -e "$DC/trees/repo/review-55" ] && printf gone || printf PRESENT)"
 t done-checkout-a-comment-is-no-verdict present "$([ -d "$DC/trees/repo/review-57" ] && printf present || printf MISSING)"
 t done-checkout-branch-checkout-is-builder-state present "$([ -d "$DC/trees/repo/review-56" ] && printf present || printf MISSING)"
+t done-checkout-git-op-in-progress-is-kept present "$([ -d "$(DC_K 58)" ] && printf present || printf MISSING)"
+t done-checkout-git-op-in-progress-asks-nobody 0 "$(grep -c 'pulls/58' "$DC_GH")"
 t done-checkout-says-the-host-trims 1 "$(grep -c 'the host trims this box next (.trim-owed)' <<<"$DC_OUT")"
 t done-checkout-notes-the-trim-owed 1 "$(awk '$2 > 0' "$TMP/.trim-owed" 2>/dev/null | grep -c .)"
-# A record that cannot be written keeps the checkout: no record, no force.
-t done-checkout-open-pr-owed-a-verdict-stays present "$([ -e "$(DC_K 54)/scratch.out" ] && printf present || printf MISSING)"
-DC_54_STATE=closed
-rm -rf "$TMP/.review-kept"; : >"$TMP/.review-kept"
+# Said once: the next tick keeps it again, quietly.
 DC_OUT2="$(review_reclaim_done_checkouts 2>&1)"
-t done-checkout-unrecorded-dirt-stays present "$([ -e "$(DC_K 54)/scratch.out" ] && printf present || printf MISSING)"
-t done-checkout-unrecorded-dirt-said 1 "$(grep -cF "$(DC_K 54) is done (its PR is closed) but its dirt could not be recorded" <<<"$DC_OUT2")"
-rm -f "$TMP/.review-kept"
-# Mutation guard for the order: the force may never run before the record.
-DC_FN="$(declare -f _review_release_checkout)"
-t done-checkout-records-before-the-force 1 "$(awk '/\.review-kept/{r=NR} /worktree remove --force/{f=NR} END{print (r && f && r < f) ? 1 : 0}' <<<"$DC_FN")"
+t done-checkout-dirty-said-once 0 "$(grep -c 'DIRTY' <<<"$DC_OUT2")"
+t done-checkout-dirty-still-kept present "$([ -e "$(DC_K 50)/scratch.out" ] && printf present || printf MISSING)"
+# The force is never reached for a review checkout: no `--force` in it.
+t done-checkout-never-forced 0 "$(declare -f _review_release_checkout | grep -c -- '--force')"
+rm -f "$DC_58_GITDIR/MERGE_HEAD"
+# A live detached run of the repository keeps a done, clean checkout.
+DC_LIVE_PID=""
+sleep 60 & DC_LIVE_PID=$!
+DC_LD="4444444444444444444444444444444444444444444444444444444444444444"
+DC_LDIR="$(_detached_run_dir fixture/repo 61 "$DC_HEAD")"; mkdir -p "$DC_LDIR"; : >"$DC_LDIR/$DC_LD.log"
+printf 'version=1\nrepo=fixture/repo\npr=61\nhead=%s\ndigest=%s\nstate=running\npid=%s\npid_start=%s\nboot_id=%s\nlog_path=%s\ncommand_b64=%s\n' \
+  "$DC_HEAD" "$DC_LD" "$DC_LIVE_PID" "$(_detached_pid_start "$DC_LIVE_PID")" "$(_detached_boot_id)" "$DC_LDIR/$DC_LD.log" "$(printf true | base64)" >"$DC_LDIR/$DC_LD.stamp"
+review_reclaim_done_checkouts >/dev/null 2>&1
+t done-checkout-detached-run-protects present "$([ -d "$(DC_K 58)" ] && printf present || printf MISSING)"
+kill "$DC_LIVE_PID" 2>/dev/null; wait "$DC_LIVE_PID" 2>/dev/null
+rm -f "$DC_LDIR/$DC_LD.stamp" "$DC_LDIR/$DC_LD.log"
+review_reclaim_done_checkouts >/dev/null 2>&1
+t done-checkout-unprotected-then-goes gone "$([ ! -e "$(DC_K 58)" ] && printf gone || printf PRESENT)"
 
 # Parked-run outputs nothing owns: not running, no park, older than the cap.
 DC_D1="1111111111111111111111111111111111111111111111111111111111111111"

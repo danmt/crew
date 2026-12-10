@@ -38,11 +38,13 @@
 #                                     snapshot cut, the operator told (#993 D9)
 #   DISK_TRIM_HOURS           24     running guests are trimmed this often; 0 is off
 #   DEEP_SLEEP_AFTER          7d     a member idle this long is deep-slept: drained,
-#                                     its disk back to `armed` (#993 D8); 0 is off.
-#                                     A roster line's sleep=<n>d|<n>h|never overrides
+#                                     its disk back to `armed` (#993 D8); 0 is off,
+#                                     warn-ahead sleeps included. A roster line's
+#                                     sleep=<n>d|<n>h|0|never overrides
 #   DEEP_SLEEP_WARN_AFTER     24h    past the warn mark, members idle this long are
 #                                     deep-slept ahead of their own threshold, the
-#                                     longest idle first
+#                                     longest idle first (never one it is off for);
+#                                     0 turns warn-ahead sleeps off
 #   DEEP_SLEEP_PER_PASS       2      at most this many members deep-slept per host pass
 #   DEEP_SLEEP_WAKES_PER_PASS 1      at most this many sleepers woken per host pass,
 #                                     so a fleet waking at once is spread out
