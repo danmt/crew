@@ -1146,6 +1146,10 @@ def health_step(fleet, repos, at):
         for k in [k for k, n in doc["repos"].items() if stale(n)]:
             del doc["repos"][k]
         reach = doc.setdefault("reach", {})
+        for f in [f for f, r in reach.items()
+                  if f != fleet and (not isinstance(r, dict) or not isinstance(r.get("at"), int)
+                                     or at - r["at"] > HEALTH_FORGET_S)]:
+            del reach[f]
         prev = reach.get(fleet) if isinstance(reach.get(fleet), dict) else None
         back = prev is None or not isinstance(prev.get("at"), int) or at - prev["at"] >= DOWN_MARGIN_S
         if prev is not None:
@@ -1267,8 +1271,10 @@ def _judge(key, n, reg, reach, now):
     if not since or now - since < DOWN_MARGIN_S:
         return None
     step = max([int(r.get("at") or 0) for r in mine] or [0])
-    down = [r for r in mine if r.get("failing_since") and now - int(r["failing_since"]) >= DOWN_MARGIN_S
-            and int(r.get("failures") or 0) >= DOWN_MISSES]
+    # Only a fleet still stepping speaks for its repositories: a fleet that
+    # stopped (removed, off the schedule) keeps its last counters, stale.
+    down = [r for r in mine if now - int(r.get("at") or 0) < DOWN_MARGIN_S and r.get("failing_since")
+            and now - int(r["failing_since"]) >= DOWN_MARGIN_S and int(r.get("failures") or 0) >= DOWN_MISSES]
     if now - step >= DOWN_MARGIN_S:
         why = "no maintain step has run for it for %s (crew-maintain.timer stopped, a step hung, or the engine " \
               "without its App)" % _ago(now - step)
@@ -1579,7 +1585,10 @@ def main(argv):
                 a = args[i]
                 if a == "--dry-run":
                     dry = True
-                elif a == "--fleet" and i + 1 < len(args):
+                elif a == "--fleet":
+                    if i + 1 >= len(args) or args[i + 1].startswith("--"):
+                        sys.stderr.write("maintain: --fleet needs a fleet id\n")
+                        return 2
                     fleet = args[i + 1]
                     reach.setdefault(fleet, [])
                     i += 1

@@ -346,6 +346,28 @@ def main():
         maintain.health_note("acme/site", at, rec=rec(0))
     t("a-repository-in-two-fleets-follows-the-live-step", [], ids(T0 + 2 * M))
 
+    # A repository moved from a fleet in an outage (then off the schedule) to a
+    # healthy one: the stopped fleet's counters no longer speak for it.
+    reset()
+    moved = {"a": fleet("a", ["acme/moved", "acme/ok"]), "b": fleet("b", ["acme/other"])}
+    maintain.health_step("b", ["acme/moved", "acme/other"], T0)
+    maintain.health_note("acme/moved", T0, rec=rec(0, "acme/moved"))
+    for at in range(T0 + 300, T0 + 1800, maintain.STEP_S):          # b's outage
+        maintain.health_step("b", ["acme/moved", "acme/other"], at)
+        maintain.health_note("acme/other", at, driver="crew", error="x")
+    later = T0 + 1500 + M                                             # b stopped stepping after T0 + 1500
+    for at in range(T0 + 1500, later, maintain.STEP_S):
+        maintain.health_step("a", ["acme/ok"], at)
+        maintain.health_note("acme/ok", at, rec=rec(0, "acme/ok"))
+    maintain.health_note("acme/other", later - 60, driver="crew", error="x")   # health_note still counts it in b
+    maintain.health_step("a", ["acme/ok", "acme/moved"], later)       # acme/moved joins healthy a
+    t("a-repository-moved-to-a-healthy-fleet-does-not-alert-on-its-first-step", [],
+      [f["subject"] for f in maintain.findings(STATE, moved, later + 1) if f["subject"] == "acme/moved"])
+    t("while-b-still-stepped-its-outage-spoke-for-it", ["acme/moved"],
+      [f["subject"] for f in maintain.findings(STATE, moved, T0 + 1500 + 60) if f["subject"] == "acme/moved"])
+    maintain.health_step("a", ["acme/ok", "acme/moved"], later + 8 * 86400)
+    t("reach-unstepped-for-a-week-is-dropped", ["a"], sorted(maintain.health_doc()["reach"]))
+
     # A fleet's first step keeps the notes it finds.
     reset()
     maintain.health_note("acme/site", T0, driver="crew", error="x")

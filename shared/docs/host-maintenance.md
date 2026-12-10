@@ -651,7 +651,13 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   moves the file aside and starts afresh, judging again 20 minutes later.
   A repository no fleet's last step was given (out of the registry, or its
   fleet off the schedule) is not judged, and starts afresh when a step is
-  given it again; a note unattempted for a week is dropped. Its text names the two ways out: **dispatch the sweep** from
+  given it again; a note unattempted for a week is dropped. A fleet that
+  stopped stepping no longer speaks for its repositories through the
+  fleet-wide rule, and its entry is dropped after a week. **The limit:** a
+  repository the engine has never attempted has no note, so it cannot
+  alert; a brand-new `driver=crew` repository the App is not installed on
+  is refused before its driver is read. The safeguard is the dry run in
+  Operator setup (step 4) before moving a repository. Its text names the two ways out: **dispatch the sweep** from
   the repository's Actions tab, or **set `driver=actions`** in its
   `labels.conf` to hand it back. A host that is down cannot alert from
   itself.

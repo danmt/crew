@@ -593,7 +593,19 @@ try:
     maintain.main(["maintain.py", "tick", "--fleet", "a", "x/one", "X/One", "--dry-run", "--fleet", "b", "x/one",
                    "y/two", "--fleet", "c"])
     maintain.main(["maintain.py", "tick", "x/one"])
+    err = io.StringIO()
+    saved_err, sys.stderr = sys.stderr, err
+    def door(argv):
+        try:
+            return maintain.main(argv)
+        except Exception as e:                              # noqa: BLE001 — a crash is a wrong answer
+            return repr(e)
+    rc = (door(["maintain.py", "tick", "x/one", "--fleet"]),
+          door(["maintain.py", "tick", "--fleet", "--dry-run", "x/one"]))
+    sys.stderr = saved_err
     maintain.tick = saved_tick
+    t("cli-tick-a-bare-fleet-fails-loudly", ((2, 2), True, 2),
+      (rc, "--fleet needs a fleet id" in err.getvalue(), len(seen)))
     t("cli-tick-reads-each-fleet", [(["x/one", "y/two"], True, {"a": ["x/one", "X/One"], "b": ["x/one", "y/two"],
                                                                 "c": []}),
                                     (["x/one"], False, {"": ["x/one"]})], seen)
