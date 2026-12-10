@@ -9,7 +9,9 @@
 # stops it, sleeps it and wakes it.
 #
 # 1. Brings the member up (crew start), writes N MiB (default 256) into its
-#    guest, under ~/drill-deep-sleep, plus a ledger line under ~/duty, drains
+#    guest, under ~/drill-deep-sleep, plus a ledger line under ~/duty, checks
+#    a drain before a stop holds the guest's duty lock past its `box exec`
+#    (and that the hold is released on ask), drains
 #    it to the store (crew drain) and stops its box (box down: still ON DUTY,
 #    the state a member is in when the tick stopped it for idleness).
 # 2. Sleeps it now, through the guard's own hand (crew tick --sleep, the
@@ -71,6 +73,14 @@ inbox "mkdir -p ~/drill-deep-sleep && head -c $((FILL_MIB * 1048576)) /dev/urand
 inbox "mkdir -p ~/duty && printf '%s %s\n' 'drill/deep-sleep#1' '$MARK' >>~/duty/.seen-drill && echo ok" | grep -qx ok \
   && pass ledger-line || fail ledger-line "could not write ~/duty/.seen-drill"
 crewf disk trim "$BOX" >/dev/null 2>&1 || true
+# The hold a drain before a stop takes (#993 r2), across a real `box exec`:
+# the guest's duty lock is held after the exec returns, and released on ask.
+CREW_DRAIN_HOLD=1 crewf drain "$BOX" >/dev/null 2>&1 || true
+inbox 'flock -n ~/duty/.duty.lock true && echo free || echo held' | grep -qx held \
+  && pass drain-holds-the-duty-lock || fail drain-holds-the-duty-lock "the guest's duty lock is free after a holding drain (setsid/flock across box exec?)"
+# shellcheck disable=SC2016  # expands inside the box
+inbox 'f="${TMPDIR:-/tmp}/.crew-stop-hold"; [ -s "$f" ] && kill "$(cat "$f")"; rm -f "$f"; sleep 1; flock -n ~/duty/.duty.lock true && echo free' | grep -qx free \
+  && pass drain-hold-released || fail drain-hold-released "the guest's duty lock is still held after the release"
 crewf drain "$BOX" >/dev/null 2>&1 && pass drained || fail drained "crew drain $BOX failed"
 box down "$BOX" </dev/null >/dev/null 2>&1 || true
 [ "$(state)" = stopped ] && pass stopped || { fail stopped "the box is $(state)"; exit "$FAILS"; }

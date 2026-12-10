@@ -4134,6 +4134,97 @@ t p168-record-uses-post-once post_once "$r1"
 t p168-record-never-posts-raw 0 \
   "$(printf '%s\n' "$P_RECFN" | grep -v '^[[:space:]]*#' | grep -c 'issues/.*comments')"
 
+# --- the secrets gate (#993 r2) ----------------------------------------------
+# A wip/ ref goes to the bot's remote, often a PUBLIC fork: nothing
+# secret-shaped is ever pushed. Each case: the push refused (no wip ref on the
+# bare remote), rc 3, the path named on stderr and the secret never printed.
+# Tokens are assembled at run time so this file holds no token shape itself.
+P_GH_TOKEN="gh""p_$(printf 'A%.0s' $(seq 36))"
+P_NPM_TOKEN="np""m_$(printf 'b%.0s' $(seq 36))"
+p_secret_case() { # NAME -> sets P_SEC_RC P_SEC_ERR; P_WT already dirtied
+  P_SEC_RC=0
+  P_SEC_ERR="$(_wt_preserve "$P_WT" "build/$1" 2>&1 >/dev/null)" || P_SEC_RC=$?
+}
+_p168_fixture secret-env
+printf 'work\n' >"$P_WT/work.txt"
+printf 'GH_TOKEN=%s\n' "$P_GH_TOKEN" >"$P_WT/.env.local"
+p_secret_case secret-env
+t secret-env-local-refused 3 "$P_SEC_RC"
+t secret-env-local-nothing-pushed 0 "$(_p168_wip_refs "$P_BARE")"
+t secret-env-local-names-the-path 1 "$(grep -c 'secret-shaped path: .env.local' <<<"$P_SEC_ERR")"
+t secret-env-local-never-prints-it 0 "$(grep -c "$P_GH_TOKEN" <<<"$P_SEC_ERR")"
+_p168_fixture secret-npmrc
+printf '//registry.npmjs.org/:_authToken=%s\n' "$P_NPM_TOKEN" >"$P_WT/.npmrc"
+p_secret_case secret-npmrc
+t secret-npmrc-refused 3 "$P_SEC_RC"
+t secret-npmrc-nothing-pushed 0 "$(_p168_wip_refs "$P_BARE")"
+t secret-npmrc-names-the-path 1 "$(grep -c 'secret-shaped path: .npmrc' <<<"$P_SEC_ERR")"
+# The path half on its own: a secret-shaped file whose content has no token
+# shape (a password is not a pattern).
+_p168_fixture secret-pathonly
+printf 'DB_PASSWORD=hunter2\n' >"$P_WT/.env.production"
+p_secret_case secret-pathonly
+t secret-path-alone-refused 3 "$P_SEC_RC"
+t secret-path-alone-nothing-pushed 0 "$(_p168_wip_refs "$P_BARE")"
+t secret-path-alone-names-it 1 "$(grep -c 'secret-shaped path: .env.production' <<<"$P_SEC_ERR")"
+# The content half on its own: a token pasted into a TRACKED file whose name
+# is nothing special.
+_p168_fixture secret-pasted
+printf 'engine\ntoken: %s\n' "$P_GH_TOKEN" >"$P_WT/README.md"
+p_secret_case secret-pasted
+t secret-pasted-token-refused 3 "$P_SEC_RC"
+t secret-pasted-token-nothing-pushed 0 "$(_p168_wip_refs "$P_BARE")"
+t secret-pasted-token-names-the-file 1 "$(grep -c 'token-shaped content in: README.md' <<<"$P_SEC_ERR")"
+t secret-pasted-token-never-prints-it 0 "$(grep -c "$P_GH_TOKEN" <<<"$P_SEC_ERR")"
+# A private key block and an AWS key id, each in an ordinary file.
+_p168_fixture secret-key
+printf -- '-----BEGIN OPENSSH %s KEY-----\nabc\n' PRIVATE >"$P_WT/notes.txt"
+p_secret_case secret-key
+t secret-private-key-block-refused 3 "$P_SEC_RC"
+_p168_fixture secret-commit
+# Committed, not pushed: the capture's parent chain would carry it.
+printf 'k=%s\n' "$P_NPM_TOKEN" >"$P_WT/conf.txt"
+git -C "$P_WT" add conf.txt; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm conf
+printf 'more\n' >"$P_WT/more.txt"
+p_secret_case secret-commit
+t secret-in-an-unpushed-commit-refused 3 "$P_SEC_RC"
+t secret-in-an-unpushed-commit-names-it 1 "$(grep -c 'token-shaped content in: conf.txt' <<<"$P_SEC_ERR")"
+# What is not a secret still goes: an .env.example, and a doc that mentions a
+# token's prefix without a token's length.
+_p168_fixture secret-example
+printf 'GH_TOKEN=\n' >"$P_WT/.env.example"
+printf 'set GH_TOKEN=ghp_… in your shell\n' >"$P_WT/HOWTO.md"
+p_secret_case secret-example
+t secret-env-example-still-pushed 0 "$P_SEC_RC"
+t secret-env-example-on-the-remote 1 "$(_p168_wip_refs "$P_BARE")"
+t secret-env-example-carried ".env.example" "$(git -C "$P_BARE" ls-tree --name-only refs/heads/wip/build/secret-example -- .env.example)"
+# The builder's release path: refused for a secret, the tree is KEPT (never
+# forced), nothing recorded, and it says so once, path only.
+_p168_fixture secret-release
+printf 'GH_TOKEN=%s\n' "$P_GH_TOKEN" >"$P_WT/.env.local"
+P_LG="$P168/ledger-secret"
+P_SEC_LOG="$(log() { printf 'LOG %s\n' "$*"; }; _wt_release "$P_CLONE" o/r build/secret-release "$P_WT" 61 "$P_LG" 2>&1)" && r1=RELEASED || r1=kept
+t secret-release-keeps-the-tree kept "$r1"
+t secret-release-tree-still-there there "$([ -f "$P_WT/.env.local" ] && echo there || echo GONE)"
+t secret-release-pushes-nothing 0 "$(_p168_wip_refs "$P_BARE")"
+t secret-release-records-nothing 0 "$(grep -c 'o/r#61' "$P168_PO_CALLS")"
+t secret-release-says-why 1 "$(grep -c 'holds secret-shaped content (secret-shaped path: .env.local[;)]' <<<"$P_SEC_LOG")"
+t secret-release-never-prints-it 0 "$(grep -c "$P_GH_TOKEN" <<<"$P_SEC_LOG")"
+t secret-release-said-once 0 "$(log() { printf 'LOG %s\n' "$*"; }; _wt_release "$P_CLONE" o/r build/secret-release "$P_WT" 61 "$P_LG" 2>&1 | grep -c 'secret-shaped')"
+# The shapes, one by one.
+for P_SHAPE in .env .env.production .envrc id_rsa id_ed25519.pub server.pem tls.key cert.p12 a.pfx .netrc .pypirc aws_credentials.json db.kdbx .git-credentials .ssh/config .aws/config .config/gh/hosts.yml sub/.npmrc; do
+  _wt_secret_path "$P_SHAPE" && r1=secret || r1=MISSED
+  t "secret-shape-$P_SHAPE" secret "$r1"
+done
+for P_SHAPE in .env.example .env.sample .env.template README.md src/env.ts keyboard.ts; do
+  _wt_secret_path "$P_SHAPE" && r1=FLAGGED || r1=fine
+  t "secret-shape-not-$P_SHAPE" fine "$r1"
+done
+for P_TOK in "gh""o_$(printf 'c%.0s' $(seq 30))" "github_""pat_$(printf 'd%.0s' $(seq 30))" "sk-""ant-api03-$(printf 'e%.0s' $(seq 20))" "sk-""$(printf 'f%.0s' $(seq 32))" "xox""b-1234567890-abcdef" "AKI""A$(printf 'G%.0s' $(seq 16))"; do
+  grep -qE "$WT_TOKEN_RE" <<<"x=$P_TOK" && r1=token || r1=MISSED
+  t "secret-token-shape-${P_TOK:0:6}" token "$r1"
+done
+
 BIN_DIR="$P168_BIN_SAVED"
 # --- wiring (#45/#17) --------------------------------------------------------
 if grep -q 'statusCheckRollup' "$BMOD"; then r1=fetched; else r1=MISSING; fi

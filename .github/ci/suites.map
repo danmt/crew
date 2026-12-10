@@ -37,7 +37,7 @@ shared/lib/common/identity.sh	common,rehearsal-legs,rehearsal-notify,host-engine
 shared/lib/common/tick-health.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/tick-health,boot-gate,cli-lifecycle,cli-reset,cli-store
 shared/lib/common/*	full
 shared/lib/duty-triage.sh	triage,hygiene
-shared/lib/duty-builder.sh	builder,builder-flow,rehearsal-legs
+shared/lib/duty-builder.sh	builder,builder-flow,rehearsal-legs,cli-disk
 shared/lib/duty-review.sh	review
 shared/lib/duty-hygiene.sh	hygiene,triage
 shared/lib/duty-reaper.sh	reaper

@@ -1346,6 +1346,10 @@ shown as HELD in 'crew disk', until it reads back under.
   crew disk gate <box> [<what>]
                       rc 1 and the refusal when the pool would refuse growth
                       for <box>; the floor's start and wake ask it
+  crew disk restore-superseded <box>
+                      a deep sleeper whose wake found it had run without its
+                      memory (a sleep-diverged finding): its disk back to
+                      'armed', its memory written back from the store, awake
 
 Running guests are trimmed (fstrim -av, as the guest's root) every
 DISK_TRIM_HOURS (24; 0 is off) and before every snapshot crew cuts, so space a
@@ -4010,7 +4014,10 @@ cmd_host() {
     [ -n "$disk" ] && jq -e . >/dev/null 2>&1 <<<"$disk" || disk=null
     # Deep sleepers (#993 B2): [{box, since, reason, idle_seconds}], [] when none.
     local asleep; asleep="$(sleep_json 2>/dev/null)"; jq -e 'type == "array"' >/dev/null 2>&1 <<<"$asleep" || asleep='[]'
-    jq -n --arg rows "$rows" --argjson disk "$disk" --argjson asleep "$asleep" --argjson cpus "${cpus:-0}" --argjson mt "${mt:-0}" --argjson ma "${ma:-0}" \
+    # A deep sleep that failed or a wake that diverged (#993 r2):
+    # [{box, kind, since, reason, retry_at}], [] when none.
+    local strouble; strouble="$(sleep_trouble_json 2>/dev/null)"; jq -e 'type == "array"' >/dev/null 2>&1 <<<"$strouble" || strouble='[]'
+    jq -n --arg rows "$rows" --argjson disk "$disk" --argjson asleep "$asleep" --argjson strouble "$strouble" --argjson cpus "${cpus:-0}" --argjson mt "${mt:-0}" --argjson ma "${ma:-0}" \
       --arg pt "${pt:-}" --arg pu "${pu:-}" --arg pn "${pn:-}" --arg caps "$caps" '
       def bytes: if . == null or . == "?" or . == "-" then null else
         (capture("^(?<n>[0-9]+)(?<u>[A-Za-z]*)$") // null) as $m
@@ -4027,9 +4034,11 @@ cmd_host() {
                 grant: {cpu: ($c[0]|num), memory_bytes: ($c[1]|bytes), disk_bytes: ($c[2]|bytes)}},
          presets: {s: {cpu: 2, memory: "4GiB", disk: "30GiB"}, m: {cpu: 4, memory: "8GiB", disk: "60GiB"},
                    l: {cpu: 8, memory: "16GiB", disk: "120GiB"}, xl: {cpu: 16, memory: "32GiB", disk: "240GiB"}},
-         boxes: ($boxes | map(.box as $b | .asleep = any($asleep[]; .box == $b))),
+         boxes: ($boxes | map(.box as $b | .asleep = any($asleep[]; .box == $b)
+                 | .sleep_trouble = ([$strouble[] | select(.box == $b)] | first // null))),
          disk: $disk,
          asleep: $asleep,
+         sleep_trouble: $strouble,
          allotted: {all: {cpu: ([$boxes[].cpu // 0] | add // 0), memory_bytes: ([$boxes[].memory_bytes // 0] | add // 0), disk_bytes: ([$boxes[].disk_bytes // 0] | add // 0)},
                     running: {cpu: ([$boxes[] | select(.state == "running") | .cpu // 0] | add // 0), memory_bytes: ([$boxes[] | select(.state == "running") | .memory_bytes // 0] | add // 0)}}}'
     return 0
@@ -4115,6 +4124,13 @@ cmd_disk() {
       # the floor's starts ask this gate first, and only `crew start` wakes it.
       sleep_start_refusal "$1" "${2:-it is not started}" || return 1
       disk_growth_gate "$1" "${2:-it is not started}"
+      return ;;
+    restore-superseded)
+      shift
+      [ "$#" -eq 1 ] || usage_error "usage: crew disk restore-superseded <box>"
+      need_box
+      require_operator_config "crew disk restore-superseded"
+      sleep_restore_superseded "$1"
       return ;;
     --json) json=1; shift; [ "$#" -eq 0 ] || usage_error "usage: $(synopsis_of disk)" ;;
     "") : ;;
@@ -5570,7 +5586,9 @@ cmd_drain() {
   # reading twice is cheaper than being wrong about where the last read ended.
   # Through bxn, so the exec is the one call site it has always been; the
   # agent profile probe.sh accepts on stdin is not needed to read files.
-  record="$(bxn "$b" "export PROBE_FULL=1 PROBE_LOG_FROM=1
+  # CREW_DRAIN_HOLD=1, a drain right before a stop (#993 r2): the probe takes
+  # the box's duty lock first and keeps it until the stop ends the guest.
+  record="$(bxn "$b" "export PROBE_FULL=1 PROBE_LOG_FROM=1${CREW_DRAIN_HOLD:+ PROBE_HOLD_LOCK=1}
 $(cat "$CREW_ROOT/fleet-floor/server/probe.sh")" 2>/dev/null | tr -d '\r')" || rc=$?
   if [ "$rc" -ne 0 ] || [ -z "$record" ]; then
     store_py fail --box "$b" --note "drain: box did not answer" >/dev/null 2>&1 || true
@@ -5582,7 +5600,15 @@ $(cat "$CREW_ROOT/fleet-floor/server/probe.sh")" 2>/dev/null | tr -d '\r')" || r
   printf '%s\n' "$record" | store_py ingest --box "$b" "${ident[@]}" || return
   # What a deep sleep needs to know of it (#993): when, and whether any tree
   # held work nowhere else.
-  sleep_note_drain "$b" "$(sed -n 's/^::dirtytrees //p' <<<"$record" | head -1)" || true
+  sleep_note_drain "$b" "$(sed -n 's/^::dirtytrees //p' <<<"$record" | head -1)" \
+    "$(sed -n 's/^::lockheld //p' <<<"$record" | head -1)" || true
+}
+
+# drain_hold_release BOX — a drain that held the duty lock for a stop that
+# is not coming: the guest's holder goes, and its duties run again.
+drain_hold_release() {
+  # shellcheck disable=SC2016  # expands inside the box
+  bxn "$1" 'f="${TMPDIR:-/tmp}/.crew-stop-hold"; [ -s "$f" ] && kill "$(cat "$f")" 2>/dev/null; rm -f "$f"' </dev/null >/dev/null 2>&1 || true
 }
 
 # --- The host tick (#759) -----------------------------------------------------
@@ -5987,7 +6013,7 @@ tick_run() { # DRY_RUN
             echo "  $name: $intent — would be drained and stopped"
           elif [ "$intent" = off-duty ]; then
             if unhire_finish "$name"; then stopped=$((stopped + 1)); running=$((running - 1)); fi
-          elif ! ( cmd_drain "$name" ) >/dev/null 2>&1; then
+          elif ! ( CREW_DRAIN_HOLD=1 cmd_drain "$name" ) >/dev/null 2>&1; then
             echo "  $name: stopped by the operator — drain failed; not stopping a box whose evidence the store does not hold"
           elif box down "$name" </dev/null; then
             sleep_note_stop "$name" 1
@@ -6163,11 +6189,11 @@ tick_run() { # DRY_RUN
           if [ "$dry" -eq 0 ]; then
             # In a subshell: a drain that dies (`die`) ends the drain, never
             # the tick for every member after this one.
-            if ! ( cmd_drain "$name" ) >/dev/null 2>&1; then
+            if ! ( CREW_DRAIN_HOLD=1 cmd_drain "$name" ) >/dev/null 2>&1; then
               echo "  $name: drain failed — not stopping a box whose evidence the store does not hold"
               continue
             fi
-            box down "$name" </dev/null || { echo "  $name: stop FAILED"; continue; }
+            box down "$name" </dev/null || { drain_hold_release "$name"; echo "  $name: stop FAILED"; continue; }
             sleep_note_stop "$name" 1
             sched_awake_drop "$name"
           fi
@@ -6257,10 +6283,11 @@ tick_admit() {
   tick_conf_knobs
   why="$(sed -n 's/^why //p' "$p" | head -1)"
   echo "  $name: starting why=$why"
+  if sleep_diverged "$name"; then echo "  $name: not started — its last wake diverged (crew disk restore-superseded $name)"; sched_awake_drop "$name"; return 1; fi
   local boot0; boot0="$(date +%s)"
   # The box's sleep lock across the start (#993): a deep sleep of it that is
   # under way finishes first, and one that comes after reads it running.
-  if ! sleep_lock "$name" 120; then echo "  $name: not started — a deep sleep of it is in progress; next pass"; sched_awake_drop "$name"; return 1; fi
+  if ! sleep_lock "$name" "${SLEEP_START_LOCK_WAIT_S:-120}"; then echo "  $name: not started — a deep sleep of it is in progress; next pass"; sched_awake_drop "$name"; return 1; fi
   if ! box start "$name" </dev/null; then sleep_unlock; echo "  $name: start FAILED"; sched_awake_drop "$name"; return 1; fi
   sleep_unlock
   if ! tick_box_ready "$name" "$HOST_TICK_READY_S"; then
@@ -6317,7 +6344,10 @@ tick_admit() {
 # `crew disk gate` and are refused while a sleep holds it); the stop is read
 # again under it before the restore.
 #
-# rc 0 asleep · 1 refused or failed (said). Run by sleep_pass, never by hand.
+# rc 0 asleep · 1 refused or failed (said; a failed boot-to-drain is stamped,
+# and not tried again for DEEP_SLEEP_RETRY_AFTER) · 3 skipped this pass (the
+# start to drain it does not fit the memory budget). Run by sleep_pass, never
+# by hand.
 tick_sleep() {
   local name="$1" why="${2:-idle}" idle="${3:-0}" intent
   case "$idle" in ''|*[!0-9]*) idle=0 ;; esac
@@ -6348,34 +6378,52 @@ tick_sleep_locked() {
     return 1
   fi
   if ! sleep_drain_fresh "$name"; then
+    # The start is weighed like the tick's admission: a host short of the
+    # memory it takes is not asked for it, and the member waits for a pass
+    # that has the room (rc 3: skipped, not failed).
+    local short
+    if ! short="$(sched_start_fits "$name" "$CONFIG_DIR")"; then
+      echo "  $name: not deep-slept this pass — its last stop was not a clean drain, and the start to drain it does not fit ($short)"
+      return 3
+    fi
     echo "  $name: its last stop was not a clean drain — started to preserve its trees and drain it before it sleeps"
     if ! box start "$name" </dev/null >/dev/null 2>&1; then
+      sleep_failed_note "$name" "the start to drain it failed"
       echo "  $name: not deep-slept — the start to drain it failed; it is as it was"
       return 1
     fi
     if ! wait_box_free_kb "$name" >/dev/null; then
       box down "$name" </dev/null >/dev/null 2>&1 || true
+      sleep_failed_note "$name" "its guest did not answer to be drained"
       echo "  $name: not deep-slept — its guest did not answer to be drained; stopped again, as it was"
       return 1
     fi
     out="$(bxn "$name" "$(cat "$CREW_ROOT/shared/lib/host/sleep-preserve.sh")" 2>&1 | tr -d '\r')" || rc=$?
     if [ "$rc" -ne 0 ] || [ "$(tail -1 <<<"$out" | cut -d' ' -f1)" != preserved ]; then
       box down "$name" </dev/null >/dev/null 2>&1 || true
-      echo "  $name: not deep-slept — its trees could not all be preserved (rc $rc): $(grep '^FAILED' <<<"$out" | head -3 | paste -sd';' - | cut -c1-400); stopped again, as it was"
+      local fails; fails="$(grep '^FAILED' <<<"$out" | head -3 | paste -sd';' - | cut -c1-400)"
+      sleep_failed_note "$name" "its trees could not all be preserved: ${fails:-rc $rc}"
+      echo "  $name: not deep-slept — its trees could not all be preserved (rc $rc): $fails; stopped again, as it was (not tried again for $(policy_value DEEP_SLEEP_RETRY_AFTER))"
       return 1
     fi
-    grep '^preserved /' <<<"$out" | sed "s/^/  $name: /" || true
-    if ! ( cmd_drain "$name" ) >/dev/null 2>&1; then
+    grep -E '^(preserved|dropped) /' <<<"$out" | sed "s/^/  $name: /" || true
+    # The drain takes the duty lock and keeps it to the stop: no duty runs
+    # between what it counts and the restore.
+    if ! ( CREW_DRAIN_HOLD=1 cmd_drain "$name" ) >/dev/null 2>&1; then
       box down "$name" </dev/null >/dev/null 2>&1 || true
+      sleep_failed_note "$name" "its drain to the store failed"
       echo "  $name: not deep-slept — its drain to the store failed; stopped again, as it was"
       return 1
     fi
-    read -r pstate _ <<<"$(drain_probe "$name")"
-    if [ "$pstate" != idle ]; then
-      echo "  $name: not deep-slept — a duty took its lock after the drain ($pstate); left running, the host tick stops it when it is idle"
+    if ! sleep_drain_held "$name"; then
+      drain_hold_release "$name"
+      sleep_failed_note "$name" "a duty took its lock after its trees were preserved"
+      echo "  $name: not deep-slept — a duty took its lock after its trees were preserved; left running, the host tick stops it when it is idle"
       return 1
     fi
     if ! box down "$name" </dev/null >/dev/null 2>&1; then
+      drain_hold_release "$name"
+      sleep_failed_note "$name" "drained, but the stop failed"
       echo "  $name: not deep-slept — drained, but the stop FAILED; the host tick stops it when it is idle"
       return 1
     fi
@@ -6410,6 +6458,7 @@ tick_sleep_locked() {
     return 1
   fi
   rm -f "$(sleep_dir)/clean/$name" 2>/dev/null || true
+  sleep_failed_clear "$name"
   if ! sleep_record "$name" "$why" "$idle"; then
     echo "  $name: deep-slept, but its record could not be written under $(sleep_dir) — it wakes like a reset box: crew reset $name writes its memory back"
     return 1
@@ -6425,33 +6474,89 @@ tick_sleep_locked() {
 sleep_wake_finish() {
   local name="$1" line since
   sleep_is_asleep "$name" || return 0
+  if sleep_diverged "$name"; then
+    echo "  $name: still diverged from its memory — nothing written back; crew disk restore-superseded $name"
+    return 1
+  fi
   line="$(sleep_line "$name")"; since="${line%% *}"
   pool_fanout "$name" all "wake" || true
-  local rc=0 keep
+  local rc=0
   reset_restore_memory "$name" sleep || rc=$?
   if [ "$rc" -eq 2 ]; then
-    # It ran without the store's memory (a start the write-back did not
-    # follow in time). What it has is newer and is kept; the store's copy is
-    # set aside on the host, never written over it, and the hold is lifted so
-    # its pulls land again.
-    keep="$(sleep_dir)/superseded/$name-$(date -u +%Y%m%dT%H%M%SZ)"
-    if mkdir -p "$keep" && store_py export --box "$name" --dir "$keep" >/dev/null 2>&1; then
-      echo "  $name: the store's memory from before its sleep is kept on the host at $keep (not written over newer state)"
-    else
-      echo "  $name: woke from deep sleep, but its memory could not be set aside at $keep — still asleep and held; the next start retries"
-      return 1
-    fi
-    store_py memory-release --box "$name" >/dev/null 2>&1 || true
+    sleep_wake_diverged "$name"
+    return 1
   elif [ "$rc" -ne 0 ]; then
     echo "  $name: woke from deep sleep, but its memory did not come back from the store (above) — still asleep; the next start retries the write-back"
     return 1
   fi
   sleep_clear "$name"
-  if [ "$rc" -eq 2 ]; then
-    echo "  $name: awake from deep sleep (asleep since $(date -u -d "@$since" +%Y-%m-%dT%H:%MZ 2>/dev/null || echo '?')) — re-cloned from $RESET_LABEL; it ran before its memory came back, so it keeps what it has"
-    return 0
-  fi
   echo "  $name: awake from deep sleep (asleep since $(date -u -d "@$since" +%Y-%m-%dT%H:%MZ 2>/dev/null || echo '?')) — re-cloned from $RESET_LABEL, its memory written back before its first duty"
+}
+
+# sleep_wake_diverged BOX — the write-back found BOX had already run a duty
+# from its checkpoint, without its memory (#993 r2): a start the write-back
+# did not follow within the marker's grace. What it has is NOT newer than the
+# store's in any sense that counts — it is the checkpoint plus a duty run
+# blind, not derived from the memory it slept with — so the store's copy stays
+# authoritative and held, and nothing is written over either:
+#
+#   - its trees are pushed as wip/ refs (sleep-preserve.sh), best effort;
+#   - what it ran with (its ~/duty state, trees and logs aside) is set aside on
+#     the host under <state>/sleep/superseded/;
+#   - it is stopped, still asleep, and marked diverged: its wakes are held, and
+#     the sentinel shows a sleep-diverged finding, until the operator runs
+#     `crew disk restore-superseded BOX`.
+sleep_wake_diverged() {
+  local name="$1" keep pres prc=0
+  keep="$(sleep_dir)/superseded/$name-$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir -p "$keep" 2>/dev/null || true
+  pres="$(bxn "$name" "$(cat "$CREW_ROOT/shared/lib/host/sleep-preserve.sh")" 2>&1 | tr -d '\r')" || prc=$?
+  printf '%s\n' "$pres" >"$keep/preserve.out" 2>/dev/null || true
+  # shellcheck disable=SC2016  # expands inside the box
+  bxn "$name" 'tar -C "$HOME/duty" -cf - --exclude=./trees --exclude=./work --exclude=./logs --exclude=./lib . 2>/dev/null' \
+    >"$keep/box-duty.tar" 2>/dev/null </dev/null || true
+  box down "$name" </dev/null >/dev/null 2>&1 || true
+  sleep_diverged_note "$name" "$keep"
+  echo "  $name: NOT awake — its own duty ran from its checkpoint before its memory came back (its .memory-pending was gone), so what it has is not derived from the store's. The store's memory stays authoritative and held; the box is stopped again, still asleep, and its wakes are held."
+  if [ "$prc" -eq 0 ] && [ "$(tail -1 <<<"$pres" | cut -d' ' -f1)" = preserved ]; then
+    echo "  $name: its trees are on its remote as wip/ refs ($(tail -1 <<<"$pres")); what it ran with is set aside at $keep"
+  else
+    echo "  $name: its trees could NOT all be pushed (see $keep/preserve.out) — it is left as it is; what it ran with is set aside at $keep"
+  fi
+  echo "  $name: recover with: crew disk restore-superseded $name (its disk back to $RESET_LABEL, the store's memory written back, awake)"
+}
+
+# sleep_restore_superseded BOX — the operator's way out of a diverged wake:
+# BOX's disk goes back to its checkpoint (which carries .memory-pending), and
+# it is started the way `crew start` wakes a sleeper, so the store's memory is
+# written back before its first duty. Refused while its trees could not be
+# pushed: that disk still holds work no remote has.
+sleep_restore_superseded() {
+  local name="$1" at keep st
+  box_exists "$name" || die "no box named '$name' — 'crew status' lists the roster"
+  [ "$(intent_of "$name")" != off-duty ] || die "$name is off duty — 'crew hire $name' puts it back on duty"
+  tick_conf_knobs
+  sleep_diverged "$name" || { echo "  $name: nothing to restore — its last wake did not diverge"; return 0; }
+  read -r at keep <"$(sleep_dir)/diverged/$name"
+  if [ -r "$keep/preserve.out" ] && [ "$(tail -1 "$keep/preserve.out" | cut -d' ' -f1)" != preserved ]; then
+    echo "  $name: REFUSED — its trees could not all be pushed when its wake diverged ($keep/preserve.out); its disk still holds work no remote has. Push or discard it (crew start is held; box exec $name), then remove $keep/preserve.out and run this again"
+    return 1
+  fi
+  st="$(box_state "$name")"
+  [ "$st" = stopped ] || { echo "  $name: REFUSED — its box is $st; crew stop $name first"; return 1; }
+  sleep_lock "$name" 120 || { echo "  $name: REFUSED — a deep sleep or a start of it holds its lock; try again in a minute"; return 1; }
+  if ! box restore "$name" "$RESET_LABEL" --force </dev/null >/dev/null 2>&1; then
+    sleep_unlock
+    echo "  $name: the restore to $RESET_LABEL did not take — nothing changed; still diverged"
+    return 1
+  fi
+  sleep_unlock
+  sleep_diverged_clear "$name"
+  echo "  $name: its disk is back to $RESET_LABEL; waking it with the store's memory"
+  # As `crew start` wakes it: on duty again, or held if it does not come up.
+  intent_clear "$name"
+  member_bring_up "$name" || { intent_set "$name" stopped; echo "  $name: held again — it did not come up"; return 1; }
+  echo "  $name: on duty — the host tick wakes it when its board has work"
 }
 
 # tick_evict BOX — stop an idle BOX to make room for a better-ranked candidate
@@ -6465,8 +6570,8 @@ tick_evict() {
     return 3
   fi
   echo "  $name: stopping to make room (drained to the store first)"
-  ( cmd_drain "$name" ) >/dev/null 2>&1 || { echo "  $name: drain failed — not stopped for room"; return 1; }
-  box down "$name" </dev/null || { echo "  $name: stop FAILED"; return 1; }
+  ( CREW_DRAIN_HOLD=1 cmd_drain "$name" ) >/dev/null 2>&1 || { echo "  $name: drain failed — not stopped for room"; return 1; }
+  box down "$name" </dev/null || { drain_hold_release "$name"; echo "  $name: stop FAILED"; return 1; }
   sleep_note_stop "$name" 1
   rm -f -- "$(TICK_DIGEST_DIR)/$name".*.digest
   return 0
@@ -6631,7 +6736,7 @@ member_kill()   { box incus "$1" -- stop --force </dev/null; }
 # so, and the operator's Force stop is the way to end it.
 member_stop_now() {
   local b="$1" drained=1
-  ( cmd_drain "$b" ) >/dev/null 2>&1 || drained=0
+  ( CREW_DRAIN_HOLD=1 cmd_drain "$b" ) >/dev/null 2>&1 || drained=0
   [ "$drained" -eq 1 ] || echo "  $b: its evidence could not be drained first — the store keeps what it had"
   if box down "$b" </dev/null >/dev/null 2>&1; then
     sleep_note_stop "$b" "$drained"
@@ -6666,6 +6771,10 @@ member_bring_up() {
   case "$st" in
     frozen) member_thaw "$b" || { echo "  $b: it was frozen, and the thaw FAILED"; return 1; } ;;
     stopped)
+      if sleep_diverged "$b"; then
+        echo "  $b: REFUSED — its last wake from deep sleep found it had run without its memory; crew disk restore-superseded $b wakes it with the store's"
+        return 1
+      fi
       # The disk guard (#993): on duty, but not started past the critical
       # mark — the host tick starts it once the pool is back under.
       if ! disk_growth_gate "$b" "it is not started now"; then
@@ -6674,7 +6783,7 @@ member_bring_up() {
       fi
       sched_start_note "$b"
       # Under the box's sleep lock, as the tick's admission starts it (#993).
-      sleep_lock "$b" 120 || { echo "  $b: not started — a deep sleep of it is in progress; try again in a minute"; return 1; }
+      sleep_lock "$b" "${SLEEP_START_LOCK_WAIT_S:-120}" || { echo "  $b: not started — a deep sleep of it is in progress; try again in a minute"; return 1; }
       box start "$b" </dev/null || { sleep_unlock; echo "  $b: start FAILED"; return 1; }
       sleep_unlock
       tick_box_ready "$b" "$HOST_TICK_READY_S" || { echo "  $b: started, but its guest did not answer within ${HOST_TICK_READY_S}s"; return 1; } ;;
@@ -7346,6 +7455,15 @@ cmd_status() {
       read -r _sl_since _sl_why _sl_idle <<<"$(sleep_line "$b")"
       echo "deep sleep: asleep since $(date -u -d "@$_sl_since" +%Y-%m-%dT%H:%MZ 2>/dev/null || echo '?') ($_sl_why, idle $(sleep_human "${_sl_idle:-0}") then) — its disk is back to $RESET_LABEL and its memory held in the store; it wakes on its next work"
     fi
+    if sleep_diverged "$b"; then
+      echo "deep sleep: DIVERGED — its last wake found it had run without its memory (the store's is kept and held); crew disk restore-superseded $b"
+    fi
+    if [ -s "$(sleep_dir)/failed/$b" ]; then
+      local _sf_at _sf_why _sf_hold
+      read -r _sf_at _sf_why <"$(sleep_dir)/failed/$b"
+      _sf_hold="$(sleep_failed_hold "$b" 2>/dev/null)" || _sf_hold=""
+      echo "deep sleep: last attempt FAILED at $(date -u -d "@$_sf_at" +%Y-%m-%dT%H:%MZ 2>/dev/null || echo '?') — $_sf_why; ${_sf_hold:+not tried again until $(date -u -d "@${_sf_hold#* }" +%Y-%m-%dT%H:%MZ 2>/dev/null || echo '?')}${_sf_hold:-tried again on the next pass}"
+    fi
     case "$state" in
       current)
         echo "integrity: current — every engine file is what ${recorded:-this install} shipped" ;;
@@ -7915,7 +8033,7 @@ upgrade_back_to_sleep() { # NAME
   fi
   # In a subshell: a drain that dies ends the drain, never the upgrade of the
   # members after this one.
-  if ! ( cmd_drain "$name" ) >/dev/null 2>&1; then
+  if ! ( CREW_DRAIN_HOLD=1 cmd_drain "$name" ) >/dev/null 2>&1; then
     echo "  $name: left running — its drain to the store failed, and a box whose evidence the store does not hold is not stopped"
     return 0
   fi

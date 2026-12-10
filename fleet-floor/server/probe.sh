@@ -342,7 +342,30 @@ echo "::logend"
 #
 # A file whose last line has no newline gets one, so `::fileend` never lands
 # on the same line as the file's last byte.
+#
+# PROBE_HOLD_LOCK=1 (a drain right before a stop, #993 r2) takes the box's
+# duty lock FIRST and keeps it, in a process of its own, until the stop ends
+# the guest (or PROBE_HOLD_S, 300s, passes): no duty can start between what
+# this reads and the stop, so a clean count here is still true at the stop.
+# `::lockheld 1` says it was taken; 0 that a duty held it (or no flock), and
+# the host proves nothing from this drain.
 if [ "${PROBE_FULL:-0}" = 1 ]; then
+  if [ "${PROBE_HOLD_LOCK:-0}" = 1 ]; then
+    held=0
+    hold="${TMPDIR:-/tmp}/.crew-stop-hold"
+    rm -f "$hold" 2>/dev/null || :
+    if command -v flock >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1; then
+      # shellcheck disable=SC2016  # $$ is the holder's own pid
+      setsid flock -n "$DUTY_DIR/.duty.lock" sh -c 'echo $$ >"$1"; exec sleep "$2"' _ "$hold" "${PROBE_HOLD_S:-300}" \
+        </dev/null >/dev/null 2>&1 &
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -s "$hold" ] && { held=1; break; }
+        kill -0 "$!" 2>/dev/null || break
+        sleep 0.2
+      done
+    fi
+    emit lockheld "$held"
+  fi
   probe_file() { # NAME PATH
     echo "::filestart $1"
     tr -d '\r' <"$2" 2>/dev/null || :
@@ -366,15 +389,22 @@ if [ "${PROBE_FULL:-0}" = 1 ]; then
     statefiles="$statefiles ${sf##*/}"
   done
   emit statefiles "${statefiles# }"
-  # Worktrees holding work nowhere else (#993): uncommitted or untracked
-  # changes, or a branch with commits no remote ref has. A deep sleep restores
+  # Work held nowhere else (#993): in every worktree under trees/ and clone
+  # under work/, uncommitted or untracked changes, a git operation in
+  # progress, or a HEAD (on a branch or detached) with commits no remote ref
+  # has; and in each of their repositories, every stash entry and every local
+  # branch checked out nowhere that no remote ref has. A deep sleep restores
   # the disk to its checkpoint, so the host sleeps a box straight from its
   # last drain only when that drain counted none. -1 is "could not tell",
-  # which the host reads as dirty.
+  # which the host reads as dirty. shared/lib/host/sleep-preserve.sh pushes
+  # exactly what this counts.
   dirty=0
   if command -v git >/dev/null 2>&1; then
-    for wt in "$DUTY_DIR"/trees/*/*; do
+    commons=""
+    for wt in "$DUTY_DIR"/trees/*/* "$DUTY_DIR"/work/*; do
       [ -e "$wt/.git" ] || continue
+      c="$(cd "$wt" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || c=""
+      case " $commons " in *" $c "*) ;; *) [ -z "$c" ] || commons="$commons $c" ;; esac
       if ! st="$(git -C "$wt" status --porcelain 2>/dev/null)"; then dirty=-1; break; fi
       if [ -n "$st" ]; then dirty=$((dirty + 1)); continue; fi
       # A merge, rebase, cherry-pick or revert in progress is work in flight
@@ -384,12 +414,28 @@ if [ "${PROBE_FULL:-0}" = 1 ]; then
         if (cd "$wt" 2>/dev/null && p="$(git rev-parse --git-path "$op" 2>/dev/null)" && [ -e "$p" ]); then st=op; break; fi
       done
       if [ -n "$st" ]; then dirty=$((dirty + 1)); continue; fi
-      if git -C "$wt" symbolic-ref -q HEAD >/dev/null 2>&1 \
+      if git -C "$wt" rev-parse -q --verify HEAD >/dev/null 2>&1 \
          && [ -n "$(git -C "$wt" rev-list -1 HEAD --not --remotes 2>/dev/null || echo unknown)" ]; then
         dirty=$((dirty + 1))
       fi
     done
-  elif [ -d "$DUTY_DIR/trees" ]; then
+    if [ "$dirty" -ge 0 ]; then
+      for c in $commons; do
+        while read -r sha; do
+          [ -n "$sha" ] || continue
+          [ -z "$(git --git-dir="$c" rev-list -1 "$sha" --not --remotes 2>/dev/null || echo unknown)" ] || dirty=$((dirty + 1))
+        done <<EOF
+$(git --git-dir="$c" log -g --format=%H refs/stash 2>/dev/null)
+EOF
+        while read -r b where; do
+          { [ -n "$b" ] && [ -z "${where:-}" ]; } || continue
+          [ -z "$(git --git-dir="$c" rev-list -1 "refs/heads/$b" --not --remotes 2>/dev/null || echo unknown)" ] || dirty=$((dirty + 1))
+        done <<EOF
+$(git --git-dir="$c" for-each-ref --format='%(refname:short) %(worktreepath)' refs/heads 2>/dev/null)
+EOF
+      done
+    fi
+  elif [ -d "$DUTY_DIR/trees" ] || [ -d "$DUTY_DIR/work" ]; then
     dirty=-1
   fi
   emit dirtytrees "$dirty"

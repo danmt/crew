@@ -48,8 +48,11 @@
 #   DEEP_SLEEP_PER_PASS       2      at most this many members deep-slept per host pass
 #   DEEP_SLEEP_WAKES_PER_PASS 1      at most this many sleepers woken per host pass,
 #                                     so a fleet waking at once is spread out
+#   DEEP_SLEEP_RETRY_AFTER    24h    a member whose deep sleep failed (its trees
+#                                     could not be preserved, its drain failed) is
+#                                     not tried again for this long; 0 is every pass
 
-POLICY_KEYS="HOST_MEMORY_RESERVE HOST_MEMORY_RESERVE_PCT HOST_CPU_RATIO_PCT HOST_DISK_RESERVE HOST_MAX_RUNNING HOST_SHARES HOST_AGING_TICKS HOST_MIN_STAY_TICKS HOST_LIMITED_RETRY_S PLANNER_AUTONOMY PLANNER_PLAN_HOUR TRUSTED_MINTERS MECHANIC_AUTONOMY FLEET_DAILY_TOKENS DISK_WARN_PCT DISK_CRITICAL_PCT DISK_TRIM_HOURS DEEP_SLEEP_AFTER DEEP_SLEEP_WARN_AFTER DEEP_SLEEP_PER_PASS DEEP_SLEEP_WAKES_PER_PASS"
+POLICY_KEYS="HOST_MEMORY_RESERVE HOST_MEMORY_RESERVE_PCT HOST_CPU_RATIO_PCT HOST_DISK_RESERVE HOST_MAX_RUNNING HOST_SHARES HOST_AGING_TICKS HOST_MIN_STAY_TICKS HOST_LIMITED_RETRY_S PLANNER_AUTONOMY PLANNER_PLAN_HOUR TRUSTED_MINTERS MECHANIC_AUTONOMY FLEET_DAILY_TOKENS DISK_WARN_PCT DISK_CRITICAL_PCT DISK_TRIM_HOURS DEEP_SLEEP_AFTER DEEP_SLEEP_WARN_AFTER DEEP_SLEEP_PER_PASS DEEP_SLEEP_WAKES_PER_PASS DEEP_SLEEP_RETRY_AFTER"
 
 policy_file() {
   if [ -n "${CREW_HOST_CONF:-}" ]; then printf '%s\n' "$CREW_HOST_CONF"
@@ -76,6 +79,7 @@ policy_default() {
     DEEP_SLEEP_WARN_AFTER) echo 24h ;;
     DEEP_SLEEP_PER_PASS) echo 2 ;;
     DEEP_SLEEP_WAKES_PER_PASS) echo 1 ;;
+    DEEP_SLEEP_RETRY_AFTER) echo 24h ;;
     *) echo "" ;;
   esac
 }
@@ -103,7 +107,7 @@ policy_valid() {
     PLANNER_PLAN_HOUR) [[ "$v" =~ ^([01][0-9]|2[0-3])$ ]] ;;
     DISK_WARN_PCT|DISK_CRITICAL_PCT) [[ "$v" =~ ^[1-9][0-9]?$ ]] ;;
     DISK_TRIM_HOURS) [[ "$v" =~ ^[0-9]{1,4}$ ]] ;;
-    DEEP_SLEEP_AFTER|DEEP_SLEEP_WARN_AFTER) [[ "$v" =~ ^(0|[1-9][0-9]{0,3}[dh])$ ]] ;;
+    DEEP_SLEEP_AFTER|DEEP_SLEEP_WARN_AFTER|DEEP_SLEEP_RETRY_AFTER) [[ "$v" =~ ^(0|[1-9][0-9]{0,3}[dh])$ ]] ;;
     DEEP_SLEEP_PER_PASS) [[ "$v" =~ ^[0-9]{1,2}$ ]] ;;
     DEEP_SLEEP_WAKES_PER_PASS) [[ "$v" =~ ^[1-9][0-9]?$ ]] ;;
     TRUSTED_MINTERS) [ -z "$v" ] || [[ "$v" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?(,[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?)*$ ]] ;;
@@ -185,6 +189,7 @@ policy_hint() {
     DISK_WARN_PCT|DISK_CRITICAL_PCT) echo "1 to 99, percent of the storage pool used" ;;
     DISK_TRIM_HOURS) echo "a whole number of hours, 0 for off" ;;
     DEEP_SLEEP_AFTER|DEEP_SLEEP_WARN_AFTER) echo "days or hours like 7d or 36h, 0 for off" ;;
+    DEEP_SLEEP_RETRY_AFTER) echo "days or hours like 24h or 2d, 0 for every pass" ;;
     DEEP_SLEEP_PER_PASS) echo "0 to 99 members a pass, 0 for none" ;;
     DEEP_SLEEP_WAKES_PER_PASS) echo "1 to 99 sleepers a pass" ;;
     TRUSTED_MINTERS) echo "GitHub logins, comma-separated" ;;

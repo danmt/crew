@@ -1151,6 +1151,74 @@ _wt_commit() { # $1=path $2=tree $3=parent $4=message -> commit sha
     commit-tree "$2" -p "$3" -m "$4" 2>/dev/null
 }
 
+# --- the secrets gate (#993 r2) ----------------------------------------------
+#
+# A wip/ ref goes to the bot's remote, and that is often a PUBLIC fork. The
+# capture is `add -A` filtered only by .gitignore, so an untracked .env.local
+# or .npmrc not in it would ride along. Before any push, what the push would
+# publish is read twice:
+#
+#   - its NEW paths (untracked, or added since HEAD) against the shapes
+#     secrets live in (_wt_secret_path), and
+#   - every added line against the shapes tokens take (WT_TOKEN_RE). The
+#     shapes are anchored on their prefix and need the length a real one has,
+#     so a doc saying "ghp_…" is not one.
+#
+# A hit is never pushed: the preservation fails, which is what keeps the
+# builder's release from forcing the tree away and a deep sleep from taking
+# the box. The hit is named by PATH only — the secret itself is never printed.
+WT_TOKEN_RE='gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{36}|sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----'
+
+# _wt_secret_path PATH — 0 when PATH (repo-relative) is a place secrets live.
+_wt_secret_path() {
+  local p="${1,,}" b
+  b="${p##*/}"
+  case "/$p" in */.ssh/*|*/.aws/*|*/.config/gh/*) return 0 ;; esac
+  case "$b" in
+    .env.example|.env.sample|.env.template) return 1 ;;
+    .env*|*.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*|id_ecdsa*|.npmrc|.netrc|.pypirc|*credentials*|*.kdbx) return 0 ;;
+  esac
+  return 1
+}
+
+# _wt_secret_hits PATH SPEC… — what a push from PATH would publish, read for
+# secrets. A SPEC is `A..B` (the diff between two trees or commits) or
+# `log:SHA` (every commit of SHA no remote ref has, merges against their first
+# parent, so a stash's index and untracked commits are read too). Prints one
+# line per hit, naming the path and never the content; prints "unscanned …"
+# and counts as a hit when git could not answer. rc 0 hits (said) · 1 clean.
+_wt_secret_hits() {
+  local path="$1" spec hits="" names patch_hits f; shift
+  for spec in "$@"; do
+    local -a range=()
+    case "$spec" in
+      log:*) range=(log --no-renames --diff-merges=first-parent --format= "${spec#log:}" --not --remotes) ;;
+      *..*) range=(diff-tree -r --no-renames "${spec%%..*}" "${spec#*..}") ;;
+      *) continue ;;
+    esac
+    if ! names="$(git -C "$path" -c core.quotepath=off "${range[@]}" --diff-filter=A --name-only 2>/dev/null)"; then
+      hits="${hits}unscanned: git could not list what $spec adds"$'\n'; continue
+    fi
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      ! _wt_secret_path "$f" || hits="${hits}secret-shaped path: $f"$'\n'
+    done <<<"$names"
+    # One stream, each added line tagged with its file; only the file names
+    # of matching lines come out of the pipe.
+    if ! patch_hits="$(set -o pipefail; git -C "$path" -c core.quotepath=off "${range[@]}" -p --no-color --no-ext-diff 2>/dev/null \
+      | awk '/^\+\+\+ /{ f = substr($0, 5); sub(/^b\//, "", f); next } /^\+/{ print f "\t" substr($0, 2) }' \
+      | { grep -E "	.*($WT_TOKEN_RE)" || true; } | cut -f1 | sort -u)"; then
+      hits="${hits}unscanned: git could not read what $spec adds"$'\n'; continue
+    fi
+    while IFS= read -r f; do
+      [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
+    done <<<"$patch_hits"
+  done
+  [ -n "$hits" ] || return 1
+  printf '%s' "$hits" | sort -u
+  return 0
+}
+
 # _wt_preserve PATH BRANCH — capture PATH's uncommitted content and push it as
 # `wip/BRANCH`. Prints "<remote> <ref> <sha> <url> <staged-sha-or-dash>" and
 # returns 0 ONLY once the remote has it; every other path returns nonzero, which
@@ -1186,6 +1254,15 @@ _wt_preserve() {
   rm -f "$idx"
   [ -n "${tree:-}" ] || return 1
   idx_tree="$(_wt_index_tree "$path")" || return 1
+  # Never publish a secret (#993 r2): the capture, the staged snapshot and the
+  # commits under them no remote has are what this push would carry. A hit
+  # fails the preservation — no push, so no force — and goes to stderr, path
+  # only. rc 3 says "refused for a secret" to a caller that tells them apart.
+  local secret_hits
+  if secret_hits="$(_wt_secret_hits "$path" "$head_tree..$tree" "$head_tree..$idx_tree" "log:$head")"; then
+    printf 'secret: %s\n' "${secret_hits//$'\n'/; }" >&2
+    return 3
+  fi
   # The staged snapshot earns its own commit only where it holds something the
   # other two do not: equal to HEAD's tree it is nothing, equal to the capture
   # it is already the tip, and a duplicate commit for either would be noise in
@@ -1354,12 +1431,14 @@ _wt_record() {
 # ref) and retries the record.
 _wt_release() {
   local dir="$1" repo="$2" branch="$3" path="$4" pr="$5" ledger="$6"
-  local preserved remote ref sha url staged staged_note=""
+  local preserved remote ref sha url staged staged_note="" errf secret
   if git -C "$dir" worktree remove "$path" 2>/dev/null; then
     git -C "$dir" branch -D "$branch" 2>/dev/null || true
     return 0
   fi
-  if preserved="$(_wt_preserve "$path" "$branch")"; then
+  errf="$(mktemp "${TMPDIR:-/tmp}/wt-preserve-err.XXXXXX" 2>/dev/null)" || errf=/dev/null
+  if preserved="$(_wt_preserve "$path" "$branch" 2>"$errf")"; then
+    [ "$errf" = /dev/null ] || rm -f "$errf"
     read -r remote ref sha url staged <<<"$preserved"
     # The line has to be enough on its own: whoever reads it a week later is
     # not holding this box, and the worktree it names is gone.
@@ -1387,6 +1466,14 @@ _wt_release() {
     fi
     _wt_say_once "$ledger" "force-survived:$repo:$branch@$sha" \
       "$repo: $path survived a forced removal after $ref was pushed; leaving it — the work is on $remote either way"
+    return 1
+  fi
+  secret="$(sed -n 's/^secret: //p' "$errf" 2>/dev/null | head -1)"
+  [ "$errf" = /dev/null ] || rm -f "$errf"
+  if [ -n "$secret" ]; then
+    # Never published (#993 r2): the tree stays, said once per (tree, finding).
+    _wt_say_once "$ledger" "secret:$repo:$branch:$(printf '%s' "$secret" | cksum | cut -d' ' -f1)" \
+      "$repo: $path holds secret-shaped content ($secret) — its uncommitted work was NOT pushed and the worktree is kept; move the secret out of the tree (or into .gitignore) and the next tick preserves and removes it"
     return 1
   fi
   # No push, no force: today's behaviour, said once per (worktree, dirt).

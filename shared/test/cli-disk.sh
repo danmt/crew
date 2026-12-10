@@ -179,6 +179,12 @@ case "$cmd" in
     else printf 'NAME\n'; printf '%s\n' $boxes; fi ;;
   info)
     name="$1"
+    [ ! -f "$DS/traceinfo" ] || echo "info $name" >>"$DS/calls"
+    # A start that races a sleep: running from the Nth read on.
+    if [ -f "$DS/$name.runafter" ]; then
+      k=$(( $(cat "$DS/$name.reads" 2>/dev/null || echo 0) + 1 )); echo "$k" >"$DS/$name.reads"
+      [ "$k" -le "$(cat "$DS/$name.runafter")" ] || echo running >"$DS/$name.state"
+    fi
     if [ "${2:-}" = --json ]; then
       snaps="$(awk '{ printf "%s{\"name\":\"%s\",\"created_at\":\"2026-12-01T00:00:00Z\",\"size\":%s}", (NR > 1 ? "," : ""), $1, $2 }' "$DS/$name.snaps" 2>/dev/null)"
       printf '[{"name":"%s","status":"%s","last_used_at":"%s","expanded_config":{"limits.cpu":"2","limits.memory":"4GiB"},"expanded_devices":{"root":{"size":"30GiB"}},"state":{"status":"%s","disk":{"root":{"usage":%s}}},"snapshots":[%s]}]\n' \
@@ -214,7 +220,7 @@ case "$cmd" in
     [ -f "$DS/execok" ] && [ "$(state_of "$name")" = running ] || exit 1
     case "$script" in
       *SLEEP_PRESERVE_LOCK_WAIT_S*) echo "preserve $name" >>"$DS/calls"
-        [ -f "$DS/preservefail" ] && { echo "FAILED /home/x/duty/trees/r/build-1: its uncommitted work could not be pushed (wip/build/1)"; exit 1; }
+        { [ -f "$DS/preservefail" ] || [ -f "$DS/$name.preservefail" ]; } && { echo "FAILED /home/x/duty/trees/r/build-1: its uncommitted work could not be pushed (wip/build/1)"; exit 1; }
         cat "$DS/$name.preserve-out" 2>/dev/null || echo "preserved 0" ;;
       *'.memory-restore.tar'*) echo "writeback $name" >>"$DS/calls"; [ -f "$DS/wbfail" ] && { echo nope; exit 0; }
         case "$script" in *'.memory-pending ]'*) echo "writeback-guarded $name" >>"$DS/calls"; [ -f "$DS/ransince" ] && { echo ran-since; exit 0; } ;; esac
@@ -223,7 +229,13 @@ case "$cmd" in
       true) exit 0 ;;
       *'flock -n "$lock" true'*) if [ -f "$DS/busy" ]; then echo "busy 30"; else echo "idle 0"; fi ;;
       *'echo "::logstart"'*) echo "drain $name" >>"$DS/calls"; [ -f "$DS/drainfail" ] && exit 1
-        printf '::engine 9.9.9\n::now 2026-12-04T10:00:00Z\n::dirtytrees %s\n::logstart\n::logend\n' "$(cat "$DS/$name.dirty" 2>/dev/null || echo 0)" ;;
+        held=""
+        case "$script" in *PROBE_HOLD_LOCK=1*) echo "drain-held $name" >>"$DS/calls"; held="::lockheld $(cat "$DS/$name.held" 2>/dev/null || echo 1)" ;; esac
+        printf '::engine 9.9.9\n::now 2026-12-04T10:00:00Z\n::dirtytrees %s\n' "$(cat "$DS/$name.dirty" 2>/dev/null || echo 0)"
+        [ -z "$held" ] || echo "$held"
+        printf '::logstart\n::logend\n' ;;
+      *'.crew-stop-hold'*) echo "release $name" >>"$DS/calls" ;;
+      *'tar -C "$HOME/duty" -cf -'*) echo "setaside $name" >>"$DS/calls"; printf 'box-state' ;;
       *'.idle-ticks'*) echo 0 ;;
       *'df -Pk'*) echo 10485760 ;;
       *) exit 1 ;;
@@ -730,15 +742,19 @@ t survey-says-when-root-itemized 1 "$(jq -r '.holders.at' <<<"$OUT" | grep -c '^
   ( policy_set DEEP_SLEEP_AFTER=0 >/dev/null 2>&1; sleep_after_of "$HOST_STATE_DIR/roster" z >/dev/null; echo "after-zero-policy-rc $?"; rm -f "$CREW_HOST_CONF" )
   # A drain counts, a clean stop proves, a start since spends the proof.
   box() { [ "$1" = info ] && printf '[{"last_used_at":"%s"}]\n' "${FAKE_LAST_USED:-2026-12-01T00:00:00Z}"; }
-  sleep_note_drain q 0; sleep_note_stop q 1
+  sleep_note_drain q 0 1; sleep_note_stop q 1
   sleep_drain_fresh q; echo "fresh-after-a-clean-stop-rc $?"
   FAKE_LAST_USED="$(date -u -d '+1 minute' +%Y-%m-%dT%H:%M:%SZ)" sleep_drain_fresh q; echo "fresh-after-a-start-rc $?"
-  sleep_note_drain q 2; sleep_note_stop q 1
+  sleep_note_drain q 2 1; sleep_note_stop q 1
   sleep_drain_fresh q; echo "fresh-after-a-dirty-drain-rc $?"
-  sleep_note_drain q 0; sleep_note_stop q 0
+  sleep_note_drain q 0 1; sleep_note_stop q 0
   sleep_drain_fresh q; echo "fresh-after-an-undrained-stop-rc $?"
-  sleep_note_drain q 0; printf '%s 0\n' $(( $(date +%s) - 3600 )) >"$HOST_STATE_DIR/sleep/drain/q"; sleep_note_stop q 1
+  sleep_note_drain q 0 1; printf '%s 0 1\n' $(( $(date +%s) - 3600 )) >"$HOST_STATE_DIR/sleep/drain/q"; sleep_note_stop q 1
   sleep_drain_fresh q; echo "fresh-after-a-stale-drain-rc $?"
+  # A clean count from a drain that did not hold the duty lock proves nothing
+  # (a duty could run between it and the stop).
+  sleep_note_drain q 0 0; sleep_note_stop q 1
+  sleep_drain_fresh q; echo "fresh-after-an-unheld-drain-rc $?"
   sleep_note_drain q junk; echo "drain-junk-is-unknown $(awk '{print $2}' "$HOST_STATE_DIR/sleep/drain/q")"
   unset -f box
   echo "policy-default $(policy_value DEEP_SLEEP_AFTER) $(policy_value DEEP_SLEEP_WARN_AFTER) $(policy_value DEEP_SLEEP_PER_PASS) $(policy_value DEEP_SLEEP_WAKES_PER_PASS)"
@@ -764,6 +780,7 @@ t sleep-fresh-never-after-a-dirty-drain 1 "$(sp fresh-after-a-dirty-drain-rc)"
 t sleep-fresh-never-after-an-undrained-stop 1 "$(sp fresh-after-an-undrained-stop-rc)"
 t sleep-fresh-never-after-a-stale-drain 1 "$(sp fresh-after-a-stale-drain-rc)"
 t sleep-drain-without-a-count-reads-dirty -1 "$(sp drain-junk-is-unknown)"
+t sleep-fresh-needs-the-lock-held 1 "$(sp fresh-after-an-unheld-drain-rc)"
 t sleep-policy-defaults "7d 24h 2 1" "$(sp policy-default)"
 t sleep-policy-refuses-a-bare-number 2 "$(sp policy-refuses-a-bare-number)"
 t sleep-wakes-held-under-the-cap "[]" "$(sp wakes-held-0)"
@@ -1069,7 +1086,9 @@ c.execute("INSERT OR REPLACE INTO state_files(box, name, content) VALUES('a-tri'
 c.commit()
 PY
   echo "$((100 * G)) $((60 * G))" >"$DS/pool"
-  rm -f "$DS/preservefail" "$DS/drainfail" "$DS/busy" "$DS/a-tri.preserve-out"
+  rm -f "$DS/preservefail" "$DS/drainfail" "$DS/busy" "$DS/a-tri.preserve-out" "$DS/traceinfo"
+  rm -f "$DS"/*.preservefail "$DS"/*.held "$DS"/*.runafter "$DS"/*.reads
+  rm -rf "$STATE/sleep/failed" "$STATE/sleep/diverged" "$STATE/sleep/superseded"
   : >"$DS/calls"
 }
 sleep_fixture
@@ -1097,6 +1116,63 @@ t sleep-failed-preservation-stops-it-again 1 "$(calls 'down a-tri')"
 t sleep-failed-preservation-says-why 1 "$(grep -c '^  a-tri: not deep-slept — its trees could not all be preserved (rc 1): FAILED /home/x/duty/trees/r/build-1' <<<"$OUT")"
 t sleep-failed-preservation-not-asleep 0 "$([ -e "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
 t sleep-failed-preservation-holds-nothing "" "$(CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-held --box a-tri)"
+# ...stamped, and not booted again inside DEEP_SLEEP_RETRY_AFTER (24h): the
+# next pass leaves it be.
+t sleep-failed-preservation-stamped 1 "$(grep -c 'its trees could not all be preserved' "$STATE/sleep/failed/a-tri" 2>/dev/null)"
+: >"$DS/calls"
+capture tick
+t sleep-failed-not-booted-again 0 "$(calls 'start a-tri')"
+t sleep-failed-not-listed-again 0 "$(grep -c 'a-tri: its last stop was not a clean drain' <<<"$OUT")"
+# ...shown: crew host --json, crew status, and a sentinel finding.
+capture host --json
+t sleep-failed-in-host-json "sleep-failed" "$(jq -r '.sleep_trouble[] | select(.box == "a-tri") | .kind' <<<"$OUT")"
+t sleep-failed-on-its-box-in-host-json 1 "$(jq -r '[.boxes[] | select(.box == "a-tri") | .sleep_trouble.reason] | map(select(. != null and test("preserved"))) | length' <<<"$OUT")"
+capture status a-tri
+t sleep-failed-in-status 1 "$(grep -c '^deep sleep: last attempt FAILED at .* its trees could not all be preserved: .*; not tried again until ' <<<"$OUT")"
+rm -rf "$STATE/sentinel"
+S="$(sentinel)"
+t sleep-failed-opens-a-finding 1 "$(grep -c '^opened	warn	sleep-failed:a-tri	' <<<"$S")"
+# ...with the retry window at 0, it is tried again; a sleep that lands clears
+# the stamp, and the finding with it.
+echo 'DEEP_SLEEP_RETRY_AFTER=0' >>"$CREW_HOST_CONF"; rm -f "$DS/preservefail"
+capture tick
+t sleep-retry-after-zero-tries-again 1 "$(calls 'preserve a-tri')"
+t sleep-a-sleep-that-lands-clears-the-stamp 0 "$([ -e "$STATE/sleep/failed/a-tri" ] && echo 1 || echo 0)"
+t sleep-a-sleep-that-lands-clears-the-finding false "$(jq -r 'has("sleep-failed:a-tri")' "$STATE/sentinel/findings.json")"
+sed -i '/^DEEP_SLEEP_RETRY_AFTER=/d' "$CREW_HOST_CONF"; rm -rf "$STATE/sentinel"
+
+# A failed attempt does not spend the pass's cap: the next member sleeps.
+# a-build, idle longest, always fails; a-tri sleeps in the same pass, with
+# DEEP_SLEEP_PER_PASS at 1.
+sleep_fixture; fresh a-tri
+date -d '12 days ago' +%s >"$STATE/sleep/seen/a-build"
+python3 - "$STORE_A" "$(date -u -d '12 days ago' +%Y-%m-%dT%H:%M:%SZ)" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("DELETE FROM sessions WHERE box='a-build'")
+c.execute("INSERT INTO sessions(box, ts_end, kind, key) VALUES('a-build', ?, 'build', 'o/a#9')", (sys.argv[2],))
+c.commit()
+PY
+touch "$DS/a-build.preservefail"; rm -f "$STATE/sleep/clean/a-build"
+cp "$FLEETS/a/checkpoints/a-tri.conf" "$FLEETS/a/checkpoints/a-build.conf"
+echo 'DEEP_SLEEP_PER_PASS=1' >>"$CREW_HOST_CONF"
+capture tick
+t sleep-failure-tried-first 1 "$(calls 'preserve a-build')"
+t sleep-failure-does-not-spend-the-cap 1 "$([ -s "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
+sed -i '/^DEEP_SLEEP_PER_PASS=/d' "$CREW_HOST_CONF"
+python3 - "$STORE_A" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1]); c.execute("DELETE FROM sessions WHERE box='a-build' AND key='o/a#9'"); c.commit()
+PY
+rm -f "$STATE/sleep/seen/a-build" "$DS/a-build.preservefail" "$FLEETS/a/checkpoints/a-build.conf"
+
+# The start to drain it is weighed like the tick's admission: a host short of
+# memory skips it this pass — not started, not stamped as a failure.
+sleep_fixture
+CREW_HOST_MEM_AVAILABLE_BYTES=$((1 * G)) capture tick
+t sleep-drain-start-over-budget-not-started 0 "$(calls 'start a-tri')"
+t sleep-drain-start-over-budget-says-so 1 "$(grep -c '^  a-tri: not deep-slept this pass — its last stop was not a clean drain, and the start to drain it does not fit (the host has 1GiB available' <<<"$OUT")"
+t sleep-drain-start-over-budget-not-stamped 0 "$([ -e "$STATE/sleep/failed/a-tri" ] && echo 1 || echo 0)"
 
 # A drain that fails: no sleep.
 sleep_fixture; touch "$DS/drainfail"
@@ -1105,13 +1181,19 @@ t sleep-failed-drain-does-not-sleep 0 "$(calls 'restore a-tri')"
 t sleep-failed-drain-says-why 1 "$(grep -c '^  a-tri: not deep-slept — its drain to the store failed; stopped again, as it was$' <<<"$OUT")"
 t sleep-failed-drain-not-asleep 0 "$([ -e "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
 
-# A duty that took the lock after the drain: left running, not slept.
-sleep_fixture; touch "$DS/busy"
+# The drain takes the duty lock and keeps it to the stop. One that could not
+# (a duty took it after the trees were preserved): left running, not slept,
+# and the hold released.
+sleep_fixture
+capture tick
+t sleep-drain-asks-for-the-hold 1 "$(calls 'drain-held a-tri')"
+sleep_fixture; echo 0 >"$DS/a-tri.held"
 capture tick
 t sleep-busy-after-the-drain-does-not-sleep 0 "$(calls 'restore a-tri')"
 t sleep-busy-after-the-drain-left-running 0 "$(calls 'down a-tri')"
-t sleep-busy-after-the-drain-says-so 1 "$(grep -c '^  a-tri: not deep-slept — a duty took its lock after the drain (busy)' <<<"$OUT")"
-rm -f "$DS/busy"
+t sleep-busy-after-the-drain-says-so 1 "$(grep -c '^  a-tri: not deep-slept — a duty took its lock after its trees were preserved' <<<"$OUT")"
+t sleep-busy-after-the-drain-releases-the-hold 1 "$(calls 'release a-tri')"
+rm -f "$DS/a-tri.held"
 
 # A running member is never slept, whatever its idleness.
 sleep_fixture; echo running >"$DS/a-tri.state"; fresh a-tri
@@ -1186,20 +1268,55 @@ PY
 done
 rm -f "$STATE/sleep/asleep/a-build"; CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-release --box a-build >/dev/null 2>&1
 
-# A write-back that finds the box already ran (its .memory-pending gone)
-# never overwrites it: the store's copy is set aside on the host, and the
-# member is awake with what it has.
+# A write-back that finds the box already ran (its .memory-pending gone): it
+# ran from its checkpoint, blind — the store's copy stays authoritative and
+# held. Its trees are pushed, what it ran with is set aside, it is stopped
+# again, still asleep, and its wakes are held until the operator recovers it.
 sleep_fixture
 CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-hold --box a-tri
 date +%s | awk '{print $1 " idle 864000"}' >"$STATE/sleep/asleep/a-tri"
 touch "$DS/ransince"
 capture start a-tri
 t sleep-ran-since-not-written-over 1 "$(grep -c '^  a-tri: memory NOT written back — its own duty ran before the write-back' <<<"$OUT")"
-t sleep-ran-since-store-copy-kept 1 "$(find "$STATE/sleep/superseded" -mindepth 1 -maxdepth 1 -name 'a-tri-*' 2>/dev/null | grep -c .)"
-t sleep-ran-since-kept-copy-has-the-ledger 1 "$(find "$STATE/sleep/superseded" -path '*/a-tri-*/.seen-triage' 2>/dev/null | grep -c .)"
-t sleep-ran-since-awake 0 "$([ -e "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
-t sleep-ran-since-hold-lifted "" "$(CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-held --box a-tri)"
+t sleep-ran-since-says-not-awake 1 "$(grep -c '^  a-tri: NOT awake — its own duty ran from its checkpoint before its memory came back' <<<"$OUT")"
+t sleep-ran-since-trees-preserved 1 "$(calls 'preserve a-tri')"
+t sleep-ran-since-box-state-set-aside 1 "$(find "$STATE/sleep/superseded" -path '*/a-tri-*/box-duty.tar' 2>/dev/null | grep -c .)"
+t sleep-ran-since-stopped-again stopped "$(cat "$DS/a-tri.state")"
+t sleep-ran-since-still-asleep 1 "$([ -e "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
+t sleep-ran-since-store-stays-held 1 "$(CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-held --box a-tri | grep -c .)"
+t sleep-ran-since-store-memory-intact 1 "$(CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" state --box a-tri --name .seen-triage 2>/dev/null | grep -c 'o/a#1')"
+t sleep-ran-since-names-the-recovery 1 "$(grep -c '^  a-tri: recover with: crew disk restore-superseded a-tri' <<<"$OUT")"
 rm -f "$DS/ransince"
+# ...its wakes are held: crew start refuses, the gate refuses, and the sentinel
+# says so.
+capture start a-tri
+t sleep-diverged-start-refused 1 "$(grep -c 'a-tri: REFUSED — its last wake from deep sleep found it had run without its memory' <<<"$OUT")"
+capture disk gate a-tri
+t sleep-diverged-gate-refused 1 "$RC"
+capture status a-tri
+t sleep-diverged-in-status 1 "$(grep -c '^deep sleep: DIVERGED' <<<"$OUT")"
+rm -rf "$STATE/sentinel"
+S="$(sentinel)"
+t sleep-diverged-opens-a-finding 1 "$(grep -c '^opened	warn	sleep-diverged:a-tri	' <<<"$S")"
+t sleep-diverged-finding-needs-a-human true "$(jq -r '."sleep-diverged:a-tri".needs_human' "$STATE/sentinel/findings.json")"
+# ...and the recovery: back to the checkpoint, the store's memory written
+# back, awake.
+: >"$DS/calls"
+capture disk restore-superseded a-tri
+t sleep-restore-superseded-restores "1" "$(calls 'restore a-tri armed')"
+t sleep-restore-superseded-writes-back 1 "$(calls 'writeback-guarded a-tri')"
+t sleep-restore-superseded-restore-before-start 1 "$(awk '/^restore a-tri/{r=NR} /^start a-tri/{s=NR} END{print (r && s && r < s) ? 1 : 0}' "$DS/calls")"
+t sleep-restore-superseded-awake 0 "$([ -e "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
+t sleep-restore-superseded-clears-the-mark 0 "$([ -e "$STATE/sleep/diverged/a-tri" ] && echo 1 || echo 0)"
+S="$(sentinel)"
+t sleep-restore-superseded-clears-the-finding 1 "$(grep -c '^cleared	warn	sleep-diverged:a-tri	' <<<"$S")"
+rm -rf "$STATE/sentinel"
+# ...and the set-aside copies are pruned after SLEEP_SUPERSEDED_KEEP_DAYS.
+mkdir -p "$STATE/sleep/superseded/old-1"; touch -d '40 days ago' "$STATE/sleep/superseded/old-1"
+capture tick
+t sleep-superseded-pruned-after-30-days 0 "$([ -e "$STATE/sleep/superseded/old-1" ] && echo 1 || echo 0)"
+t sleep-superseded-recent-kept 1 "$(find "$STATE/sleep/superseded" -mindepth 1 -maxdepth 1 -name 'a-tri-*' | grep -c .)"
+echo stopped >"$DS/a-tri.state"
 
 # Starts that would not write its memory back refuse a sleeper: the floor's
 # (they ask crew disk gate), crew restart; crew up leaves it asleep.
@@ -1227,7 +1344,31 @@ t sleep-lock-held-refuses-the-gate 1 "$(grep -c '^  a-tri: REFUSED — a deep sl
 OUT="$(CREW_SCHED_INTERNAL=1 CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$FLEETS/a" bash "$CLI" tick --sleep a-tri idle 864000 2>&1)"
 t sleep-lock-held-refuses-the-sleep 1 "$(grep -c '^  a-tri: not deep-slept — a start holds its lock right now$' <<<"$OUT")"
 t sleep-lock-held-restores-nothing 0 "$(calls 'restore a-tri')"
+# A start holding the lock holds the tick's admission of it too (not started).
+OUT="$(SLEEP_START_LOCK_WAIT_S=1 bash "$CLI" start a-tri 2>&1)"
+t sleep-lock-held-refuses-crew-start 1 "$(grep -c '^  a-tri: not started — a deep sleep of it is in progress' <<<"$OUT")"
+mkdir -p "$TMP/admit-run/payload"; printf 'why triage#o/a#31\n' >"$TMP/admit-run/payload/a-tri"
+OUT="$(SLEEP_START_LOCK_WAIT_S=1 CREW_SCHED_INTERNAL=1 CREW_FLEET_WALK=1 CREW_SCHED_RUN="$TMP/admit-run" CREW_CONFIG_DIR="$FLEETS/a" bash "$CLI" tick --admit a-tri 2>&1)"
+t sleep-lock-held-refuses-the-admission 1 "$(grep -c '^  a-tri: not started — a deep sleep of it is in progress; next pass' <<<"$OUT")"
+t sleep-lock-held-starts-nothing 0 "$(calls 'start a-tri')"
 kill "$LOCKER" 2>/dev/null; wait "$LOCKER" 2>/dev/null
+# (the refused crew start held it as stopped: back on duty, box stopped)
+bash "$CLI" start a-tri >/dev/null 2>&1; echo stopped >"$DS/a-tri.state"
+
+# The stop is read again under the lock right before the restore: a box that
+# started meanwhile is not restored, and its memory is released.
+sleep_fixture; fresh a-tri; touch "$DS/traceinfo"
+OUT="$(CREW_SCHED_INTERNAL=1 CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$FLEETS/a" bash "$CLI" tick --sleep a-tri idle 864000 2>&1)"
+# The reads before the last one ahead of the restore: from then on, running.
+SL_READS="$(awk '/^restore a-tri/{exit} /^info a-tri/{n++} END{print n - 1}' "$DS/calls")"
+sleep_fixture; fresh a-tri; echo "$SL_READS" >"$DS/a-tri.runafter"
+OUT="$(CREW_SCHED_INTERNAL=1 CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$FLEETS/a" bash "$CLI" tick --sleep a-tri idle 864000 2>&1)"
+[ -z "${DBG:-}" ] || printf '### started-meanwhile (reads %s)\n%s\n' "$SL_READS" "$OUT" >>"$DBG"
+t sleep-started-meanwhile-read-under-the-lock 1 "$([ "$SL_READS" -ge 1 ] && echo 1 || echo 0)"
+t sleep-started-meanwhile-not-restored 0 "$(calls 'restore a-tri')"
+t sleep-started-meanwhile-says-so 1 "$(grep -c '^  a-tri: not deep-slept — its box is running now (started meanwhile); its memory released$' <<<"$OUT")"
+t sleep-started-meanwhile-memory-released "" "$(CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-held --box a-tri)"
+rm -f "$DS/a-tri.runafter" "$DS/a-tri.reads"; echo stopped >"$DS/a-tri.state"
 
 # A member with work this very pass is a candidate, never slept by the pass.
 sleep_fixture; fresh a-tri
@@ -1320,5 +1461,77 @@ printf 'more\n' >"$SPT/build-4/more.txt"
 SP_OUT="$(sp_run)"; SP_RC=$?
 t sleep-preserve-push-failure-fails-the-run 1 "$SP_RC"
 t sleep-preserve-push-failure-said 1 "$(grep -c "^FAILED $SPT/build-4: its uncommitted work could not be pushed" <<<"$SP_OUT")"
+
+# The work no worktree shows (#993 r2): detached commits, stash entries, and
+# local branches checked out nowhere. The probe counts each one, so a drain
+# that saw any proves nothing, and the guest script pushes each one.
+SQ="$TMP/sleep-preserve-2"; mkdir -p "$SQ/home/duty/trees/repo" "$SQ/home/duty/work"
+ln -s "$ROOT/shared/lib" "$SQ/home/duty/lib"
+git init -q --bare "$SQ/remote.git"
+SQC="$SQ/home/duty/work/repo"
+git -C "$SQ/home/duty/work" init -q -b main repo
+git -C "$SQC" config user.email f@example.com; git -C "$SQC" config user.name f
+git -C "$SQC" remote add origin "$SQ/remote.git"
+printf 'seed\n' >"$SQC/seed"; git -C "$SQC" add seed; git -C "$SQC" commit -qm seed
+git -C "$SQC" push -q origin main
+SQT="$SQ/home/duty/trees/repo"
+sq_probe() { ( cd "$SQ/home" && HOME="$SQ/home" DUTY_DIR="$SQ/home/duty" PROBE_FULL=1 PROBE_LOG_FROM=1 bash "$ROOT/fleet-floor/server/probe.sh" </dev/null 2>/dev/null ) | sed -n 's/^::dirtytrees //p'; }
+sq_run() { ( cd "$SQ/home" && HOME="$SQ/home" DUTY_DIR="$SQ/home/duty" ME=bot-x bash "$ROOT/shared/lib/host/sleep-preserve.sh" </dev/null 2>&1 ); }
+t probe-counts-nothing-on-a-clean-repo 0 "$(sq_probe)"
+# A detached checkout with a commit no remote has.
+git -C "$SQC" worktree add -q --detach "$SQT/review-5" main
+printf 'd\n' >"$SQT/review-5/d"; git -C "$SQT/review-5" add d; git -C "$SQT/review-5" commit -qm detached
+SQ_DET="$(git -C "$SQT/review-5" rev-parse HEAD)"
+t probe-counts-a-detached-commit 1 "$(sq_probe)"
+# A stash entry.
+printf 'stashed\n' >>"$SQC/seed"; git -C "$SQC" stash -q
+SQ_STASH="$(git -C "$SQC" rev-parse refs/stash)"
+t probe-counts-a-stash-entry 2 "$(sq_probe)"
+# A local branch checked out nowhere, with a commit no remote has.
+git -C "$SQC" checkout -q -b feat/loose; printf 'l\n' >"$SQC/l"; git -C "$SQC" add l; git -C "$SQC" commit -qm loose
+SQ_LOOSE="$(git -C "$SQC" rev-parse HEAD)"; git -C "$SQC" checkout -q main
+t probe-counts-a-local-branch-checked-out-nowhere 3 "$(sq_probe)"
+SQ_OUT="$(sq_run)"; SQ_RC=$?
+SQ_REFS="$(git -C "$SQ/remote.git" for-each-ref --format='%(refname:short) %(objectname)' refs/heads/wip)"
+t sleep-preserve-2-ok "0 preserved 3" "$SQ_RC $(tail -1 <<<"$SQ_OUT")"
+t sleep-preserve-pushes-the-detached-commit 1 "$(grep -cx "wip/sleep-${SQ_DET:0:12}/detached-review-5 $SQ_DET" <<<"$SQ_REFS")"
+t sleep-preserve-pushes-the-stash-entry 1 "$(grep -cx "wip/sleep-${SQ_STASH:0:12}/stash-0 $SQ_STASH" <<<"$SQ_REFS")"
+t sleep-preserve-stash-carries-its-change 1 "$(git -C "$SQ/remote.git" show "$SQ_STASH:seed" | grep -cx stashed)"
+t sleep-preserve-pushes-the-loose-branch 1 "$(grep -cx "wip/feat/loose $SQ_LOOSE" <<<"$SQ_REFS")"
+t probe-counts-nothing-once-preserved 0 "$(sq_probe)"
+# Ignored files are not preserved, and what each tree drops is recorded.
+printf 'node_modules/\n' >"$SQC/.gitignore"; git -C "$SQC" add .gitignore; git -C "$SQC" commit -qm ignore; git -C "$SQC" push -q origin main
+mkdir -p "$SQC/node_modules/a" "$SQC/node_modules/b"; : >"$SQC/node_modules/a/x"
+SQ_OUT="$(sq_run)"
+t sleep-preserve-says-what-is-dropped 1 "$(grep -c "^dropped $SQC: 1 ignored entry, not preserved (node_modules(1))" <<<"$SQ_OUT")"
+t sleep-preserve-records-what-is-dropped 1 "$(grep -c " $SQC ignored 1 node_modules(1)$" "$SQ/home/duty/.sleep-preserved")"
+# Never forced: a remote wip/<branch> that went elsewhere refuses the push, and
+# the run fails with it untouched.
+git -C "$SQC" checkout -q -b feat/diverged main; printf 'mine\n' >"$SQC/m"; git -C "$SQC" add m; git -C "$SQC" commit -qm mine; git -C "$SQC" checkout -q main
+git -C "$SQ" clone -q "$SQ/remote.git" other; git -C "$SQ/other" -c user.email=o@x -c user.name=o commit -q --allow-empty -m theirs
+git -C "$SQ/other" push -q origin HEAD:refs/heads/wip/feat/diverged
+SQ_THEIRS="$(git -C "$SQ/remote.git" rev-parse refs/heads/wip/feat/diverged)"
+SQ_OUT="$(sq_run)"; SQ_RC=$?
+t sleep-preserve-never-forces-rc 1 "$SQ_RC"
+t sleep-preserve-never-forces-says-so 1 "$(grep -c "^FAILED $SQC: local branch feat/diverged (checked out nowhere) has commits no remote has could not be pushed (wip/feat/diverged" <<<"$SQ_OUT")"
+t sleep-preserve-never-forces-remote-untouched "$SQ_THEIRS" "$(git -C "$SQ/remote.git" rev-parse refs/heads/wip/feat/diverged)"
+git -C "$SQC" branch -q -D feat/diverged
+# Never a secret: an untracked .env.local and a token in a stashed or loose
+# commit each fail the run, name the path, and push nothing.
+SQ_TOK="gh""p_$(printf 'Z%.0s' $(seq 36))"
+SQ_BEFORE="$(git -C "$SQ/remote.git" for-each-ref refs/heads/wip | grep -c .)"
+git -C "$SQC" worktree add -q -b build/9 "$SQT/build-9" main
+printf 'GH_TOKEN=%s\n' "$SQ_TOK" >"$SQT/build-9/.env.local"; printf 'w\n' >"$SQT/build-9/w"
+SQ_OUT="$(sq_run)"; SQ_RC=$?
+t sleep-preserve-secret-fails-the-run 1 "$SQ_RC"
+t sleep-preserve-secret-names-the-path 1 "$(grep -c "^FAILED $SQT/build-9: its uncommitted work holds secret-shaped content (secret-shaped path: .env.local[;)]" <<<"$SQ_OUT")"
+t sleep-preserve-secret-never-printed 0 "$(grep -c "$SQ_TOK" <<<"$SQ_OUT")"
+t sleep-preserve-secret-pushes-nothing "$SQ_BEFORE" "$(git -C "$SQ/remote.git" for-each-ref refs/heads/wip | grep -c .)"
+rm -f "$SQT/build-9/.env.local"
+git -C "$SQC" checkout -q -b feat/leak main; printf 'k=%s\n' "$SQ_TOK" >"$SQC/k"; git -C "$SQC" add k; git -C "$SQC" commit -qm leak; git -C "$SQC" checkout -q main
+SQ_OUT="$(sq_run)"; SQ_RC=$?
+t sleep-preserve-secret-in-a-loose-branch-fails 1 "$SQ_RC"
+t sleep-preserve-secret-in-a-loose-branch-said 1 "$(grep -c "feat/leak.*holds secret-shaped content (token-shaped content in: k) — NOT pushed (wip/feat/leak)" <<<"$SQ_OUT")"
+t sleep-preserve-secret-loose-branch-not-on-the-remote 0 "$(git -C "$SQ/remote.git" for-each-ref refs/heads/wip/feat/leak | grep -c .)"
 
 suite_finish

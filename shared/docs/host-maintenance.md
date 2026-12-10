@@ -895,19 +895,46 @@ sleeps included) is put into cold storage on every pass, at any level. The
 sleep puts the disk back to the checkpoint, so **nothing may live only on
 that disk first**:
 
-1. **Its memory and its work are somewhere else.** If the box's last stop was
-   one crew made right after a drain that counted no tree holding work
-   nowhere else (the drain reports that count), and the box has not started
-   since (incus's `last_used_at`), the store already has everything. Otherwise
-   (`crew down --force`, a host reboot, a crashed guest, a drain that found
-   dirty trees), the box is **started** first. In the guest, every worktree
-   with uncommitted or untracked changes, or with commits no remote has, is
-   pushed to a `wip/` ref (the builder's own preservation) and recorded in
-   `~/duty/.sleep-preserved`. Then the box is drained and stopped. That start
-   is not asked of the disk guard: it grows nothing, and it is the way to
-   the sleep that frees the disk. If any step fails (a push, the drain, a
-   merge or rebase in progress in some tree, a duty that took the lock), the
-   member is **not** slept, and the reason is said.
+1. **Its memory and its work are somewhere else.** A drain counts the work
+   held nowhere else: in every worktree under `~/duty/trees` and clone under
+   `~/duty/work`, uncommitted or untracked changes, a git operation in
+   progress, a HEAD (on a branch or detached) with commits no remote ref has;
+   and in each repository, every stash entry and every local branch checked
+   out nowhere with commits no remote has. A drain right before a stop also
+   takes the box's duty lock and keeps it until the stop ends the guest (300s
+   at most), so no duty starts between the count and the stop. If the box's
+   last stop was one crew made right after such a drain that counted
+   nothing, within those 300s, and the box has not started since (incus's
+   `last_used_at`), the store already has everything. Otherwise
+   (`crew down --force`, a host reboot, a crashed guest, a drain that counted
+   work), the box is **started** first. In the guest, every piece of that
+   work is pushed to a `wip/` ref, never forced, and recorded in
+   `~/duty/.sleep-preserved`. Then the box is drained (holding the lock) and
+   stopped. That start is not asked of the disk guard: it grows nothing, and
+   it is the way to the sleep that frees the disk. It is weighed against the
+   memory budget like any admission, though, and a host short of the room
+   skips the member this pass. If any step fails (a push, a secret, the
+   drain, a merge or rebase in progress in some tree, a duty that took the
+   lock), the member is **not** slept, and the reason is said. It is not
+   tried again for `DEEP_SLEEP_RETRY_AFTER` (24h), so a box that always fails
+   is neither booted every pass nor first in line every pass. The failure
+   does not count against the pass's cap, and the sentinel shows it as a
+   `sleep-failed` finding until a sleep of it lands.
+
+   **What is never preserved:**
+   - **Secrets.** A `wip/` ref goes to the bot's remote, often a public fork.
+     Every push is read first, for new secret-shaped paths (`.env*` other
+     than `.env.example`, `.env.sample` and `.env.template`; `.npmrc`,
+     `.netrc`, `.pypirc`; keys and certificates; `*credentials*`; anything
+     under `.ssh/`, `.aws/` or `.config/gh/`) and for token-shaped added
+     lines (GitHub, npm, Anthropic, OpenAI-style, Slack and AWS keys, private
+     key blocks). A hit is not pushed, and fails the preservation, so the box
+     does not sleep. The builder's release of a done worktree goes through
+     the same gate and keeps the tree.
+   - **Ignored files.** `.gitignore` says they are re-derivable
+     (`node_modules`, build output) or never to be pushed (a local `.env`),
+     and the restore drops them. What each tree drops is counted per
+     top-level entry in `~/duty/.sleep-preserved`.
 2. The store **holds** its memory, the same hold a reset takes.
 3. While the box is stopped (read again just before), its disk goes back to
    its own `armed` checkpoint. On btrfs that re-clones the instance from the
@@ -933,8 +960,8 @@ for it, and the floor's starts are refused while it is held.
 own threshold, down to `DEEP_SLEEP_WARN_AFTER` (24h). These warn-ahead sleeps
 stop once the pool reads back under the mark's margin. A `sleep=never` line is
 named and kept, and so is a member deep sleep is off for. At most `DEEP_SLEEP_PER_PASS` (2) members sleep per pass. This
-runs **ahead of the B1 prune**: a sleep loses nothing, while a prune deletes a
-rollback point. A sleep only shrinks a disk, so it also runs at critical and
+runs **ahead of the B1 prune**: a sleep loses nothing but ignored files,
+while a prune deletes a rollback point. A sleep only shrinks a disk, so it also runs at critical and
 on a blind pool.
 
 **Waking needs no separate decision.** The tick reads the board for a sleeper
@@ -950,9 +977,17 @@ duty:
    reset's own write-back. The checkpoint carries `.memory-pending`, so the
    box's cron holds until it is done. The write-back applies only while that
    marker still stands. A box whose own duty already ran past the marker's
-   grace has newer state than the store's. Its state is kept, the store's
-   copy is set aside on the host under `<state>/sleep/superseded/`, and it
-   wakes with what it has.
+   grace ran from its checkpoint, without its memory. What it has is not
+   derived from the store's, so the store's copy stays authoritative and
+   held:
+   - its trees are pushed as `wip/` refs;
+   - its `~/duty` state is set aside on the host under
+     `<state>/sleep/superseded/` (removed after 30 days);
+   - it is stopped again, still asleep, and its wakes are held.
+
+   The sentinel opens `sleep-diverged`, which needs a human.
+   `crew disk restore-superseded <box>` puts its disk back to `armed` and
+   wakes it with the store's memory.
 
 Only the tick's admission, `crew start` (the floor's Start) and `crew reset`
 wake a sleeper. Starts that would not write its memory back refuse one:

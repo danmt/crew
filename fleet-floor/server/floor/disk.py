@@ -127,6 +127,45 @@ def findings(state_dir, now=None, was=None):
     return out
 
 
+def sleep_findings(state_dir, now=None):
+    """Deep sleep's trouble (#993 r2), from the host's sleep state:
+
+    - `sleep-failed`, one per member whose last deep-sleep attempt booted it
+      and failed (its trees could not be preserved, a secret, its drain): it
+      is not tried again for DEEP_SLEEP_RETRY_AFTER, and stays open until a
+      sleep of it succeeds;
+    - `sleep-diverged`, one per sleeper whose wake found it had run without
+      its memory: its wakes are held until `crew disk restore-superseded`.
+    """
+    out = []
+    base = os.path.join(state_dir, "sleep")
+    for kind, sub in (("sleep-failed", "failed"), ("sleep-diverged", "diverged")):
+        d = os.path.join(base, sub)
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for box in names:
+            try:
+                with open(os.path.join(d, box), encoding="utf-8") as f:
+                    at, _, rest = f.read().strip().partition(" ")
+                at = int(at)
+            except (OSError, ValueError):
+                continue
+            if kind == "sleep-failed":
+                what = ("the deep sleep of %s failed: %s — its disk was not restored, and it is not tried "
+                        "again until the retry window passes (DEEP_SLEEP_RETRY_AFTER)" % (box, rest or "?"))
+                human = False
+            else:
+                what = ("%s woke from deep sleep having run a duty without its memory; the store's memory is "
+                        "kept and held, the box is stopped and its wakes are held. What it ran with is at %s. "
+                        "Recover: crew disk restore-superseded %s" % (box, rest or "?", box))
+                human = True
+            out.append({"kind": kind, "subject": box, "severity": "warn", "what": what,
+                        "evidence": {"since": at, "detail": rest}, "human": human})
+    return out
+
+
 def main(argv):
     state = ""
     if len(argv) >= 3 and argv[0] == "findings" and argv[1] == "--state":

@@ -89,27 +89,43 @@ sleep_note_woke() { mkdir -p "$(sleep_dir)/woke" 2>/dev/null && date +%s >"$(sle
 # down --force, a host reboot, a guest that crashed) leaves no such proof,
 # and tick_sleep then starts the box to drain and preserve first.
 #
-# drain/<box>   "epoch dirtytrees", written by every crew drain (its record's
-#               ::dirtytrees; -1 when it has none: an older engine, or could
-#               not tell).
+# drain/<box>   "epoch dirtytrees lockheld", written by every crew drain:
+#               its record's ::dirtytrees (-1 when it has none: an older
+#               engine, or could not tell) and ::lockheld (1 when the drain
+#               took the box's duty lock and keeps it until the stop; a drain
+#               right before a stop asks for that, CREW_DRAIN_HOLD=1).
 # clean/<box>   "epoch", written right AFTER a stop that followed a drain
-#               counting 0 dirty trees, within SLEEP_CLEAN_DRAIN_S. Any other
-#               stop removes it.
-SLEEP_CLEAN_DRAIN_S=900
-sleep_note_drain() { # BOX DIRTYTREES
-  local d="${2:-}"
+#               counting 0, that HELD the duty lock (#993 r2: no duty could
+#               start between the count and the stop), within
+#               SLEEP_CLEAN_DRAIN_S. Any other stop removes it.
+#
+# SLEEP_CLEAN_DRAIN_S is the guest's hold (probe.sh's PROBE_HOLD_S, 300s):
+# past it the lock is free again, and a stop that late proves nothing.
+SLEEP_CLEAN_DRAIN_S=300
+sleep_note_drain() { # BOX DIRTYTREES LOCKHELD
+  local d="${2:-}" h="${3:-0}"
   [[ "$d" =~ ^-?[0-9]+$ ]] || d=-1
-  mkdir -p "$(sleep_dir)/drain" 2>/dev/null && printf '%s %s\n' "$(date +%s)" "$d" >"$(sleep_dir)/drain/$1"
+  [ "$h" = 1 ] || h=0
+  mkdir -p "$(sleep_dir)/drain" 2>/dev/null && printf '%s %s %s\n' "$(date +%s)" "$d" "$h" >"$(sleep_dir)/drain/$1"
+}
+# sleep_drain_held BOX — rc 0 when BOX's last drain holds its duty lock
+# (taken within the hold's span).
+sleep_drain_held() {
+  local at d h
+  [ -r "$(sleep_dir)/drain/$1" ] || return 1
+  read -r at d h <"$(sleep_dir)/drain/$1" || return 1
+  [[ "${at:-}" =~ ^[0-9]+$ ]] && [ "${h:-0}" = 1 ] && [ $(( $(date +%s) - at )) -le "$SLEEP_CLEAN_DRAIN_S" ]
 }
 # sleep_note_stop BOX DRAINED — a stop crew made just now. DRAINED=1 when the
 # drain before it succeeded.
 sleep_note_stop() {
-  local at d now
+  local at d h now
   now="$(date +%s)"
   rm -f "$(sleep_dir)/clean/$1" 2>/dev/null || true
   [ "${2:-0}" = 1 ] || return 0
-  read -r at d <"$(sleep_dir)/drain/$1" 2>/dev/null || return 0
-  [[ "${at:-}" =~ ^[0-9]+$ ]] && [ "${d:-}" = 0 ] || return 0
+  [ -r "$(sleep_dir)/drain/$1" ] || return 0
+  read -r at d h <"$(sleep_dir)/drain/$1" || return 0
+  [[ "${at:-}" =~ ^[0-9]+$ ]] && [ "${d:-}" = 0 ] && [ "${h:-0}" = 1 ] || return 0
   [ $((now - at)) -le "$SLEEP_CLEAN_DRAIN_S" ] || return 0
   mkdir -p "$(sleep_dir)/clean" 2>/dev/null && echo "$now" >"$(sleep_dir)/clean/$1"
 }
@@ -159,6 +175,10 @@ sleep_start_refusal() {
     return 1
   fi
   sleep_is_asleep "$1" || return 0
+  if sleep_diverged "$1"; then
+    echo "  $1: REFUSED — its last wake from deep sleep found it had run without its memory: $2; crew disk restore-superseded $1 wakes it with the store's"
+    return 1
+  fi
   line="$(sleep_line "$1")"; since="${line%% *}"
   echo "  $1: REFUSED — deep asleep since $(date -u -d "@$since" +%Y-%m-%dT%H:%MZ 2>/dev/null || echo '?'): $2 this way, which would not write its memory back; crew start $1 (the floor's Start) or the host tick, on work, wakes it"
   return 1
@@ -168,6 +188,71 @@ sleep_start_refusal() {
 sleep_locked() {
   [ -e "$(sleep_dir)/lock/$1" ] || return 1
   ! flock -n "$(sleep_dir)/lock/$1" true 2>/dev/null
+}
+
+# --- a sleep that failed, a wake that diverged (#993 r2) ---------------------
+#
+# failed/<box>    "epoch reason…": the last attempt booted BOX to preserve and
+#                 drain it, and a step failed (a tree that cannot be pushed, a
+#                 secret, a drain, a duty that took the lock). The member is
+#                 not tried again for DEEP_SLEEP_RETRY_AFTER (24h), so a box
+#                 that always fails is neither booted every pass nor first in
+#                 line every pass; the sentinel shows it (`sleep-failed`)
+#                 until a sleep of it succeeds.
+# diverged/<box>  "epoch dir": a sleeper's wake found it had already run a
+#                 duty from its checkpoint, without its memory. The store's
+#                 copy stays authoritative and held; the box is stopped,
+#                 still asleep; what it ran with is set aside at <dir>. Its
+#                 wakes are held, and the sentinel shows it (`sleep-diverged`),
+#                 until `crew disk restore-superseded <box>`.
+# superseded/     those set-aside copies, removed after
+#                 SLEEP_SUPERSEDED_KEEP_DAYS (30).
+SLEEP_SUPERSEDED_KEEP_DAYS=30
+sleep_failed_note() { # BOX REASON
+  mkdir -p "$(sleep_dir)/failed" 2>/dev/null \
+    && printf '%s %s\n' "$(date +%s)" "$(printf '%s' "$2" | tr '\n' ' ' | cut -c1-400)" >"$(sleep_dir)/failed/$1"
+}
+sleep_failed_clear() { rm -f "$(sleep_dir)/failed/$1" 2>/dev/null || true; }
+# sleep_failed_hold BOX — rc 0 and "since retry_at" while BOX's failed
+# attempt is inside DEEP_SLEEP_RETRY_AFTER.
+sleep_failed_hold() {
+  local at _r after
+  [ -r "$(sleep_dir)/failed/$1" ] || return 1
+  read -r at _r <"$(sleep_dir)/failed/$1" || return 1
+  [[ "${at:-}" =~ ^[0-9]+$ ]] || return 1
+  after="$(sleep_seconds "$(policy_value DEEP_SLEEP_RETRY_AFTER)")" || after=86400
+  [ $(( $(date +%s) - at )) -lt "$after" ] || return 1
+  echo "$at $((at + after))"
+}
+sleep_diverged() { [ -s "$(sleep_dir)/diverged/$1" ]; }
+sleep_diverged_note() { mkdir -p "$(sleep_dir)/diverged" 2>/dev/null && printf '%s %s\n' "$(date +%s)" "$2" >"$(sleep_dir)/diverged/$1"; }
+sleep_diverged_clear() { rm -f "$(sleep_dir)/diverged/$1" 2>/dev/null || true; }
+sleep_superseded_prune() {
+  [ -d "$(sleep_dir)/superseded" ] || return 0
+  find "$(sleep_dir)/superseded" -mindepth 1 -maxdepth 1 -mtime +"$SLEEP_SUPERSEDED_KEEP_DAYS" -exec rm -rf {} + 2>/dev/null || true
+}
+# sleep_trouble_json — [{box, kind, since, reason, retry_at}] for the failed
+# and the diverged, for `crew host --json`.
+sleep_trouble_json() {
+  local f b at rest retry after
+  after="$(sleep_seconds "$(policy_value DEEP_SLEEP_RETRY_AFTER)" 2>/dev/null)" || after=86400
+  {
+    for f in "$(sleep_dir)"/failed/*; do
+      [ -s "$f" ] || continue
+      b="${f##*/}"; read -r at rest <"$f" || continue
+      [[ "$at" =~ ^[0-9]+$ ]] || continue
+      retry=$((at + after))
+      jq -nc --arg b "$b" --argjson at "$at" --arg r "$rest" --argjson ra "$retry" \
+        '{box: $b, kind: "sleep-failed", since: $at, reason: $r, retry_at: $ra}'
+    done
+    for f in "$(sleep_dir)"/diverged/*; do
+      [ -s "$f" ] || continue
+      b="${f##*/}"; read -r at rest <"$f" || continue
+      [[ "$at" =~ ^[0-9]+$ ]] || continue
+      jq -nc --arg b "$b" --argjson at "$at" --arg r "$rest" \
+        '{box: $b, kind: "sleep-diverged", since: $at, reason: ("its wake found it ran without its memory; what it ran with is at " + $r + "; crew disk restore-superseded " + $b), retry_at: null}'
+    done
+  } | jq -sc . 2>/dev/null || echo '[]'
 }
 
 # sleep_seconds SPEC — seconds for 7d / 36h / 0; "never" and anything else
@@ -258,6 +343,9 @@ sleep_candidates() {
       [ "$(CONFIG_DIR="$dir" intent_of "$name" </dev/null)" = on-duty ] || continue
       [ "$(box_state "$name" </dev/null)" = stopped ] || continue
       [ -z "$(CONFIG_DIR="$dir" store_py memory-held --box "$name" 2>/dev/null </dev/null)" ] || continue
+      # Its last attempt failed: not booted again until DEEP_SLEEP_RETRY_AFTER
+      # (the sentinel shows why meanwhile).
+      ! sleep_failed_hold "$name" >/dev/null </dev/null || continue
       since="$(sleep_idle_since "$name" "$dir" "$dry" </dev/null)"
       after="$(sleep_after_of "$dir/fleet.roster" "$name")" || after=-1
       printf '%s %s %s %s %s\n' "$((now - since))" "$after" "$name" "$id" "$dir"
@@ -274,8 +362,9 @@ sleep_candidates() {
 # Sets SLEEP_SLEPT.
 SLEEP_SLEPT=0
 sleep_pass() {
-  local dry="${1:-0}" level="${2:-ok}" cap warn_after idle after box _fleet dir why n=0 pressed=0 t u w
+  local dry="${1:-0}" level="${2:-ok}" cap warn_after idle after box _fleet dir why n=0 tried=0 pressed=0 t u w
   SLEEP_SLEPT=0
+  [ "$dry" -eq 1 ] || sleep_superseded_prune
   cap="$(policy_value DEEP_SLEEP_PER_PASS)"
   [ "$cap" -gt 0 ] 2>/dev/null || return 0
   warn_after="$(sleep_seconds "$(policy_value DEEP_SLEEP_WARN_AFTER)")" || warn_after=0
@@ -294,13 +383,19 @@ sleep_pass() {
       why="pool-$level"
     fi
     [ -n "$why" ] || continue
-    n=$((n + 1))
     if [ "$dry" -eq 1 ]; then
+      n=$((n + 1))
       echo "  $box: would be deep-slept ($why, idle $(sleep_human "$idle"))"
       continue
     fi
+    # Only a sleep counts against the cap: an attempt that failed, or one
+    # skipped this pass, hands its turn to the next member (#993 r2). The
+    # attempts themselves are bounded too — twice the cap — so a pass that
+    # meets many failures still ends.
+    [ "$tried" -lt $((cap * 2)) ] || break
+    tried=$((tried + 1))
     if CREW_SCHED_INTERNAL=1 CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$dir" "$CREW_ROOT/cli/crew" tick --sleep "$box" "$why" "$idle" </dev/null; then
-      SLEEP_SLEPT=$((SLEEP_SLEPT + 1))
+      SLEEP_SLEPT=$((SLEEP_SLEPT + 1)); n=$((n + 1))
     fi
     # A warn-ahead sleep stops once the pool is back under the margin; a
     # member past its own threshold sleeps whatever the pool says.
