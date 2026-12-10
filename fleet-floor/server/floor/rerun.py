@@ -541,9 +541,14 @@ def logins_from_pool(snap):
     return out
 
 
-def reply_body(msg_id, res, ask):
-    body = {"re": msg_id, "type": TYPE, "outcome": res["outcome"], "gate": res.get("gate"),
+def reply_body(msg_id, res, ask, mtype=TYPE, fields=("gate",)):
+    """The reply's JSON: the outcome, its reason, FIELDS of the outcome and
+    the ask's own facts, clipped to the bus's reply cap. Shared by every
+    acting type (floor/merge.py too)."""
+    body = {"re": msg_id, "type": mtype, "outcome": res["outcome"],
             "reason": (res.get("reason") or "")[:600], "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    for f in fields:
+        body[f] = res.get(f)
     for k in ("repo", "pr", "head", "run"):
         if ask.get(k) is not None:
             body[k] = ask[k]
@@ -578,30 +583,32 @@ def clear_label(repo, pr, gh=None):
         raise Refused("`%s` could not be removed from #%d (%s)" % (LABEL, pr, st), "error")
 
 
-def answered(box, msg_id, path=None):
+def answered(box, msg_id, path=None, kind="rerun-outcome"):
     from floor import store as fleet_store
     conn = fleet_store.connect(path)
     try:
-        return conn.execute("SELECT 1 FROM events WHERE kind='rerun-outcome' AND box=? AND msg_id=?",
-                            (box, msg_id)).fetchone() is not None
+        return conn.execute("SELECT 1 FROM events WHERE kind=? AND box=? AND msg_id=?",
+                            (kind, box, msg_id)).fetchone() is not None
     finally:
         conn.close()
 
 
-def record(box, msg_id, res, ask, path=None):
+def record(box, msg_id, res, ask, path=None, kind="rerun-outcome", mtype=TYPE, fields=("gate",),
+           keep=("gate", "attempt", "rerun")):
     """The outcome in the event log and the reply it owes, in one
-    transaction: exactly once on (rerun-outcome, box, message id)."""
+    transaction: exactly once on (KIND, box, message id). KEEP: the outcome's
+    fields the log keeps beside the ask and what it spends."""
     from floor import store as fleet_store
-    text = reply_body(msg_id, res, ask)
-    payload = json.dumps(dict(ask, gate=res.get("gate"), attempt=res.get("attempt"), rerun=res.get("rerun"),
-                              spends=res.get("spends") or "none"), sort_keys=True)
+    text = reply_body(msg_id, res, ask, mtype, fields)
+    payload = json.dumps(dict(ask, spends=res.get("spends") or "none", **{k: res.get(k) for k in keep}),
+                         sort_keys=True)
     conn = fleet_store.connect(path)
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute("INSERT OR IGNORE INTO events(at, kind, box, roles, msg_id, type, verdict, reason, payload)"
-                         " VALUES(?, 'rerun-outcome', ?, NULL, ?, ?, ?, ?, ?)",
-                         (fleet_store.now_iso(), box, msg_id, TYPE, res["outcome"], res.get("reason"), payload))
+                         " VALUES(?, ?, ?, NULL, ?, ?, ?, ?, ?)",
+                         (fleet_store.now_iso(), kind, box, msg_id, mtype, res["outcome"], res.get("reason"), payload))
             conn.execute("INSERT OR IGNORE INTO bus_replies(box, name, body, created_at) VALUES(?,?,?,?)",
                          (box, msg_id + ".reply", text, fleet_store.now_iso()))
             conn.execute("COMMIT")

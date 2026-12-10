@@ -162,11 +162,12 @@ def _write_atomic(path, text, mode=0o644):
 # the repository's settings, read at its default branch
 # --------------------------------------------------------------------------
 
-def read_file(repo, path, token, deadline=None):
-    """A file's text at the default branch, or None when it does not exist.
-    Raises Refused on anything else: an unread file is never read as absent."""
-    st, js = engine._request("GET", "/repos/%s/contents/%s" % (repo, path), bearer=token,
-                             timeout=time_left(deadline))
+def read_file(repo, path, token, deadline=None, ref=None):
+    """A file's text at the default branch (or at commit REF), or None when it
+    does not exist. Raises Refused on anything else: an unread file is never
+    read as absent."""
+    st, js = engine._request("GET", "/repos/%s/contents/%s%s" % (repo, path, "?ref=%s" % ref if ref else ""),
+                             bearer=token, timeout=time_left(deadline))
     if st == 404:
         return None
     if st != 200 or not isinstance(js, dict) or js.get("type") != "file":
@@ -210,16 +211,17 @@ def check_pin(ref):
     return None
 
 
-def settings(repo, token, deadline=None):
-    """{"driver", "conf", "pin"} for REPO. `pin` is read only for driver=crew.
-    Raises Refused when it cannot be run."""
-    conf = read_file(repo, ".github/labels.conf", token, deadline)
+def settings(repo, token, deadline=None, ref=None):
+    """{"driver", "conf", "pin"} for REPO, at the default branch or at commit
+    REF. `pin` is read only for driver=crew. Raises Refused when it cannot be
+    run."""
+    conf = read_file(repo, ".github/labels.conf", token, deadline, ref)
     if conf is None:
         return {"driver": "actions", "conf": None, "pin": None}
     driver = driver_of(conf)
     if driver != "crew":
         return {"driver": driver, "conf": conf, "pin": None}
-    rel = read_file(repo, ".github/workflows/release.yml", token, deadline)
+    rel = read_file(repo, ".github/workflows/release.yml", token, deadline, ref)
     pin = pin_of(rel)
     why = check_pin(pin)
     if why:
@@ -1095,6 +1097,10 @@ def fleet_repos():
     return [e.split()[0] for e in registry.read_entries(path) if e.split()]
 
 
+# Bus types whose own hook services them: never also a pass for their item.
+OWN_SERVICE = ("rerun", "merge-approved")
+
+
 class Asks:
     """The floor's half: one worker that runs the item an accepted outbox
     message names, at once. Asks for the same item while one is queued
@@ -1121,9 +1127,10 @@ class Asks:
     def from_message(self, box, mtype, msg, msg_id=None):
         """The bus's accept hook: a message whose `repo` and `ref` name an
         item queues that item. Anything else is not an ask for a pass, and
-        neither is a `rerun` ask: its own hook services it (floor/rerun.py),
-        and a pass beside it would race it for the same label."""
-        if not isinstance(msg, dict) or mtype == "rerun":
+        neither is a `rerun` or a `merge-approved`: each has its own hook
+        (floor/rerun.py, floor/merge.py), and a pass beside it would race it
+        (a merge queues the pass after itself)."""
+        if not isinstance(msg, dict) or mtype in OWN_SERVICE:
             return False
         repo, ref = msg.get("repo"), msg.get("ref")
         if not isinstance(repo, str) or not RE_REPO.match(repo) or not isinstance(ref, str):

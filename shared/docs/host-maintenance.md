@@ -656,6 +656,30 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   about to (`kind='rerun-label'`), so a label a crash left up is removed
   before the ask is answered after the restart. Reruns need the App's Actions write; without it the
   reply is `error` and names the refused API call.
+- **At once, for the maintainer's merge approval**: the maintainer posts
+  `crew-post.sh merge-approved --repo R --ref pr/N --set head=<full sha>`
+  for the head it judged. Only a member whose roles include `maintainer`
+  may send it. No crew role profile is called that yet (the maintainer role
+  arrives with #986), so today nothing can. **By default it merges
+  nothing:** the operator merges. The repository's `.github/labels.conf`
+  hands the press to the maintainer with `maintainer_merge` (ordinary pull
+  requests) and `maintainer_merge_release` (those labelled `release`), each
+  `off` unless set to a merge method (`merge`, `squash`, `rebase`), and
+  `maintainer=` names the maintainer's GitHub login. The floor
+  (`floor/merge.py`) takes the sender's login from the host's credential
+  pool and needs a `driver=crew` repository and the App's contents write.
+  Under the repository's maintain lock it resolves the default branch to
+  one commit, reads `labels.conf` and the ceremony pin at that commit, and
+  runs that ceremony's `bin/ceremony-merge-gate` as the App on those
+  bytes, which checks the sender, the
+  setting, that the pull request is open, not a draft, at
+  `state:needs-human` and still at the judged head. On `merge` the engine
+  presses merge with the setting's method and the judged head as the merge
+  API's `sha`, so a push in between fails the merge. Branch protection
+  still applies. The maintainer's inbox gets `<id>.reply`: `merged`,
+  `refused` (the gate's or GitHub's reason) or `error`. A merge queues the
+  pull request's pass at once. 20 approvals per box per hour; asks not yet
+  answered survive a floor restart.
 - **Which ceremony**: the repository's own pin, the ref on its
   `uses: heavy-duty/ceremony/.github/workflows/release.yml@<tag>` line. A pin
   below `0.8.0`, or one that is not a release tag, is refused and named on
