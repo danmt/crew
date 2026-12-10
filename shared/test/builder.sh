@@ -4242,7 +4242,7 @@ _p168_fixture secret-fakes-and-real
 printf 'example: gh''p_%s\nreal: %s\n' "$(printf '0%.0s' $(seq 36))" "$P_GH_TOKEN" >"$P_WT/README.md"
 p_secret_case secret-fakes-and-real
 t secret-a-real-one-beside-a-placeholder-refused 3 "$P_SEC_RC"
-for P_TOK in "gh""p_000000000000000000000000000000000000" "AKI""AIOSFODNN7EXAMPLE" "sk-""XXXXXXXXXXXXXXXXXXXXXXXXXX" "sk_""live_dummydummydummydummy00"; do
+for P_TOK in "gh""p_000000000000000000000000000000000000" "AKI""AIOSFODNN7EXAMPLE" "sk-""XXXXXXXXXXXXXXXXXXXXXXXXXX" "sk-""your_token_here_for_the_demo" "gh""p_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"; do
   _wt_token_fake "$P_TOK" && r1=fake || r1=REAL
   t "secret-placeholder-${P_TOK:0:7}" fake "$r1"
 done
@@ -4256,7 +4256,7 @@ for P_LINE in "key=AI""za$(p_rand 35)" "sk_""live_$(p_rand 24)" "rk_""test_$(p_r
   t "secret-token-shape-r3-${P_LINE:0:9}" token "$r1"
 done
 for P_LINE in "aws_secret_access_key = $(p_rand 40)" "AWS_SECRET_ACCESS_KEY: \"$(p_rand 40)\"" "//registry.npmjs.org/:_authToken=$(p_rand 30)" \
-  "npmAuthToken: $(p_rand 30)" "_auth = $(p_rand 24)" '"auth": "'"$(p_rand 24)"'"' '"auths": {'; do
+  "npmAuthToken: $(p_rand 30)" "_auth = $(p_rand 24)" '"auth": "'"$(p_rand 24)"'"' '{"auths":{"r.io":{"auth":"'"$(p_rand 24)"'=="}}}'; do
   grep -qaiE "$WT_TOKEN_RE_I" <<<"$P_LINE" && r1=token || r1=MISSED
   t "secret-keyed-shape-${P_LINE:0:12}" token "$r1"
 done
@@ -4265,6 +4265,72 @@ for P_LINE in '_authToken=${NPM_TOKEN}' '"auths": {}' 'aws_region = us-east-1' "
   { grep -qaE "$WT_TOKEN_RE" <<<"$P_LINE" || grep -qaiE "$WT_TOKEN_RE_I" <<<"$P_LINE"; } && r1=FLAGGED || r1=fine
   t "secret-not-a-shape-${P_LINE:0:12}" fine "$r1"
 done
+# r4: a keyed value is weighed whole, never cut inside, and the word list
+# makes a placeholder only as the whole body. Each line alone, through the
+# same check the gate uses.
+p_b64() { head -c "$1" /dev/urandom | base64 -w0; }
+for P_LINE in "_auth=$(p_b64 31)" "_password=\"$(p_b64 22)\"" "      \"auth\": \"$(p_b64 28)\"" \
+  "aws_secret_access_key = $(p_rand 37)/$(p_rand 2)" "gh""p_$(p_rand 14)fake$(p_rand 18)" \
+  "EXAMPLE_GH_TOKEN=gh""p_$(p_rand 36)" "# fake example: gh""p_$(p_rand 36)" \
+  "sk-""svcacct-$(p_rand 30)" "sk-""admin-$(p_rand 30)" "sk-""proj-$(p_rand 30)"; do
+  _wt_line_secret "$P_LINE" && r1=refused || r1=SKIPPED
+  t "secret-r4-real-${P_LINE:0:14}" refused "$r1"
+done
+for P_LINE in "gh""p_$(printf 'x%.0s' $(seq 36))" "_auth=xxxxxxxxxxxx" '_password=changeme' "_auth=$(printf 'A%.0s' $(seq 20))==" "AKI""AIOSFODNN7EXAMPLE"; do
+  _wt_line_secret "$P_LINE" && r1=REFUSED || r1=skipped
+  t "secret-r4-placeholder-${P_LINE:0:14}" skipped "$r1"
+done
+# ...200 random base64 values per keyed shape: none taken for a placeholder.
+P_MISS=0
+for _ in $(seq 200); do
+  for P_LINE in "_auth=$(p_b64 $((16 + RANDOM % 24)))" "\"auth\": \"$(p_b64 $((12 + RANDOM % 30)))\"" \
+    "aws_secret_access_key=$(p_b64 300 | tr -d '=' | head -c 40)"; do
+    _wt_line_secret "$P_LINE" || P_MISS=$((P_MISS + 1))
+  done
+done
+t secret-r4-random-keyed-values-never-skipped 0 "$P_MISS"
+# r4: through the gate — a padded base64 _auth in a TRACKED .npmrc (not a new
+# path: only the content half sees it).
+_p168_fixture secret-tracked-npmrc
+printf 'registry=https://registry.npmjs.org/\n' >"$P_WT/.npmrc"
+git -C "$P_WT" add .npmrc; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm npmrc
+git -C "$P_WT" push -q origin "build/secret-tracked-npmrc" 2>/dev/null
+printf '_auth=%s\n' "$(p_b64 31)" >>"$P_WT/.npmrc"
+p_secret_case secret-tracked-npmrc
+t secret-tracked-npmrc-refused 3 "$P_SEC_RC"
+t secret-tracked-npmrc-by-content 1 "$(grep -c 'token-shaped content in: .npmrc' <<<"$P_SEC_ERR")"
+# r4: a textconv driver the box configured cannot hide a committed token.
+_p168_fixture secret-textconv
+printf '*.txt diff=hide\n' >"$P_WT/.gitattributes"; printf 'k %s\n' "$P_GH_TOKEN" >"$P_WT/notes.txt"
+git -C "$P_WT" config diff.hide.textconv true
+git -C "$P_WT" add .gitattributes notes.txt; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm notes
+printf 'more\n' >"$P_WT/more.md"
+p_secret_case secret-textconv
+t secret-textconv-cannot-hide-it 3 "$P_SEC_RC"
+t secret-textconv-named 1 "$(grep -c 'token-shaped content in: notes.txt' <<<"$P_SEC_ERR")"
+# r4: an evil merge — the token is in the merge commit alone, in neither parent.
+_p168_fixture secret-merge
+git -C "$P_WT" checkout -q -b side
+printf 'side\n' >"$P_WT/a.txt"; git -C "$P_WT" add a.txt; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm side
+git -C "$P_WT" checkout -q "build/secret-merge"
+printf 'main\n' >"$P_WT/b.txt"; git -C "$P_WT" add b.txt; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm main
+git -C "$P_WT" -c user.name=f -c user.email=f@x merge -q --no-commit side >/dev/null 2>&1
+printf 'k %s\n' "$P_GH_TOKEN" >>"$P_WT/a.txt"; git -C "$P_WT" add a.txt
+git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm merged
+printf 'more\n' >"$P_WT/more.md"
+p_secret_case secret-merge
+t secret-evil-merge-refused 3 "$P_SEC_RC"
+t secret-evil-merge-named 1 "$(grep -c 'token-shaped content in: a.txt' <<<"$P_SEC_ERR")"
+# r4: a commit's message is published with it, and read.
+_p168_fixture secret-message
+printf 'm\n' >"$P_WT/m.txt"; git -C "$P_WT" add m.txt
+git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm "wire it up" -m "token: $P_GH_TOKEN"
+printf 'more\n' >"$P_WT/more.md"
+p_secret_case secret-message
+t secret-in-a-commit-message-refused 3 "$P_SEC_RC"
+t secret-in-a-commit-message-named 1 "$(grep -c 'token-shaped content in: commit message [0-9a-f]\{12\}' <<<"$P_SEC_ERR")"
+t secret-in-a-commit-message-never-printed 0 "$(grep -c "$P_GH_TOKEN" <<<"$P_SEC_ERR")"
+
 # ...and the keyed ones through the gate itself: an AWS secret in a config.
 _p168_fixture secret-aws
 printf '[default]\naws_secret_access_key = %s\n' "$(p_rand 40)" >"$P_WT/settings.ini"

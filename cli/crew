@@ -5617,8 +5617,7 @@ $(cat "$CREW_ROOT/fleet-floor/server/probe.sh")" 2>/dev/null | tr -d '\r')" || r
 # drain_hold_release BOX — a drain that held the duty lock for a stop that
 # is not coming: the guest's holder goes, and its duties run again.
 drain_hold_release() {
-  # shellcheck disable=SC2016  # expands inside the box
-  bxn "$1" 'f="${TMPDIR:-/tmp}/.crew-stop-hold"; [ -s "$f" ] && kill "$(cat "$f")" 2>/dev/null; rm -f "$f"' </dev/null >/dev/null 2>&1 || true
+  bxn "$1" "$(sleep_hold_release_sh)" </dev/null >/dev/null 2>&1 || true
 }
 
 # --- The host tick (#759) -----------------------------------------------------

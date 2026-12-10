@@ -355,7 +355,18 @@ if [ "${PROBE_FULL:-0}" = 1 ]; then
   if [ "${PROBE_HOLD_LOCK:-0}" = 1 ]; then
     held=0
     hold="${TMPDIR:-/tmp}/.crew-stop-hold"
-    if [ -s "$hold" ] && kill -0 "$(cat "$hold" 2>/dev/null)" 2>/dev/null; then
+    # A pidfile alone proves nothing (#993 r4): its pid must be alive and a
+    # holder's own (`sleep` or `flock`), and the lock must really be held.
+    hold_live() {
+      local pid c
+      pid="$(cat "$hold" 2>/dev/null)"
+      case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+      kill -0 "$pid" 2>/dev/null || return 1
+      c="$(cat "/proc/$pid/comm" 2>/dev/null || ps -o comm= -p "$pid" 2>/dev/null)"
+      case "$c" in sleep|flock) ;; *) return 1 ;; esac
+      command -v flock >/dev/null 2>&1 && ! flock -n "$DUTY_DIR/.duty.lock" true 2>/dev/null
+    }
+    if hold_live; then
       held=1
     elif command -v flock >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1; then
       rm -f "$hold" 2>/dev/null || :
@@ -402,8 +413,13 @@ if [ "${PROBE_FULL:-0}" = 1 ]; then
   # last drain only when that drain counted none. -1 is "could not tell",
   # which the host reads as dirty. shared/lib/host/sleep-preserve.sh pushes
   # exactly what this counts.
+  # captured_on_remote WT — 0 when WT's uncommitted work is on a remote: a
+  # wip/ ref there holds its capture (the tree the preservation builds: a
+  # scratch index, add -A). The local tracking ref only says where to look
+  # (#993 r4): the remote is asked (`ls-remote`), and must still hold that
+  # very commit. Offline, an error, a ref gone or moved: the work counts.
   captured_on_remote() { # WT
-    local idx tree
+    local idx tree ref sha r rest got
     idx="$(mktemp "${TMPDIR:-/tmp}/probe-idx.XXXXXX" 2>/dev/null)" || return 1
     if GIT_INDEX_FILE="$idx" git -C "$1" read-tree HEAD 2>/dev/null \
        && GIT_INDEX_FILE="$idx" git -C "$1" add -A 2>/dev/null; then
@@ -411,8 +427,16 @@ if [ "${PROBE_FULL:-0}" = 1 ]; then
     fi
     rm -f "$idx"
     [ -n "${tree:-}" ] || return 1
-    git -C "$1" for-each-ref --format='%(refname) %(tree)' refs/remotes 2>/dev/null \
-      | awk -v t="$tree" '$1 ~ /\/wip\// && $2 == t { f = 1 } END { exit !f }'
+    while read -r ref sha; do
+      for r in $(git -C "$1" remote 2>/dev/null); do
+        rest="${ref#refs/remotes/"$r"/}"
+        [ "$rest" != "$ref" ] || continue
+        got="$(GIT_TERMINAL_PROMPT=0 timeout 30 git -C "$1" ls-remote "$r" "refs/heads/$rest" 2>/dev/null | awk 'NR==1{print $1}')"
+        [ -n "$got" ] && [ "$got" = "$sha" ] && return 0
+      done
+    done < <(git -C "$1" for-each-ref --format='%(refname) %(objectname) %(tree)' refs/remotes 2>/dev/null \
+      | awk -v t="$tree" '$1 ~ /\/wip\// && $3 == t { print $1, $2 }')
+    return 1
   }
   dirty=0
   if command -v git >/dev/null 2>&1; then

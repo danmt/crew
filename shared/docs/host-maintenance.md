@@ -901,7 +901,8 @@ that disk first**:
    progress, a HEAD (on a branch or detached) with commits no remote ref has;
    and in each repository, every stash entry and every local branch checked
    out nowhere with commits no remote has (uncommitted work whose capture a
-   `wip/` ref already holds is on a remote, and does not count). A drain
+   `wip/` ref holds does not count, but only once `git ls-remote` confirms
+   the remote still has that commit; offline, it counts). A drain
    right before a stop also takes the box's duty lock (or reuses a hold
    already standing) and keeps it until the stop ends the guest, so no duty
    starts between the count and the stop; any failure to stop lets it go. If
@@ -935,10 +936,11 @@ that disk first**:
      `.aws/` or `.config/gh/`; `.docker/config.json`, `.kube/config`) and for
      token-shaped added lines (GitHub, npm, Anthropic, OpenAI-style, Stripe,
      Google, GitLab, Slack tokens and webhooks, AWS keys and secrets, npm and
-     docker auth values, private key blocks). Binary files and files a
-     `.gitattributes` marks `-diff` are read all the same. A value that is
-     plainly a placeholder (one character repeated, `EXAMPLE`, `dummy`…) is
-     not a token; there is no in-tree allow list, since a checkout holds
+     docker auth values, private key blocks), commit messages included.
+     Binary files, files a `.gitattributes` marks `-diff` and textconv
+     drivers hide nothing. A value that is plainly a placeholder (one
+     character repeated, or a placeholder word as the whole value, such as
+     `xxxx…` or `changeme`) is not a token; a keyed value is weighed whole; there is no in-tree allow list, since a checkout holds
      PR-written code. A hit is not pushed, and fails the preservation, so the
      box does not sleep. The builder's release of a done worktree goes
      through the same gate and keeps the tree.

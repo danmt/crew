@@ -1569,6 +1569,28 @@ t sleep-preserve-pushes-the-uncommitted-work 1 "$(grep -c '^wip/build/3 ' <<<"$S
 # r3: once on a remote, uncommitted work no longer counts — the drain under
 # the same hold sees nothing left — and counts again the moment it changes.
 t probe-counts-nothing-once-preserved 0 "$(sq_probe)"
+# r4: the remote is asked, never the local tracking ref alone — the wip/ ref
+# deleted on the remote, the work counts again, and a drain that counts it
+# is no clean stop: the fast path is refused.
+git -C "$SQ/remote.git" update-ref -d refs/heads/wip/build/3
+t probe-local-tracking-ref-alone-proves-nothing 1 "$(sq_probe)"
+t probe-remote-gone-refuses-the-fast-path 1 "$(
+  HOST_STATE_DIR="$SQ/host-state"; mkdir -p "$HOST_STATE_DIR"
+  export CREW_HOST_CONF="$SQ/host-state/host.conf"
+  # shellcheck source=shared/lib/host/policy.sh
+  source "$ROOT/shared/lib/host/policy.sh"
+  # shellcheck source=shared/lib/host/sleep.sh
+  source "$ROOT/shared/lib/host/sleep.sh"
+  box() { [ "$1" = info ] && printf '[{"last_used_at":"2026-12-01T00:00:00Z"}]\n'; }
+  sleep_note_drain q "$(sq_probe)" 1; sleep_note_stop q 1
+  sleep_drain_fresh q && echo 0 || echo 1
+)"
+# ...and an unreachable remote (offline) counts it too.
+git -C "$SQT/build-3" push -q origin "$(git -C "$SQT/build-3" rev-parse refs/remotes/origin/wip/build/3):refs/heads/wip/build/3"
+t probe-counts-nothing-once-back-on-the-remote 0 "$(sq_probe)"
+mv "$SQ/remote.git" "$SQ/remote.away"
+t probe-remote-unreachable-counts-the-work 1 "$(sq_probe)"
+mv "$SQ/remote.away" "$SQ/remote.git"
 printf 'v\n' >>"$SQT/build-3/u"
 t probe-counts-work-changed-since-preserved 1 "$(sq_probe)"
 git -C "$SQC" worktree remove -f "$SQT/build-3"
@@ -1597,6 +1619,52 @@ t sleep-preserve-hands-on-holder-alive 1 "$(kill -0 "$(cat "$SQ/tmp/.crew-stop-h
 t sleep-preserve-hands-on-lock-still-held 1 "$(flock -n "$SQ/home/duty/.duty.lock" true && echo 0 || echo 1)"
 kill "$(cat "$SQ/tmp/.crew-stop-hold")" 2>/dev/null; rm -f "$SQ/tmp/.crew-stop-hold"; sleep 0.3
 t sleep-preserve-hands-on-released-by-the-stop 0 "$(flock -n "$SQ/home/duty/.duty.lock" true && echo 0 || echo 1)"
+# r4: a pidfile alone proves nothing. A stale one (a live process that is no
+# holder, the lock free) is not taken for a hold by the probe, and the
+# release kills nothing; a real holder is ended by the release.
+sq_release() { ( cd "$SQ/home" && HOME="$SQ/home" DUTY_DIR="$SQ/home/duty" TMPDIR="$SQ/tmp" bash -c "$(
+  HOST_STATE_DIR="$SQ/host-state"; export CREW_HOST_CONF="$SQ/host-state/host.conf"
+  # shellcheck source=shared/lib/host/policy.sh
+  source "$ROOT/shared/lib/host/policy.sh"
+  # shellcheck source=shared/lib/host/sleep.sh
+  source "$ROOT/shared/lib/host/sleep.sh"
+  sleep_hold_release_sh)" </dev/null 2>/dev/null ); }
+bash -c 'while :; do sleep 1; done' </dev/null >/dev/null 2>&1 &
+SQ_STALE=$!
+echo "$SQ_STALE" >"$SQ/tmp/.crew-stop-hold"
+SQ_P="$( ( cd "$SQ/home" && HOME="$SQ/home" DUTY_DIR="$SQ/home/duty" TMPDIR="$SQ/tmp" PROBE_FULL=1 PROBE_LOG_FROM=1 PROBE_HOLD_LOCK=1 bash "$ROOT/fleet-floor/server/probe.sh" </dev/null 2>/dev/null ) | sed -n 's/^::lockheld //p')"
+t probe-stale-pidfile-not-a-hold 1 "$([ "$(cat "$SQ/tmp/.crew-stop-hold" 2>/dev/null)" != "$SQ_STALE" ] && echo 1 || echo 0)"
+t probe-stale-pidfile-takes-its-own-hold 1 "$SQ_P"
+t probe-stale-pidfile-process-untouched 1 "$(kill -0 "$SQ_STALE" 2>/dev/null && echo 1 || echo 0)"
+# ...the probe's own holder is real: the release ends it and frees the lock.
+sq_release; sleep 0.3
+t release-ends-a-real-holder 0 "$(flock -n "$SQ/home/duty/.duty.lock" true && echo 0 || echo 1)"
+t release-removes-the-pidfile 0 "$([ -e "$SQ/tmp/.crew-stop-hold" ] && echo 1 || echo 0)"
+# ...and a stale pidfile: removed, nothing killed — neither a non-holder nor
+# a `sleep` while the lock is free.
+echo "$SQ_STALE" >"$SQ/tmp/.crew-stop-hold"
+sq_release
+t release-stale-pidfile-kills-nothing 1 "$(kill -0 "$SQ_STALE" 2>/dev/null && echo 1 || echo 0)"
+t release-stale-pidfile-removed 0 "$([ -e "$SQ/tmp/.crew-stop-hold" ] && echo 1 || echo 0)"
+sleep 30 >/dev/null 2>&1 &
+SQ_SLEEPER=$!
+echo "$SQ_SLEEPER" >"$SQ/tmp/.crew-stop-hold"
+sq_release
+t release-a-sleep-without-the-lock-kills-nothing 1 "$(kill -0 "$SQ_SLEEPER" 2>/dev/null && echo 1 || echo 0)"
+# ...and with the lock really held (a duty's), a pidfile naming a process that
+# is no holder is still not a hold: the probe says unheld, and the release
+# kills neither that process nor the duty.
+setsid flock -n "$SQ/home/duty/.duty.lock" sleep 30 </dev/null >/dev/null 2>&1 &
+SQ_DUTY=$!; sleep 0.3
+echo "$SQ_STALE" >"$SQ/tmp/.crew-stop-hold"
+SQ_P="$( ( cd "$SQ/home" && HOME="$SQ/home" DUTY_DIR="$SQ/home/duty" TMPDIR="$SQ/tmp" PROBE_FULL=1 PROBE_LOG_FROM=1 PROBE_HOLD_LOCK=1 bash "$ROOT/fleet-floor/server/probe.sh" </dev/null 2>/dev/null ) | sed -n 's/^::lockheld //p')"
+t probe-non-holder-pidfile-with-the-lock-taken-is-unheld 0 "$SQ_P"
+echo "$SQ_STALE" >"$SQ/tmp/.crew-stop-hold"
+sq_release
+t release-non-holder-pidfile-kills-nothing 1 "$(kill -0 "$SQ_STALE" 2>/dev/null && echo 1 || echo 0)"
+t release-non-holder-pidfile-leaves-the-duty 1 "$(kill -0 "$SQ_DUTY" 2>/dev/null && echo 1 || echo 0)"
+kill "$SQ_DUTY" 2>/dev/null; pkill -f "flock -n $SQ/home/duty/.duty.lock sleep 30" 2>/dev/null
+kill "$SQ_STALE" "$SQ_SLEEPER" 2>/dev/null; wait "$SQ_STALE" "$SQ_SLEEPER" 2>/dev/null
 # Ignored files are not preserved, and what each tree drops is recorded.
 printf 'node_modules/\n' >"$SQC/.gitignore"; git -C "$SQC" add .gitignore; git -C "$SQC" commit -qm ignore; git -C "$SQC" push -q origin main
 mkdir -p "$SQC/node_modules/a" "$SQC/node_modules/b"; : >"$SQC/node_modules/a/x"
