@@ -125,7 +125,11 @@ def time_left(deadline, cap=None, need=1.0):
 
 
 class Refused(Exception):
-    """A repository the engine will not run, said to the operator."""
+    """A repository the engine will not run, said to the operator. `driver`
+    is "crew" when the refusal came after labels.conf was read as
+    driver=crew (an old pin, no yq, a ceremony not fetched), None when the
+    driver was never read."""
+    driver = None
 
 
 class Unread(Refused):
@@ -236,11 +240,18 @@ def settings(repo, token, deadline=None, ref=None):
     driver = driver_of(conf)
     if driver != "crew":
         return {"driver": driver, "conf": conf, "pin": None}
-    rel = read_file(repo, ".github/workflows/release.yml", token, deadline, ref)
-    pin = pin_of(rel)
-    why = check_pin(pin)
-    if why:
-        raise Refused(why)
+    # Everything from here on is refused (or unreachable) for a repository
+    # read as driver=crew: the error says so (`driver`), so the engine-down
+    # notes judge it whichever read failed.
+    try:
+        rel = read_file(repo, ".github/workflows/release.yml", token, deadline, ref)
+        pin = pin_of(rel)
+        why = check_pin(pin)
+        if why:
+            raise Refused(why)
+    except (Refused, engine.EngineError) as e:
+        e.driver = "crew"
+        raise
     return {"driver": driver, "conf": conf, "pin": pin}
 
 
@@ -833,13 +844,19 @@ def run(repo, pr=None, issue=None, lock_wait=None, dry_run=False, full=False, ti
         s = settings(repo, tok["token"], deadline)
     except engine.EngineError as e:
         time_left(deadline)
-        raise Refused(str(e))
+        r = Refused(str(e))
+        r.driver = getattr(e, "driver", None)
+        raise r
     if s["driver"] != "crew":
         return {"repo": repo, "skipped": "driver=%s" % s["driver"]}
-    why = yq_check(deadline=deadline)
-    if why:
-        raise Refused(why)
-    cdir = ensure_ceremony(s["pin"], deadline=deadline)
+    try:
+        why = yq_check(deadline=deadline)
+        if why:
+            raise Refused(why)
+        cdir = ensure_ceremony(s["pin"], deadline=deadline)
+    except Refused as e:
+        e.driver = "crew"
+        raise
     tree = write_tree(repo, s["conf"])
     scope = "pr:%s" % pr if pr else "issue:%s" % issue if issue else "repo"
     argv = ["bash", os.path.join(cdir, "bin", "ceremony-maintain"), "--repo", repo, "--tree", tree,
@@ -1005,7 +1022,309 @@ def _dry_line(repo, deadline, keep):
         (" — but " + why) if why else "")
 
 
-def tick(repos, dry_run=False, out=None, budget=None):
+# --------------------------------------------------------------------------
+# the engine is down: the sentinel says so (the design: no automatic
+# fallback, no heartbeat: the engine alerts and a human acts)
+# --------------------------------------------------------------------------
+#
+# Each tick step notes, per fleet, when it ran and which repositories it was
+# given (its REACH), and, per repository it attempted, what the pass did
+# (`health.json`): its driver as last read, when a pass last RAN (exit 0, or
+# 1: a step failed but the board was walked), and, while none has, since
+# when, why not, and how many attempts in a row (`misses`). Each fleet also
+# counts its attempts that failed since its last pass that ran, whichever
+# repository. The sentinel, run by the host tick on its own unit, reads it
+# (`findings`). A repository of a scheduled fleet's registry, in a step's
+# reach, last read as driver=crew, opens an `engine-down` finding when no
+# pass has run on it for DOWN_MARGIN_S (ENGINE_DOWN_S plus one step) AND
+#
+#   - its last DOWN_MISSES attempts failed, however far apart (a big fleet's
+#     rotation, slowed by failures, may reach it once an hour); or
+#   - every attempt in its fleet failed for DOWN_MARGIN_S, DOWN_MISSES or
+#     more of them, whichever repositories: an outage that slows the step
+#     until each repository is reached rarely still alerts within the
+#     margin; or
+#   - no step of its fleet has run for DOWN_MARGIN_S (crew-maintain.timer
+#     stopped, a step hung, the App removed): the notes simply stop. Each
+#     fleet's step is its own, so a step run by hand for one fleet
+#     never stands in for another's.
+#
+# Critical: it goes through the fleet's alert channel when it opens and
+# clears, and stands in Needs you. Staleness is by membership: a repository
+# no fleet's last step was given (out of the registry, its fleet off the
+# schedule) is not judged, and one that joins a fleet's reach starts afresh;
+# a fleet's step back after DOWN_MARGIN_S away restarts its counters. Notes
+# unreadable: an `engine-blind` finding, the open engine-down findings kept;
+# the next note moves the file aside and starts afresh, and judging waits
+# DOWN_MARGIN_S for the fresh notes. A host that is down alerts nothing from
+# itself.
+
+ENGINE_DOWN_S = _env_int("CREW_MAINTAIN_DOWN_S", 900)
+STEP_S = 300                          # crew-maintain.timer's period
+DOWN_MARGIN_S = ENGINE_DOWN_S + STEP_S
+DOWN_MISSES = 3
+HEALTH_ERROR_MAX = 300
+HEALTH_FORGET_S = 7 * 86400           # a note unattempted this long is dropped
+
+
+class HealthUnreadable(Exception):
+    """health.json exists but is not the notes."""
+
+
+def _health_path(state=None):
+    return os.path.join(state, "maintain", "health.json") if state else _path("health.json")
+
+
+def health_doc(state=None):
+    """{"reach", "repos", ...} as the tick steps left it; an empty one when
+    there is no file. Raises HealthUnreadable for one that is not the notes."""
+    path = _health_path(state)
+    try:
+        with open(path, encoding="utf-8") as f:
+            v = json.load(f)
+    except FileNotFoundError:
+        return {"repos": {}}
+    except (OSError, ValueError) as e:
+        raise HealthUnreadable("%s: %s" % (path, e))
+    if not isinstance(v, dict) or not isinstance(v.get("repos", {}), dict):
+        raise HealthUnreadable("%s is not the engine's notes" % path)
+    v.setdefault("repos", {})
+    return v
+
+
+def health(state=None):
+    """{repo (lower): note}; {} when unreadable."""
+    try:
+        return health_doc(state)["repos"]
+    except HealthUnreadable:
+        return {}
+
+
+def _health_update(fn):
+    """Apply FN to the notes and write them. An unreadable file is moved
+    aside first (`health.json.unreadable-<epoch>`) and the notes start
+    afresh, `reset_at` marking when. Never raises: a note that cannot be
+    written must not stop the step."""
+    try:
+        try:
+            doc = health_doc()
+        except HealthUnreadable:
+            now = int(time.time())
+            try:
+                os.replace(_health_path(), "%s.unreadable-%d" % (_health_path(), now))
+            except OSError:
+                pass
+            doc = {"repos": {}, "reset_at": now}
+        fn(doc)
+        _write_atomic(_health_path(), json.dumps(doc, sort_keys=True, indent=1) + "\n")
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
+def _afresh(n):
+    """A note started over: only the driver it was last read with, and its
+    last attempt (so a week unattempted still drops it)."""
+    if not isinstance(n, dict):
+        return {}
+    return {k: n[k] for k in ("driver", "attempt", "repo") if k in n and (k != "attempt" or isinstance(n[k], int))}
+
+
+def health_step(fleet, repos, at):
+    """Note that FLEET's tick step ran, given REPOS (before any attempt). A
+    repository new to the fleet's reach starts afresh (membership, never
+    time, decides). The fleet's counters start over when its last step was
+    DOWN_MARGIN_S ago or more: they speak of its recent attempts only."""
+    keys = sorted({r.strip().lower() for r in repos if r.strip()})
+
+    def stale(n):
+        if not isinstance(n, dict):
+            return True
+        a = n.get("attempt")
+        return a is not None and (not isinstance(a, int) or at - a > HEALTH_FORGET_S)
+
+    def fn(doc):
+        for k in [k for k, n in doc["repos"].items() if stale(n)]:
+            del doc["repos"][k]
+        reach = doc.setdefault("reach", {})
+        for f in [f for f, r in reach.items()
+                  if f != fleet and (not isinstance(r, dict) or not isinstance(r.get("at"), int)
+                                     or at - r["at"] > HEALTH_FORGET_S)]:
+            del reach[f]
+        prev = reach.get(fleet) if isinstance(reach.get(fleet), dict) else None
+        back = prev is None or not isinstance(prev.get("at"), int) or at - prev["at"] >= DOWN_MARGIN_S
+        if prev is not None:
+            was = set(prev.get("repos") or [])
+            for k in keys:
+                if k in doc["repos"] and k not in was:
+                    doc["repos"][k] = _afresh(doc["repos"][k])
+        r = {"at": int(at), "repos": keys, "failures": 0, "failing_since": None}
+        if not back:
+            r["failures"] = int(prev.get("failures") or 0)
+            r["failing_since"] = prev.get("failing_since")
+        reach[fleet] = r
+    _health_update(fn)
+
+
+def health_note(repo, at, rec=None, driver=None, error=None):
+    """Note one tick attempt on REPO: REC, the pass record run() returned,
+    or a refusal (ERROR, and DRIVER when it was read). Counts it toward every
+    fleet whose reach holds REPO."""
+    def fn(doc):
+        key = repo.lower()
+        old = doc["repos"].get(key)
+        n = dict(old) if isinstance(old, dict) else {}
+        if "attempt" in n and not isinstance(n["attempt"], int):
+            n = _afresh(n)
+        n["repo"], n["attempt"] = repo, int(at)
+        err = error
+        if rec is not None and rec.get("skipped"):
+            n["driver"] = rec["skipped"].split("=", 1)[-1]
+            ok = True
+        elif rec is not None and rec.get("exit") == 3:
+            n["driver"] = "not crew (ceremony-maintain exit 3)"
+            ok = True
+        elif rec is not None:
+            n["driver"] = "crew"
+            ok = rec.get("exit") in (0, 1)
+            err = None if ok else describe(rec)
+        else:
+            if driver:
+                n["driver"] = driver
+            ok = False
+        if ok:
+            n["ran"] = int(at)
+            for k in ("error", "failing_since", "misses"):
+                n.pop(k, None)
+        else:
+            n["error"] = (err or "no reason given")[:HEALTH_ERROR_MAX]
+            n.setdefault("failing_since", int(at))
+            n["misses"] = int(n.get("misses") or 0) + 1
+        doc["repos"][key] = n
+        if n.get("driver") != "crew":
+            return                    # another driver's skip is no evidence about the engine
+        for r in (doc.get("reach") or {}).values():
+            if not isinstance(r, dict) or key not in (r.get("repos") or []):
+                continue
+            if ok:
+                r["failures"], r["failing_since"] = 0, None
+            else:
+                r["failures"] = int(r.get("failures") or 0) + 1
+                r["failing_since"] = r.get("failing_since") or int(at)
+    _health_update(fn)
+
+
+_SCHEDULE_OFF_RE = re.compile(r"""^[ \t]*HOST_SCHEDULE=["']?off""", re.M)
+
+
+def scheduled_repos(fleets):
+    """{repo (lower): fleet} for every scheduled fleet's work registry, as
+    the timer walks them (shared/lib/host/maintain.sh fleet_walk_registries):
+    a fleet with HOST_SCHEDULE=off is not maintained by the timer. A
+    repository in two fleets is routed to the first by name."""
+    out = {}
+    for fleet, fdir in sorted(fleets.items()):
+        try:
+            with open(os.path.join(fdir, "fleet.conf"), encoding="utf-8") as f:
+                if _SCHEDULE_OFF_RE.search(f.read()):
+                    continue
+        except OSError:
+            pass
+        try:
+            with open(os.path.join(fdir, "repos.txt"), encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        out.setdefault(line.split()[0].lower(), fleet)
+        except OSError:
+            continue
+    return out
+
+
+def _ago(s):
+    s = max(0, int(s))
+    return "%d h %02d min" % (s // 3600, s % 3600 // 60) if s >= 3600 else "%d min" % (s // 60)
+
+
+def _kept(was):
+    return [{"kind": f["kind"], "subject": f["subject"], "severity": f["severity"], "what": f["what"],
+             "evidence": f.get("evidence") or {}, "human": f.get("needs_human", True), "fleet": f.get("fleet", "")}
+            for f in (was or {}).values() if isinstance(f, dict) and f.get("kind") == "engine-down"]
+
+
+def _blind(was, why, at=None):
+    return _kept(was) + [{"kind": "engine-blind", "subject": "health", "severity": "warn", "human": True,
+                          "fleet": "",
+                          "what": "the engine's maintain notes are %s; the engine-down findings stay open until "
+                                  "fresh notes can judge them" % why,
+                          "evidence": {"why": why, "reset_at": at, "judging_from": at and at + DOWN_MARGIN_S}}]
+
+
+def _judge(key, n, reg, reach, now):
+    """The engine-down finding for one note, or None."""
+    if key not in reg or n.get("driver") != "crew":
+        return None
+    mine = [r for r in reach.values() if isinstance(r, dict) and key in (r.get("repos") or [])]
+    if not mine:
+        return None                   # no fleet's last step was given it: not this engine's board now
+    ran, attempt = n.get("ran"), int(n.get("attempt") or 0)
+    since = ran or n.get("failing_since") or attempt
+    if not since or now - since < DOWN_MARGIN_S:
+        return None
+    step = max([int(r.get("at") or 0) for r in mine] or [0])
+    # Only a fleet still stepping speaks for its repositories: a fleet that
+    # stopped (removed, off the schedule) keeps its last counters, stale.
+    down = [r for r in mine if now - int(r.get("at") or 0) < DOWN_MARGIN_S and r.get("failing_since")
+            and now - int(r["failing_since"]) >= DOWN_MARGIN_S and int(r.get("failures") or 0) >= DOWN_MISSES]
+    if now - step >= DOWN_MARGIN_S:
+        why = "no maintain step has run for it for %s (crew-maintain.timer stopped, a step hung, or the engine " \
+              "without its App)" % _ago(now - step)
+    elif int(n.get("misses") or 0) >= DOWN_MISSES:
+        why = "its last %d attempts failed, the last: %s" % (int(n["misses"]), n.get("error") or "no reason given")
+    elif down:
+        r = down[0]
+        why = "every attempt in its fleet has failed for %s (%d of them)%s" % (
+            _ago(now - int(r["failing_since"])), int(r["failures"]),
+            ", its own last: %s" % n["error"] if n.get("error") else "")
+    else:
+        return None
+    repo = n.get("repo") or key
+    return {"kind": "engine-down", "subject": repo, "severity": "critical", "human": True, "fleet": reg[key],
+            "what": "the engine has %s: %s. Its board is not updating: dispatch the sweep from its Actions tab, "
+                    "or set driver=actions in its labels.conf to hand it back"
+                    % (("not maintained %s for %s" if ran else "never maintained %s (failing for %s)")
+                       % (repo, _ago(now - since)), why),
+            "evidence": {"last_ran": ran, "last_attempt": attempt, "last_step": step,
+                         "failing_since": n.get("failing_since"), "misses": n.get("misses"),
+                         "fleet_failures": max([int(r.get("failures") or 0) for r in mine] or [0]),
+                         "error": n.get("error"), "down_after_s": DOWN_MARGIN_S}}
+
+
+def findings(state_dir, fleets, now=None, was=None):
+    """The sentinel's engine-down findings (see above). WAS is the sentinel's
+    open set: kept while the notes cannot judge them."""
+    now = now or time.time()
+    try:
+        doc = health_doc(state_dir)
+    except HealthUnreadable as e:
+        return _blind(was, "unreadable (%s)" % e)
+    reset = doc.get("reset_at")
+    if isinstance(reset, int) and now - reset < DOWN_MARGIN_S:
+        return _blind(was, "fresh since %s, after an unreadable file was moved aside" % time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset)), reset)
+    reg = scheduled_repos(fleets)
+    reach = doc.get("reach") if isinstance(doc.get("reach"), dict) else {}
+    out = []
+    for key, n in sorted(doc["repos"].items()):
+        try:
+            f = _judge(key, n, reg, reach, now)
+        except Exception:                                   # noqa: BLE001 — one bad note never hides the rest
+            continue
+        if f:
+            out.append(f)
+    return out
+
+
+def tick(repos, dry_run=False, out=None, budget=None, reach=None):
     """A --repo pass for each of REPOS that is driver=crew, oldest attempt
     first, all within BUDGET seconds of the call; then the pins re-checked
     (when time is left), and, if every repository was read, the tags none of
@@ -1021,6 +1340,11 @@ def tick(repos, dry_run=False, out=None, budget=None):
             print("  maintain: the last maintain step is still running — skipped", file=out)
             return 0
         rc, keep, all_read, deferred = 0, set(), True, []
+        if not dry_run:
+            # Each fleet's step, with what it was given (REACH, {fleet: repos};
+            # one unnamed fleet when the caller names none).
+            for fleet, given in sorted((reach if reach is not None else {"": repos}).items()):
+                health_step(fleet, given, time.time())
         for repo in rotation(repos):
             try:
                 time_left(deadline, need=PASS_MIN_S)
@@ -1031,6 +1355,7 @@ def tick(repos, dry_run=False, out=None, budget=None):
                 rec = run(repo, full=full_due(repo), timeout=TICK_PASS_TIMEOUT_S,
                           lock_wait=TICK_LOCK_WAIT_S, deadline=deadline)
                 _attempted(repo, at)
+                health_note(repo, at, rec=rec)
                 if rec.get("ceremony"):
                     keep.add(rec["ceremony"])
                 print("  " + describe(rec), file=out)
@@ -1040,11 +1365,13 @@ def tick(repos, dry_run=False, out=None, budget=None):
                 deferred.append(repo)
             except Refused as e:
                 _attempted(repo, time.time())
+                health_note(repo, time.time(), driver=e.driver, error=str(e))
                 all_read = False
                 rc = 1
                 print("  %s: not maintained — %s" % (repo, e), file=out)
             except Exception as e:                          # noqa: BLE001
                 _attempted(repo, time.time())
+                health_note(repo, time.time(), error="%s: %s" % (type(e).__name__, e))
                 all_read = False
                 rc = 1
                 print("  %s: not maintained — %s: %s" % (repo, type(e).__name__, e), file=out)
@@ -1252,8 +1579,25 @@ def main(argv):
     verb = args.pop(0) if args else ""
     try:
         if verb == "tick":
-            dry = "--dry-run" in args
-            return tick([a for a in args if a != "--dry-run"], dry_run=dry)
+            # tick [--dry-run] [--fleet ID] REPO... [--fleet ID REPO...]
+            dry, reach, fleet, repos, i = False, {}, None, [], 0
+            while i < len(args):
+                a = args[i]
+                if a == "--dry-run":
+                    dry = True
+                elif a == "--fleet":
+                    if i + 1 >= len(args) or args[i + 1].startswith("--"):
+                        sys.stderr.write("maintain: --fleet needs a fleet id\n")
+                        return 2
+                    fleet = args[i + 1]
+                    reach.setdefault(fleet, [])
+                    i += 1
+                else:
+                    reach.setdefault(fleet if fleet is not None else "", []).append(a)
+                    if a.lower() not in [r.lower() for r in repos]:
+                        repos.append(a)
+                i += 1
+            return tick(repos, dry_run=dry, reach=reach or None)
         if verb == "pass" and args:
             repo, opts = args[0], args[1:]
             kw, i = {}, 0
@@ -1281,7 +1625,7 @@ def main(argv):
     except Refused as e:
         sys.stderr.write("maintain: %s\n" % e)
         return 1
-    sys.stderr.write("usage: maintain.py tick [--dry-run] REPO... | pass REPO [--pr N | --issue N] [--full] "
+    sys.stderr.write("usage: maintain.py tick [--dry-run] [--fleet ID] REPO... | pass REPO [--pr N | --issue N] [--full] "
                      "[--dry-run] | prune\n")
     return 2
 

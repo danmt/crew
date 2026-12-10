@@ -989,11 +989,13 @@ mt capture tick
 t tick-runs-no-maintain-step "" "$(cat "$TMP/maint-probe")"
 : >"$TMP/maint-probe"
 mt capture maintain
-t maintain-one-fleet-runs-its-repositories "free tick o/r" "$(cat "$TMP/maint-probe")"
+# The one fleet is named to the runner (#985: each fleet's step is its own);
+# for a CREW_CONFIG_DIR outside the fleet index, its id is the directory.
+t maintain-one-fleet-runs-its-repositories 1 "$(grep -cE '^free tick --fleet [^ ]+ o/r$' "$TMP/maint-probe")"
 t maintain-is-in-the-job-log 1 "$(grep -c 'maintain run start$' "$CREW_HOST_STATE_DIR/host-maintenance.log")"
 : >"$TMP/maint-probe"
 mt capture maintain --dry-run
-t maintain-dry-run-is-passed-on "free tick --dry-run o/r" "$(cat "$TMP/maint-probe")"
+t maintain-dry-run-is-passed-on 1 "$(grep -cE '^free tick --dry-run --fleet [^ ]+ o/r$' "$TMP/maint-probe")"
 # Over every fleet on the host, as its timer runs it: each scheduled fleet's
 # repositories once, a fleet off the schedule not at all.
 FL="$TMP/maint-fleets"
@@ -1008,6 +1010,8 @@ echo 'HOST_SCHEDULE=off' >>"$FL/off/fleet.conf"
 : >"$TMP/maint-probe"
 OUT="$(mt env -u CREW_CONFIG_DIR CREW_FLEETS_DIR="$FL" HT_STATE="$STATE" PATH="$SHIM:$PATH" bash "$CLI" maintain 2>&1)"; RC=$?
 t maintain-over-every-fleet-exits-0 0 "$RC"
-t maintain-over-every-fleet-runs-each-scheduled-repository-once "free tick a/one shared/x b/two" "$(cat "$TMP/maint-probe")"
+# Each scheduled fleet with what it was given; the runner passes a repository
+# two fleets share once (fleet-floor/test/maintain.py cli-tick-reads-each-fleet).
+t maintain-over-every-fleet-names-each-scheduled-fleet-and-its-repositories "free tick --fleet one a/one shared/x --fleet two shared/x b/two" "$(cat "$TMP/maint-probe")"
 
 suite_finish

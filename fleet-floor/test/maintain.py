@@ -527,6 +527,19 @@ try:
     t("refused-no-pin", True, "no ceremony pin" in raises(lambda: maintain.run("acme/nopin"), maintain.Refused))
     t("refused-unreadable-conf-is-not-absent", True,
       "could not read .github/labels.conf" in raises(lambda: maintain.run("acme/broken"), maintain.Refused))
+
+    def refusal_driver(fn):
+        try:
+            fn()
+        except maintain.Refused as e:
+            return e.driver
+        return "NOT REFUSED"
+    t("refused-a-pin-after-driver-crew-names-the-driver", "crew", refusal_driver(lambda: maintain.run("acme/old")))
+    t("refused-an-unread-conf-names-no-driver", None, refusal_driver(lambda: maintain.run("acme/broken")))
+    saved = maintain.yq_check
+    maintain.yq_check = lambda deadline=None: "the engine host needs mikefarah yq v4 for labels-scope"
+    t("refused-no-yq-names-the-driver", "crew", refusal_driver(lambda: maintain.run("acme/site")))
+    maintain.yq_check = saved
     t("driver-actions-is-skipped", "driver=actions", maintain.run("acme/actions").get("skipped"))
     t("no-labels-conf-is-actions", "driver=actions", maintain.run("acme/bare").get("skipped"))
     rec = maintain.run("nostat/x")
@@ -546,10 +559,20 @@ try:
     t("tick-a-refused-repository-is-said", True, "acme/old: not maintained — ceremony pin 0.7.14 is older than 0.8.0" in text)
     t("tick-a-refusal-fails-the-step", 1, rc)
     t("tick-runs-the-good-one", True, "acme/site: maintain full repo (ceremony 0.8.0) ok" in text)
+    h = maintain.health()
+    t("tick-notes-its-step-with-its-reach", (True, ["acme/old", "acme/site"]),
+      (abs(time.time() - (maintain.health_doc().get("reach", {}).get("", {}).get("at") or 0)) < 60,
+       maintain.health_doc().get("reach", {}).get("", {}).get("repos")))
+    t("tick-notes-a-pass-that-ran", ("crew", True, None),
+      (h["acme/site"].get("driver"), bool(h["acme/site"].get("ran")), h["acme/site"].get("error")))
+    t("tick-notes-a-refusal-with-its-driver", ("crew", None, True, True),
+      (h["acme/old"].get("driver"), h["acme/old"].get("ran"), "older than 0.8.0" in h["acme/old"].get("error", ""),
+       bool(h["acme/old"].get("failing_since"))))
     t("tick-that-missed-a-repository-prunes-nothing", True, os.path.isdir(old))
     out = io.StringIO()
     rc = maintain.tick(["acme/site", "acme/actions"], out=out)
     t("tick-all-read-is-0", 0, rc)
+    t("tick-notes-another-driver", "actions", maintain.health()["acme/actions"].get("driver"))
     t("tick-prunes-an-unused-old-tag", (False, True), (os.path.isdir(old), "pruned ceremony 0.7.99" in out.getvalue()))
     t("tick-keeps-a-recent-unused-tag", True, os.path.isdir(fresh))
     t("tick-keeps-the-pinned-tag", True, os.path.isdir(cdir))
@@ -560,6 +583,32 @@ try:
     reset_stub(0)
     maintain.tick(["acme/site"], dry_run=True, out=out)
     t("tick-dry-run-runs-nothing", (True, []), ("would run ceremony 0.8.0" in out.getvalue(), stub_lines("ARGS")))
+    maintain.tick(["acme/site"], out=io.StringIO(), reach={"alpha": ["acme/site"], "beta": []})
+    t("tick-notes-each-fleet's-step", (["acme/site"], []),
+      (maintain.health_doc().get("reach", {}).get("alpha", {}).get("repos"),
+       maintain.health_doc().get("reach", {}).get("beta", {}).get("repos")))
+    seen = []
+    saved_tick, maintain.tick = maintain.tick, lambda repos, dry_run=False, reach=None: seen.append(
+        (repos, dry_run, reach)) or 0
+    maintain.main(["maintain.py", "tick", "--fleet", "a", "x/one", "X/One", "--dry-run", "--fleet", "b", "x/one",
+                   "y/two", "--fleet", "c"])
+    maintain.main(["maintain.py", "tick", "x/one"])
+    err = io.StringIO()
+    saved_err, sys.stderr = sys.stderr, err
+    def door(argv):
+        try:
+            return maintain.main(argv)
+        except Exception as e:                              # noqa: BLE001 — a crash is a wrong answer
+            return repr(e)
+    rc = (door(["maintain.py", "tick", "x/one", "--fleet"]),
+          door(["maintain.py", "tick", "--fleet", "--dry-run", "x/one"]))
+    sys.stderr = saved_err
+    maintain.tick = saved_tick
+    t("cli-tick-a-bare-fleet-fails-loudly", ((2, 2), True, 2),
+      (rc, "--fleet needs a fleet id" in err.getvalue(), len(seen)))
+    t("cli-tick-reads-each-fleet", [(["x/one", "y/two"], True, {"a": ["x/one", "X/One"], "b": ["x/one", "y/two"],
+                                                                "c": []}),
+                                    (["x/one"], False, {"": ["x/one"]})], seen)
 
     # --- disk ---------------------------------------------------------------------------
     saved = maintain.MIN_FREE_BYTES
@@ -576,6 +625,16 @@ try:
     for prc, want in ((1, 1), (2, 1), (4, 0), (0, 0)):
         reset_stub(prc)
         t("tick-exit-when-a-pass-exits-%d" % prc, want, maintain.tick(["acme/site"], out=io.StringIO()))
+        n = maintain.health()["acme/site"]
+        t("tick-notes-exit-%d-as-%s" % (prc, "ran" if prc in (0, 1) else "not run"), prc in (0, 1),
+          "error" not in n and n.get("ran") == n.get("attempt"))
+
+    def boom(*a, **k):
+        raise RuntimeError("the pass blew up")
+    saved, maintain.run = maintain.run, boom
+    maintain.tick(["acme/site"], out=io.StringIO())
+    maintain.run = saved
+    t("tick-notes-a-crashed-pass", "RuntimeError: the pass blew up", maintain.health()["acme/site"].get("error"))
 
     reset_stub("slow3")
     os.remove(os.path.join(MD, "attempts.json"))

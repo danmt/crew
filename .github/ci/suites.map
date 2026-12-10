@@ -85,7 +85,7 @@ install.sh	install-lifecycle,artifact,install-drill,service,install-manifest
 shared/install.sh	install-lifecycle,artifact,install-drill,boot-gate,host-engine,install-manifest,drill-install,bus
 dist/*	artifact,install-lifecycle
 fleet-floor/server/floor/boxentry.py	floor-no-browser,box-entry
-fleet-floor/server/floor/sentinel.py	host-sched,floor-no-browser,cli-backup,cli-disk
+fleet-floor/server/floor/sentinel.py	host-sched,floor-no-browser,cli-backup,cli-disk,maintain
 fleet-floor/server/floor/disk.py	cli-disk,host-sched,floor-no-browser
 fleet-floor/server/floor/backup.py	cli-backup,host-sched,floor-no-browser
 fleet-floor/server/floor/pressure.py	host-sched,floor-no-browser
@@ -101,6 +101,7 @@ fleet-floor/server/floor/merge.py	maintain,floor-no-browser
 fleet-floor/test/merge.py	maintain
 fleet-floor/server/floor/releaseguard.py	maintain,floor-no-browser
 fleet-floor/test/releaseguard.py	maintain
+fleet-floor/test/enginedown.py	maintain
 fleet-floor/server/floor/fleet.py	floor-no-browser,bus
 fleet-floor/test/stub-box	floor-no-browser,cli-world
 fleet-floor/server/floor/queue.py	floor-no-browser,cli-world

@@ -6744,7 +6744,7 @@ cmd_maintain() {
   done
   command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew maintain'"
   if [ -n "$FLEET_ID" ] || [ -n "$CONFIG_DIR_GIVEN" ]; then
-    tick_maintain_logged "$dry" < <(production_registry)
+    tick_maintain_logged "$dry" < <(echo "@fleet $(this_fleet_id)"; production_registry)
   else
     tick_maintain_logged "$dry" < <(fleet_walk_registries)
   fi

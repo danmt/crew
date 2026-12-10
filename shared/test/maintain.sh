@@ -39,6 +39,11 @@ if out="$(python3 "$ROOT/fleet-floor/test/releaseguard.py" 2>&1)"; then r=ok; el
 t releaseguard-suite ok "$r"
 t releaseguard-suite-ran-its-assertions 1 "$(grep -c '^releaseguard: passed [1-9][0-9]*, failed 0$' <<<"$out")"
 
+# --- the engine is down (fleet-floor/server/floor/maintain.py findings, sentinel.py) -
+if out="$(python3 "$ROOT/fleet-floor/test/enginedown.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
+t enginedown-suite ok "$r"
+t enginedown-suite-ran-its-assertions 1 "$(grep -c '^enginedown: passed [1-9][0-9]*, failed 0$' <<<"$out")"
+
 # --- the tick's door ------------------------------------------------------------------
 HOST_STATE_DIR="$TMP/state"
 HOST_JOB_LOG="$TMP/host-maintenance.log"
@@ -59,6 +64,12 @@ t tick-no-app-runs-nothing "" "$(cat "$CALLS")"
 : >"$CALLS"; APP=1
 printf 'acme/site\n# a comment\nacme/old  # trailing\n\nacme/site\n' | tick_maintain 0 >/dev/null
 t tick-runs-every-repository-once "tick acme/site acme/old" "$(cat "$CALLS")"
+: >"$CALLS"
+printf '@fleet alpha\nacme/site\nacme/site\n@fleet beta\nacme/site\nbeta/web # x\n@fleet empty\n' | tick_maintain 0 >/dev/null
+t tick-names-each-fleet-with-its-repositories "tick --fleet alpha acme/site --fleet beta acme/site beta/web --fleet empty" "$(cat "$CALLS")"
+: >"$CALLS"
+printf '@fleet alpha\n@fleet beta\n' | tick_maintain 0 >/dev/null
+t tick-fleets-without-repositories-run-nothing "" "$(cat "$CALLS")"
 : >"$CALLS"
 printf 'acme/site\n' | tick_maintain 1 >/dev/null
 t tick-dry-run-is-passed-on "tick --dry-run acme/site" "$(cat "$CALLS")"
@@ -94,6 +105,9 @@ t walk-runs-no-maintain 0 "$(grep -c tick_maintain <<<"$walk_body")"
 maintain_body="$(awk '/^cmd_maintain\(\) \{/,/^}/' "$ROOT/cli/crew")"
 t maintain-takes-no-host-lock 0 "$(grep -c host_job <<<"$maintain_body")"
 t maintain-walks-the-scheduled-fleets 1 "$(grep -c 'tick_maintain_logged "\$dry" < <(fleet_walk_registries)' <<<"$maintain_body")"
+t maintain-names-its-one-fleet 1 "$(grep -c 'tick_maintain_logged "\$dry" < <(echo "@fleet \$(this_fleet_id)"; production_registry)' <<<"$maintain_body")"
+walk_reg_body="$(awk '/^fleet_walk_registries\(\) \{/,/^}/' "$ROOT/shared/lib/host/maintain.sh")"
+t walk-registries-marks-each-fleet 1 "$(grep -c 'echo "@fleet \$id"' <<<"$walk_reg_body")"
 t crew-sources-the-door 1 "$(grep -c '^source "\$CREW_ROOT/shared/lib/host/maintain.sh"$' "$ROOT/cli/crew")"
 t floor-hands-accepted-messages-to-the-runner 1 "$(grep -c 'bus.Bus(on_accept=\[maintain.asks().from_message,$' "$ROOT/fleet-floor/server/floor/server.py")"
 t floor-hands-rerun-asks-to-their-hook 1 "$(grep -c '^ *rerun.on_message,$' "$ROOT/fleet-floor/server/floor/server.py")"

@@ -34,6 +34,11 @@ Detectors, each from an incident the operator had to dig out by hand:
                         admitted and no snapshot cut
     disk-blind          the pool reading is stale or unreadable while a disk
                         finding is open; that finding stays open
+    engine-down         a repository on `driver=crew`, in a scheduled fleet, whose
+                        board no maintain pass has walked for 20 min: its last
+                        3 attempts failed, or no step ran (#985; floor/maintain.py)
+    engine-blind        the engine's maintain notes unreadable (or fresh after
+                        being moved aside); the engine-down findings stay open
 """
 
 import json
@@ -47,7 +52,7 @@ SERVER = os.path.dirname(HERE)
 if SERVER not in sys.path:
     sys.path.insert(0, SERVER)
 
-from floor import backup, disk, store  # noqa: E402
+from floor import backup, disk, maintain, store  # noqa: E402
 
 DYING_MIN = 5
 SILENT_S = 15 * 60
@@ -219,6 +224,8 @@ def detect(fleets, state_dir, policy, now=None, was=None):
         flag(d["kind"], d["subject"], d["severity"], d["what"], d["evidence"], human=d.get("human", False))
     for d in disk.sleep_findings(state_dir, now):
         flag(d["kind"], d["subject"], d["severity"], d["what"], d["evidence"], human=d.get("human", False))
+    for m in maintain.findings(state_dir, fleets, now, was):
+        flag(m["kind"], m["subject"], m["severity"], m["what"], m["evidence"], m["fleet"], human=m["human"])
     return found
 
 

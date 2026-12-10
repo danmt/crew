@@ -20,13 +20,21 @@ maintain_py() {
   CREW_HOST_STATE_DIR="$HOST_STATE_DIR" python3 "${CREW_MAINTAIN_PY:-$CREW_ROOT/fleet-floor/server/floor/maintain.py}" "$@"
 }
 
-# tick_maintain DRY_RUN — repositories on stdin, one per line: a
-# ceremony-maintain pass for each that is driver=crew. Its failures are said
-# and never fail the tick. A host with no App says so once, and runs nothing.
+# tick_maintain DRY_RUN — repositories on stdin, one per line, each fleet's
+# after an `@fleet ID` line: a ceremony-maintain pass for each that is
+# driver=crew. The fleets go to the runner too (`--fleet ID`), so each
+# fleet's step is noted as its own for the engine-down alert. Its failures
+# are said and never fail the tick. A host with no App says so once, and
+# runs nothing.
 tick_maintain() {
-  local dry="$1" repos
-  mapfile -t repos < <(awk 'NF && $1 !~ /^#/ { print $1 }' | awk '!seen[$0]++')
-  [ "${#repos[@]}" -gt 0 ] || return 0
+  local dry="$1" repos a n=0 skip=0
+  mapfile -t repos < <(awk 'NF && $1 !~ /^#/ {
+      if ($1 == "@fleet") { f = $0; sub(/^[[:space:]]*@fleet[[:space:]]+/, "", f); print "--fleet"; print f; next }
+      if (!seen[f SUBSEP $1]++) print $1 }')
+  for a in "${repos[@]}"; do
+    if [ "$skip" -eq 1 ]; then skip=0; elif [ "$a" = --fleet ]; then skip=1; else n=$((n + 1)); fi
+  done
+  [ "$n" -gt 0 ] || return 0
   if ! engine_configured; then
     echo "  maintain: the engine has no GitHub App — no driver=crew repository is maintained (crew engine set)"
     return 0
@@ -57,6 +65,7 @@ fleet_walk_registries() {
   while IFS=$'\t' read -r id dir; do
     [ -n "$id" ] || continue
     ! grep -qE '^[[:space:]]*HOST_SCHEDULE=["'"'"']?off' "$dir/fleet.conf" 2>/dev/null || continue
+    echo "@fleet $id"
     registry_entries "$dir/repos.txt"
   done < <(fleet_dirs)
 }
