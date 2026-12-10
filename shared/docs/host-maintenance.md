@@ -628,16 +628,20 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   next five-minute step. Other label changes wait for the step. Whether a
   repository is `driver=crew` is re-read every 5 minutes.
 - **When the engine is down, the sentinel says so**: there is no automatic
-  fallback and no heartbeat to GitHub. Each step notes that it ran and,
-  per repository it attempted, whether its pass ran (exit 0, or 1: a step
-  failed but the board was walked) and, if not, why and how many attempts
-  in a row (`maintain/health.json`). A `driver=crew` repository of a
-  scheduled fleet opens the sentinel's critical **`engine-down`** finding
-  when no pass has run for **20 minutes** (`CREW_MAINTAIN_DOWN_S`, 15
-  minutes, plus one step) **and** either its last **3 attempts** failed
-  (counted per repository, so one the rotation reaches every third step is
-  judged on its own attempts; two lock-held exits never open it) or no step
-  has run for those 20 minutes. It alerts once through the fleet's
+  fallback and no heartbeat to GitHub. Each step notes, per fleet, that it
+  ran and which repositories it was given, and, per repository it
+  attempted, whether its pass ran (exit 0, or 1: a step failed but the
+  board was walked) and, if not, why and how many attempts in a row
+  (`maintain/health.json`). A `driver=crew` repository of a scheduled fleet
+  opens the sentinel's critical **`engine-down`** finding when no pass has
+  run on it for **20 minutes** (`CREW_MAINTAIN_DOWN_S`, 15 minutes, plus
+  one step) **and** one of: its last **3 attempts** failed, however far
+  apart (two lock-held exits never open it); **every attempt in its fleet**
+  failed for those 20 minutes, 3 or more of them (an outage that slows the
+  step so each repository is reached rarely still alerts in about 20
+  minutes); or **no step of its fleet** has run for those 20 minutes. Each
+  fleet's step is its own: a hand-run `crew maintain` for one fleet never
+  stands in for another's. It alerts once through the fleet's
   `FLEET_FLOOR_ALERT_CHANNEL`, stands in Needs you, and clears (and alerts
   again) once a pass runs. That covers a refused or failing pass (no App,
   no token, GitHub unreachable, no `yq`, no or an old pin, a killed pass)
@@ -645,9 +649,9 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   App removed: the notes stop). Notes the file cannot give back open
   `engine-blind` and keep the open `engine-down` findings; the next step
   moves the file aside and starts afresh, judging again 20 minutes later.
-  A repository the steps stop reaching (out of the registry, or its fleet
-  off the schedule) is not judged, and starts afresh when it is back; a note
-  unattempted for a week is dropped. Its text names the two ways out: **dispatch the sweep** from
+  A repository no fleet's last step was given (out of the registry, or its
+  fleet off the schedule) is not judged, and starts afresh when a step is
+  given it again; a note unattempted for a week is dropped. Its text names the two ways out: **dispatch the sweep** from
   the repository's Actions tab, or **set `driver=actions`** in its
   `labels.conf` to hand it back. A host that is down cannot alert from
   itself.

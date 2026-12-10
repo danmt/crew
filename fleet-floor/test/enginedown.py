@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""The engine is down (#985), offline: the tick's notes (maintain.health_note)
-and the sentinel's engine-down finding (maintain.findings, sentinel.run).
+"""The engine is down (#985), offline: the tick's notes (maintain.health_step,
+maintain.health_note) and the sentinel's engine-down finding
+(maintain.findings, sentinel.run). Beyond the list below: the three rules
+(misses however far apart, the fleet-wide all-failed rule for 8, 44 and 100
+repositories, no step of the fleet), a healthy big fleet never alerting,
+staleness by each fleet's reach, and each fleet's step its own.
 
 Covered: what a note records for a pass that ran (exit 0 or 1), one that
 did not (2, 4, killed), a refusal with and without its driver, another
@@ -96,7 +100,7 @@ def main():
         maintain.health_note("acme/site", T0 + 60, rec=rec(code))
         n = maintain.health()["acme/site"]
         t("note-exit-%d-did-not-run" % code, (T0, T0 + 60, T0 + 60, True),
-          (n["ran"], n["attempt"], n["failing_since"], n["error"].startswith("acme/site: maintain")))
+          (n.get("ran"), n.get("attempt"), n.get("failing_since"), n.get("error", "").startswith("acme/site: maintain")))
     maintain.health_note("acme/site", T0 + 120, error="GitHub could not be reached")
     n = maintain.health()["acme/site"]
     t("note-failing-since-holds-the-first-failure", (T0 + 60, "GitHub could not be reached", "crew"),
@@ -154,16 +158,19 @@ def main():
     def ids(now):
         return sorted(f["subject"] for f in maintain.findings(STATE, fleets, now))
 
-    def steps(first, last, repo="acme/site", every=1, outcome=None):
-        """A step every STEP_S from FIRST to LAST; REPO attempted on every EVERY-th."""
+    def steps(first, last, repo="acme/site", every=1, outcome=None, fleet="alpha", reach=None):
+        """A step of FLEET every STEP_S from FIRST to LAST, given REACH (REPO
+        alone by default); REPO attempted on every EVERY-th."""
         for i, at in enumerate(range(first, last + 1, maintain.STEP_S)):
-            maintain.health_step(at)
+            maintain.health_step(fleet, reach if reach is not None else [repo], at)
             if i % every == 0:
-                o = outcome(at) if outcome else rec(0)
-                if isinstance(o, dict):
-                    maintain.health_note(repo, at, rec=o)
-                else:
-                    maintain.health_note(repo, at, driver="crew", error=o)
+                note(repo, at, outcome(at) if outcome else rec(0))
+
+    def note(repo, at, o):
+        if isinstance(o, dict):
+            maintain.health_note(repo, at, rec=o)
+        else:
+            maintain.health_note(repo, at, driver="crew", error=o)
 
     M = maintain.DOWN_MARGIN_S
     t("margin-is-down-plus-a-step", maintain.ENGINE_DOWN_S + maintain.STEP_S, M)
@@ -175,7 +182,7 @@ def main():
     reset()
     flaps = set()
     for at in range(T0, T0 + 6 * 3600, maintain.STEP_S):
-        maintain.health_step(at)
+        maintain.health_step("alpha", ["acme/site"], at)
         if (at - T0) // maintain.STEP_S % 3 == 0:
             maintain.health_note("acme/site", at, rec=rec(0))
         for probe in (at, at + 150, at + 299):
@@ -188,8 +195,10 @@ def main():
     t("two-exit-4s-never-open", [], ids(T0 + 600 + M))
     reset()
     steps(T0, T0 + 600, outcome=lambda at: rec(0) if at == T0 else rec(4))
-    maintain.health_step(T0 + M + 100)
-    t("two-misses-past-the-margin-still-do-not-open", [], ids(T0 + M + 100))
+    maintain.health_step("alpha", ["acme/site"], T0 + 900)
+    maintain.health_step("alpha", ["acme/site"], T0 + 1200)
+    maintain.health_step("alpha", ["acme/site"], T0 + 1500)
+    t("two-misses-past-the-margin-still-do-not-open", [], ids(T0 + 1500))
 
     # Three failed attempts in a row AND the margin.
     reset()
@@ -206,13 +215,14 @@ def main():
       ("dispatch the sweep from its Actions tab" in f["what"], "set driver=actions" in f["what"]))
     t("finding-says-how-long", True, "not maintained acme/site for 20 min" in f["what"])
     t("finding-evidence", {"last_ran": T0, "last_attempt": T0 + 1200, "last_step": T0 + 1200,
-                           "failing_since": T0 + 300, "misses": 4,
+                           "failing_since": T0 + 300, "misses": 4, "fleet_failures": 4,
                            "error": "GitHub could not be reached (timed out)", "down_after_s": M}, f["evidence"])
 
-    # A third-step repository that fails: judged on its own attempts.
+    # Misses count however far apart the attempts are (a slow rotation).
     reset()
-    steps(T0, T0 + 3 * 900, every=3, outcome=lambda at: rec(0) if at == T0 else rec(2))
-    t("a-third-step-repository-failing-opens-on-its-attempts", ["acme/site"], ids(T0 + 3 * 900 + 1))
+    steps(T0, T0 + 4 * 3600, every=12, outcome=lambda at: rec(0) if at == T0 else rec(2),
+          reach=["acme/site", "acme/new"])
+    t("misses-an-hour-apart-still-count", ["acme/site"], ids(T0 + 3 * 3600 + 1))
 
     # No step at all: the notes stop; opens on time alone.
     reset()
@@ -220,8 +230,13 @@ def main():
     t("no-step-within-the-margin", [], ids(T0 + M - 1))
     f = maintain.findings(STATE, fleets, T0 + M)
     t("no-step-past-the-margin-opens", (["acme/site"], True, True),
-      ([x["subject"] for x in f], "no maintain step has run for 20 min" in first(f)["what"],
+      ([x["subject"] for x in f], "no maintain step has run for it for 20 min" in first(f)["what"],
        "crew-maintain.timer" in first(f)["what"]))
+    reset()
+    maintain.health_note("acme/site", T0, driver="crew", error="x")
+    maintain.health_note("acme/site", T0 + 1, driver="crew", error="x")
+    maintain.health_note("acme/site", T0 + 2, driver="crew", error="x")
+    t("notes-with-no-step-ever-are-not-judged", [], ids(T0 + 10 * M))
 
     # Never ran since it moved: from its first failure.
     reset()
@@ -233,24 +248,161 @@ def main():
 
     # Not judged: another driver, an unscheduled fleet, a repository gone from the registry.
     reset()
-    for repo, o in (("acme/actions", {"repo": "acme/actions", "skipped": "driver=actions"}),
-                    ("beta/off", "x"), ("gone/away", "x")):
-        steps(T0, T0 + 1500, repo=repo, outcome=lambda at, o=o: o)
+    for repo, o, fl in (("acme/actions", {"repo": "acme/actions", "skipped": "driver=actions"}, "alpha"),
+                        ("beta/off", "x", "beta"), ("gone/away", "x", "gone")):
+        steps(T0, T0 + 1500, repo=repo, outcome=lambda at, o=o: o, fleet=fl)
     t("not-judged-other-driver-unscheduled-or-gone", [], ids(T0 + 1500 + M))
     t("findings-no-notes-no-findings", [], maintain.findings(os.path.join(TMP, "nowhere"), fleets, T0))
 
-    # --- stale notes: left the registry, back later --------------------------------------
+    # --- an outage that slows the step: the fleet-wide rule -------------------------------
+    for n_repos, per_step in ((8, 2), (44, 11), (100, 11)):
+        reset()
+        repos = ["acme/r%03d" % i for i in range(n_repos)]
+        big = {"big": fleet("big", repos)}
+        maintain.health_step("big", repos, T0)
+        for r in repos:
+            maintain.health_note(r, T0, rec=rec(0, r))
+        nxt, opened_at, said = 0, None, ""
+        for at in range(T0 + 300, T0 + 3 * 3600, maintain.STEP_S):
+            maintain.health_step("big", repos, at)
+            for _ in range(per_step):
+                maintain.health_note(repos[nxt % n_repos], at, driver="crew",
+                                     error="GitHub could not be reached (timed out)")
+                nxt += 1
+            found = maintain.findings(STATE, big, at + 299)
+            if opened_at is None and len(found) == n_repos:
+                opened_at, said = at + 299, first(found)["what"]
+        t("outage-%d-repos-all-alert-within-25-min" % n_repos, True,
+          opened_at is not None and opened_at - (T0 + 300) <= 25 * 60)
+        t("outage-%d-repos-says-the-fleet" % n_repos, True,
+          opened_at is not None and "every attempt in its fleet has failed for" in said)
+
     reset()
-    steps(T0, T0 + 600, outcome=lambda at: "x")            # failing, then the steps stop reaching it
-    steps(T0 + 900, T0 + 6 * 3600, repo="gamma/web")        # other repositories still maintained
-    t("a-note-the-steps-no-longer-reach-is-not-judged", [], ids(T0 + 6 * 3600 + 1))
+    repos = ["acme/r%03d" % i for i in range(100)]
+    big = {"big": fleet("big", repos)}
+    flaps, nxt = set(), 0
+    for at in range(T0, T0 + 6 * 3600, maintain.STEP_S):
+        maintain.health_step("big", repos, at)
+        for _ in range(8):                                  # each repository reached about once an hour
+            maintain.health_note(repos[nxt % 100], at, rec=rec(0, repos[nxt % 100]))
+            nxt += 1
+        flaps.update(f["subject"] for f in maintain.findings(STATE, big, at + 299))
+    t("a-healthy-big-fleet-reaching-each-repo-hourly-never-alerts", set(), flaps)
+
+    reset()
+    big = {"big": fleet("big", ["acme/r000", "acme/r001"])}
+    maintain.health_step("big", ["acme/r000", "acme/r001"], T0)
+    maintain.health_note("acme/r000", T0, rec=rec(0, "acme/r000"))
+    maintain.health_note("acme/r001", T0, rec=rec(0, "acme/r001"))
+    for at in range(T0 + 300, T0 + 3600, maintain.STEP_S):
+        maintain.health_step("big", ["acme/r000", "acme/r001"], at)
+        maintain.health_note("acme/r000", at, driver="crew", error="x")
+        maintain.health_note("acme/r001", at, rec=rec(0, "acme/r001"))
+    t("one-pass-anywhere-in-the-fleet-keeps-the-fleet-rule-shut", ["acme/r000"],
+      sorted(f["subject"] for f in maintain.findings(STATE, big, T0 + 3600)
+             if "its last" in f["what"]))
+    t("and-only-the-failing-repository-opens", ["acme/r000"],
+      sorted(f["subject"] for f in maintain.findings(STATE, big, T0 + 3600)))
+
+    # The fleet rule waits the margin too: an outage minutes old opens nothing,
+    # even for repositories the rotation last reached an hour ago.
+    reset()
+    repos = ["acme/r%03d" % i for i in range(100)]
+    big = {"big": fleet("big", repos)}
+    nxt = 0
+    for at in range(T0, T0 + 2 * 3600, maintain.STEP_S):
+        maintain.health_step("big", repos, at)
+        for _ in range(8):
+            maintain.health_note(repos[nxt % 100], at, rec=rec(0, repos[nxt % 100]))
+            nxt += 1
+    for at in range(T0 + 2 * 3600, T0 + 2 * 3600 + 601, maintain.STEP_S):
+        maintain.health_step("big", repos, at)
+        for _ in range(8):
+            maintain.health_note(repos[nxt % 100], at, driver="crew", error="x")
+            nxt += 1
+    t("an-outage-minutes-old-opens-nothing", [], [f["subject"] for f in maintain.findings(STATE, big, T0 + 2 * 3600 + 700)])
+
+    # Another driver's skip is no evidence about the engine: it never resets the fleet rule.
+    reset()
+    repos = ["acme/r%03d" % i for i in range(20)] + ["acme/actions"]
+    big = {"big": fleet("big", repos)}
+    maintain.health_step("big", repos, T0)
+    for r in repos[:20]:
+        maintain.health_note(r, T0, rec=rec(0, r))
+    for i, at in enumerate(range(T0 + 300, T0 + 2400, maintain.STEP_S)):
+        maintain.health_step("big", repos, at)
+        maintain.health_note(repos[i], at, driver="crew", error="x")
+        maintain.health_note("acme/actions", at, rec={"repo": "acme/actions", "skipped": "driver=actions"})
+    t("another-driver's-skip-never-resets-the-fleet-rule", 20, len(maintain.findings(STATE, big, T0 + 2400)))
+
+    # A repository in two fleets: the live fleet's step decides, not the dead one's.
+    reset()
+    maintain.health_step("alpha", ["both/repo"], T0)
+    maintain.health_step("zeta", ["both/repo"], T0)
+    maintain.health_note("both/repo", T0 - 60, rec=rec(0, "both/repo"))
+    maintain.health_note("both/repo", T0, driver="crew", error="x")
+    for at in range(T0 + 300, T0 + 2 * M, maintain.STEP_S):          # zeta's timer died; alpha's steps go on
+        maintain.health_step("alpha", ["both/repo", "acme/site"], at)
+        maintain.health_note("acme/site", at, rec=rec(0))
+    t("a-repository-in-two-fleets-follows-the-live-step", [], ids(T0 + 2 * M))
+
+    # A fleet's first step keeps the notes it finds.
+    reset()
+    maintain.health_note("acme/site", T0, driver="crew", error="x")
+    maintain.health_step("alpha", ["acme/site"], T0 + 1)
+    t("a-fleet's-first-step-keeps-the-notes", 1, (maintain.health().get("acme/site") or {}).get("misses"))
+
+    # --- staleness by reach, not time --------------------------------------------------------
+    reset()
+    steps(T0, T0 + 600, outcome=lambda at: "x", reach=["acme/site", "acme/new"])
+    for at in range(T0 + 900, T0 + 6 * 3600, maintain.STEP_S):   # the registry dropped acme/site
+        maintain.health_step("alpha", ["acme/new"], at)
+        maintain.health_note("acme/new", at, rec=rec(0, "acme/new"))
+    t("a-repository-out-of-its-fleet's-reach-is-not-judged", [], ids(T0 + 6 * 3600))
+    maintain.health_step("alpha", ["acme/site", "acme/new"], T0 + 6 * 3600 + 300)
+    n = maintain.health().get("acme/site")
+    t("back-in-the-reach-starts-afresh", ({"driver": "crew", "attempt": T0 + 600, "repo": "acme/site"}, []),
+      (n, ids(T0 + 6 * 3600 + 301)))
     maintain.health_note("acme/site", T0 + 6 * 3600 + 300, driver="crew", error="x")
-    n = maintain.health()["acme/site"]
-    t("back-in-the-registry-starts-afresh", (1, T0 + 6 * 3600 + 300, None),
-      (n["misses"], n["failing_since"], n.get("ran")))
-    t("back-in-the-registry-does-not-alert-at-once", [], ids(T0 + 6 * 3600 + 301))
-    maintain.health_step(T0 + 8 * 86400)
+    n = maintain.health().get("acme/site") or {}
+    t("back-in-the-reach-counts-from-one", (1, T0 + 6 * 3600 + 300, None),
+      (n.get("misses"), n.get("failing_since"), n.get("ran")))
+
+    reset()
+    steps(T0, T0 + 600, outcome=lambda at: rec(0) if at == T0 else "x")
+    maintain.health_step("alpha", ["acme/site"], T0 + 600 + M)          # the fleet's step back after a gap
+    t("a-fleet-back-after-the-margin-keeps-its-notes-and-restarts-its-counters",
+      (2, T0, 0, None), (maintain.health()["acme/site"].get("misses"), maintain.health()["acme/site"].get("ran"),
+                         maintain.health_doc()["reach"]["alpha"]["failures"],
+                         maintain.health_doc()["reach"]["alpha"]["failing_since"]))
+    t("a-fleet-back-is-judged-at-once-on-its-notes-not-its-old-counters", [], ids(T0 + 600 + M + 1))
+
+    reset()
+    maintain.health_step("alpha", ["acme/site"], T0)
+    maintain.health_note("acme/site", T0, rec=rec(0))
+    maintain.health_step("alpha", ["acme/site"], T0 + 2 * 86400)
+    t("a-note-two-days-unattempted-is-kept", True, "acme/site" in maintain.health())
+    maintain.health_step("alpha", ["acme/site"], T0 + 8 * 86400)
     t("a-note-unattempted-for-a-week-is-dropped", [], sorted(maintain.health()))
+
+    # --- each fleet's step is its own ---------------------------------------------------------
+    reset()
+    shutil.rmtree(os.path.join(STATE, "sentinel"), ignore_errors=True)
+    two = {"alpha": fleets["alpha"], "gamma": fleets["gamma"]}
+    maintain.health_step("alpha", ["acme/site"], T0)
+    maintain.health_step("gamma", ["gamma/web"], T0)
+    maintain.health_note("acme/site", T0, rec=rec(0))
+    maintain.health_note("gamma/web", T0, rec=rec(0, "gamma/web"))
+    out, opened, _ = sentinel.run(two, STATE, {}, now=T0 + M)       # the timer died after T0
+    t("timer-dead-both-fleets-open", ["engine-down:acme/site", "engine-down:gamma/web"], sorted(out))
+    for at in (T0 + M + 60, T0 + M + 360):                           # hand runs: crew maintain, fleet alpha
+        maintain.health_step("alpha", ["acme/site"], at)
+        maintain.health_note("acme/site", at, rec=rec(0))
+    out, opened, cleared = sentinel.run(two, STATE, {}, now=T0 + M + 400)
+    t("a-hand-run-for-one-fleet-clears-only-it", (["engine-down:acme/site"], ["engine-down:gamma/web"]),
+      ([f["id"] for f in cleared], sorted(out)))
+    t("the-other-fleet-keeps-its-alert-state", ([], "%s" % out.get("engine-down:gamma/web", {}).get("since")),
+      ([f["id"] for f in opened], "%s" % out.get("engine-down:gamma/web", {}).get("since")))
 
     # --- every refusal after a crew read carries the driver -------------------------------
     saved = (maintain.read_file, maintain.engine.repo_token)
@@ -283,7 +435,7 @@ def main():
             maintain.tick(["acme/site"], out=io.StringIO())
         h = maintain.health()["acme/site"]
         began = h["failing_since"]
-        maintain.health_step(began + 600)
+        maintain.health_step("", ["acme/site"], began + 600)
         t("refusal-%s-alerts-after-the-threshold" % name, (4, ["acme/site"]), (h["misses"], ids(began + M)))
     maintain.read_file, maintain.engine.repo_token = saved
 
@@ -348,7 +500,7 @@ def main():
         t("a-bad-note-never-stops-the-sentinel", (True, True), ("engine-down:acme/site" in out, "over-budget:host" in out))
     except Exception as e:                                              # noqa: BLE001
         t("a-bad-note-never-stops-the-sentinel", (True, True), repr(e))
-    maintain.health_step(T0 + M)
+    maintain.health_step("alpha", ["acme/site"], T0 + M)
     t("a-step-drops-a-bad-note", False, "gamma/web" in maintain.health())
     doc = maintain.health_doc()
     doc["repos"]["acme/new"] = {"driver": "crew", "attempt": "yesterday", "misses": 9}
@@ -371,7 +523,7 @@ def main():
        (out.get("engine-down:acme/site") or {}).get("fleet")))
     _o, opened, _c = sentinel.run(fleets, STATE, {}, now=T0 + M + 60)
     t("sentinel-opens-it-once", [], [f["id"] for f in opened])
-    maintain.health_step(T0 + M + 100)
+    maintain.health_step("alpha", ["acme/site"], T0 + M + 100)
     maintain.health_note("acme/site", T0 + M + 100, rec=rec(0))
     out, _o, cleared = sentinel.run(fleets, STATE, {}, now=T0 + M + 120)
     t("sentinel-clears-it-when-a-pass-runs", (["engine-down:acme/site"], False),

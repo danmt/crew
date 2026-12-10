@@ -560,7 +560,9 @@ try:
     t("tick-a-refusal-fails-the-step", 1, rc)
     t("tick-runs-the-good-one", True, "acme/site: maintain full repo (ceremony 0.8.0) ok" in text)
     h = maintain.health()
-    t("tick-notes-its-step", True, abs(time.time() - (maintain.health_doc().get("step") or 0)) < 60)
+    t("tick-notes-its-step-with-its-reach", (True, ["acme/old", "acme/site"]),
+      (abs(time.time() - (maintain.health_doc().get("reach", {}).get("", {}).get("at") or 0)) < 60,
+       maintain.health_doc().get("reach", {}).get("", {}).get("repos")))
     t("tick-notes-a-pass-that-ran", ("crew", True, None),
       (h["acme/site"].get("driver"), bool(h["acme/site"].get("ran")), h["acme/site"].get("error")))
     t("tick-notes-a-refusal-with-its-driver", ("crew", None, True, True),
@@ -581,6 +583,20 @@ try:
     reset_stub(0)
     maintain.tick(["acme/site"], dry_run=True, out=out)
     t("tick-dry-run-runs-nothing", (True, []), ("would run ceremony 0.8.0" in out.getvalue(), stub_lines("ARGS")))
+    maintain.tick(["acme/site"], out=io.StringIO(), reach={"alpha": ["acme/site"], "beta": []})
+    t("tick-notes-each-fleet's-step", (["acme/site"], []),
+      (maintain.health_doc().get("reach", {}).get("alpha", {}).get("repos"),
+       maintain.health_doc().get("reach", {}).get("beta", {}).get("repos")))
+    seen = []
+    saved_tick, maintain.tick = maintain.tick, lambda repos, dry_run=False, reach=None: seen.append(
+        (repos, dry_run, reach)) or 0
+    maintain.main(["maintain.py", "tick", "--fleet", "a", "x/one", "X/One", "--dry-run", "--fleet", "b", "x/one",
+                   "y/two", "--fleet", "c"])
+    maintain.main(["maintain.py", "tick", "x/one"])
+    maintain.tick = saved_tick
+    t("cli-tick-reads-each-fleet", [(["x/one", "y/two"], True, {"a": ["x/one", "X/One"], "b": ["x/one", "y/two"],
+                                                                "c": []}),
+                                    (["x/one"], False, {"": ["x/one"]})], seen)
 
     # --- disk ---------------------------------------------------------------------------
     saved = maintain.MIN_FREE_BYTES
