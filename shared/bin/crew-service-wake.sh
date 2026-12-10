@@ -231,9 +231,9 @@ kill -TERM -- "-$CLI_PID" 2>/dev/null
 END="$(date +%s.%N)"
 FIRST="$(find "$DIR/outbox/new" "$DIR/outbox/cur" -type f -newermt "@$START" -printf '%T@\n' 2>/dev/null | sort -n | head -1)"
 COUNT="$(find "$DIR/outbox/new" "$DIR/outbox/cur" -type f -newermt "@$START" 2>/dev/null | wc -l | tr -d ' ')"
-jq -n --arg role "$ROLE" --arg fleet "$FLEET" --arg agent "$AGENT" --argjson start "$START" --argjson end "$END" \
+jq -n --arg role "$ROLE" --arg fleet "$FLEET" --arg agent "$AGENT" --argjson start "$START" --argjson finish "$END" \
   --argjson rc "$RC" --argjson count "$COUNT" --arg first "$FIRST" \
-  '{role: $role, fleet: $fleet, agent: $agent, start: $start, end: $end, rc: $rc, messages: $count,
+  '{role: $role, fleet: $fleet, agent: $agent, start: $start, "end": $finish, rc: $rc, messages: $count,
     first_action_s: (if $first == "" then null else (($first | tonumber) - $start) end)}' \
   >"$RUN/last-wake.json" 2>/dev/null || true
 echo "crew-service-wake: $ROLE ($FLEET) on $AGENT — rc $RC, $COUNT message(s) for the engine"

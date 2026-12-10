@@ -21,6 +21,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/lib.sh"
 TMP="$(mktemp -d)"
 trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
+unset CREW_CONFIG_DIR CREW_EXPECT_OPERATOR_CONFIG
+export XDG_CONFIG_HOME="$TMP/xdg-empty"
+mkdir -p "$XDG_CONFIG_HOME"
 SERVER="$SHARED/bin/crew-mcp-mechanic.py"
 SOON="$(date -u -d '+2 days' +%Y-%m-%dT%H:%MZ)"
 LATE="$(date -u -d '+9 days' +%Y-%m-%dT%H:%MZ)"
@@ -289,7 +292,8 @@ t "wake: ...no token, odd name or exported function reaches the CLI" "" \
 t "wake: no ancestor of the CLI (the wake itself included) holds the caller's secrets" "" "$(cat "$W/home/ancestors.txt")"
 t "wake: ...nor its working folder, which is empty" "$W/work 0" "$(cat "$W/home/cwd.txt") $(find "$W/work" -mindepth 1 | n)"
 MCP="$(cat "$W/home/mcp-seen.json")"
-t "wake: the server starts under env -i, isolated" '"/usr/bin/env" "-i" true' \
+# /usr/bin/env, as the wake resolves it (a link to coreutils on some hosts).
+t "wake: the server starts under env -i, isolated" "$(readlink -f /usr/bin/env | jq -R .) \"-i\" true" \
   "$(jq -r '.mcpServers["crew-mechanic"] | "\(.command | tojson) \(.args[0] | tojson) \(.args | index("-I") != null)"' <<<"$MCP")"
 t "wake: ...from the tree, not the role's folder" "$TREE/shared/bin/crew-mcp-mechanic.py" \
   "$(jq -r '.mcpServers["crew-mechanic"].args | .[(index("-I") + 1)]' <<<"$MCP")"
