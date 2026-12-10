@@ -23,12 +23,24 @@ WHAT IT CHECKS, before anything is written (a refusal writes nothing):
   - the action is in the vocabulary, with exactly its own arguments: a hold
     names a lane (^[a-z][a-z-]{0,19}$) and a time `YYYY-MM-DDTHH:MMZ` in the
     next 8 days (remedy_pass's own bounds); the others name neither;
-  - the target is a box name, and one of the staged `boxes` when the engine
-    staged that list (the host checks the rosters again before it runs);
+  - the target is one of the staged `boxes` (the project fleets' members;
+    the host checks the rosters again before it runs). No list staged, or a
+    list that is not all box names, refuses every box action: closed, not open;
   - the reason is plain text of bounded size, and no line of it starts with
     `crew-action:` (remedy_pass reads the LAST such line of the thread, so a
     reason carrying one could smuggle a second action);
-  - at most MAX_CALLS accepted calls per wake.
+  - at most MAX_CALLS accepted calls per wake;
+  - no string anywhere in a request holds a lone surrogate (JSON lets one
+    through; it cannot be written as UTF-8).
+
+What it has answered and how many calls it took are kept in
+<dir>/run/server-state.json, written before each message, so a server the
+CLI restarts mid-wake still answers an issue once and stops at MAX_CALLS. The
+wake clears it at its start.
+
+It runs with an EMPTY environment: started with anything else in it, it
+re-executes itself with PATH alone before reading a byte, so even its
+/proc/<pid>/environ holds nothing the CLI's environment held.
 
 The message never names a sender: the engine takes it from where it read the
 message (bus.py SENDER_FIELDS), which is why the remedy's box travels as
@@ -103,20 +115,36 @@ class Refused(Exception):
     """A call the server will not turn into a message; the text is the answer."""
 
 
-def _scrub_env():
-    # Nothing here needs the environment, and nothing it holds may be answered
-    # back by accident: keep only what Python itself reads.
-    for k in list(os.environ):
-        if k not in ("PATH", "LANG", "LC_ALL", "TZ"):
-            del os.environ[k]
+CLEAN_ENV = {"PATH": "/usr/bin:/bin"}
+
+
+def _clean_env(argv):
+    """Re-execute with CLEAN_ENV alone unless the environment already is it.
+    Deleting from os.environ would leave /proc/<pid>/environ as it was: only a
+    new image starts from nothing."""
+    # LC_CTYPE is Python's own: under the C locale it sets it (PEP 538) on
+    # start, and counting it would re-execute forever.
+    if {k: v for k, v in os.environ.items() if k != "LC_CTYPE"} == CLEAN_ENV:
+        return
+    os.execve(sys.executable, [sys.executable, "-I", os.path.abspath(argv[0])] + argv[1:], CLEAN_ENV)
+
+
+def _has_surrogate(v):
+    if isinstance(v, str):
+        return any(0xD800 <= ord(c) <= 0xDFFF for c in v)
+    if isinstance(v, dict):
+        return any(_has_surrogate(k) or _has_surrogate(x) for k, x in v.items())
+    if isinstance(v, list):
+        return any(_has_surrogate(x) for x in v)
+    return False
 
 
 class Mechanic:
     def __init__(self, state_dir, now=None):
         self.dir = state_dir
         self.now = now or time.time
-        self.answered = set()
-        self.calls = 0
+        self.state_path = os.path.join(state_dir, "run", "server-state.json")
+        self.answered, self.calls = self._load_state()
         staged = self._staged()
         self.home = staged["home"]
         self.issues = staged["issues"]
@@ -138,9 +166,35 @@ class Mechanic:
                     and d["number"] > 0:
                 issues.add(d["number"])
         boxes = None
-        if isinstance(js.get("boxes"), list):
-            boxes = {b for b in js["boxes"] if isinstance(b, str) and BOX_RE.match(b)}
+        lst = js.get("boxes")
+        if isinstance(lst, list) and lst and all(isinstance(b, str) and BOX_RE.match(b) for b in lst):
+            boxes = set(lst)
         return {"home": home, "issues": issues, "boxes": boxes}
+
+    def _load_state(self):
+        try:
+            with open(self.state_path, encoding="utf-8") as f:
+                js = json.load(f)
+            answered = {n for n in js["answered"] if isinstance(n, int) and not isinstance(n, bool)}
+            calls = js["calls"]
+            if isinstance(calls, int) and not isinstance(calls, bool) and calls >= 0:
+                return answered, calls
+        except FileNotFoundError:
+            return set(), 0
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        # A state file that is there and unreadable: answer nothing more.
+        return set(), MAX_CALLS
+
+    def _save_state(self, answered, calls):
+        tmp = self.state_path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, json.dumps({"answered": sorted(answered), "calls": calls}).encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, self.state_path)
 
     # -- the checks -----------------------------------------------------------
 
@@ -195,7 +249,9 @@ class Mechanic:
         target = args.get("target")
         if not isinstance(target, str) or not BOX_RE.match(target):
             raise Refused("target must be a box name")
-        if self.boxes is not None and target not in self.boxes:
+        if self.boxes is None:
+            raise Refused("the engine staged no list of boxes for this wake, so no box action can be checked")
+        if target not in self.boxes:
             raise Refused("'%s' is no project fleet's member" % target)
         if act == "hold":
             lane = args.get("lane")
@@ -230,16 +286,19 @@ class Mechanic:
         msg = {"type": "remedy", "repo": self.home, "ref": "issue/%d" % n, "line": line, "body": reason}
         msg.update(fields)
         msg.update({"id": mid, "posted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))})
-        data = json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n"
-        if len(data.encode("utf-8")) > BUS_MAX_BYTES:
+        data = json.dumps(msg, ensure_ascii=True, separators=(",", ":")) + "\n"
+        if len(data) > BUS_MAX_BYTES:
             raise Refused("the answer is past the bus's %d bytes" % BUS_MAX_BYTES)
         box = os.path.join(self.dir, "outbox")
         for d in ("tmp", "new", "cur"):
             os.makedirs(os.path.join(box, d), mode=0o700, exist_ok=True)
+        # Counted before it is written: a crash between the two loses one
+        # answer, never answers twice.
+        self._save_state(self.answered | {n}, self.calls + 1)
         tmp = os.path.join(box, "tmp", mid)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
-            os.write(fd, data.encode("utf-8"))
+            os.write(fd, data.encode("ascii"))
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -286,6 +345,8 @@ def handle(mech, req):
     if method == "tools/call":
         if not isinstance(params, dict):
             return _error(rid, -32602, "invalid params")
+        if _has_surrogate(params):
+            return _error(rid, -32602, "invalid params: a string holds a lone surrogate")
         name = params.get("name")
         try:
             text = mech.call(name, params.get("arguments") or {})
@@ -308,21 +369,32 @@ def main(argv):
     if not state_dir or not os.path.isdir(state_dir):
         sys.stderr.write("usage: crew-mcp-mechanic.py --dir <state dir>\n")
         return 2
-    _scrub_env()
+    _clean_env(argv)
     mech = Mechanic(state_dir)
-    for raw in sys.stdin:
-        raw = raw.strip()
-        if not raw:
-            continue
+    out = sys.stdout.buffer
+    for line in sys.stdin.buffer:
         try:
-            req = json.loads(raw)
-        except ValueError:
-            resp = _error(None, -32700, "parse error")
-        else:
-            resp = handle(mech, req)
+            raw = line.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            raw, resp = None, _error(None, -32700, "parse error: not UTF-8")
+        if raw == "":
+            continue
+        if raw is not None:
+            try:
+                req = json.loads(raw)
+            except (ValueError, RecursionError):
+                resp = _error(None, -32700, "parse error")
+            else:
+                try:
+                    resp = handle(mech, req)
+                except Exception as e:                      # noqa: BLE001 — one bad request never ends the loop
+                    rid = req.get("id") if isinstance(req, dict) else None
+                    resp = _error(rid if isinstance(rid, (int, str)) else None, -32603,
+                                  "internal error: %s" % type(e).__name__)
         if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            # ASCII on the wire: no string the request smuggled in can fail to encode.
+            out.write((json.dumps(resp, ensure_ascii=True) + "\n").encode("ascii"))
+            out.flush()
     return 0
 
 

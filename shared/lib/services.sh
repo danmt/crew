@@ -6,7 +6,8 @@
 # for planner, sentinel and mechanic; one fleet box per fleet for the rest —
 # the 2026-12-09 amendment), with no shell and only its own MCP server. What
 # keeps one role from reading another's state is the unix boundary set up
-# here: one user per role and fleet, owning one 0700 folder, and nothing else.
+# here: one user per role and fleet, and one folder only its group may read,
+# in which it owns only the leaves it writes.
 #
 #   service_user ROLE FLEET      crew-svc-<role>-<fleet>, or refused
 #   service_dir  ROLE FLEET      $CREW_SERVICES_DIR/<fleet>/<role>
@@ -17,18 +18,21 @@
 # enters a box as its ONE regular user (uid 1000-59999), and a second regular
 # user would make every box door refuse "cannot tell which is the agent".
 #
-# THE FOLDER, owned by the user, mode 0700:
-#   home/       the CLI's HOME (its own config, sessions); never a credential
-#               but the agent's own login
-#   work/       the CLI's working directory: empty — a service reads no code
-#   tmp/        its TMPDIR
-#   outbox/     tmp/ new/ cur/ — the bus maildir its MCP server writes (#984)
-#   agent       the agent profile it runs on (claude, …), written by the engine
-#   credential  0600: the agent's own login token, written by the engine
-#   diagnoses.json (the mechanic) — what the engine staged for this wake
+# THE FOLDER, root's with the role's group (0750), so the role can read in it
+# but never create, rename or replace an entry, and root never writes through
+# a path the role could have redirected:
+#   agent, credential, diagnoses.json
+#               root's, 0640: what the engine staged — the agent profile, the
+#               agent's own login, the role's input
+#   outbox/     root's, 0750; its tmp/ new/ cur/ are the role's — the bus
+#               maildir its MCP server writes (#984)
+#   home/ work/ tmp/ run/
+#               the role's, 0700: the CLI's HOME, an empty working directory,
+#               TMPDIR, and the wake's own files (mcp.json, the prompt, the
+#               server's state, last-wake.*)
 #
 # Root (the engine, through the box's root door) writes the staged files and
-# reads the outbox; the role's user reads and writes only its own folder.
+# reads the outbox; the role's user writes only its own leaves.
 
 CREW_SERVICES_DIR="${CREW_SERVICES_DIR:-/var/lib/crew-services}"
 # The roles that run as services, and the server each is given (D1). A role
@@ -42,12 +46,16 @@ service_server() { # ROLE — the MCP server's name and script, or refused
   esac
 }
 
-service_name_ok() { [[ "$1" =~ ^[a-z][a-z0-9-]{0,31}$ ]]; }
+# A role name has no hyphen and a fleet id may: crew-svc-<role>-<fleet> then
+# reads back one way only (the first hyphen after crew-svc- ends the role), so
+# no two role/fleet pairs can name one user.
+service_role_ok() { [[ "$1" =~ ^[a-z][a-z0-9]{0,15}$ ]]; }
+service_fleet_ok() { [[ "$1" =~ ^[a-z][a-z0-9-]{0,31}$ ]] && [[ "$1" != *- ]]; }
 
 service_user() { # ROLE FLEET
   local role="$1" fleet="$2" user
-  service_name_ok "$role" || { echo "services: '$role' is not a role name" >&2; return 2; }
-  service_name_ok "$fleet" || { echo "services: '$fleet' is not a fleet id" >&2; return 2; }
+  service_role_ok "$role" || { echo "services: '$role' is not a role name (lowercase letters and digits, no hyphen)" >&2; return 2; }
+  service_fleet_ok "$fleet" || { echo "services: '$fleet' is not a fleet id" >&2; return 2; }
   case " $SERVICE_ROLES " in *" $role "*) ;; *) echo "services: $role does not run as a service yet" >&2; return 2 ;; esac
   user="crew-svc-$role-$fleet"
   # useradd's own limit: 32 characters.
@@ -60,36 +68,62 @@ service_dir() { # ROLE FLEET
   printf '%s\n' "$CREW_SERVICES_DIR/$2/$1"
 }
 
+# service_plain_dir PATH — PATH is absent, or a real directory: never a
+# symlink and never anything else. install(1) and chown(1) follow symlinks, so
+# root checks before it touches a path.
+service_plain_dir() {
+  if [ -L "$1" ]; then echo "services: $1 is a symlink; refusing to touch it as root" >&2; return 1; fi
+  if [ -e "$1" ] && [ ! -d "$1" ]; then echo "services: $1 is not a directory; refusing to touch it as root" >&2; return 1; fi
+}
+
+# The folder's shape. Root owns <dir> and <dir>/outbox (0750, the role's group
+# may enter and read, never create, rename or replace an entry), so every
+# path root writes or chowns sits in a directory the role cannot change. The
+# role owns only the leaves it writes: home, work, tmp, run and the outbox's
+# tmp/new/cur, each 0700.
+SERVICE_ROOT_DIRS="outbox"
+SERVICE_ROLE_DIRS="home work tmp run outbox/tmp outbox/new outbox/cur"
+
 service_provision() { # ROLE FLEET — as root; prints what it made
   local user dir d
   user="$(service_user "$1" "$2")" || return 2
   dir="$(service_dir "$1" "$2")" || return 2
   [ "$(id -u)" -eq 0 ] || { echo "services: provisioning $user needs root" >&2; return 1; }
+  for d in "$CREW_SERVICES_DIR" "$CREW_SERVICES_DIR/$2" "$dir"; do service_plain_dir "$d" || return 1; done
   if ! id -u "$user" >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir "$dir/home" \
       --shell /usr/sbin/nologin --comment "crew $1 service ($2)" "$user" \
       || { echo "services: useradd $user failed" >&2; return 1; }
     echo "services: made the user $user"
   fi
-  # The parent is root's and searchable, never listable by a role: one role
+  # The parents are root's and searchable, never listable by a role: one role
   # cannot even see which others exist on this box.
   install -d -m 0711 -o root -g root "$CREW_SERVICES_DIR" "$CREW_SERVICES_DIR/$2" || return 1
-  install -d -m 0700 -o "$user" -g "$user" "$dir" || return 1
-  for d in home work tmp outbox outbox/tmp outbox/new outbox/cur; do
+  install -d -m 0750 -o root -g "$user" "$dir" || return 1
+  for d in $SERVICE_ROOT_DIRS; do
+    service_plain_dir "$dir/$d" || return 1
+    install -d -m 0750 -o root -g "$user" "$dir/$d" || return 1
+  done
+  for d in $SERVICE_ROLE_DIRS; do
+    service_plain_dir "$dir/$d" || return 1
     install -d -m 0700 -o "$user" -g "$user" "$dir/$d" || return 1
   done
-  echo "services: $dir is $user's, 0700"
+  echo "services: $dir is root's, the $user group's to read; its leaves are $user's, 0700"
 }
 
 # service_stage_file ROLE FLEET NAME — as root: stdin becomes <dir>/NAME,
-# owned by the role's user, 0600, written whole (tmp + rename).
+# root's, the role's group may read it (0640), written whole: a temp file in
+# <dir>, which only root may write, renamed over the old one. The role reads
+# what the engine staged and can neither change nor redirect it.
 service_stage_file() {
   local user dir tmp
   user="$(service_user "$1" "$2")" || return 2
   dir="$(service_dir "$1" "$2")" || return 2
   case "$3" in agent|credential|diagnoses.json) ;; *) echo "services: '$3' is not a file the engine stages" >&2; return 2 ;; esac
+  service_plain_dir "$dir" || return 1
+  if [ ! -d "$dir" ] || [ ! -O "$dir" ]; then echo "services: $dir is not this user's (service_provision first)" >&2; return 1; fi
   tmp="$(mktemp "$dir/.stage.XXXXXX")" || return 1
-  if ! { cat >"$tmp" && chmod 0600 "$tmp" && chown "$user:$user" "$tmp" && mv -f "$tmp" "$dir/$3"; }; then
+  if ! { cat >"$tmp" && chmod 0640 "$tmp" && chown -h "root:$user" "$tmp" && mv -f "$tmp" "$dir/$3"; }; then
     rm -f "$tmp"; return 1
   fi
 }

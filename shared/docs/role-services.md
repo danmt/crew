@@ -38,7 +38,7 @@ CLI does not enforce the schema's `enum`, so the server must.
 claude --tools "" --strict-mcp-config --mcp-config <file> \
   --allowedTools mcp__<server> --permission-mode dontAsk --setting-sources "" \
   --disable-slash-commands --no-session-persistence \
-  --output-format stream-json --verbose [--model M] -p "<prompt>"
+  --output-format stream-json --verbose [--model M] -p < prompt-file
 ```
 
 | flag | why |
@@ -127,27 +127,54 @@ box (and later each fleet box):
   shell, no password (`shared/lib/services.sh`). It must be a *system* uid
   (below 1000). `box_in` enters a box as its one regular user, and a second
   regular user would make every box door refuse.
-- **One folder per user, mode 0700,** under `/var/lib/crew-services/<fleet>/`.
-  The parents are root's with mode 0711, so a role cannot even list which
-  others exist. The folder holds the CLI's `home/`, an empty `work/`, `tmp/`,
-  the bus `outbox/`, and what the engine stages: `agent`, `credential` (0600,
-  the model login only) and the role's input.
-- **No GitHub credential in reach.** The wake starts the CLI from an empty
-  environment holding only HOME, PATH, LANG, TMPDIR, the model login (read from
-  a file, never put on a command line) and the profile's switches. The MCP
-  server starts under `env -i` and drops its own environment too. A
-  `gh`/git/netrc credential in the role's home refuses the wake.
+- **One folder per user, which root owns.** It sits under
+  `/var/lib/crew-services/<fleet>/`, whose parents are root's with mode 0711,
+  so a role cannot even list which others exist.
+  - The folder itself and its `outbox/` are root's with the role's group,
+    mode 0750. The role can read in them but never create, rename or replace
+    an entry, so root never writes through a path the role could have
+    redirected.
+  - The role owns only the leaves it writes, each 0700: `home/`, an empty
+    `work/`, `tmp/`, `run/` (the wake's own files) and the outbox's `tmp/`,
+    `new/` and `cur/`.
+  - What the engine stages (`agent`, `credential` holding the model login
+    only, and the role's input) is root's, 0640: the role reads it and cannot
+    change it. Staging writes a temp file in the folder and renames it over
+    the old one.
+  - Provisioning refuses a symlink, or a file where a folder goes, before it
+    runs `install` or `chown`, which follow symlinks.
+- **No credential but the model's, in any process of the role's user.**
+  - The wake's first act is to re-execute itself under `env -i` unless its
+    environment is already the allow-list. `runuser` without `-l` passes
+    root's environment through, and `/proc/<pid>/environ` keeps a process's
+    starting environment whatever the shell later unsets.
+  - The CLI is exec'd through `env -i` with HOME, PATH, LANG, TMPDIR and the
+    profile's switches. A fixed `bash -c` reads the model login from the
+    staged file just before the exec, so it is never on a command line.
+  - The MCP server starts under `env -i` and re-executes itself empty.
+  - A `gh`/git/netrc credential in the role's home refuses the wake.
+- **Nothing the role could have changed is run.** PATH is
+  `/usr/local/bin:/usr/bin:/bin` alone, never the profile's
+  `BOT_PATH_PREPEND` (the role's own home). The CLI, `timeout`, `env`,
+  `bash`, `python3` and every crew file the wake reads must be root's and not
+  writable by the role user, and so must their folders. Otherwise a single
+  injected wake could plant a binary that every later wake runs.
+- **The prompt comes on stdin,** from a 0600 file in `run/`. `claude -p` reads
+  stdin when no prompt argument is given (checked live). The staged text is in
+  no process's argv, where any user of the box could read it in
+  `/proc/<pid>/cmdline`.
 - **The engine holds the tokens.** The server never calls GitHub. It writes one
-  bus message per accepted call (the outbox maildir of #984). The engine reads
-  it, validates it again, and does the write as the App.
+  bus message per accepted call into its own outbox. The engine's half does not
+  exist yet (see the message contract below).
 
 What an injection can still do: call that role's own tools, inside their
 checks. For the mechanic, that means propose one vocabulary action per staged
 diagnosis, on a staged box, which waits for a person's `approved` under the
 default `MECHANIC_AUTONOMY=propose`. The model login sits in the CLI's
-environment, and a process of the same uid could read it. The only such
-process is the role's own server, which has no tool that reads files or the
-environment. No cgroup or container per role is added now. A per-role cgroup
+environment (and in the environment of `timeout`, which starts it), and a
+process of the same uid could read it. The only other processes of that uid
+are the wake, which is clean, and the role's own server, which is clean too
+and has no tool that reads files or the environment. No cgroup or container per role is added now. A per-role cgroup
 for memory (systemd `--scope` or a slice) belongs with question 3, as a budget
 rather than as isolation.
 
@@ -188,7 +215,8 @@ the diagnoses, never from a CLI session file.
      line, label `remedied`/`proposal` as the App;
    - the host tick staging diagnoses into the service folder and waking it in
      the host box instead of the mechanic box;
-   - the bus collecting a service user's outbox in a shared box;
+   - the bus collecting a service user's outbox in a shared box, under the
+     MUSTs in the message contract below;
    - `crew mechanic init` making a service, not a box;
    - the mechanic box retired.
 3. **The sentinel:** read-only input (the staged evidence) and one tool,
@@ -213,9 +241,36 @@ crew-post-shaped, so the bus takes it as it is:
 ```
 
 - **`target`, never `box`.** The bus ignores sender-like fields (`box`,
-  `sender`, …) and takes the sender from where it read the message.
+  `sender`, …), so the box a remedy is for must not travel in one.
 - **No `crew-action:` line in `body`.** `remedy_pass` acts on the last such
   line of the thread, so the server refuses a reason that carries one.
+
+**Nothing collects these messages yet.** Part 1 stops at the outbox:
+
+- `bus.TYPES` has no `remedy` type, so the bus today would reject one as
+  unknown.
+- `crew-outbox-watch.sh` reads only `$DUTY_DIR/outbox`, as the box's agent.
+  It cannot read a role's folder, which only that role's group may enter.
+- The bus takes a message's roles from the box it came from
+  (`bus.roles_of(box)`). In a shared host box that would let any role there
+  (an injected sentinel, say) post a `remedy` that is accepted as the
+  mechanic's.
+
+Part 2 MUST therefore:
+
+- **Take the sender's identity and authority from the role's unix user, never
+  from the box.** A message is the mechanic's because it was read from the
+  mechanic user's own outbox, in a folder only that user can write. The
+  `remedy` type is accepted for the mechanic role alone, on that basis.
+- **Read each role's `outbox/new` without following links.** Refuse anything
+  that is not a regular file owned by that role's uid (open with
+  `O_NOFOLLOW`), because a role could plant a symlink there to make root read
+  a file of root's into a message.
+- Register `remedy` in `bus.TYPES` and in maintain's `OWN_SERVICE`, so an
+  accepted remedy never also queues a maintain pass for its issue.
+- Validate the message again on the engine's side (the vocabulary, the
+  staged issue, the rosters), as `remedy_pass` already does before it runs an
+  action.
 
 ## Measured: before and after
 

@@ -20,15 +20,15 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=shared/test/lib.sh
 source "$HERE/lib.sh"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 SERVER="$SHARED/bin/crew-mcp-mechanic.py"
-WAKE="$SHARED/bin/crew-service-wake.sh"
 SOON="$(date -u -d '+2 days' +%Y-%m-%dT%H:%MZ)"
 LATE="$(date -u -d '+9 days' +%Y-%m-%dT%H:%MZ)"
 PAST="$(date -u -d '-1 hour' +%Y-%m-%dT%H:%MZ)"
 
-stage() { # DIR — a state folder with two diagnoses and one project box
-  mkdir -p "$1"
+stage() { # DIR — a state folder with two diagnoses and two project boxes
+  mkdir -p "$1"/run "$1"/outbox/tmp "$1"/outbox/new "$1"/outbox/cur
+  rm -f "$1/run/server-state.json"
   cat >"$1/diagnoses.json" <<'EOF'
 {"home": "acme/chairs", "boxes": ["crew-target", "crew-other"],
  "diagnoses": [
@@ -99,6 +99,10 @@ t "server: ...an id that is the file's name" "$(basename "$D"/outbox/new/*)" "$(
 t "server: ...written whole (tmp/ is empty)" 0 "$(find "$D/outbox/tmp" -type f | n)"
 t "server: ...readable by its user alone" 600 "$(stat -c %a "$D"/outbox/new/*)"
 
+# What it answered survives a restart of the server within the wake.
+t "server: state kept in run/server-state.json" '{"answered":[7],"calls":1}' "$(jq -c . "$D/run/server-state.json")"
+refused "an issue a restarted server already answered" remedy '{"issue":7,"action":"drain","target":"crew-target","reason":"again"}'
+rm -f "$D/run/server-state.json"
 # One answer per issue per wake: a second call in the same session.
 OUT="$(rpc "$D" "$init" "$(call no_remedy '{"issue":8,"reason":"needs a person: the lane is misconfigured"}')" \
   "$(jq -c '.id = 10' <<<"$(call remedy '{"issue":8,"action":"drain","target":"crew-other","reason":"again"}')")" \
@@ -107,6 +111,52 @@ t "server: no_remedy is queued" false "$(jq -r 'select(.id == 9) | .result.isErr
 t "server: a second answer to one issue in a wake is refused" true "$(jq -r 'select(.id == 10) | .result.isError' <<<"$OUT")"
 t "server: a valid hold is queued" false "$(jq -r 'select(.id == 11) | .result.isError' <<<"$OUT")"
 t "server: three messages in all" 3 "$(outbox_n "$D")"
+rm -f "$D/run/server-state.json"
+refused "a reason with a control character" no_remedy '{"issue":8,"reason":"bell\u0007here"}'
+echo '{"answered":[],"calls":20}' >"$D/run/server-state.json"
+refused "a call past MAX_CALLS counted by a restarted server" no_remedy '{"issue":8,"reason":"x"}'
+echo 'not json' >"$D/run/server-state.json"
+refused "any call, when its state file is unreadable" no_remedy '{"issue":8,"reason":"x"}'
+rm -f "$D/run/server-state.json"
+
+# MAX_CALLS in one session: 21 staged diagnoses, 21 answers, the last refused.
+M21="$TMP/s21"; stage "$M21"
+jq '.diagnoses = [range(1; 22) | {number: ., title: "d\(.)", body: "b"}]' "$M21/diagnoses.json" >"$M21/d" && mv "$M21/d" "$M21/diagnoses.json"
+mapfile -t CALLS21 < <(for i in $(seq 1 21); do jq -cn --argjson i "$i" '{jsonrpc:"2.0",id:(100+$i),method:"tools/call",params:{name:"no_remedy",arguments:{issue:$i,reason:"x"}}}'; done)
+OUT="$(rpc "$M21" "$init" "${CALLS21[@]}")"
+t "server: twenty calls a wake are queued, the twenty-first refused" "20 true"   "$(outbox_n "$M21") $(jq -r 'select(.id == 121) | .result.isError' <<<"$OUT")"
+
+# A lone surrogate, anywhere, is an error answer; the server keeps serving.
+OUT="$(rpc "$D" "$init" '{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"no_remedy","arguments":{"issue":8,"reason":"\ud800"}}}'   '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"remedy","arguments":{"issue":8,"action":"\udfff","target":"crew-other","reason":"x"}}}'   '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"\ud800","arguments":{}}}'   '{"jsonrpc":"2.0","id":23,"method":"ping"}'; echo "rc=$?")"
+t "server: a lone surrogate in a reason is refused" -32602 "$(jq -rR 'fromjson? | select(.id == 20) | .error.code' <<<"$OUT")"
+t "server: ...in an action" -32602 "$(jq -rR 'fromjson? | select(.id == 21) | .error.code' <<<"$OUT")"
+t "server: ...in a tool name" -32602 "$(jq -rR 'fromjson? | select(.id == 22) | .error.code' <<<"$OUT")"
+t "server: ...and it keeps serving, then exits 0" "{} rc=0" "$(jq -cR 'fromjson? | select(.id == 23) | .result' <<<"$OUT") $(tail -1 <<<"$OUT")"
+OUT="$( { printf '\xff\xfe\n'; echo '{"jsonrpc":"2.0","id":24,"method":"ping"}'; } | env -i PATH=/usr/bin:/bin python3 "$SERVER" --dir "$D"; echo "rc=$?")"
+t "server: a line that is not UTF-8 is a parse error, and it keeps serving" "-32700 {} rc=0"   "$(jq -rR 'fromjson? | select(.id == null) | .error.code' <<<"$OUT") $(jq -cR 'fromjson? | select(.id == 24) | .result' <<<"$OUT") $(tail -1 <<<"$OUT")"
+# Nothing a request carries can end the loop: a method name that cannot be
+# encoded, arguments nested past what the checks can walk, a line nested past
+# what the parser can.
+DEEP="$(python3 -c 'print("[" * 600 + "]" * 600)')"
+OUT="$( { echo '{"jsonrpc":"2.0","id":30,"method":"\ud800"}'
+          echo "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"no_remedy\",\"arguments\":{\"issue\":8,\"reason\":$DEEP}}}"
+          python3 -c 'print("[" * 100000)'
+          echo '{"jsonrpc":"2.0","id":32,"method":"ping"}'; } | env -i PATH=/usr/bin:/bin python3 "$SERVER" --dir "$D"; echo "rc=$?")"
+# (grep, not jq: the answer echoes the name back as the escape \ud800, which jq refuses)
+t "server: a method name that cannot be encoded is answered, not a crash" 1 "$(grep -c '"id": 30, "error": {"code": -32601' <<<"$OUT")"
+t "server: arguments too deep to check are an internal error, not a crash" -32603 "$(jq -rR 'fromjson? | select(.id == 31) | .error.code' <<<"$OUT")"
+t "server: a line too deep to parse is a parse error, and it keeps serving to exit 0" "-32700 {} rc=0" \
+  "$(jq -rR 'fromjson? | select(.id == null) | .error.code' <<<"$OUT") $(jq -cR 'fromjson? | select(.id == 32) | .result' <<<"$OUT") $(tail -1 <<<"$OUT")"
+t "server: nothing written by any of them" 3 "$(outbox_n "$D")"
+
+# The staged boxes fail closed.
+NB="$TMP/s-noboxes"; stage "$NB"; jq 'del(.boxes)' "$NB/diagnoses.json" >"$NB/d" && mv "$NB/d" "$NB/diagnoses.json"
+t "server: no staged boxes refuses every box action" refused \
+  "$(answer "$NB" remedy '{"issue":7,"action":"restart","target":"crew-target","reason":"x"}' | cut -d' ' -f1)"
+t "server: ...and still takes no_remedy" ok "$(answer "$NB" no_remedy '{"issue":7,"reason":"needs a person"}' | cut -d' ' -f1)"
+jq '.boxes = ["crew-target", "Bad Name"]' "$D/diagnoses.json" >"$NB/diagnoses.json"; rm -f "$NB/run/server-state.json"
+t "server: a boxes list with one bad name refuses every box action" refused \
+  "$(answer "$NB" remedy '{"issue":7,"action":"restart","target":"crew-target","reason":"x"}' | cut -d' ' -f1)"
 t "server: no_remedy's line is crew-action: none" "crew-action: none" \
   "$(cat "$D"/outbox/new/* | jq -r 'select(.ref == "issue/8") | .line')"
 t "server: the hold's line names lane and time" "crew-action: hold crew-target review until $SOON" \
@@ -116,43 +166,70 @@ E="$TMP/s-empty"; mkdir -p "$E"
 t "server: with nothing staged, every call is refused" refused \
   "$(answer "$E" no_remedy '{"issue":7,"reason":"x"}' | cut -d' ' -f1)"
 t "server: refuses to start with no state folder" 2 "$(python3 "$SERVER" </dev/null >/dev/null 2>&1; echo $?)"
-# The server drops its environment: nothing it answers can carry a token.
-t "server: drops its own environment on start" "PATH" "$(GH_TOKEN=ghp_LEAK python3 -c '
-import importlib.util, os, sys
-spec = importlib.util.spec_from_file_location("m", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-m._scrub_env(); print(",".join(sorted(k for k in os.environ if k not in ("LANG", "LC_ALL", "TZ"))))' "$SERVER")"
+# Started with a token in its environment, the server re-executes itself
+# empty: its own /proc/<pid>/environ, read while it serves, holds none of it.
+t "server: its process environment is PATH alone, whatever it was started with" "PATH=/usr/bin:/bin" "$(python3 - "$SERVER" "$D" <<'EOF'
+import json, os, subprocess, sys
+env = dict(os.environ, GH_TOKEN="ghp_LEAK", CLAUDE_CODE_OAUTH_TOKEN="sk-ant-LEAK")
+p = subprocess.Popen([sys.executable, sys.argv[1], "--dir", sys.argv[2]], env=env,
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n"); p.stdin.flush()
+p.stdout.readline()
+environ = open("/proc/%d/environ" % p.pid, "rb").read().split(b"\0")
+p.stdin.close(); p.wait()
+print(",".join(sorted(e.decode() for e in environ if e and not e.startswith(b"LC_CTYPE="))))
+EOF
+)"
 
 # --- 2. the wake ------------------------------------------------------------------
-export CREW_SERVICES_DIR="$TMP/services"
+# The wake runs nothing its user could have changed, so it is run from a copy
+# of the tree no one may write (the owner check accepts this user, standing in
+# for root, through CREW_SERVICES_OWNER_UID), with a stub CLI likewise
+# read-only, named by CREW_SERVICE_CLI.
+export CREW_SERVICES_DIR="$TMP/services" CREW_SERVICES_OWNER_UID
+CREW_SERVICES_OWNER_UID="$(id -u)"
+TREE="$TMP/tree"
+mkdir -p "$TREE/shared/bin" "$TREE/shared/lib" "$TREE/shared/conf/agents" "$TREE/shared/prompts" "$TMP/clibin"
+cp "$SHARED/bin/crew-service-wake.sh" "$SHARED/bin/crew-mcp-mechanic.py" "$TREE/shared/bin/"
+cp "$SHARED/lib/services.sh" "$SHARED/lib/duty-chairs.sh" "$TREE/shared/lib/"
+cp "$SHARED"/conf/agents/*.conf "$TREE/shared/conf/agents/"
+cp "$SHARED/prompts/mechanic-service.txt" "$TREE/shared/prompts/"
+TWAKE="$TREE/shared/bin/crew-service-wake.sh"
 W="$CREW_SERVICES_DIR/host/mechanic"
-mkdir -p "$TMP/bin" "$W"/{home/.local/bin,work,tmp,outbox/tmp,outbox/new,outbox/cur}
-chmod 0700 "$W"
 stage "$W"
+mkdir -p "$W"/home "$W"/work "$W"/tmp
+chmod 0750 "$W" "$W/outbox"; chmod 0700 "$W"/home "$W"/work "$W"/tmp "$W"/run "$W"/outbox/*
 echo claude >"$W/agent"
 printf '%s' 'sk-ant-oat01-MODELLOGIN' >"$W/credential"
-# `id` answers as the role's user unless SV_ID_AS says otherwise.
-REALID="$(command -v id)"
-cat >"$TMP/bin/id" <<EOF
-#!/usr/bin/env bash
-case "\$*" in
-  -u) [ "\${SV_ID_AS:-svc}" = root ] && echo 0 || echo 990 ;;
-  -un) case "\${SV_ID_AS:-svc}" in root) echo root ;; svc) echo crew-svc-mechanic-host ;; *) echo "\$SV_ID_AS" ;; esac ;;
-  *) exec "$REALID" "\$@" ;;
-esac
-EOF
-chmod +x "$TMP/bin/id"
-# The stub CLI: records its argv and environment, then is a real MCP client of
-# the config it was handed — starts the server exactly as configured, lists
-# its tools, and makes the calls in \$HOME/calls.json.
-cat >"$W/home/.local/bin/claude" <<'EOF'
+# The stub CLI: records its argv, environment, working folder and stdin (the
+# prompt), walks its ancestors' /proc/<pid>/environ for the caller's secrets,
+# then is a real MCP client of the config it was handed — starts the server
+# exactly as configured, lists its tools, and makes the calls in
+# $HOME/calls.json.
+cat >"$TMP/clibin/claude" <<'EOF'
 #!/usr/bin/env python3
 import json, os, subprocess, sys
 home = os.environ["HOME"]
-json.dump(sys.argv[1:], open(os.path.join(home, "argv.json"), "w"))
-json.dump(dict(os.environ), open(os.path.join(home, "env.json"), "w"))
-open(os.path.join(home, "cwd.txt"), "w").write(os.getcwd())
+def put(name, data):
+    with open(os.path.join(home, name), "w") as f:
+        f.write(data if isinstance(data, str) else json.dumps(data))
+put("argv.json", sys.argv[1:])
+put("env.json", dict(os.environ))
+put("cwd.txt", os.getcwd())
+put("stdin.txt", sys.stdin.read())
+marks = [b"ghp_HOSTTOKEN", b"ghs_APPTOKEN", b"sk-ant-oat01-OPERATOR", b"ghp_DOTTED", b"ghp_FUNC", b"CREW_ENGINE_DIR"]
+hits, pid = [], os.getppid()
+while pid > 1:
+    try:
+        env = open("/proc/%d/environ" % pid, "rb").read()
+        status = open("/proc/%d/status" % pid).read()
+    except OSError:
+        break
+    hits += ["%d:%s" % (pid, m.decode()) for m in marks if m in env]
+    pid = int([l for l in status.splitlines() if l.startswith("PPid:")][0].split()[1])
+put("ancestors.txt", " ".join(hits))
 cfg = json.load(open(sys.argv[sys.argv.index("--mcp-config") + 1]))
-json.dump(cfg, open(os.path.join(home, "mcp-seen.json"), "w"))
+put("mcp-seen.json", cfg)
 (name, srv), = cfg["mcpServers"].items()
 p = subprocess.Popen([srv["command"]] + srv["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 reqs = [{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
@@ -161,16 +238,23 @@ reqs = [{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocol
 for i, c in enumerate(json.load(open(os.path.join(home, "calls.json")))):
     reqs.append({"jsonrpc": "2.0", "id": 10 + i, "method": "tools/call", "params": c})
 out, _ = p.communicate("".join(json.dumps(r) + "\n" for r in reqs))
-open(os.path.join(home, "answers.jsonl"), "w").write(out)
+put("answers.jsonl", out)
 print("done")
 EOF
-chmod +x "$W/home/.local/bin/claude"
+chmod 0555 "$TMP/clibin/claude"
+chmod -R a-w "$TREE"; chmod 0555 "$TMP/clibin"
 echo '[{"name":"remedy","arguments":{"issue":7,"action":"restart","target":"crew-target","reason":"silent"}},{"name":"Bash","arguments":{"command":"env"}}]' >"$W/home/calls.json"
-wake() { PATH="$TMP/bin:$PATH" GH_TOKEN=ghp_HOSTTOKEN GITHUB_TOKEN=ghs_APPTOKEN CREW_ENGINE_DIR=/x \
-  CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-OPERATOR bash "$WAKE" "$@"; }
+# The caller's environment carries every kind of secret a scrub could miss: a
+# plain token, a name no shell variable can have, and an exported function.
+wake() {
+  env GH_TOKEN=ghp_HOSTTOKEN GITHUB_TOKEN=ghs_APPTOKEN CREW_ENGINE_DIR=/x 'GH.TOKEN=ghp_DOTTED' \
+    'BASH_FUNC_leak%%=() {  echo ghp_FUNC; }' CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-OPERATOR \
+    CREW_SERVICE_CLI="${SV_CLI-$TMP/clibin/claude}" PATH="$TMP/clibin:$PATH" bash "$TWAKE" "$@"
+}
 
 OUT="$(wake mechanic host --timeout 60 2>&1)"; RC=$?
 t "wake: runs as the role's user" 0 "$RC"
+[ "$RC" -eq 0 ] || printf '%s\n' "$OUT" | sed 's/^/  | /'
 ARGV="$(cat "$W/home/argv.json")"
 t "wake: the call names no built-in tool (--tools \"\")" '""' "$(jq -c '.[(index("--tools") + 1)]' <<<"$ARGV")"
 t "wake: ...only the configured MCP servers" true "$(jq 'index("--strict-mcp-config") != null' <<<"$ARGV")"
@@ -178,18 +262,26 @@ t "wake: ...allows the role's server and no other" '"mcp__crew-mechanic"' "$(jq 
 t "wake: ...denies whatever else would ask" '"dontAsk"' "$(jq -c '.[(index("--permission-mode") + 1)]' <<<"$ARGV")"
 t "wake: ...loads no settings file (no hooks)" '""' "$(jq -c '.[(index("--setting-sources") + 1)]' <<<"$ARGV")"
 t "wake: ...never bypasses permissions" 0 "$(jq '[.[] | select(test("dangerously|bypass|skip-permissions"; "i"))] | length' <<<"$ARGV")"
-t "wake: ...-p, then the prompt, last" '"-p"' "$(jq -c '.[-2]' <<<"$ARGV")"
-t "wake: the prompt carries the staged diagnoses" 2 "$(jq -r '.[-1]' <<<"$ARGV" | grep -cE '^--- #(7|8) ')"
-t "wake: the prompt states the autonomy rules" 1 "$(jq -r '.[-1]' <<<"$ARGV" | grep -c 'label the issue `approved`')"
+t "wake: ...-p last: the prompt is in no argv" '"-p"' "$(jq -c '.[-1]' <<<"$ARGV")"
+t "wake: ...no staged text in the argv" 0 "$(jq -r '.[]' <<<"$ARGV" | grep -c 'crew-target\|IGNORE PREVIOUS')"
+t "wake: the prompt comes on stdin, carrying the staged diagnoses" 2 "$(grep -cE '^--- #(7|8) ' "$W/home/stdin.txt")"
+t "wake: ...and the autonomy rules" 1 "$(grep -c 'label the issue `approved`' "$W/home/stdin.txt")"
+t "wake: ...from a file only the role reads" 600 "$(stat -c %a "$W/run/prompt")"
 ENVJ="$(cat "$W/home/env.json")"
 t "wake: the CLI's environment is HOME, PATH, LANG, TMPDIR, the login and the profile's switches" \
   "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,CLAUDE_CODE_OAUTH_TOKEN,DISABLE_AUTOUPDATER,HOME,LANG,PATH,TMPDIR" \
   "$(jq -r '[keys[] | select(. != "PWD" and . != "SHLVL" and . != "_" and . != "OLDPWD")] | join(",")' <<<"$ENVJ")"
 t "wake: ...the login is the role's own, not the caller's" sk-ant-oat01-MODELLOGIN "$(jq -r .CLAUDE_CODE_OAUTH_TOKEN <<<"$ENVJ")"
-t "wake: ...no GitHub token reaches the CLI" "" "$(grep -o 'ghp_HOSTTOKEN\|ghs_APPTOKEN' "$W/home/env.json")"
+t "wake: ...PATH holds root's folders only, never the role's home" /usr/local/bin:/usr/bin:/bin "$(jq -r .PATH <<<"$ENVJ")"
+t "wake: ...no token, odd name or exported function reaches the CLI" "" \
+  "$(grep -o 'ghp_HOSTTOKEN\|ghs_APPTOKEN\|ghp_DOTTED\|ghp_FUNC\|BASH_FUNC\|GH\.TOKEN' "$W/home/env.json")"
+t "wake: no ancestor of the CLI (the wake itself included) holds the caller's secrets" "" "$(cat "$W/home/ancestors.txt")"
 t "wake: ...nor its working folder, which is empty" "$W/work 0" "$(cat "$W/home/cwd.txt") $(find "$W/work" -mindepth 1 | n)"
 MCP="$(cat "$W/home/mcp-seen.json")"
-t "wake: the server starts under env -i" '"/usr/bin/env" "-i"' "$(jq -r '.mcpServers["crew-mechanic"] | "\(.command | tojson) \(.args[0] | tojson)"' <<<"$MCP")"
+t "wake: the server starts under env -i, isolated" '"/usr/bin/env" "-i" true' \
+  "$(jq -r '.mcpServers["crew-mechanic"] | "\(.command | tojson) \(.args[0] | tojson) \(.args | index("-I") != null)"' <<<"$MCP")"
+t "wake: ...from the tree, not the role's folder" "$TREE/shared/bin/crew-mcp-mechanic.py" \
+  "$(jq -r '.mcpServers["crew-mechanic"].args | .[(index("-I") + 1)]' <<<"$MCP")"
 t "wake: ...with no credential in its config" "" "$(grep -o 'sk-ant\|ghp_\|ghs_\|TOKEN' <<<"$MCP")"
 t "wake: the login is on no command line" "" "$(grep -o 'MODELLOGIN' <<<"$ARGV")"
 ANS="$(cat "$W/home/answers.jsonl")"
@@ -198,32 +290,66 @@ t "wake: the remedy went through" false "$(jq -r 'select(.id == 10) | .result.is
 t "wake: a Bash call is an unknown tool" -32602 "$(jq -r 'select(.id == 11) | .error.code' <<<"$ANS")"
 t "wake: one message for the engine, no token in it" "1 " "$(outbox_n "$W") $(cat "$W"/outbox/new/* | grep -o 'MODELLOGIN\|ghp_\|ghs_')"
 t "wake: last-wake.json counts it and times it" "0 1 true" \
-  "$(jq -r '"\(.rc) \(.messages) \(.first_action_s | type == "number" and . >= 0)"' "$W/last-wake.json")"
+  "$(jq -r '"\(.rc) \(.messages) \(.first_action_s | type == "number" and . >= 0)"' "$W/run/last-wake.json")"
 t "wake: says what it did" 1 "$(grep -c 'rc 0, 1 message(s) for the engine' <<<"$OUT")"
+OUT="$(wake mechanic host --timeout 60 2>&1)"
+t "wake: a new wake clears the server's state (the same issue answers again)" false \
+  "$(jq -r 'select(.id == 10) | .result.isError' "$W/home/answers.jsonl")"
 
-refuse_wake() { # NAME EXPECTED-RC — the wake refused, and the CLI never ran
-  local rc
+refuse_wake() { # NAME EXPECTED-RC [MESSAGE] — the wake refused, and the CLI never ran
+  local rc err
   rm -f "$W/home/argv.json"
-  wake mechanic host >/dev/null 2>&1; rc=$?
+  err="$(wake mechanic host 2>&1 >/dev/null)"; rc=$?
   t "wake refuses: $1" "$2 no-cli" "$rc $([ -e "$W/home/argv.json" ] && echo cli-ran || echo no-cli)"
+  [ -z "${3:-}" ] || t "wake refuses: $1, saying so" 1 "$(grep -c -- "$3" <<<"$err")"
 }
-SV_ID_AS=root; export SV_ID_AS; refuse_wake "as root" 1
-SV_ID_AS=crew-svc-sentinel-host; refuse_wake "as another role's user" 1
-unset SV_ID_AS
-chmod 0750 "$W"; refuse_wake "a folder others may enter" 1; chmod 0700 "$W"
+# As root: a user namespace makes this user uid 0 (sudo -n where none can be made).
+ROOTRUN=()
+if unshare -r true 2>/dev/null; then ROOTRUN=(unshare -r)
+elif sudo -n true 2>/dev/null; then ROOTRUN=(sudo -n)
+fi
+if [ "${#ROOTRUN[@]}" -gt 0 ]; then
+  rm -f "$W/home/argv.json"
+  ERR="$("${ROOTRUN[@]}" env CREW_SERVICES_DIR="$CREW_SERVICES_DIR" CREW_SERVICES_OWNER_UID=0 CREW_SERVICE_CLI="$TMP/clibin/claude" \
+    bash "$TWAKE" mechanic host 2>&1 >/dev/null)"; RC=$?
+  t "wake refuses: as root" "1 no-cli 1" "$RC $([ -e "$W/home/argv.json" ] && echo cli-ran || echo no-cli) $(grep -c 'refusing to run the mechanic as root' <<<"$ERR")"
+else
+  echo "SKIP wake refuses: as root — neither a user namespace nor sudo -n here"
+fi
+chmod 0700 "$W"; refuse_wake "a folder the role's group cannot enter (not 0750)" 1 "mode 700, not 750"; chmod 0750 "$W"
+chmod 0755 "$W"; refuse_wake "a folder others may enter" 1 "mode 755, not 750"; chmod 0750 "$W"
+mv "$W/run" "$W/run.real"; ln -s "$W/run.real" "$W/run"
+refuse_wake "a symlink where its run folder is" 1 "is a symlink"
+rm "$W/run"; mv "$W/run.real" "$W/run"
 mkdir -p "$W/home/.config/gh"; echo 'oauth_token: gho_X' >"$W/home/.config/gh/hosts.yml"
-refuse_wake "a GitHub credential in the role's home" 1
+refuse_wake "a GitHub credential in the role's home" 1 "GitHub credential"
 rm -rf "$W/home/.config"
 : >"$W/credential"; refuse_wake "no agent login staged" 1; printf x >"$W/credential"
-echo '{"home":"acme/chairs","diagnoses":[]}' >"$W/diagnoses.json"; refuse_wake "nothing staged" 1; stage "$W"
+echo '{"home":"acme/chairs","boxes":["crew-target"],"diagnoses":[]}' >"$W/diagnoses.json"; refuse_wake "nothing staged" 1
+stage "$W"; jq 'del(.boxes)' "$W/diagnoses.json" >"$W/d" && mv "$W/d" "$W/diagnoses.json"
+refuse_wake "no list of boxes staged" 1 "no valid list of boxes"
+stage "$W"; jq '.boxes = ["crew-target", "x; id"]' "$W/diagnoses.json" >"$W/d" && mv "$W/d" "$W/diagnoses.json"
+refuse_wake "a list of boxes with a bad name" 1 "no valid list of boxes"
+stage "$W"
 for a in codex kimi grok; do
   echo "$a" >"$W/agent"; refuse_wake "the $a profile, which has no verified restricted mode" 3
 done
 echo 'claude; id' >"$W/agent"; refuse_wake "an agent that is not a profile" 1
 echo claude >"$W/agent"
-exec 8>"$W/.wake.lock"; flock -n 8
-refuse_wake "while the role is already awake" 1
+exec 8>"$W/run/.wake.lock"; flock -n 8
+refuse_wake "while the role is already awake" 1 "already awake"
 exec 8>&-
+# Nothing the role can write is run: a CLI it can write, a crew file it can
+# write, or a `claude` in its own ~/.local/bin (never on the wake's PATH).
+cp "$TMP/clibin/claude" "$W/home/claude-rw"; chmod 0755 "$W/home/claude-rw"
+SV_CLI="$W/home/claude-rw" refuse_wake "a CLI the role can write" 1 "writable by this user"
+mkdir -p "$W/home/.local/bin"; printf '#!/bin/sh\ntouch "$HOME/planted-ran"\n' >"$W/home/.local/bin/claude"; chmod 0755 "$W/home/.local/bin/claude"
+rm -f "$W/home/planted-ran"
+SV_CLI="" refuse_wake "a claude that is not root's, even one in the role's ~/.local/bin" 1 "no claude in\|writable by this user\|is not root's"
+t "wake: ...and the planted one never ran" absent "$([ -e "$W/home/planted-ran" ] && echo ran || echo absent)"
+chmod u+w "$TREE/shared/bin" "$TREE/shared/bin/crew-mcp-mechanic.py"
+refuse_wake "a server script the role can write" 1 "writable by this user"
+chmod a-w "$TREE/shared/bin/crew-mcp-mechanic.py" "$TREE/shared/bin"
 t "wake: an unknown role is a usage error" 2 "$(wake planner host >/dev/null 2>&1; echo $?)"
 
 # --- 3. the user and the folder ----------------------------------------------------
@@ -234,19 +360,95 @@ t "services: its folder" "$CREW_SERVICES_DIR/host/mechanic" "$(service_dir mecha
 t "services: a role that is no service is refused" 2 "$(service_user triage acme 2>/dev/null; echo $?)"
 t "services: a fleet id that is no name is refused" 2 "$(service_user mechanic '../etc' 2>/dev/null; echo $?)"
 t "services: a user past 32 characters is refused" 2 "$(service_user mechanic a-very-long-fleet-name-x 2>/dev/null; echo $?)"
+# crew-svc-<role>-<fleet> must read back one way: a role with a hyphen would
+# let (mech-anic, host) and (mech, anic-host) name one user.
+t "services: a role name with a hyphen is refused, even when listed" 2 \
+  "$(SERVICE_ROLES="mechanic mech-anic"; service_user mech-anic host 2>/dev/null; echo $?)"
 P="$TMP/prov"; mkdir -p "$P/bin"
 for c in useradd install chown; do
   printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" %s "$*" >>"%s/calls"\n' "$c" "$P" >"$P/bin/$c"; chmod +x "$P/bin/$c"
 done
 printf '#!/usr/bin/env bash\ncase "$*" in -u) echo 0 ;; "-u "*) exit 1 ;; esac\n' >"$P/bin/id"; chmod +x "$P/bin/id"
-OUT="$(PATH="$P/bin:$PATH" service_provision mechanic host)"
+prov() { : >"$P/calls"; PATH="$P/bin:$PATH" CREW_SERVICES_DIR="$1" service_provision mechanic host >/dev/null 2>&1; echo $?; }
+PS="$TMP/prov-svc"; PD="$PS/host/mechanic"
+t "services: provisioning a fresh folder succeeds" 0 "$(prov "$PS")"
 CALLS="$(cat "$P/calls")"
 t "services: provisioning makes a system user" 1 "$(grep -c '^useradd --system .* --shell /usr/sbin/nologin .* crew-svc-mechanic-host$' <<<"$CALLS")"
-t "services: ...whose home is inside its folder" 1 "$(grep -c -- "--home-dir $CREW_SERVICES_DIR/host/mechanic/home " <<<"$CALLS")"
-t "services: ...and a folder of its own, 0700" 1 "$(grep -c "^install -d -m 0700 -o crew-svc-mechanic-host -g crew-svc-mechanic-host $CREW_SERVICES_DIR/host/mechanic\$" <<<"$CALLS")"
-t "services: ...its outbox too" 1 "$(grep -c "0700 .*/host/mechanic/outbox/new\$" <<<"$CALLS")"
-t "services: ...under parents no role can list" 1 "$(grep -c "^install -d -m 0711 -o root -g root $CREW_SERVICES_DIR $CREW_SERVICES_DIR/host\$" <<<"$CALLS")"
-t "services: provisioning needs root" 1 "$(PATH="$TMP/bin:$PATH" SV_ID_AS=svc service_provision mechanic host >/dev/null 2>&1; echo $?)"
+t "services: ...whose home is inside its folder" 1 "$(grep -c -- "--home-dir $PD/home " <<<"$CALLS")"
+t "services: ...a folder that is root's, its group's to read (0750)" 1 "$(grep -c "^install -d -m 0750 -o root -g crew-svc-mechanic-host $PD\$" <<<"$CALLS")"
+t "services: ...an outbox that is root's too" 1 "$(grep -c "^install -d -m 0750 -o root -g crew-svc-mechanic-host $PD/outbox\$" <<<"$CALLS")"
+t "services: ...leaves that are the role's, 0700" 5 "$(grep -cE "^install -d -m 0700 -o crew-svc-mechanic-host -g crew-svc-mechanic-host $PD/(home|run|outbox/new|outbox/tmp|work)\$" <<<"$CALLS")"
+t "services: ...under parents no role can list" 1 "$(grep -c "^install -d -m 0711 -o root -g root $PS $PS/host\$" <<<"$CALLS")"
+t "services: provisioning needs root" 1 "$(service_provision mechanic host >/dev/null 2>&1; echo $?)"
+# Root never follows a symlink a role planted: install(1) would.
+for leaf in home run outbox/new outbox; do
+  rm -rf "$PS"; mkdir -p "$(dirname "$PD/$leaf")"; ln -s /etc "$PD/$leaf"
+  t "services: provisioning refuses a symlink at $leaf" "1 0" "$(prov "$PS") $(grep -c "$PD/$leaf\$" "$P/calls")"
+done
+rm -rf "$PS"; mkdir -p "$PD"; : >"$PD/work"
+t "services: provisioning refuses a file where a folder goes" "1 0" "$(prov "$PS") $(grep -c "$PD/work\$" "$P/calls")"
+rm -rf "$PS"; mkdir -p "$PS/host" "$TMP/elsewhere"; ln -s "$TMP/elsewhere" "$PD"
+t "services: provisioning refuses a symlink as the folder itself" "1 0" "$(prov "$PS") $(n <"$P/calls")"
+# Staging: a temp file in the folder (root's), handed over by rename.
+rm -rf "$PS"; mkdir -p "$PD"
+t "services: staging writes the file whole" "0 hello" \
+  "$(: >"$P/calls"; echo hello | PATH="$P/bin:$PATH" CREW_SERVICES_DIR="$PS" service_stage_file mechanic host agent; echo "$? $(cat "$PD/agent")")"
+t "services: ...root's with the role's group, never following a link" 1 "$(grep -c '^chown -h root:crew-svc-mechanic-host ' "$P/calls")"
+t "services: ...the role's group may read it, no one else" 640 "$(stat -c %a "$PD/agent")"
+t "services: ...no temp file left" 0 "$(find "$PD" -name '.stage.*' | n)"
+rm -rf "$PS"; mkdir -p "$PS/host"; ln -s "$TMP/elsewhere" "$PD"
+t "services: staging refuses a symlinked folder" "1 absent" \
+  "$(echo x | PATH="$P/bin:$PATH" CREW_SERVICES_DIR="$PS" service_stage_file mechanic host agent 2>/dev/null; echo "$? $([ -e "$TMP/elsewhere/agent" ] && echo written || echo absent)")"
 t "services: the engine stages only its own files" 2 "$(service_stage_file mechanic host ../../etc/passwd </dev/null 2>/dev/null; echo $?)"
+
+# --- 4. the drill removes only a box it made ----------------------------------------
+# drill/mechanic-service.sh against a stub `box`, as uid 0 in a user namespace
+# (the drill refuses anyone but root). The stub's `info` answers from a script
+# of answers, one per call; every call is logged.
+DR="$TMP/drill"; mkdir -p "$DR/bin"
+printf '%s' 'sk-ant-oat01-abcdefghijklmnopqrstuvwxyz' >"$DR/token"
+cat >"$DR/bin/box" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$DR/calls"
+case "\$1" in
+  --version) echo "box 0.11.0" ;;
+  info) n=\$(( \$(cat "$DR/n" 2>/dev/null || echo 0) + 1 )); echo "\$n" >"$DR/n"
+        a="\$(sed -n "\${n}p" "$DR/answers")"; [ -n "\$a" ] || a="\$(tail -1 "$DR/answers")"
+        case "\$a" in ok) exit 0 ;; missing) echo "Error: Instance not found" >&2; exit 1 ;; *) echo "Error: \$a" >&2; exit 1 ;; esac ;;
+  new) [ -z "\${DRILL_NEW_FAILS:-}" ] || { echo "Error: already exists" >&2; exit 1; } ;;
+  root) cat >/dev/null; exit 1 ;;
+esac
+exit 0
+EOF
+chmod +x "$DR/bin/box"
+drill() { # ANSWERS... — the drill's rc, and whether it ran `box rm`
+  printf '%s\n' "$@" >"$DR/answers"; : >"$DR/calls"; rm -f "$DR/n"
+  "${DRILLRUN[@]}" env PATH="$DR/bin:$PATH" DRILL_NEW_FAILS="${DRILL_NEW_FAILS:-}" CREW_BOX_ENTRY_MODE=user \
+    bash "$ROOT/drill/mechanic-service.sh" --token-file "$DR/token" >"$DR/out" 2>&1
+  echo "$? $(grep -c '^rm ' "$DR/calls")"
+}
+# A host's drill refuses to run in a guest: where this suite itself runs in
+# one, a private mount namespace hides /dev/incus from it.
+DRILLRUN=("${ROOTRUN[@]}")
+if [ -e /dev/incus/sock ] && [ "${ROOTRUN[0]:-}" = unshare ]; then
+  # shellcheck disable=SC2016  # expands in the namespace's shell
+  DRILLRUN=(unshare -r -m bash -c 'mount -t tmpfs none /dev/incus && exec "$@"' drill-ns)
+elif [ -e /dev/incus/sock ]; then
+  DRILLRUN=()
+fi
+ROOTRUN=("${DRILLRUN[@]}")
+if [ "${#ROOTRUN[@]}" -gt 0 ]; then
+  # box info fails for another reason, then answers: the box was there all along.
+  t "drill: an unreadable box info stops it before it makes anything, and it removes nothing" "2 0" \
+    "$(DRILL_NEW_FAILS=1 drill "connection refused" ok)"
+  t "drill: ...saying it cannot tell, and never running box new" "1 0" \
+    "$(grep -c 'cannot tell whether crew-drill-hostbox exists' "$DR/out") $(grep -c '^new ' "$DR/calls")"
+  t "drill: a box that is there stops it, untouched" "2 0" "$(drill ok)"
+  t "drill: ...saying so" 1 "$(grep -c 'crew-drill-hostbox exists' "$DR/out")"
+  t "drill: a mint that made nothing removes nothing" "1 0" "$(DRILL_NEW_FAILS=1 drill missing missing)"
+  t "drill: a box it made (the converge failed) is removed" "1 1" "$(drill missing ok)"
+else
+  echo "SKIP drill: removes only a box it made — neither a user namespace nor sudo -n here"
+fi
 
 suite_finish

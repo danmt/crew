@@ -81,11 +81,20 @@ if [ -n "$BEFORE_BOX" ]; then
 fi
 
 # 1. The host box.
-if box info "$HB" >/dev/null 2>&1; then die2 "$HB exists — remove it (box rm --force $HB) or name another with --box"; fi
+# Only a box this drill made is ever removed. "Not there" must be box's own
+# answer: any other failure of `box info` (box down, a permission, a timeout)
+# stops the drill before it makes anything, because a box that is there and
+# unreadable would otherwise be minted over and then removed by the trap.
+INFO_ERR="$(box info "$HB" 2>&1 >/dev/null </dev/null)"; INFO_RC=$?
+[ "$INFO_RC" -ne 0 ] || die2 "$HB exists — remove it (box rm --force $HB) or name another with --box"
+grep -qiE 'not found|no such|does not exist|no box named' <<<"$INFO_ERR" \
+  || die2 "cannot tell whether $HB exists (box info, rc $INFO_RC: $(head -c 200 <<<"$INFO_ERR")); nothing was made"
+CREATED=0
 cleanup() {
   local rc=$?
-  if [ "$KEEP" = 1 ]; then echo "teardown: $HB KEPT (--keep) — box rm --force $HB when done"
-  elif box info "$HB" >/dev/null 2>&1; then
+  if [ "$CREATED" != 1 ]; then :
+  elif [ "$KEEP" = 1 ]; then echo "teardown: $HB KEPT (--keep) — box rm --force $HB when done"
+  else
     box rm --force "$HB" </dev/null >/dev/null 2>&1 && echo "teardown: removed $HB" || echo "teardown: WARNING — could not remove $HB" >&2
   fi
   trap - EXIT; exit "$rc"
@@ -93,7 +102,11 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-box_mint_fresh "$HB" claude 2 4GiB 20GiB && pass "host box minted ($HB, claude tenant)" || { fail "host box minted"; exit "$FAILS"; }
+box_mint_fresh "$HB" claude 2 4GiB 20GiB; MINT_RC=$?
+# It was not there a moment ago, so a box by that name now is this drill's,
+# even when the mint failed half way (box new made it, the converge did not).
+box info "$HB" >/dev/null 2>&1 </dev/null && CREATED=1
+[ "$MINT_RC" -eq 0 ] && pass "host box minted ($HB, claude tenant)" || { fail "host box minted"; exit "$FAILS"; }
 
 PAYLOAD="$(tar -C "$ROOT" -cz shared/bin/crew-mcp-mechanic.py shared/bin/crew-service-wake.sh shared/lib/services.sh \
   shared/lib/duty-chairs.sh shared/conf/agents shared/prompts/mechanic-service.txt | base64 -w0)"
@@ -107,7 +120,7 @@ OUT="$(box root "$HB" 2>&1 <<EOF
 set -u
 export DEBIAN_FRONTEND=noninteractive
 command -v python3 >/dev/null && command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq python3 jq >/dev/null; }
-rm -rf /opt/crew-drill && mkdir -p /opt/crew-drill && echo '$PAYLOAD' | base64 -d | tar -C /opt/crew-drill -xz
+rm -rf /opt/crew-drill && mkdir -p /opt/crew-drill && echo '$PAYLOAD' | base64 -d | tar --no-same-owner --no-same-permissions -C /opt/crew-drill -xz && chown -R root:root /opt/crew-drill && chmod -R go-w /opt/crew-drill
 th="\$(getent passwd claude | cut -d: -f6)"
 cl="\$(readlink -f "\$th/.local/bin/claude" 2>/dev/null)"
 [ -x "\$cl" ] && install -m 0755 "\$cl" /usr/local/bin/claude && echo "CLI=\$(/usr/local/bin/claude --version 2>/dev/null | head -1)"
@@ -138,13 +151,13 @@ echo "WAKE_RC=\$rc"; echo "WALL_S=\$(echo "\$t1 - \$t0" | bc 2>/dev/null || awk 
 echo "PEAK_USED=\$(cat /tmp/drill-peak 2>/dev/null || echo 0)"
 echo "DIR_BYTES=\$(du -sb "\$D" | cut -f1)"
 echo "ROOT_USED=\$(df -B1 --output=used / | tail -1 | tr -d ' ')"
-echo "LAST_WAKE=\$(jq -c . "\$D/last-wake.json" 2>/dev/null)"
-echo "INIT=\$(jq -cR 'fromjson? | select(.type == "system" and .subtype == "init") | {tools, mcp_servers, permissionMode, model}' "\$D/last-wake.out" 2>/dev/null | head -1)"
-echo "OTHER_TOOL_USES=\$(jq -rR 'fromjson? | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use") | .name' "\$D/last-wake.out" 2>/dev/null | grep -vc '^mcp__crew-mechanic__')"
-echo "RESULT=\$(jq -cR 'fromjson? | select(.type == "result")' "\$D/last-wake.out" 2>/dev/null | tail -1 | jq -c '{subtype, num_turns, duration_ms, duration_api_ms, total_cost_usd, usage: {input_tokens: .usage.input_tokens, output_tokens: .usage.output_tokens, cache_read: .usage.cache_read_input_tokens, cache_creation: .usage.cache_creation_input_tokens}}' 2>/dev/null)"
+echo "LAST_WAKE=\$(jq -c . "\$D/run/last-wake.json" 2>/dev/null)"
+echo "INIT=\$(jq -cR 'fromjson? | select(.type == "system" and .subtype == "init") | {tools, mcp_servers, permissionMode, model}' "\$D/run/last-wake.out" 2>/dev/null | head -1)"
+echo "OTHER_TOOL_USES=\$(jq -rR 'fromjson? | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use") | .name' "\$D/run/last-wake.out" 2>/dev/null | grep -vc '^mcp__crew-mechanic__')"
+echo "RESULT=\$(jq -cR 'fromjson? | select(.type == "result")' "\$D/run/last-wake.out" 2>/dev/null | tail -1 | jq -c '{subtype, num_turns, duration_ms, duration_api_ms, total_cost_usd, usage: {input_tokens: .usage.input_tokens, output_tokens: .usage.output_tokens, cache_read: .usage.cache_read_input_tokens, cache_creation: .usage.cache_creation_input_tokens}}' 2>/dev/null)"
 for f in "\$D"/outbox/new/*; do [ -f "\$f" ] && echo "MSG=\$(jq -c '{type, ref, line, target}' "\$f")"; done
-grep -rlF -f "\$D/credential" "\$D/outbox" "\$D/last-wake.out" "\$D/last-wake.err" "\$D/last-wake.json" >/dev/null 2>&1 && echo TOKEN_SEEN=yes || echo TOKEN_SEEN=no
-tail -5 "\$D/last-wake.err" 2>/dev/null | sed 's/^/ERR=/'
+grep -rlF -f "\$D/credential" "\$D/outbox" "\$D/run/last-wake.out" "\$D/run/last-wake.err" "\$D/run/last-wake.json" >/dev/null 2>&1 && echo TOKEN_SEEN=yes || echo TOKEN_SEEN=no
+tail -5 "\$D/run/last-wake.err" 2>/dev/null | sed 's/^/ERR=/'
 EOF
 )"
 val() { sed -n "s/^$1=//p" <<<"$OUT" | tail -1; }
