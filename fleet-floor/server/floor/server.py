@@ -765,10 +765,18 @@ def serve(bind, port, user, password, interval):
         # A box the ping tier sees come up is drained first, not after the
         # watcher's retry backoff.
         # An accepted message that names an item (repo + ref) runs the
-        # engine's ceremony-maintain for that item at once (#985).
+        # engine's ceremony-maintain for that item at once (#985). A builder's
+        # `rerun` ask runs the pinned ceremony's ci-rerun.sh (floor/rerun.py).
         if bus.enabled():
-            from floor import maintain
-            fleet.on_box_up.append(bus.Bus(on_accept=[maintain.asks().from_message]).start().poke)
+            from floor import maintain, rerun
+            rerun.register()
+            fleet.on_box_up.append(bus.Bus(on_accept=[maintain.asks().from_message,
+                                                      rerun.on_message]).start().poke)
+            # Rerun asks accepted before a restart and not yet answered.
+            try:
+                rerun.recover()
+            except Exception as e:                          # noqa: BLE001
+                print("floor: rerun asks could not be recovered: %s: %s" % (type(e).__name__, e), file=sys.stderr)
 
     httpd = ThreadingHTTPServer((bind, port), Handler)
     httpd.daemon_threads = True

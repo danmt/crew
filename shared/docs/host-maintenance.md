@@ -615,6 +615,47 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   `ref` (`pr/N`, `issue/N`, or `#N`) name an item of this fleet's registry
   runs `--pr N` or `--issue N` from the floor within seconds. A repository
   outside the fleet's registry is not run.
+- **At once, for a builder's rerun ask**: a builder that judges a red run
+  infrastructure and cannot rerun it itself posts its evidence comment
+  (`🔁 rerun owed at head <full-sha>`), then `crew-post.sh rerun --repo R
+  --ref pr/N --set head=<sha> --set run=<run id>`, and waits for the answer
+  with `wait-for.sh reply <id>`. Only a member whose roles include `builder`
+  may send it. The floor (`floor/rerun.py`) checks, in order:
+  - the sender's GitHub login, from the host's credential pool only (a gh
+    entry naming the box). What a box writes about itself is never read.
+  - the repository is this fleet's and `driver=crew`, and the pull request
+    is the sender's, still at the head named.
+  - the named run: at that head, triggered by the pull request (`pull_request`
+    or `pull_request_target`), a concluded `failure` on its first attempt,
+    and not a shipping workflow: `release`, `deploy`, `publish`, `pages`,
+    `housekeeping` or `ship` anywhere in its name or file name, or `cd` as a
+    word, in any case. That refuses some innocent names too
+    (`membership-tests`, `prerelease-lint`); such a run is rerun by hand.
+
+  Then, under the repository's maintain lock, it reads the comments (every
+  page). It refuses when a Bot or the App already posted
+  `🔁 rerun started at head` for this head, or when the author's newest
+  evidence does not name it. It works out the run ceremony's `pick_run`
+  would choose and refuses unless that is the named run. Only then does it
+  set `rerun-owed` (if the builder has not) and run the pinned ceremony's
+  `actions/ci-rerun/ci-rerun.sh` as the App, with the sender's login as
+  `ACTOR`. The script checks gates 1–4, reruns the failed jobs, removes the
+  label and comments on the PR. A label the engine set is removed again
+  whenever the script did not remove it. The builder's inbox gets
+  `<id>.reply`: `started`, `refused` (with the gate, 1–4) or `error`. A run
+  other than the named one is never answered `started`.
+
+  **Limits**, read from the event log (`kind='rerun-outcome'`): a started
+  rerun, or gate 4 (the run is past its first attempt), spends the head (one
+  per head) and the pull request's day (3). Everything else the engine did
+  work for (its own refusals, the retryable gates 2 and 3, errors) spends
+  only the sender's hour (4 per box). So no builder can lock another's pull
+  request out. A malformed or limited ask spends nothing. A floor restart
+  re-queues every accepted ask not yet answered; one older than a day is
+  answered `error`. Before the engine sets `rerun-owed` it logs that it is
+  about to (`kind='rerun-label'`), so a label a crash left up is removed
+  before the ask is answered after the restart. Reruns need the App's Actions write; without it the
+  reply is `error` and names the refused API call.
 - **Which ceremony**: the repository's own pin, the ref on its
   `uses: heavy-duty/ceremony/.github/workflows/release.yml@<tag>` line. A pin
   below `0.8.0`, or one that is not a release tag, is refused and named on

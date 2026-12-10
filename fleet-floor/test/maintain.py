@@ -968,14 +968,14 @@ try:
 
     logs = []
     a = maintain.Asks(repos=lambda: ["acme/site"], run_item=fake, log=logs.append)
-    t("ask-runs-the-named-item", True, a.from_message("b1", "rerun", {"repo": "acme/site", "ref": "pr/12"}))
+    t("ask-runs-the-named-item", True, a.from_message("b1", "test-ask", {"repo": "acme/site", "ref": "pr/12"}))
     time.sleep(0.2)
-    a.from_message("b1", "rerun", {"repo": "acme/site", "ref": "pr/12"})
-    a.from_message("b1", "rerun", {"repo": "acme/site", "ref": "pr/12"})
+    a.from_message("b1", "test-ask", {"repo": "acme/site", "ref": "pr/12"})
+    a.from_message("b1", "test-ask", {"repo": "acme/site", "ref": "pr/12"})
     gate.set()
     a.drain()
     t("ask-while-running-queues-once-more-and-collapses", [("acme/site", "pr", 12)] * 2, ran)
-    t("ask-foreign-repository-is-not-run", False, a.from_message("b1", "rerun", {"repo": "else/where", "ref": "pr/1"}))
+    t("ask-foreign-repository-is-not-run", False, a.from_message("b1", "test-ask", {"repo": "else/where", "ref": "pr/1"}))
     t("ask-foreign-is-said", True, any("not this fleet's" in m for m in logs))
     t("ask-without-an-item-is-not-a-pass", (False, False, False),
       (a.from_message("b1", "x", {"repo": "acme/site"}), a.from_message("b1", "x", {"repo": "acme/site", "ref": "main"}),
@@ -999,11 +999,11 @@ try:
     proc = subprocess.Popen(["bash", "-c", "printf '%s'; sleep 0.3" % lines.replace("%", "%%")],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
-    def boom(box, mtype, m):
+    def boom(box, mtype, m, mid):
         raise RuntimeError("a hook that fails")
 
     n = bus.serve_stream("b1", proc, roles_for=lambda b: ["builder"], deadline_s=5,
-                         on_accept=[boom, lambda box, mtype, m: seen.append((box, mtype, m.get("ref")))])
+                         on_accept=[boom, lambda box, mtype, m, mid: seen.append((box, mtype, m.get("ref")))])
     proc.wait()
     t("bus-hook-runs-once-for-an-accepted-message", [("b1", "test-ask", "pr/12")], seen)
     t("bus-a-failing-hook-costs-nothing", 2, n)

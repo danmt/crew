@@ -1118,10 +1118,12 @@ class Asks:
         rec = run(repo, **{kind: n})
         return describe(rec)
 
-    def from_message(self, box, mtype, msg):
+    def from_message(self, box, mtype, msg, msg_id=None):
         """The bus's accept hook: a message whose `repo` and `ref` name an
-        item queues that item. Anything else is not an ask for a pass."""
-        if not isinstance(msg, dict):
+        item queues that item. Anything else is not an ask for a pass, and
+        neither is a `rerun` ask: its own hook services it (floor/rerun.py),
+        and a pass beside it would race it for the same label."""
+        if not isinstance(msg, dict) or mtype == "rerun":
             return False
         repo, ref = msg.get("repo"), msg.get("ref")
         if not isinstance(repo, str) or not RE_REPO.match(repo) or not isinstance(ref, str):
@@ -1138,11 +1140,17 @@ class Asks:
         # An ask collapses into one still QUEUED for the same item, never into
         # one already running: that pass may have read the item before the
         # change this ask is about.
-        key = (repo.lower(), kind, n)
+        return self.submit((repo.lower(), kind, n), lambda: self._run_item(repo, kind, n),
+                           "%s #%d (%s)" % (repo, n, why))
+
+    def submit(self, key, job, what):
+        """Queue JOB (a callable returning the line to log) unless one with
+        KEY is still queued. Every job runs in this one worker, so nothing
+        the engine does for the bus runs beside another."""
         with self._cv:
             if any(k == key for k, _ in self._queue):
                 return True
-            self._queue.append((key, (repo, kind, n, why)))
+            self._queue.append((key, (job, what)))
             self._cv.notify()
             if not self._started:
                 self._started = True
@@ -1167,14 +1175,14 @@ class Asks:
             with self._cv:
                 while not self._queue:
                     self._cv.wait()
-                _key, (repo, kind, n, why) = self._queue.pop(0)
+                _key, (job, what) = self._queue.pop(0)
                 self._running = True
             try:
-                self._log("maintain: %s" % self._run_item(repo, kind, n))
+                self._log("maintain: %s" % job())
             except Refused as e:
-                self._log("maintain: %s #%d (%s) not run — %s" % (repo, n, why, e))
+                self._log("maintain: %s not run — %s" % (what, e))
             except Exception as e:                          # noqa: BLE001
-                self._log("maintain: %s #%d (%s) failed — %s: %s" % (repo, n, why, type(e).__name__, e))
+                self._log("maintain: %s failed — %s: %s" % (what, type(e).__name__, e))
             finally:
                 with self._cv:
                     self._running = False

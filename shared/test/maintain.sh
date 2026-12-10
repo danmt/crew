@@ -24,6 +24,11 @@ if out="$(python3 "$ROOT/fleet-floor/test/maintain.py" 2>&1)"; then r=ok; else r
 t runner-suite ok "$r"
 t runner-suite-ran-its-assertions 1 "$(grep -c '^maintain: passed [1-9][0-9]*, failed 0$' <<<"$out")"
 
+# --- the bus type rerun (fleet-floor/server/floor/rerun.py) ------------------------
+if out="$(python3 "$ROOT/fleet-floor/test/rerun.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
+t rerun-suite ok "$r"
+t rerun-suite-ran-its-assertions 1 "$(grep -c '^rerun: passed [1-9][0-9]*, failed 0$' <<<"$out")"
+
 # --- the tick's door ------------------------------------------------------------------
 HOST_STATE_DIR="$TMP/state"
 HOST_JOB_LOG="$TMP/host-maintenance.log"
@@ -80,6 +85,8 @@ maintain_body="$(awk '/^cmd_maintain\(\) \{/,/^}/' "$ROOT/cli/crew")"
 t maintain-takes-no-host-lock 0 "$(grep -c host_job <<<"$maintain_body")"
 t maintain-walks-the-scheduled-fleets 1 "$(grep -c 'tick_maintain_logged "\$dry" < <(fleet_walk_registries)' <<<"$maintain_body")"
 t crew-sources-the-door 1 "$(grep -c '^source "\$CREW_ROOT/shared/lib/host/maintain.sh"$' "$ROOT/cli/crew")"
-t floor-hands-accepted-messages-to-the-runner 1 "$(grep -c 'bus.Bus(on_accept=\[maintain.asks().from_message\])' "$ROOT/fleet-floor/server/floor/server.py")"
+t floor-hands-accepted-messages-to-the-runner 1 "$(grep -c 'bus.Bus(on_accept=\[maintain.asks().from_message,$' "$ROOT/fleet-floor/server/floor/server.py")"
+t floor-hands-rerun-asks-to-their-hook 1 "$(grep -c '^ *rerun.on_message\]).start().poke)$' "$ROOT/fleet-floor/server/floor/server.py")"
+t floor-registers-the-rerun-type 1 "$(grep -c '^ *rerun.register()$' "$ROOT/fleet-floor/server/floor/server.py")"
 
 suite_finish
