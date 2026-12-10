@@ -25,10 +25,13 @@ WHAT THE ENGINE DOES, in the floor's one worker (maintain.Asks):
      SHA. A malformed ask is refused and costs nothing.
   2. Rate limits the sender: BOX_PER_HOUR asks an hour.
   3. Takes the sender's GitHub login from the host's credential pool (never
-     from the box), and refuses a repository not on `driver=crew` or whose
-     App token cannot write contents.
-  4. Under the repository's maintain lock, runs the gate as the App with the
-     default branch's labels.conf. On `merge` it presses merge with the
+     from the box), and refuses a repository whose App token cannot write
+     contents.
+  4. Under the repository's maintain lock, resolves the default branch to
+     one commit and reads labels.conf and the ceremony pin AT that commit,
+     refuses a repository not on `driver=crew`, and runs the gate as the
+     App on those bytes, in a tree of the call's own (removed afterwards,
+     never the shared tree a maintain pass rewrites). On `merge` it presses merge with the
      method the setting names and the judged head as the merge API's `sha`,
      so a push between the gate and the press fails the merge instead of
      landing code nobody judged. Branch protection still applies.
@@ -43,8 +46,11 @@ Asks accepted and not yet answered survive a floor restart (`recover`).
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import time
+import urllib.parse
 
 from floor import bus
 from floor import engine
@@ -118,7 +124,8 @@ def spent_this_hour(conn, box, now):
 # --------------------------------------------------------------------------
 
 def prepare(repo):
-    """(token record, ceremony dir, tree) for REPO, or Refused."""
+    """The App's token record for REPO, or Refused. Read before the lock:
+    nothing here is what the gate judges."""
     try:
         tok = engine.repo_token(repo)
     except engine.EngineError as e:
@@ -128,8 +135,24 @@ def prepare(repo):
     if "contents" in (tok.get("lost") or []):
         raise Refused("the engine's App is not granted contents: write on %s, so no merge can land — the operator "
                       "grants it on the App's settings page" % repo)
+    return tok
+
+
+def pinned(repo, tok, gh=None):
+    """(commit, ceremony dir, labels.conf text) for REPO, all read at ONE
+    commit of its default branch, resolved now. Called under the lock, so the
+    gate judges the conf the driver check saw, as it stands when it judges."""
+    gh = gh or _gh
+    st, js = gh("GET", "/repos/%s" % repo, tok["token"])
+    branch = js.get("default_branch") if st == 200 and isinstance(js, dict) else None
+    if not branch:
+        raise Refused("could not read %s's default branch (%s)" % (repo, st), rerun._failed(st))
+    st, js = gh("GET", "/repos/%s/commits/%s" % (repo, urllib.parse.quote(branch, safe="")), tok["token"])
+    sha = js.get("sha") if st == 200 and isinstance(js, dict) else None
+    if not (isinstance(sha, str) and HEAD_RE.match(sha)):
+        raise Refused("could not resolve %s's %s to a commit (%s)" % (repo, branch, st), rerun._failed(st))
     try:
-        s = maintain.settings(repo, tok["token"])
+        s = maintain.settings(repo, tok["token"], ref=sha)
     except maintain.Refused as e:
         raise Refused(str(e))
     except engine.EngineError as e:
@@ -140,7 +163,19 @@ def prepare(repo):
         cdir = maintain.ensure_ceremony(s["pin"])
     except maintain.Refused as e:
         raise Refused(str(e))
-    return tok, cdir, maintain.write_tree(repo, s["conf"])
+    return sha, cdir, s["conf"]
+
+
+def call_tree(conf):
+    """A tree of this call's own holding CONF as .github/labels.conf: never
+    the shared one a maintain pass rewrites. The caller removes it."""
+    base = maintain._path("trees-merge")
+    os.makedirs(base, exist_ok=True)
+    tree = tempfile.mkdtemp(prefix="merge-", dir=base)
+    os.makedirs(os.path.join(tree, ".github"))
+    with open(os.path.join(tree, ".github", "labels.conf"), "w") as f:
+        f.write(conf)
+    return tree
 
 
 def run_gate(cdir, tree, tok, repo, pr, sender, head, timeout=None):
@@ -165,13 +200,18 @@ def run_gate(cdir, tree, tok, repo, pr, sender, head, timeout=None):
     return p.returncode, verdict if isinstance(verdict, dict) else None, err[0][:300]
 
 
-def service(repo, pr, head, sender, prepare_fn=None, gh=None, gate_fn=None, lock_wait=None):
+def service(repo, pr, head, sender, prepare_fn=None, gh=None, gate_fn=None, lock_wait=None, pin_fn=None):
     """Ask ceremony's merge gate for one approval and press merge on its
     word. Returns the outcome dict; raises Refused for what it will not try."""
     gh = gh or _gh
-    tok, cdir, tree = (prepare_fn or prepare)(repo)
+    tok = (prepare_fn or prepare)(repo)
     with rerun._RepoLock(repo, LOCK_WAIT_S if lock_wait is None else lock_wait):
-        rc, v, err = (gate_fn or run_gate)(cdir, tree, tok, repo, pr, sender, head)
+        _sha, cdir, conf = (pin_fn or pinned)(repo, tok)
+        tree = call_tree(conf)
+        try:
+            rc, v, err = (gate_fn or run_gate)(cdir, tree, tok, repo, pr, sender, head)
+        finally:
+            shutil.rmtree(tree, ignore_errors=True)
         if rc == 1 and v and v.get("verdict") == "refuse":
             return _out("refused", "ceremony's merge gate: %s" % (v.get("reason") or "refused"),
                         setting=v.get("setting"), method=v.get("method"))

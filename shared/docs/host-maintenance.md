@@ -668,8 +668,10 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   `maintainer=` names the maintainer's GitHub login. The floor
   (`floor/merge.py`) takes the sender's login from the host's credential
   pool and needs a `driver=crew` repository and the App's contents write.
-  Under the repository's maintain lock it runs the pinned ceremony's
-  `bin/ceremony-merge-gate` as the App, which checks the sender, the
+  Under the repository's maintain lock it resolves the default branch to
+  one commit, reads `labels.conf` and the ceremony pin at that commit, and
+  runs that ceremony's `bin/ceremony-merge-gate` as the App on those
+  bytes, which checks the sender, the
   setting, that the pull request is open, not a draft, at
   `state:needs-human` and still at the judged head. On `merge` the engine
   presses merge with the setting's method and the judged head as the merge

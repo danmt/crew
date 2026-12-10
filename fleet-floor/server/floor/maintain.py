@@ -162,11 +162,12 @@ def _write_atomic(path, text, mode=0o644):
 # the repository's settings, read at its default branch
 # --------------------------------------------------------------------------
 
-def read_file(repo, path, token, deadline=None):
-    """A file's text at the default branch, or None when it does not exist.
-    Raises Refused on anything else: an unread file is never read as absent."""
-    st, js = engine._request("GET", "/repos/%s/contents/%s" % (repo, path), bearer=token,
-                             timeout=time_left(deadline))
+def read_file(repo, path, token, deadline=None, ref=None):
+    """A file's text at the default branch (or at commit REF), or None when it
+    does not exist. Raises Refused on anything else: an unread file is never
+    read as absent."""
+    st, js = engine._request("GET", "/repos/%s/contents/%s%s" % (repo, path, "?ref=%s" % ref if ref else ""),
+                             bearer=token, timeout=time_left(deadline))
     if st == 404:
         return None
     if st != 200 or not isinstance(js, dict) or js.get("type") != "file":
@@ -210,16 +211,17 @@ def check_pin(ref):
     return None
 
 
-def settings(repo, token, deadline=None):
-    """{"driver", "conf", "pin"} for REPO. `pin` is read only for driver=crew.
-    Raises Refused when it cannot be run."""
-    conf = read_file(repo, ".github/labels.conf", token, deadline)
+def settings(repo, token, deadline=None, ref=None):
+    """{"driver", "conf", "pin"} for REPO, at the default branch or at commit
+    REF. `pin` is read only for driver=crew. Raises Refused when it cannot be
+    run."""
+    conf = read_file(repo, ".github/labels.conf", token, deadline, ref)
     if conf is None:
         return {"driver": "actions", "conf": None, "pin": None}
     driver = driver_of(conf)
     if driver != "crew":
         return {"driver": driver, "conf": conf, "pin": None}
-    rel = read_file(repo, ".github/workflows/release.yml", token, deadline)
+    rel = read_file(repo, ".github/workflows/release.yml", token, deadline, ref)
     pin = pin_of(rel)
     why = check_pin(pin)
     if why:

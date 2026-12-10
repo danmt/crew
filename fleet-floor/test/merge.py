@@ -16,12 +16,15 @@ the accept hook (queued on the engine's one worker, never also a pass, a
 pass after a merge); and a restart, which re-queues every unanswered ask.
 """
 
+import base64
 import fcntl
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 
 TMP = tempfile.mkdtemp(prefix="crew-merge-test.")
@@ -63,16 +66,12 @@ HEAD = "a" * 40
 OTHER = "b" * 40
 REPOS = ["acme/site"]
 CER = os.path.join(TMP, "ceremony")
-TREE = os.path.join(TMP, "tree")
 LOG = os.path.join(TMP, "gate.log")
 CTL = os.path.join(TMP, "gate.ctl")
 os.makedirs(os.path.join(CER, "bin"))
-os.makedirs(os.path.join(TREE, ".github"))
-with open(os.path.join(TREE, ".github", "labels.conf"), "w") as f:
-    f.write("driver=crew\nmaintainer=keeper-1\nmaintainer_merge=squash\n")
 with open(os.path.join(CER, "bin", "ceremony-merge-gate"), "w") as f:
     f.write(r'''#!/usr/bin/env bash
-{ echo "ARGS $*"; echo "PWD $PWD"; env | grep -E '^(LABELS_CONF|GH_TOKEN|GITHUB_[A-Z_]*)=' | sort; } >>"$GATE_LOG"
+{ echo "ARGS $*"; echo "PWD $PWD"; echo "CONF $(tr '\n' '|' <"$LABELS_CONF")"; env | grep -E '^(LABELS_CONF|GH_TOKEN|GITHUB_[A-Z_]*)=' | sort; } >>"$GATE_LOG"
 h=$(printf a%.0s {1..40})
 case "$(cat "$GATE_CTL")" in
   merge)   printf '{"verdict":"merge","setting":"maintainer_merge","method":"squash","head_sha":"%s","reason":"ok"}\n' "$h" ;;
@@ -91,8 +90,16 @@ os.environ["GATE_CTL"] = CTL
 TOK = {"token": "ghs_APP", "actor": "crew-engine[bot]", "lost": []}
 
 
+PIN = "d" * 40
+CONF = "driver=crew\nmaintainer=keeper-1\nmaintainer_merge=squash\n"
+
+
 def fake_prepare(repo):
-    return TOK, CER, TREE
+    return TOK
+
+
+def fake_pin(repo, tok):
+    return PIN, CER, CONF
 
 
 class GH:
@@ -117,7 +124,7 @@ def logged():
     with open(LOG) as f:
         for ln in f:
             ln = ln.rstrip("\n")
-            if "=" in ln and not ln.startswith(("ARGS ", "PWD ")):
+            if "=" in ln and not ln.startswith(("ARGS ", "PWD ", "CONF ")):
                 k, v = ln.split("=", 1)
                 out[k] = v
             elif " " in ln:
@@ -127,6 +134,7 @@ def logged():
 
 
 def svc(gh=None, **kw):
+    kw.setdefault("pin_fn", fake_pin)
     return merge.service("acme/site", 12, HEAD, "keeper-1", prepare_fn=fake_prepare, gh=gh or GH(), **kw)
 
 
@@ -135,6 +143,8 @@ def raised(fn):
         got = fn()
     except merge.Refused as e:
         return (e.kind, str(e), e.spends)
+    except Exception as e:  # a crash is a wrong answer, said as one
+        return ("CRASHED", repr(e), None)
     return ("NOT REFUSED", repr(got), None)
 
 
@@ -169,10 +179,15 @@ try:
       (res["outcome"], res["setting"], res["method"], res["merged_sha"], res["spends"]))
     t("merge-the-gate-is-asked-for-this-sender-and-head",
       "--repo acme/site --pr 12 --sender keeper-1 --head %s --format json" % HEAD, seen.get("ARGS"))
-    t("merge-the-gate-reads-the-default-branch-conf-as-the-app",
-      {"LABELS_CONF": os.path.join(TREE, ".github", "labels.conf"), "GH_TOKEN": "ghs_APP"},
-      {k: v for k, v in seen.items() if k not in ("ARGS", "PWD")})
-    t("merge-the-gate-runs-in-the-tree", TREE, seen.get("PWD"))
+    calltree = seen.get("PWD", "")
+    t("merge-the-gate-reads-the-pinned-conf-as-the-app",
+      {"LABELS_CONF": os.path.join(calltree, ".github", "labels.conf"), "GH_TOKEN": "ghs_APP"},
+      {k: v for k, v in seen.items() if k not in ("ARGS", "PWD", "CONF")})
+    t("merge-the-gate-is-given-the-pinned-bytes", CONF.replace("\n", "|"), seen.get("CONF"))
+    t("merge-the-gate-runs-in-a-tree-of-its-own",
+      (True, False), (os.path.dirname(calltree) == maintain._path("trees-merge"),
+                      calltree == maintain._path("trees", maintain.repo_key("acme/site"))))
+    t("merge-the-call's-tree-is-removed", False, os.path.exists(calltree))
     t("merge-presses-with-the-method-and-the-judged-head",
       [("PUT", "/repos/acme/site/pulls/12/merge", "ghs_APP", {"merge_method": "squash", "sha": HEAD})], g.calls)
     ctl("release")
@@ -235,6 +250,16 @@ try:
     os.close(fd)
     t("press-after-the-lock", "merged", svc()["outcome"])
 
+    ctl("sleep")
+    calltree = []
+
+    def peek(cdir, tree, *a):
+        calltree.append(tree)
+        return merge.run_gate(cdir, tree, *a, timeout=1)
+    svc(gate_fn=peek)
+    t("gate-past-its-timeout-still-removes-its-tree", (1, False), (len(calltree), os.path.exists(calltree[0])))
+    ctl("merge")
+
     # prepare: what the engine will not run.
     saved = (merge.engine.repo_token, maintain.settings, maintain.ensure_ceremony)
     merge.engine.repo_token = lambda repo, deadline=None: None
@@ -242,16 +267,100 @@ try:
     merge.engine.repo_token = lambda repo, deadline=None: dict(TOK, lost=["contents"])
     t("prepare-contents-not-writable", True, "contents: write" in raised(lambda: merge.prepare("acme/site"))[1])
     merge.engine.repo_token = lambda repo, deadline=None: dict(TOK, lost=["actions"])
-    maintain.settings = lambda repo, token, deadline=None: {"driver": "actions", "conf": "x", "pin": None}
-    t("prepare-not-driver-crew", ("refused", True),
-      (lambda r: (r[0], "driver=actions" in r[1]))(raised(lambda: merge.prepare("acme/site"))))
-    maintain.settings = lambda repo, token, deadline=None: {"driver": "crew", "conf": "maintainer=keeper-1\n",
-                                                            "pin": "0.8.0"}
-    maintain.ensure_ceremony = lambda tag, log=None, deadline=None: CER
-    p = merge.prepare("acme/site")
-    t("prepare-writes-the-tree", ("maintainer=keeper-1\n", CER),
-      (open(os.path.join(p[2], ".github", "labels.conf")).read(), p[1]))
+    t("prepare-the-token", "ghs_APP", merge.prepare("acme/site")["token"])
     merge.engine.repo_token, maintain.settings, maintain.ensure_ceremony = saved
+
+    # pinned: the default branch resolved to one commit, everything read at it.
+    class Repo:
+        """GitHub as the engine reads it: a default branch, its tip, and
+        files at a commit."""
+
+        def __init__(self):
+            self.tip, self.files, self.calls = PIN, {PIN: {".github/labels.conf": CONF}}, []
+
+        def push(self, sha, conf):
+            self.tip = sha
+            self.files[sha] = {".github/labels.conf": conf}
+
+        def __call__(self, method, path, bearer=None, body=None, timeout=None):
+            self.calls.append(path)
+            if path == "/repos/acme/site":
+                return 200, {"default_branch": "main"}
+            if path == "/repos/acme/site/commits/main":
+                return 200, {"sha": self.tip}
+            m = re.match(r"\A/repos/acme/site/contents/([^?]+)\?ref=([0-9a-f]{40})\Z", path)
+            if m and m.group(2) in self.files:
+                text = self.files[m.group(2)].get(m.group(1))
+                if text is None:
+                    return 404, {"message": "Not Found"}
+                return 200, {"type": "file", "content": base64.b64encode(text.encode()).decode()}
+            return 500, {"message": "unexpected %s" % path}
+
+    saved = (merge.engine._request, maintain.ensure_ceremony, maintain.pin_of, maintain.check_pin)
+    gh_repo = Repo()
+    merge.engine._request = gh_repo
+    pins = []
+    maintain.ensure_ceremony = lambda tag, log=None, deadline=None: pins.append(tag) or CER
+    maintain.pin_of = lambda rel: "0.8.0"
+    maintain.check_pin = lambda ref: None
+    t("pinned-reads-at-the-resolved-commit", ("NOT REFUSED", repr((PIN, CER, CONF)), None),
+      raised(lambda: merge.pinned("acme/site", TOK)))
+    t("pinned-reads-every-file-at-that-commit", True,
+      all(c.endswith("?ref=" + PIN) for c in gh_repo.calls if "/contents/" in c)
+      and sum("/contents/" in c for c in gh_repo.calls) == 2)
+    gh_repo.push("e" * 40, "driver=actions\n")
+    t("pinned-not-driver-crew-is-refused", ("refused", True, "box"),
+      (lambda r: (r[0], "driver=actions" in r[1], r[2]))(raised(lambda: merge.pinned("acme/site", TOK))))
+    gh_repo.push(PIN, CONF)
+
+    # A conf changed between the ask and the lock is the one the gate judges.
+    newer = "driver=crew\nmaintainer=keeper-1\nmaintainer_merge=off\n"
+
+    def ask_then_push(repo):
+        tok = fake_prepare(repo)
+        gh_repo.push("f" * 40, newer)
+        return tok
+    ctl("merge")
+    merge.service("acme/site", 12, HEAD, "keeper-1", prepare_fn=ask_then_push, gh=GH())
+    t("pinned-a-conf-changed-after-the-ask-is-honoured", newer.replace("\n", "|"), logged().get("CONF"))
+    t("pinned-a-conf-changed-after-the-ask-is-read-at-its-commit", True,
+      any(c.endswith("?ref=" + "f" * 40) for c in gh_repo.calls))
+
+    # ... and so is one pushed while the ask waits for the lock: it is read
+    # under the lock, not before it.
+    later = "driver=crew\nmaintainer=keeper-1\nmaintainer_merge=rebase\n"
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    waiting = threading.Thread(target=lambda: merge.service("acme/site", 12, HEAD, "keeper-1",
+                                                            prepare_fn=fake_prepare, gh=GH(), lock_wait=10))
+    waiting.start()
+    time.sleep(0.5)
+    gh_repo.push("9" * 40, later)
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    os.close(fd)
+    waiting.join(15)
+    t("pinned-a-conf-pushed-while-waiting-for-the-lock-is-honoured", later.replace("\n", "|"), logged().get("CONF"))
+    newer = later
+
+    # A maintain pass rewriting the shared tree mid-gate does not reach it.
+    def pass_meanwhile(cdir, tree, *a):
+        maintain.write_tree("acme/site", "driver=crew\nmaintainer=intruder\nmaintainer_merge=merge\n")
+        return merge.run_gate(cdir, tree, *a)
+    merge.service("acme/site", 12, HEAD, "keeper-1", prepare_fn=fake_prepare, gh=GH(), gate_fn=pass_meanwhile)
+    t("pinned-a-shared-tree-write-does-not-reach-the-gate", newer.replace("\n", "|"), logged().get("CONF"))
+
+    # Resolving fails: said, never judged on a guess.
+    for path, st, kind, words in (("/repos/acme/site", 404, "refused", "default branch"),
+                                  ("/repos/acme/site/commits/main", 502, "error", "to a commit"),
+                                  ("/repos/acme/site/commits/main", 200, "refused", "to a commit")):
+        def broken(method, p, bearer=None, body=None, timeout=None, path=path, st=st):
+            if p == path:
+                return st, {"sha": "not-a-sha"} if st == 200 else {"message": "x"}
+            return gh_repo(method, p, bearer, body, timeout)
+        merge.engine._request = broken
+        t("pinned-%s-%s-is-%s" % (path.rsplit("/", 1)[-1], st, kind), (kind, True),
+          (lambda r: (r[0], words in r[1]))(raised(lambda: merge.pinned("acme/site", TOK))))
+    merge.engine._request, maintain.ensure_ceremony, maintain.pin_of, maintain.check_pin = saved
 
     # --- the handler: recorded once, replied ------------------------------------------------
     calls = []
