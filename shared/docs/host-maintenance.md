@@ -615,6 +615,18 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   `ref` (`pr/N`, `issue/N`, or `#N`) name an item of this fleet's registry
   runs `--pr N` or `--issue N` from the floor within seconds. A repository
   outside the fleet's registry is not run.
+- **Within a minute, for the release guard**: the floor looks at each
+  `driver=crew` repository's open pull requests every 30 s
+  (`CREW_MAINTAIN_WATCH_S`, `0` turns it off), one conditional request
+  each (`floor/releaseguard.py`). An unchanged list costs no rate limit. A
+  pull request whose head moved, whose `release` label came or went, that
+  was retargeted, or that is new to the list gets its `--pr` pass at once,
+  queued after any outbox ask, and the pass posts the `release-label`
+  check run. A read GitHub refuses for a moment (a 5xx, a rate limit, a
+  timeout) loses nothing: the next good list is compared with the last. So a release label
+  taken off (or put on) never leaves a stale verdict standing until the
+  next five-minute step. Other label changes wait for the step. Whether a
+  repository is `driver=crew` is re-read every 5 minutes.
 - **At once, for a builder's rerun ask**: a builder that judges a red run
   infrastructure and cannot rerun it itself posts its evidence comment
   (`🔁 rerun owed at head <full-sha>`), then `crew-post.sh rerun --repo R
