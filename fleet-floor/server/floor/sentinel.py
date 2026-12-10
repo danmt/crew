@@ -35,8 +35,10 @@ Detectors, each from an incident the operator had to dig out by hand:
     disk-blind          the pool reading is stale or unreadable while a disk
                         finding is open; that finding stays open
     engine-down         a repository on `driver=crew`, in a scheduled fleet, whose
-                        board no maintain pass has walked for 15 min (#985;
-                        floor/maintain.py): refused, failing, or no step at all
+                        board no maintain pass has walked for 20 min: its last
+                        3 attempts failed, or no step ran (#985; floor/maintain.py)
+    engine-blind        the engine's maintain notes unreadable (or fresh after
+                        being moved aside); the engine-down findings stay open
 """
 
 import json
@@ -220,7 +222,7 @@ def detect(fleets, state_dir, policy, now=None, was=None):
         flag(b["kind"], b["subject"], b["severity"], b["what"], b["evidence"], human=b.get("human", False))
     for d in disk.findings(state_dir, now, was):
         flag(d["kind"], d["subject"], d["severity"], d["what"], d["evidence"], human=d.get("human", False))
-    for m in maintain.findings(state_dir, fleets, now):
+    for m in maintain.findings(state_dir, fleets, now, was):
         flag(m["kind"], m["subject"], m["severity"], m["what"], m["evidence"], m["fleet"], human=m["human"])
     return found
 

@@ -240,13 +240,18 @@ def settings(repo, token, deadline=None, ref=None):
     driver = driver_of(conf)
     if driver != "crew":
         return {"driver": driver, "conf": conf, "pin": None}
-    rel = read_file(repo, ".github/workflows/release.yml", token, deadline, ref)
-    pin = pin_of(rel)
-    why = check_pin(pin)
-    if why:
-        e = Refused(why)
+    # Everything from here on is refused (or unreachable) for a repository
+    # read as driver=crew: the error says so (`driver`), so the engine-down
+    # notes judge it whichever read failed.
+    try:
+        rel = read_file(repo, ".github/workflows/release.yml", token, deadline, ref)
+        pin = pin_of(rel)
+        why = check_pin(pin)
+        if why:
+            raise Refused(why)
+    except (Refused, engine.EngineError) as e:
         e.driver = "crew"
-        raise e
+        raise
     return {"driver": driver, "conf": conf, "pin": pin}
 
 
@@ -839,7 +844,9 @@ def run(repo, pr=None, issue=None, lock_wait=None, dry_run=False, full=False, ti
         s = settings(repo, tok["token"], deadline)
     except engine.EngineError as e:
         time_left(deadline)
-        raise Refused(str(e))
+        r = Refused(str(e))
+        r.driver = getattr(e, "driver", None)
+        raise r
     if s["driver"] != "crew":
         return {"repo": repo, "skipped": "driver=%s" % s["driver"]}
     try:
@@ -1020,44 +1027,116 @@ def _dry_line(repo, deadline, keep):
 # fallback, no heartbeat: the engine alerts and a human acts)
 # --------------------------------------------------------------------------
 #
-# Each tick step notes, per repository, what its pass did (`health.json`):
-# its driver as last read, when a pass last RAN (exit 0, or 1: a step failed
-# but the board was walked), and, while none has, since when and why not. The
-# sentinel, run by the host tick on its own unit, reads it (`findings`): a
-# repository of a scheduled fleet's registry, last read as driver=crew, with
-# no pass run for ENGINE_DOWN_S is an `engine-down` finding — critical, so
-# it goes through the fleet's alert channel when it opens and clears, and
-# stands in Needs you. That covers a pass refused or failing (no App, no
-# token, GitHub unreachable, no yq, an old pin, a killed pass) and a step
-# that stopped running at all (crew-maintain.timer stopped, the App removed:
-# the notes simply stop). A host that is down alerts nothing from itself.
+# Each tick step notes when it ran, and, per repository it attempted, what
+# the pass did (`health.json`): its driver as last read, when a pass last
+# RAN (exit 0, or 1: a step failed but the board was walked), and, while
+# none has, since when, why not, and how many attempts in a row (`misses`).
+# The sentinel, run by the host tick on its own unit, reads it (`findings`).
+# A repository of a scheduled fleet's registry, last read as driver=crew,
+# opens an `engine-down` finding when no pass has run for DOWN_MARGIN_S
+# (ENGINE_DOWN_S plus one step) AND either
+#
+#   - its last DOWN_MISSES attempts all failed (refused, failing, killed,
+#     the lock held): counted per repository, so one the rotation reaches
+#     only every third step is judged on its own attempts; or
+#   - no step has run for DOWN_MARGIN_S (crew-maintain.timer stopped, the
+#     App removed, a step hung): the notes simply stop.
+#
+# Critical: it goes through the fleet's alert channel when it opens and
+# clears, and stands in Needs you. A note the steps no longer reach (its
+# repository left the registry or a scheduled fleet) is not judged, and is
+# started afresh when a step reaches it again. Notes unreadable: an
+# `engine-blind` finding, the open engine-down findings kept; the next note
+# moves the file aside and starts afresh, and judging waits DOWN_MARGIN_S
+# for the fresh notes. A host that is down alerts nothing from itself.
 
 ENGINE_DOWN_S = _env_int("CREW_MAINTAIN_DOWN_S", 900)
+STEP_S = 300                          # crew-maintain.timer's period
+DOWN_MARGIN_S = ENGINE_DOWN_S + STEP_S
+DOWN_MISSES = 3
 HEALTH_ERROR_MAX = 300
+HEALTH_FORGET_S = 7 * 86400           # a note unattempted this long is dropped
+
+
+class HealthUnreadable(Exception):
+    """health.json exists but is not the notes."""
 
 
 def _health_path(state=None):
     return os.path.join(state, "maintain", "health.json") if state else _path("health.json")
 
 
-def health(state=None):
-    """{repo (lower): note} as the tick steps left them."""
+def health_doc(state=None):
+    """{"step", "repos", ...} as the tick steps left it; an empty one when
+    there is no file. Raises HealthUnreadable for one that is not the notes."""
+    path = _health_path(state)
     try:
-        with open(_health_path(state), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             v = json.load(f)
-        return v if isinstance(v, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return {"repos": {}}
+    except (OSError, ValueError) as e:
+        raise HealthUnreadable("%s: %s" % (path, e))
+    if not isinstance(v, dict) or not isinstance(v.get("repos", {}), dict):
+        raise HealthUnreadable("%s is not the engine's notes" % path)
+    v.setdefault("repos", {})
+    return v
+
+
+def health(state=None):
+    """{repo (lower): note}; {} when unreadable."""
+    try:
+        return health_doc(state)["repos"]
+    except HealthUnreadable:
         return {}
+
+
+def _health_update(fn):
+    """Apply FN to the notes and write them. An unreadable file is moved
+    aside first (`health.json.unreadable-<epoch>`) and the notes start
+    afresh, `reset_at` marking when. Never raises: a note that cannot be
+    written must not stop the step."""
+    try:
+        try:
+            doc = health_doc()
+        except HealthUnreadable:
+            now = int(time.time())
+            try:
+                os.replace(_health_path(), "%s.unreadable-%d" % (_health_path(), now))
+            except OSError:
+                pass
+            doc = {"repos": {}, "reset_at": now}
+        fn(doc)
+        _write_atomic(_health_path(), json.dumps(doc, sort_keys=True, indent=1) + "\n")
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
+def health_step(at):
+    """Note that a tick step ran (before its repositories)."""
+    def stale(n):
+        return (not isinstance(n, dict) or not isinstance(n.get("attempt"), int)
+                or at - n["attempt"] > HEALTH_FORGET_S)
+
+    def fn(doc):
+        doc["step"] = int(at)
+        for k in [k for k, n in doc["repos"].items() if stale(n)]:
+            del doc["repos"][k]
+    _health_update(fn)
 
 
 def health_note(repo, at, rec=None, driver=None, error=None):
     """Note one tick attempt on REPO: REC, the pass record run() returned,
-    or a refusal (ERROR, and DRIVER when it was read). Never raises: a note
-    that cannot be written must not stop the step."""
-    try:
-        h = health()
-        n = dict(h.get(repo.lower()) or {})
+    or a refusal (ERROR, and DRIVER when it was read)."""
+    def fn(doc):
+        old = doc["repos"].get(repo.lower())
+        n = dict(old) if isinstance(old, dict) and isinstance(old.get("attempt"), int) else {}
+        if n.get("attempt") and at - n["attempt"] >= DOWN_MARGIN_S:
+            # Unattempted past the margin (the registry dropped it, its fleet
+            # left the schedule, or the steps stopped): judged afresh.
+            n = {"driver": n["driver"]} if n.get("driver") else {}
         n["repo"], n["attempt"] = repo, int(at)
+        err = error
         if rec is not None and rec.get("skipped"):
             n["driver"] = rec["skipped"].split("=", 1)[-1]
             ok = True
@@ -1067,22 +1146,21 @@ def health_note(repo, at, rec=None, driver=None, error=None):
         elif rec is not None:
             n["driver"] = "crew"
             ok = rec.get("exit") in (0, 1)
-            error = None if ok else describe(rec)
+            err = None if ok else describe(rec)
         else:
             if driver:
                 n["driver"] = driver
             ok = False
         if ok:
             n["ran"] = int(at)
-            n.pop("error", None)
-            n.pop("failing_since", None)
+            for k in ("error", "failing_since", "misses"):
+                n.pop(k, None)
         else:
-            n["error"] = (error or "no reason given")[:HEALTH_ERROR_MAX]
+            n["error"] = (err or "no reason given")[:HEALTH_ERROR_MAX]
             n.setdefault("failing_since", int(at))
-        h[repo.lower()] = n
-        _write_atomic(_health_path(), json.dumps(h, sort_keys=True, indent=1) + "\n")
-    except Exception:                                       # noqa: BLE001
-        pass
+            n["misses"] = int(n.get("misses") or 0) + 1
+        doc["repos"][repo.lower()] = n
+    _health_update(fn)
 
 
 _SCHEDULE_OFF_RE = re.compile(r"""^[ \t]*HOST_SCHEDULE=["']?off""", re.M)
@@ -1091,7 +1169,8 @@ _SCHEDULE_OFF_RE = re.compile(r"""^[ \t]*HOST_SCHEDULE=["']?off""", re.M)
 def scheduled_repos(fleets):
     """{repo (lower): fleet} for every scheduled fleet's work registry, as
     the timer walks them (shared/lib/host/maintain.sh fleet_walk_registries):
-    a fleet with HOST_SCHEDULE=off is not maintained by the timer."""
+    a fleet with HOST_SCHEDULE=off is not maintained by the timer. A
+    repository in two fleets is routed to the first by name."""
     out = {}
     for fleet, fdir in sorted(fleets.items()):
         try:
@@ -1116,32 +1195,71 @@ def _ago(s):
     return "%d h %02d min" % (s // 3600, s % 3600 // 60) if s >= 3600 else "%d min" % (s // 60)
 
 
-def findings(state_dir, fleets, now=None):
-    """The sentinel's engine-down findings (see above)."""
+def _kept(was):
+    return [{"kind": f["kind"], "subject": f["subject"], "severity": f["severity"], "what": f["what"],
+             "evidence": f.get("evidence") or {}, "human": f.get("needs_human", True), "fleet": f.get("fleet", "")}
+            for f in (was or {}).values() if isinstance(f, dict) and f.get("kind") == "engine-down"]
+
+
+def _blind(was, why, at=None):
+    return _kept(was) + [{"kind": "engine-blind", "subject": "health", "severity": "warn", "human": True,
+                          "fleet": "",
+                          "what": "the engine's maintain notes are %s; the engine-down findings stay open until "
+                                  "fresh notes can judge them" % why,
+                          "evidence": {"why": why, "reset_at": at, "judging_from": at and at + DOWN_MARGIN_S}}]
+
+
+def _judge(key, n, reg, step, now):
+    """The engine-down finding for one note, or None."""
+    if key not in reg or n.get("driver") != "crew":
+        return None
+    ran, attempt = n.get("ran"), int(n.get("attempt") or 0)
+    steps_stopped = not step or now - step >= DOWN_MARGIN_S
+    if not steps_stopped and step - attempt >= DOWN_MARGIN_S:
+        return None                   # the steps no longer reach it: not this engine's board now
+    since = ran or n.get("failing_since") or attempt
+    if not since or now - since < DOWN_MARGIN_S:
+        return None
+    if steps_stopped:
+        why = "no maintain step has run for %s (crew-maintain.timer stopped, a step hung, or the engine " \
+              "without its App)" % _ago(now - (step or attempt))
+    elif int(n.get("misses") or 0) >= DOWN_MISSES:
+        why = "its last %d attempts failed, the last: %s" % (int(n["misses"]), n.get("error") or "no reason given")
+    else:
+        return None
+    repo = n.get("repo") or key
+    return {"kind": "engine-down", "subject": repo, "severity": "critical", "human": True, "fleet": reg[key],
+            "what": "the engine has %s: %s. Its board is not updating: dispatch the sweep from its Actions tab, "
+                    "or set driver=actions in its labels.conf to hand it back"
+                    % (("not maintained %s for %s" if ran else "never maintained %s (failing for %s)")
+                       % (repo, _ago(now - since)), why),
+            "evidence": {"last_ran": ran, "last_attempt": attempt, "last_step": step,
+                         "failing_since": n.get("failing_since"), "misses": n.get("misses"),
+                         "error": n.get("error"), "down_after_s": DOWN_MARGIN_S}}
+
+
+def findings(state_dir, fleets, now=None, was=None):
+    """The sentinel's engine-down findings (see above). WAS is the sentinel's
+    open set: kept while the notes cannot judge them."""
     now = now or time.time()
+    try:
+        doc = health_doc(state_dir)
+    except HealthUnreadable as e:
+        return _blind(was, "unreadable (%s)" % e)
+    reset = doc.get("reset_at")
+    if isinstance(reset, int) and now - reset < DOWN_MARGIN_S:
+        return _blind(was, "fresh since %s, after an unreadable file was moved aside" % time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset)), reset)
     reg = scheduled_repos(fleets)
+    step = doc.get("step") if isinstance(doc.get("step"), int) else None
     out = []
-    for key, n in sorted(health(state_dir).items()):
-        if key not in reg or n.get("driver") != "crew":
+    for key, n in sorted(doc["repos"].items()):
+        try:
+            f = _judge(key, n, reg, step, now)
+        except Exception:                                   # noqa: BLE001 — one bad note never hides the rest
             continue
-        ran, attempt = n.get("ran"), n.get("attempt") or 0
-        since = ran if ran else n.get("failing_since") or attempt
-        if not since or now - since <= ENGINE_DOWN_S:
-            continue
-        repo = n.get("repo") or key
-        if now - attempt > ENGINE_DOWN_S:
-            why = "no maintain step has tried it for %s (crew-maintain.timer stopped, the engine without its " \
-                  "App, or every step's deadline spent first)" % _ago(now - attempt)
-        else:
-            why = n.get("error") or "its passes do not run"
-        out.append({"kind": "engine-down", "subject": repo, "severity": "critical", "human": True,
-                    "fleet": reg[key],
-                    "what": "the engine has %s: %s. Its board is not updating: dispatch the sweep from its "
-                            "Actions tab, or set driver=actions in its labels.conf to hand it back"
-                            % (("not maintained %s for %s" if ran else "never maintained %s (failing for %s)")
-                               % (repo, _ago(now - since)), why),
-                    "evidence": {"last_ran": ran, "last_attempt": attempt, "failing_since": n.get("failing_since"),
-                                 "error": n.get("error"), "down_after_s": ENGINE_DOWN_S}})
+        if f:
+            out.append(f)
     return out
 
 
@@ -1161,6 +1279,8 @@ def tick(repos, dry_run=False, out=None, budget=None):
             print("  maintain: the last maintain step is still running — skipped", file=out)
             return 0
         rc, keep, all_read, deferred = 0, set(), True, []
+        if not dry_run:
+            health_step(time.time())
         for repo in rotation(repos):
             try:
                 time_left(deadline, need=PASS_MIN_S)

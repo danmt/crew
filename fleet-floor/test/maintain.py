@@ -560,6 +560,7 @@ try:
     t("tick-a-refusal-fails-the-step", 1, rc)
     t("tick-runs-the-good-one", True, "acme/site: maintain full repo (ceremony 0.8.0) ok" in text)
     h = maintain.health()
+    t("tick-notes-its-step", True, abs(time.time() - (maintain.health_doc().get("step") or 0)) < 60)
     t("tick-notes-a-pass-that-ran", ("crew", True, None),
       (h["acme/site"].get("driver"), bool(h["acme/site"].get("ran")), h["acme/site"].get("error")))
     t("tick-notes-a-refusal-with-its-driver", ("crew", None, True, True),
