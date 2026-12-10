@@ -1095,6 +1095,10 @@ def fleet_repos():
     return [e.split()[0] for e in registry.read_entries(path) if e.split()]
 
 
+# Bus types whose own hook services them: never also a pass for their item.
+OWN_SERVICE = ("rerun", "merge-approved")
+
+
 class Asks:
     """The floor's half: one worker that runs the item an accepted outbox
     message names, at once. Asks for the same item while one is queued
@@ -1121,9 +1125,10 @@ class Asks:
     def from_message(self, box, mtype, msg, msg_id=None):
         """The bus's accept hook: a message whose `repo` and `ref` name an
         item queues that item. Anything else is not an ask for a pass, and
-        neither is a `rerun` ask: its own hook services it (floor/rerun.py),
-        and a pass beside it would race it for the same label."""
-        if not isinstance(msg, dict) or mtype == "rerun":
+        neither is a `rerun` or a `merge-approved`: each has its own hook
+        (floor/rerun.py, floor/merge.py), and a pass beside it would race it
+        (a merge queues the pass after itself)."""
+        if not isinstance(msg, dict) or mtype in OWN_SERVICE:
             return False
         repo, ref = msg.get("repo"), msg.get("ref")
         if not isinstance(repo, str) or not RE_REPO.match(repo) or not isinstance(ref, str):

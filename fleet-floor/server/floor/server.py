@@ -766,17 +766,23 @@ def serve(bind, port, user, password, interval):
         # watcher's retry backoff.
         # An accepted message that names an item (repo + ref) runs the
         # engine's ceremony-maintain for that item at once (#985). A builder's
-        # `rerun` ask runs the pinned ceremony's ci-rerun.sh (floor/rerun.py).
+        # `rerun` ask runs the pinned ceremony's ci-rerun.sh (floor/rerun.py); the
+        # maintainer's `merge-approved` asks ceremony's merge gate and presses
+        # merge on its word (floor/merge.py).
         if bus.enabled():
-            from floor import maintain, rerun
+            from floor import maintain, merge, rerun
             rerun.register()
+            merge.register()
             fleet.on_box_up.append(bus.Bus(on_accept=[maintain.asks().from_message,
-                                                      rerun.on_message]).start().poke)
-            # Rerun asks accepted before a restart and not yet answered.
-            try:
-                rerun.recover()
-            except Exception as e:                          # noqa: BLE001
-                print("floor: rerun asks could not be recovered: %s: %s" % (type(e).__name__, e), file=sys.stderr)
+                                                      rerun.on_message,
+                                                      merge.on_message]).start().poke)
+            # Asks accepted before a restart and not yet answered.
+            for kind in (rerun, merge):
+                try:
+                    kind.recover()
+                except Exception as e:                      # noqa: BLE001
+                    print("floor: %s asks could not be recovered: %s: %s" % (kind.TYPE, type(e).__name__, e),
+                          file=sys.stderr)
 
     httpd = ThreadingHTTPServer((bind, port), Handler)
     httpd.daemon_threads = True

@@ -95,6 +95,8 @@ fleet-floor/server/floor/engine.py	maintain,engine,floor-no-browser
 fleet-floor/test/maintain.py	maintain
 fleet-floor/server/floor/rerun.py	maintain,floor-no-browser
 fleet-floor/test/rerun.py	maintain
+fleet-floor/server/floor/merge.py	maintain,floor-no-browser
+fleet-floor/test/merge.py	maintain
 fleet-floor/server/floor/fleet.py	floor-no-browser,bus
 fleet-floor/test/stub-box	floor-no-browser,cli-world
 fleet-floor/server/floor/queue.py	floor-no-browser,cli-world
