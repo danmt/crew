@@ -1151,7 +1151,7 @@ _wt_commit() { # $1=path $2=tree $3=parent $4=message -> commit sha
     commit-tree "$2" -p "$3" -m "$4" 2>/dev/null
 }
 
-# --- the secrets gate (#993 r2) ----------------------------------------------
+# --- the secrets gate (#993 r2, r3) ------------------------------------------
 #
 # A wip/ ref goes to the bot's remote, and that is often a PUBLIC fork. The
 # capture is `add -A` filtered only by .gitignore, so an untracked .env.local
@@ -1160,25 +1160,48 @@ _wt_commit() { # $1=path $2=tree $3=parent $4=message -> commit sha
 #
 #   - its NEW paths (untracked, or added since HEAD) against the shapes
 #     secrets live in (_wt_secret_path), and
-#   - every added line against the shapes tokens take (WT_TOKEN_RE). The
+#   - every added line, binary files and files a .gitattributes marks -diff
+#     included (--text, no textconv, no attributes file of the box's), against
+#     the shapes tokens take: WT_TOKEN_RE, and WT_TOKEN_RE_I for the ones
+#     keyed by a name (an AWS secret, an npm auth value, a docker auth). The
 #     shapes are anchored on their prefix and need the length a real one has,
-#     so a doc saying "ghp_…" is not one.
+#     so a doc saying "ghp_…" is not one, and a value that is plainly a
+#     placeholder (one or two distinct characters after the prefix, or
+#     EXAMPLE, fake, dummy, xxxx, placeholder, redacted, sample in it) is
+#     skipped (_wt_token_fake).
+#
+# There is no in-tree allow list, by design: a review checkout holds code a
+# PR wrote, and a file in it could exempt itself.
 #
 # A hit is never pushed: the preservation fails, which is what keeps the
 # builder's release from forcing the tree away and a deep sleep from taking
 # the box. The hit is named by PATH only — the secret itself is never printed.
-WT_TOKEN_RE='gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{36}|sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----'
+WT_TOKEN_RE='gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{36}|(^|[^A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{10,}|(^|[^A-Za-z0-9_-])sk-proj-[A-Za-z0-9_-]{20,}|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9]{20,}|[sr]k_(live|test)_[0-9A-Za-z]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
+WT_TOKEN_RE_I='aws[A-Za-z0-9_.-]{0,30}["'"'"']?[[:space:]]*[=:][[:space:]]*["'"'"']?[A-Za-z0-9/+]{40}([^A-Za-z0-9/+]|$)|(_authtoken|npmauthtoken|_auth|_password)["'"'"']?[[:space:]]*[=:][[:space:]]*["'"'"']?[^[:space:]"'"'"'$]{8,}|"auth"[[:space:]]*:[[:space:]]*"[A-Za-z0-9+/=]{8,}"|"auths"[[:space:]]*:[[:space:]]*\{[[:space:]]*("|$)'
 
 # _wt_secret_path PATH — 0 when PATH (repo-relative) is a place secrets live.
 _wt_secret_path() {
   local p="${1,,}" b
   b="${p##*/}"
-  case "/$p" in */.ssh/*|*/.aws/*|*/.config/gh/*) return 0 ;; esac
+  case "/$p" in */.ssh/*|*/.aws/*|*/.config/gh/*|*/.docker/config.json|*/.kube/config) return 0 ;; esac
   case "$b" in
     .env.example|.env.sample|.env.template) return 1 ;;
-    .env*|*.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*|id_ecdsa*|.npmrc|.netrc|.pypirc|*credentials*|*.kdbx) return 0 ;;
+    .env*|*.pem|*.key|*.p12|*.pfx|*.jks|*.keystore|id_rsa*|id_dsa*|id_ed25519*|id_ecdsa*|.npmrc|.yarnrc.yml|.netrc|.pypirc|.pgpass|*.tfvars|*credentials*|*.kdbx) return 0 ;;
   esac
   return 1
+}
+
+# _wt_token_fake MATCH — 0 when a token-shaped MATCH is plainly a placeholder:
+# after its prefix (or its `name =`), one or two distinct characters, or a
+# placeholder word. A private key block is never one.
+_wt_token_fake() {
+  local v="$1" lc
+  case "$v" in *PRIVATE\ KEY*) return 1 ;; esac
+  v="${v##*[=:/]}"
+  v="$(printf '%s' "$v" | sed -E 's/^[^A-Za-z0-9]+//; s/[^A-Za-z0-9_+=-]+$//; s/^(gh[pousr]_|github_pat_|npm_|sk-ant-(api[0-9]+-)?|sk-proj-|sk-|[sr]k_(live|test)_|xox[baprs]-|glpat-|AKIA|AIza)//')"
+  lc="${v,,}"
+  case "$lc" in *example*|*fake*|*dummy*|*xxxx*|*placeholder*|*redacted*|*sample*) return 0 ;; esac
+  [ "$(printf '%s' "$v" | tr -d '_=+-' | fold -w1 | sort -u | wc -l)" -le 2 ]
 }
 
 # _wt_secret_hits PATH SPEC… — what a push from PATH would publish, read for
@@ -1188,7 +1211,9 @@ _wt_secret_path() {
 # line per hit, naming the path and never the content; prints "unscanned …"
 # and counts as a hit when git could not answer. rc 0 hits (said) · 1 clean.
 _wt_secret_hits() {
-  local path="$1" spec hits="" names patch_hits f; shift
+  local path="$1" spec hits="" names f line m tagged; shift
+  # The box's own attributes and textconv never decide what is read.
+  local -a g=(git -C "$path" -c core.quotepath=off -c core.attributesFile=/dev/null)
   for spec in "$@"; do
     local -a range=()
     case "$spec" in
@@ -1196,23 +1221,35 @@ _wt_secret_hits() {
       *..*) range=(diff-tree -r --no-renames "${spec%%..*}" "${spec#*..}") ;;
       *) continue ;;
     esac
-    if ! names="$(git -C "$path" -c core.quotepath=off "${range[@]}" --diff-filter=A --name-only 2>/dev/null)"; then
+    if ! names="$("${g[@]}" "${range[@]}" --diff-filter=A --name-only 2>/dev/null)"; then
       hits="${hits}unscanned: git could not list what $spec adds"$'\n'; continue
     fi
     while IFS= read -r f; do
       [ -n "$f" ] || continue
       ! _wt_secret_path "$f" || hits="${hits}secret-shaped path: $f"$'\n'
     done <<<"$names"
-    # One stream, each added line tagged with its file; only the file names
-    # of matching lines come out of the pipe.
-    if ! patch_hits="$(set -o pipefail; git -C "$path" -c core.quotepath=off "${range[@]}" -p --no-color --no-ext-diff 2>/dev/null \
-      | awk '/^\+\+\+ /{ f = substr($0, 5); sub(/^b\//, "", f); next } /^\+/{ print f "\t" substr($0, 2) }' \
-      | { grep -E "	.*($WT_TOKEN_RE)" || true; } | cut -f1 | sort -u)"; then
-      hits="${hits}unscanned: git could not read what $spec adds"$'\n'; continue
+    # Every added line, tagged with its file. A `+++ ` line is a file header
+    # only inside a file's header block (from `diff --git` to its first
+    # `@@`), so an added line that itself starts with "++ " is still read.
+    tagged="$(mktemp "${TMPDIR:-/tmp}/wt-secret.XXXXXX")" || { hits="${hits}unscanned: no scratch file"$'\n'; continue; }
+    if ! (set -o pipefail; "${g[@]}" "${range[@]}" -p --text --no-textconv --no-color --no-ext-diff 2>/dev/null \
+      | LC_ALL=C awk '/^diff --git /{ h = 1; next }
+             h && /^\+\+\+ /{ f = substr($0, 5); sub(/^b\//, "", f); next }
+             h && /^@@/{ h = 0; next }
+             h { next }
+             /^\+/{ print f "\t" substr($0, 2) }' >"$tagged"); then
+      rm -f "$tagged"; hits="${hits}unscanned: git could not read what $spec adds"$'\n'; continue
     fi
-    while IFS= read -r f; do
-      [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
-    done <<<"$patch_hits"
+    # The candidates (a cheap pass over the whole stream), then each match on
+    # them weighed on its own: one real token on a line is a hit, whatever
+    # placeholder sits beside it.
+    { while IFS=$'\t' read -r f line; do
+      while IFS= read -r m; do
+        [ -n "$m" ] || continue
+        if ! _wt_token_fake "$m"; then hits="${hits}token-shaped content in: $f"$'\n'; break; fi
+      done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$line"; LC_ALL=C grep -oaiE -- "$WT_TOKEN_RE_I" <<<"$line")
+    done < <({ LC_ALL=C grep -aE -- "	.*($WT_TOKEN_RE)" "$tagged"; LC_ALL=C grep -aiE -- "	.*($WT_TOKEN_RE_I)" "$tagged"; } 2>/dev/null | sort -u); } 2>/dev/null
+    rm -f "$tagged"
   done
   [ -n "$hits" ] || return 1
   printf '%s' "$hits" | sort -u

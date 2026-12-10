@@ -17,12 +17,12 @@
 #   no remote ref has
 #   detached commits no remote has     `wip/sleep-<sha12>/detached-<dir>`
 #   each stash entry no remote has     `wip/sleep-<sha12>/stash-<n>`
-#   a local branch checked out         `wip/<branch>`
+#   a local branch checked out         `wip/sleep-<sha12>/<branch>`
 #   nowhere, with commits no remote has
 #
 # Nothing is ever force-pushed: a ref named by its sha is a no-op to push
-# again, and `wip/<branch>` only fast-forwards — a remote one that went
-# elsewhere refuses the push, and that fails the run.
+# again, and the capture's `wip/<branch>` only fast-forwards (it builds on the
+# ref it finds) — a push a remote refuses fails the run.
 #
 # NEVER A SECRET (#993 r2). The capture goes through _wt_preserve's gate, and
 # every other push is read by the same gate first (_wt_secret_hits): a new
@@ -42,6 +42,11 @@
 # carries the file to the store, so it survives the restore. Run under the
 # duty lock (waited for, up to 300s): no tick or session runs while the trees
 # are read.
+#
+# SLEEP_PRESERVE_HOLD_S=N (#993 r3): on success the duty lock is NOT let go
+# but handed to a holder process of its own, for N seconds, its pid in
+# ${TMPDIR:-/tmp}/.crew-stop-hold — the drain that follows reuses that hold,
+# and the stop ends it. From the first tree read to the stop, no duty runs.
 #
 # Prints one line per item acted on and a last line `preserved N`, or
 # `FAILED <why>` lines. Exit 0 only when everything that held work is on a
@@ -165,8 +170,18 @@ for common in "${!seen_repo[@]}"; do
     { [ -n "$b" ] && [ -z "${where:-}" ]; } || continue
     sha="$(git -C "$wt" rev-parse -q --verify "refs/heads/$b" 2>/dev/null)" || continue
     [ -n "$(unpushed "$wt" "$sha")" ] || continue
-    push_commit "$wt" "$sha" "wip/$b" "local branch $b (checked out nowhere) has commits no remote has"
+    push_commit "$wt" "$sha" "wip/sleep-${sha:0:12}/$b" "local branch $b (checked out nowhere) has commits no remote has"
   done < <(git -C "$wt" for-each-ref --format='%(refname:short) %(worktreepath)' refs/heads 2>/dev/null)
 done
 [ "$failed" -eq 0 ] || exit 1
+if [ -n "${SLEEP_PRESERVE_HOLD_S:-}" ]; then
+  # The lock lives on in the holder: it inherits fd 9, the open lock.
+  hold="${TMPDIR:-/tmp}/.crew-stop-hold"
+  # Any pidfile here is stale: this run holds the lock, so no holder does.
+  rm -f "$hold"
+  # shellcheck disable=SC2016  # $$ is the holder's own pid
+  setsid sh -c 'echo $$ >"$1"; exec sleep "$2"' _ "$hold" "$SLEEP_PRESERVE_HOLD_S" </dev/null >/dev/null 2>&1 &
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$hold" ] && break; sleep 0.2; done
+  [ -s "$hold" ] || { echo "FAILED the duty lock could not be handed on to the drain"; exit 1; }
+fi
 echo "preserved $n"

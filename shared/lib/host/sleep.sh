@@ -99,14 +99,23 @@ sleep_note_woke() { mkdir -p "$(sleep_dir)/woke" 2>/dev/null && date +%s >"$(sle
 #               start between the count and the stop), within
 #               SLEEP_CLEAN_DRAIN_S. Any other stop removes it.
 #
-# SLEEP_CLEAN_DRAIN_S is the guest's hold (probe.sh's PROBE_HOLD_S, 300s):
-# past it the lock is free again, and a stop that late proves nothing.
+# SLEEP_CLEAN_DRAIN_S is the window a stop must fall in, counted from the
+# drain's START; the guest's hold (probe.sh's PROBE_HOLD_S) is asked for a
+# minute longer, so inside the window the lock is always still held.
 SLEEP_CLEAN_DRAIN_S=300
-sleep_note_drain() { # BOX DIRTYTREES LOCKHELD
-  local d="${2:-}" h="${3:-0}"
+sleep_note_drain() { # BOX DIRTYTREES LOCKHELD [STARTED_AT]
+  local d="${2:-}" h="${3:-0}" at="${4:-}"
   [[ "$d" =~ ^-?[0-9]+$ ]] || d=-1
   [ "$h" = 1 ] || h=0
-  mkdir -p "$(sleep_dir)/drain" 2>/dev/null && printf '%s %s %s\n' "$(date +%s)" "$d" "$h" >"$(sleep_dir)/drain/$1"
+  [[ "$at" =~ ^[0-9]+$ ]] || at="$(date +%s)"
+  mkdir -p "$(sleep_dir)/drain" 2>/dev/null && printf '%s %s %s\n' "$at" "$d" "$h" >"$(sleep_dir)/drain/$1"
+}
+# sleep_drain_dirty BOX — the work BOX's last drain counted (-1: unknown).
+sleep_drain_dirty() {
+  local at d h
+  [ -r "$(sleep_dir)/drain/$1" ] || { echo -1; return 0; }
+  read -r at d h <"$(sleep_dir)/drain/$1" || { echo -1; return 0; }
+  [[ "${d:-}" =~ ^-?[0-9]+$ ]] && echo "$d" || echo -1
 }
 # sleep_drain_held BOX — rc 0 when BOX's last drain holds its duty lock
 # (taken within the hold's span).
@@ -228,8 +237,20 @@ sleep_diverged() { [ -s "$(sleep_dir)/diverged/$1" ]; }
 sleep_diverged_note() { mkdir -p "$(sleep_dir)/diverged" 2>/dev/null && printf '%s %s\n' "$(date +%s)" "$2" >"$(sleep_dir)/diverged/$1"; }
 sleep_diverged_clear() { rm -f "$(sleep_dir)/diverged/$1" 2>/dev/null || true; }
 sleep_superseded_prune() {
+  local d f _at keep keepers=""
   [ -d "$(sleep_dir)/superseded" ] || return 0
-  find "$(sleep_dir)/superseded" -mindepth 1 -maxdepth 1 -mtime +"$SLEEP_SUPERSEDED_KEEP_DAYS" -exec rm -rf {} + 2>/dev/null || true
+  # Never a copy a diverged member still points at: it is the only record of
+  # what that box ran with, and its recovery reads it (#993 r3).
+  for f in "$(sleep_dir)"/diverged/*; do
+    [ -s "$f" ] || continue
+    read -r _at keep <"$f" || continue
+    keepers="$keepers"$'\n'"$keep"
+  done
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    ! grep -qxF -- "$d" <<<"$keepers" || continue
+    rm -rf -- "$d" 2>/dev/null || true
+  done < <(find "$(sleep_dir)/superseded" -mindepth 1 -maxdepth 1 -mtime +"$SLEEP_SUPERSEDED_KEEP_DAYS" 2>/dev/null)
 }
 # sleep_trouble_json — [{box, kind, since, reason, retry_at}] for the failed
 # and the diverged, for `crew host --json`.

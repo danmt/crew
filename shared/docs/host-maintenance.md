@@ -900,23 +900,28 @@ that disk first**:
    `~/duty/work`, uncommitted or untracked changes, a git operation in
    progress, a HEAD (on a branch or detached) with commits no remote ref has;
    and in each repository, every stash entry and every local branch checked
-   out nowhere with commits no remote has. A drain right before a stop also
-   takes the box's duty lock and keeps it until the stop ends the guest (300s
-   at most), so no duty starts between the count and the stop. If the box's
-   last stop was one crew made right after such a drain that counted
-   nothing, within those 300s, and the box has not started since (incus's
+   out nowhere with commits no remote has (uncommitted work whose capture a
+   `wip/` ref already holds is on a remote, and does not count). A drain
+   right before a stop also takes the box's duty lock (or reuses a hold
+   already standing) and keeps it until the stop ends the guest, so no duty
+   starts between the count and the stop; any failure to stop lets it go. If
+   the box's last stop was one crew made right after such a drain that
+   counted nothing, within 300s of the drain's start (the hold lasts a
+   minute longer), and the box has not started since (incus's
    `last_used_at`), the store already has everything. Otherwise
    (`crew down --force`, a host reboot, a crashed guest, a drain that counted
    work), the box is **started** first. In the guest, every piece of that
    work is pushed to a `wip/` ref, never forced, and recorded in
-   `~/duty/.sleep-preserved`. Then the box is drained (holding the lock) and
-   stopped. That start is not asked of the disk guard: it grows nothing, and
+   `~/duty/.sleep-preserved`. The preservation takes the duty lock and hands
+   it on, unbroken, to the drain and the stop: from the first tree read to
+   the stop no duty runs, and the drain must count nothing left. That start is not asked of the disk guard: it grows nothing, and
    it is the way to the sleep that frees the disk. It is weighed against the
    memory budget like any admission, though, and a host short of the room
    skips the member this pass. If any step fails (a push, a secret, the
-   drain, a merge or rebase in progress in some tree, a duty that took the
-   lock), the member is **not** slept, and the reason is said. It is not
-   tried again for `DEEP_SLEEP_RETRY_AFTER` (24h), so a box that always fails
+   drain, work the drain still counts, a merge or rebase in progress in some
+   tree), the member is **not** slept, and the reason is said. A duty that
+   took the lock before the hold is a skip, not a failure: it is tried again
+   next pass. A failed member is not tried again for `DEEP_SLEEP_RETRY_AFTER` (24h), so a box that always fails
    is neither booted every pass nor first in line every pass. The failure
    does not count against the pass's cap, and the sentinel shows it as a
    `sleep-failed` finding until a sleep of it lands.
@@ -925,12 +930,18 @@ that disk first**:
    - **Secrets.** A `wip/` ref goes to the bot's remote, often a public fork.
      Every push is read first, for new secret-shaped paths (`.env*` other
      than `.env.example`, `.env.sample` and `.env.template`; `.npmrc`,
-     `.netrc`, `.pypirc`; keys and certificates; `*credentials*`; anything
-     under `.ssh/`, `.aws/` or `.config/gh/`) and for token-shaped added
-     lines (GitHub, npm, Anthropic, OpenAI-style, Slack and AWS keys, private
-     key blocks). A hit is not pushed, and fails the preservation, so the box
-     does not sleep. The builder's release of a done worktree goes through
-     the same gate and keeps the tree.
+     `.netrc`, `.pypirc`, `.yarnrc.yml`, `.pgpass`, `*.tfvars`; keys,
+     certificates and keystores; `*credentials*`; anything under `.ssh/`,
+     `.aws/` or `.config/gh/`; `.docker/config.json`, `.kube/config`) and for
+     token-shaped added lines (GitHub, npm, Anthropic, OpenAI-style, Stripe,
+     Google, GitLab, Slack tokens and webhooks, AWS keys and secrets, npm and
+     docker auth values, private key blocks). Binary files and files a
+     `.gitattributes` marks `-diff` are read all the same. A value that is
+     plainly a placeholder (one character repeated, `EXAMPLE`, `dummy`…) is
+     not a token; there is no in-tree allow list, since a checkout holds
+     PR-written code. A hit is not pushed, and fails the preservation, so the
+     box does not sleep. The builder's release of a done worktree goes
+     through the same gate and keeps the tree.
    - **Ignored files.** `.gitignore` says they are re-derivable
      (`node_modules`, build output) or never to be pushed (a local `.env`),
      and the restore drops them. What each tree drops is counted per
@@ -982,12 +993,16 @@ duty:
    held:
    - its trees are pushed as `wip/` refs;
    - its `~/duty` state is set aside on the host under
-     `<state>/sleep/superseded/` (removed after 30 days);
+     `<state>/sleep/superseded/` (removed after 30 days, never while the
+     member is still diverged);
    - it is stopped again, still asleep, and its wakes are held.
 
    The sentinel opens `sleep-diverged`, which needs a human.
-   `crew disk restore-superseded <box>` puts its disk back to `armed` and
-   wakes it with the store's memory.
+   `crew disk restore-superseded <box> --yes` puts its disk back to `armed`
+   and wakes it with the store's memory. It fails closed: it refuses unless
+   the preservation's output proves every tree was pushed and the set-aside
+   `box-duty.tar` is a non-empty tar that lists, and without `--yes` it asks
+   (or, with no terminal, refuses).
 
 Only the tick's admission, `crew start` (the floor's Start) and `crew reset`
 wake a sleeper. Starts that would not write its memory back refuse one:

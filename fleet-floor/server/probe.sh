@@ -348,13 +348,17 @@ echo "::logend"
 # the guest (or PROBE_HOLD_S, 300s, passes): no duty can start between what
 # this reads and the stop, so a clean count here is still true at the stop.
 # `::lockheld 1` says it was taken; 0 that a duty held it (or no flock), and
-# the host proves nothing from this drain.
+# the host proves nothing from this drain. A hold already standing (the
+# preservation's, handed on to this drain, #993 r3) is reused, never replaced:
+# its holder keeps the lock, and its pidfile is the one way to release it.
 if [ "${PROBE_FULL:-0}" = 1 ]; then
   if [ "${PROBE_HOLD_LOCK:-0}" = 1 ]; then
     held=0
     hold="${TMPDIR:-/tmp}/.crew-stop-hold"
-    rm -f "$hold" 2>/dev/null || :
-    if command -v flock >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1; then
+    if [ -s "$hold" ] && kill -0 "$(cat "$hold" 2>/dev/null)" 2>/dev/null; then
+      held=1
+    elif command -v flock >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1; then
+      rm -f "$hold" 2>/dev/null || :
       # shellcheck disable=SC2016  # $$ is the holder's own pid
       setsid flock -n "$DUTY_DIR/.duty.lock" sh -c 'echo $$ >"$1"; exec sleep "$2"' _ "$hold" "${PROBE_HOLD_S:-300}" \
         </dev/null >/dev/null 2>&1 &
@@ -398,6 +402,18 @@ if [ "${PROBE_FULL:-0}" = 1 ]; then
   # last drain only when that drain counted none. -1 is "could not tell",
   # which the host reads as dirty. shared/lib/host/sleep-preserve.sh pushes
   # exactly what this counts.
+  captured_on_remote() { # WT
+    local idx tree
+    idx="$(mktemp "${TMPDIR:-/tmp}/probe-idx.XXXXXX" 2>/dev/null)" || return 1
+    if GIT_INDEX_FILE="$idx" git -C "$1" read-tree HEAD 2>/dev/null \
+       && GIT_INDEX_FILE="$idx" git -C "$1" add -A 2>/dev/null; then
+      tree="$(GIT_INDEX_FILE="$idx" git -C "$1" write-tree 2>/dev/null)"
+    fi
+    rm -f "$idx"
+    [ -n "${tree:-}" ] || return 1
+    git -C "$1" for-each-ref --format='%(refname) %(tree)' refs/remotes 2>/dev/null \
+      | awk -v t="$tree" '$1 ~ /\/wip\// && $2 == t { f = 1 } END { exit !f }'
+  }
   dirty=0
   if command -v git >/dev/null 2>&1; then
     commons=""
@@ -406,7 +422,11 @@ if [ "${PROBE_FULL:-0}" = 1 ]; then
       c="$(cd "$wt" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || c=""
       case " $commons " in *" $c "*) ;; *) [ -z "$c" ] || commons="$commons $c" ;; esac
       if ! st="$(git -C "$wt" status --porcelain 2>/dev/null)"; then dirty=-1; break; fi
-      if [ -n "$st" ]; then dirty=$((dirty + 1)); continue; fi
+      # Uncommitted work counts until a remote has it: a wip/ ref (a remote
+      # tracking ref under */wip/) whose tree is this tree's capture — what
+      # the preservation pushes, built the same way (scratch index, add -A).
+      if [ -n "$st" ] && ! captured_on_remote "$wt"; then dirty=$((dirty + 1)); continue; fi
+      st=""
       # A merge, rebase, cherry-pick or revert in progress is work in flight
       # whatever the tree looks like.
       for op in MERGE_HEAD rebase-merge rebase-apply CHERRY_PICK_HEAD REVERT_HEAD; do

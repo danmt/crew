@@ -4139,8 +4139,10 @@ t p168-record-never-posts-raw 0 \
 # secret-shaped is ever pushed. Each case: the push refused (no wip ref on the
 # bare remote), rc 3, the path named on stderr and the secret never printed.
 # Tokens are assembled at run time so this file holds no token shape itself.
-P_GH_TOKEN="gh""p_$(printf 'A%.0s' $(seq 36))"
-P_NPM_TOKEN="np""m_$(printf 'b%.0s' $(seq 36))"
+# Random, as a real one is: a run of one character is a placeholder and passes.
+p_rand() { head -c 400 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c "$1"; }
+P_GH_TOKEN="gh""p_$(p_rand 36)"
+P_NPM_TOKEN="np""m_$(p_rand 36)"
 p_secret_case() { # NAME -> sets P_SEC_RC P_SEC_ERR; P_WT already dirtied
   P_SEC_RC=0
   P_SEC_ERR="$(_wt_preserve "$P_WT" "build/$1" 2>&1 >/dev/null)" || P_SEC_RC=$?
@@ -4211,6 +4213,72 @@ t secret-release-records-nothing 0 "$(grep -c 'o/r#61' "$P168_PO_CALLS")"
 t secret-release-says-why 1 "$(grep -c 'holds secret-shaped content (secret-shaped path: .env.local[;)]' <<<"$P_SEC_LOG")"
 t secret-release-never-prints-it 0 "$(grep -c "$P_GH_TOKEN" <<<"$P_SEC_LOG")"
 t secret-release-said-once 0 "$(log() { printf 'LOG %s\n' "$*"; }; _wt_release "$P_CLONE" o/r build/secret-release "$P_WT" 61 "$P_LG" 2>&1 | grep -c 'secret-shaped')"
+# r3: content git would not show as text is read all the same — a token in a
+# binary file, and in a text file a .gitattributes (itself in the capture)
+# marks -diff; and an added line that starts with "++ " is a line, not a
+# header.
+_p168_fixture secret-binary
+printf 'x\0y %s\0z' "$P_GH_TOKEN" >"$P_WT/blob.dat"
+p_secret_case secret-binary
+t secret-in-a-binary-file-refused 3 "$P_SEC_RC"
+t secret-in-a-binary-file-named 1 "$(grep -c 'token-shaped content in: blob.dat' <<<"$P_SEC_ERR")"
+_p168_fixture secret-nodiff
+printf '*.txt -diff\n' >"$P_WT/.gitattributes"; printf 'k %s\n' "$P_GH_TOKEN" >"$P_WT/notes.txt"
+p_secret_case secret-nodiff
+t secret-in-a-minus-diff-file-refused 3 "$P_SEC_RC"
+t secret-in-a-minus-diff-file-named 1 "$(grep -c 'token-shaped content in: notes.txt' <<<"$P_SEC_ERR")"
+_p168_fixture secret-plusplus
+printf '++ %s\n' "$P_GH_TOKEN" >"$P_WT/plus.md"
+p_secret_case secret-plusplus
+t secret-on-a-plusplus-line-refused 3 "$P_SEC_RC"
+# Placeholders pass: a run of one character, EXAMPLE, a word that merely has
+# "sk-" inside it. A real-looking one beside them is still refused.
+_p168_fixture secret-fakes
+printf 'GH_TOKEN=gh''p_%s\nAWS=AKI''AIOSFODNN7EXAMPLE\nrisk-assessmentwithaverylongidentifier01\nnpm_%s\n' \
+  "$(printf '0%.0s' $(seq 36))" "$(printf 'x%.0s' $(seq 36))" >"$P_WT/README.md"
+p_secret_case secret-fakes
+t secret-placeholders-pass 0 "$P_SEC_RC"
+_p168_fixture secret-fakes-and-real
+printf 'example: gh''p_%s\nreal: %s\n' "$(printf '0%.0s' $(seq 36))" "$P_GH_TOKEN" >"$P_WT/README.md"
+p_secret_case secret-fakes-and-real
+t secret-a-real-one-beside-a-placeholder-refused 3 "$P_SEC_RC"
+for P_TOK in "gh""p_000000000000000000000000000000000000" "AKI""AIOSFODNN7EXAMPLE" "sk-""XXXXXXXXXXXXXXXXXXXXXXXXXX" "sk_""live_dummydummydummydummy00"; do
+  _wt_token_fake "$P_TOK" && r1=fake || r1=REAL
+  t "secret-placeholder-${P_TOK:0:7}" fake "$r1"
+done
+_wt_token_fake "$P_GH_TOKEN" && r1=FAKE || r1=real
+t secret-a-random-ghp-is-real real "$r1"
+# r3: more shapes — tokens, keyed values, and paths.
+for P_LINE in "key=AI""za$(p_rand 35)" "sk_""live_$(p_rand 24)" "rk_""test_$(p_rand 24)" "glp""at-$(p_rand 20)" \
+  "https://hooks.slack"".com/services/T$(p_rand 8)/B$(p_rand 8)/$(p_rand 24)" "-----BEGIN ""PRIVATE KEY-----" "-----BEGIN EC ""PRIVATE KEY-----" \
+  "sk-""proj-$(p_rand 30)"; do
+  grep -qaE "$WT_TOKEN_RE" <<<"$P_LINE" && r1=token || r1=MISSED
+  t "secret-token-shape-r3-${P_LINE:0:9}" token "$r1"
+done
+for P_LINE in "aws_secret_access_key = $(p_rand 40)" "AWS_SECRET_ACCESS_KEY: \"$(p_rand 40)\"" "//registry.npmjs.org/:_authToken=$(p_rand 30)" \
+  "npmAuthToken: $(p_rand 30)" "_auth = $(p_rand 24)" '"auth": "'"$(p_rand 24)"'"' '"auths": {'; do
+  grep -qaiE "$WT_TOKEN_RE_I" <<<"$P_LINE" && r1=token || r1=MISSED
+  t "secret-keyed-shape-${P_LINE:0:12}" token "$r1"
+done
+# shellcheck disable=SC2016  # a literal ${…}, as an .npmrc holds it
+for P_LINE in '_authToken=${NPM_TOKEN}' '"auths": {}' 'aws_region = us-east-1' "the task-identifiersarelongerthantwentychars"; do
+  { grep -qaE "$WT_TOKEN_RE" <<<"$P_LINE" || grep -qaiE "$WT_TOKEN_RE_I" <<<"$P_LINE"; } && r1=FLAGGED || r1=fine
+  t "secret-not-a-shape-${P_LINE:0:12}" fine "$r1"
+done
+# ...and the keyed ones through the gate itself: an AWS secret in a config.
+_p168_fixture secret-aws
+printf '[default]\naws_secret_access_key = %s\n' "$(p_rand 40)" >"$P_WT/settings.ini"
+p_secret_case secret-aws
+t secret-aws-secret-refused 3 "$P_SEC_RC"
+for P_SHAPE in .yarnrc.yml .docker/config.json prod.tfvars .pgpass .kube/config id_dsa app.jks release.keystore; do
+  _wt_secret_path "$P_SHAPE" && r1=secret || r1=MISSED
+  t "secret-shape-r3-$P_SHAPE" secret "$r1"
+done
+_p168_fixture secret-tfvars
+printf 'region = "eu"\n' >"$P_WT/prod.tfvars"
+p_secret_case secret-tfvars
+t secret-tfvars-path-refused 3 "$P_SEC_RC"
+
 # The shapes, one by one.
 for P_SHAPE in .env .env.production .envrc id_rsa id_ed25519.pub server.pem tls.key cert.p12 a.pfx .netrc .pypirc aws_credentials.json db.kdbx .git-credentials .ssh/config .aws/config .config/gh/hosts.yml sub/.npmrc; do
   _wt_secret_path "$P_SHAPE" && r1=secret || r1=MISSED
