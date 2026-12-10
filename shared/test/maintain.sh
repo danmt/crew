@@ -39,6 +39,11 @@ if out="$(python3 "$ROOT/fleet-floor/test/releaseguard.py" 2>&1)"; then r=ok; el
 t releaseguard-suite ok "$r"
 t releaseguard-suite-ran-its-assertions 1 "$(grep -c '^releaseguard: passed [1-9][0-9]*, failed 0$' <<<"$out")"
 
+# --- the engine is down (fleet-floor/server/floor/maintain.py findings, sentinel.py) -
+if out="$(python3 "$ROOT/fleet-floor/test/enginedown.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
+t enginedown-suite ok "$r"
+t enginedown-suite-ran-its-assertions 1 "$(grep -c '^enginedown: passed [1-9][0-9]*, failed 0$' <<<"$out")"
+
 # --- the tick's door ------------------------------------------------------------------
 HOST_STATE_DIR="$TMP/state"
 HOST_JOB_LOG="$TMP/host-maintenance.log"

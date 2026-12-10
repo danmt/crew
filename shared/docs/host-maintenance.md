@@ -627,6 +627,21 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   taken off (or put on) never leaves a stale verdict standing until the
   next five-minute step. Other label changes wait for the step. Whether a
   repository is `driver=crew` is re-read every 5 minutes.
+- **When the engine is down, the sentinel says so**: there is no automatic
+  fallback and no heartbeat to GitHub. Each step notes, per repository,
+  whether its pass ran (exit 0, or 1: a step failed but the board was
+  walked) and, if not, why (`maintain/health.json`). A `driver=crew`
+  repository of a scheduled fleet with no pass run for **15 minutes**
+  (`CREW_MAINTAIN_DOWN_S`) opens the sentinel's critical **`engine-down`**
+  finding, which alerts once through the fleet's
+  `FLEET_FLOOR_ALERT_CHANNEL`, stands in Needs you, and clears (and alerts
+  again) once a pass runs. That covers a refused or failing pass (no App,
+  no token, GitHub unreachable, no `yq`, an old pin, a killed pass) and a
+  step that stopped altogether (the timer stopped, the App removed: the
+  notes stop). Its text names the two ways out: **dispatch the sweep** from
+  the repository's Actions tab, or **set `driver=actions`** in its
+  `labels.conf` to hand it back. A host that is down cannot alert from
+  itself.
 - **At once, for a builder's rerun ask**: a builder that judges a red run
   infrastructure and cannot rerun it itself posts its evidence comment
   (`🔁 rerun owed at head <full-sha>`), then `crew-post.sh rerun --repo R
@@ -887,8 +902,8 @@ touches a box, a credential or the policy.
 The planner's two siblings, chairs like it (`crew sentinel init`, `crew
 mechanic init`; `shared/docs/roles.md` has the whole cast). After every host
 pass the tick runs the sentinel's **instruments** (`fleet-floor/server/floor/
-sentinel.py`): eleven detectors over every fleet's store, the scheduler and
-the backups, no session. A finding opens once, alerts once through the fleet's
+sentinel.py`): eleven detectors over every fleet's store, the scheduler,
+the backups and the engine's maintain notes, no session. A finding opens once, alerts once through the fleet's
 `FLEET_FLOOR_ALERT_CHANNEL`, and clears once; `crew sentinel` lists what is
 open. A new finding wakes the **sentinel** chair, which is staged the finding's
 evidence and writes a read-only **diagnosis**; one labelled `needs-action`
