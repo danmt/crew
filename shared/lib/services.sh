@@ -96,8 +96,9 @@ service_provision() { # ROLE FLEET — as root; prints what it made
       || { echo "services: useradd $user failed" >&2; return 1; }
     echo "services: made the user $user"
   fi
-  # The parents are root's and searchable, never listable by a role: one role
-  # cannot even see which others exist on this box.
+  # The parents are root's and searchable, never listable: a role cannot list
+  # the others' folders. (It can still learn which roles exist — /etc/passwd,
+  # /proc — just not reach into their state.)
   install -d -m 0711 -o root -g root "$CREW_SERVICES_DIR" "$CREW_SERVICES_DIR/$2" || return 1
   install -d -m 0750 -o root -g "$user" "$dir" || return 1
   for d in $SERVICE_ROOT_DIRS; do
@@ -109,6 +110,31 @@ service_provision() { # ROLE FLEET — as root; prints what it made
     install -d -m 0700 -o "$user" -g "$user" "$dir/$d" || return 1
   done
   echo "services: $dir is root's, the $user group's to read; its leaves are $user's, 0700"
+}
+
+# service_want_dir PATH OWNER MODE [GROUP] — PATH is a real directory (no
+# symlink), owned by uid OWNER, of MODE (and of gid GROUP); else says why, 1.
+service_want_dir() {
+  if [ -L "$1" ] || [ ! -d "$1" ]; then echo "$1 is not a directory (or is a symlink)"; return 1; fi
+  [ "$(stat -c %u "$1")" = "$2" ] || { echo "$1 is not owned by uid $2"; return 1; }
+  [ "$(stat -c %a "$1")" = "$3" ] || { echo "$1 is mode $(stat -c %a "$1"), not $3"; return 1; }
+  [ -z "${4:-}" ] || [ "$(stat -c %g "$1")" = "$4" ] || { echo "$1 is not group $4's"; return 1; }
+}
+
+# service_safe_file PATH OWNER — what a service may run or read its code from:
+# PATH resolves to a file that is root's (or uid OWNER's, the services root's
+# owner), and neither it nor its folder is writable by this user, so a role
+# cannot swap what it is run with. Prints the resolved path; else says why, 1.
+service_safe_file() {
+  local p x
+  p="$(readlink -f -- "$1")" || { echo "$1 does not resolve"; return 1; }
+  [ -f "$p" ] || { echo "$1 is not a file"; return 1; }
+  for x in "$p" "$(dirname "$p")"; do
+    [ ! -w "$x" ] || { echo "$x is writable by this user; a service runs nothing it could have changed"; return 1; }
+    case "$(stat -c %u "$x")" in 0|"$2") ;; *) echo "$x is not root's"; return 1 ;; esac
+  done
+  printf '%s
+' "$p"
 }
 
 # service_stage_file ROLE FLEET NAME — as root: stdin becomes <dir>/NAME,

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/bash -p
 # crew-service-wake.sh — one wake of a judgment role run as a service (#994).
 #
 #   crew-service-wake.sh <role> <fleet> [--timeout S] [--model M] [--autonomy propose|ring1]
@@ -14,11 +14,17 @@
 #   the role's own server, with nothing to approve by hand. A profile that has
 #   no verified way to say that declines the hook, and the wake is refused
 #   (exit 3) rather than run with more tools than the role's.
-#   NO CREDENTIAL BUT THE MODEL'S, IN NO PROCESS OF THIS USER'S. The very first
-#   thing the wake does is re-execute itself under `env -i` unless its
-#   environment already holds nothing but the allow-list below, so not even
-#   its own /proc/<pid>/environ keeps what its caller had (runuser without -l
-#   passes root's environment through). The CLI is exec'd through `env -i`
+#   NO CREDENTIAL BUT THE MODEL'S. THE CALLER MUST START IT CLEAN: as root,
+#   `env -i runuser -u <user> -- crew-service-wake.sh …` (or setpriv
+#   --reset-env). Until the wake's first line runs, it is a process of the
+#   role's uid holding whatever environment it was given, and another process
+#   of that uid can read it in /proc/<pid>/environ — nothing in this script
+#   can close that window, only the caller can. What the script does is a
+#   backstop: it runs as `bash -p` (so BASH_ENV, ENV and exported functions
+#   are never read), refuses a BASH_ENV it finds without -p, and re-executes
+#   itself under `env -i` unless its environment is already the allow-list
+#   below, so it does not KEEP a caller's secrets for the wake's length. The
+#   CLI is exec'd through `env -i`
 #   too: HOME, PATH, LANG, TMPDIR, the profile's BOT_CLI_SERVICE_ENV switches,
 #   and the agent's own login, read from <dir>/credential by a fixed `bash -c`
 #   just before the exec, never on a command line. The MCP server starts under
@@ -61,6 +67,11 @@ _wake_env_clean() {
     esac
   done < <(/usr/bin/env -0)
 }
+# Started as `bash wake` rather than through its #!/bin/bash -p line, bash has
+# already sourced any BASH_ENV, as this user: say so, never go on.
+if [ -n "${BASH_ENV:-}${ENV:-}" ] && ! shopt -oq privileged; then
+  echo "crew-service-wake: started with BASH_ENV/ENV and without bash -p; run it directly, from a clean environment (env -i runuser …)" >&2; exit 1
+fi
 if ! _wake_env_clean; then
   if [ -n "${CREW_SERVICE_WAKE_CLEAN:-}" ]; then
     echo "crew-service-wake: the environment is still not clean after env -i; refusing" >&2; exit 1
@@ -70,7 +81,7 @@ if ! _wake_env_clean; then
     [ -z "${!_k:-}" ] || _keep+=("$_k=${!_k}")
   done
   exec /usr/bin/env -i PATH="$WAKE_PATH" LANG=C.UTF-8 CREW_SERVICE_WAKE_CLEAN=1 ${_keep[@]+"${_keep[@]}"} \
-    /bin/bash "$(/usr/bin/readlink -f -- "${BASH_SOURCE[0]}")" "$@"
+    /bin/bash -p "$(/usr/bin/readlink -f -- "${BASH_SOURCE[0]}")" "$@"
 fi
 unset CREW_SERVICE_WAKE_CLEAN
 
@@ -103,13 +114,7 @@ OWNER_UID="${CREW_SERVICES_OWNER_UID:-0}"
 # --- who, and where -----------------------------------------------------------
 [ "$EUID" -ne 0 ] || die "refusing to run the $ROLE as root: run it as $USER_NAME (runuser -u $USER_NAME -- $SELF $ROLE $FLEET)"
 MY_GID="$(id -g)"
-# want PATH OWNER MODE [GROUP] — a real directory (no symlink) owned so, mode so.
-want() {
-  if [ -L "$1" ] || [ ! -d "$1" ]; then die "$1 is not a directory (or is a symlink)"; fi
-  [ "$(stat -c %u "$1")" = "$2" ] || die "$1 is not owned by uid $2"
-  [ "$(stat -c %a "$1")" = "$3" ] || die "$1 is mode $(stat -c %a "$1"), not $3"
-  [ -z "${4:-}" ] || [ "$(stat -c %g "$1")" = "$4" ] || die "$1 is not group $4's"
-}
+want() { local why; why="$(service_want_dir "$@")" || die "$why"; }
 [ -d "$DIR" ] || die "$DIR does not exist (service_provision $ROLE $FLEET, as root)"
 want "$DIR" "$OWNER_UID" 750 "$MY_GID"
 want "$DIR/outbox" "$OWNER_UID" 750 "$MY_GID"
@@ -121,25 +126,15 @@ done
 exec 9>"$DIR/run/.wake.lock" || die "cannot open $DIR/run/.wake.lock"
 flock -n 9 || die "the $ROLE ($FLEET) is already awake"
 
-# safe FILE — root's (or the services owner's), and neither it nor its folder
-# writable by this user: a role must not be able to swap what it is run with.
-safe() {
-  local p x
-  p="$(readlink -f -- "$1")" || die "$1 does not resolve"
-  [ -f "$p" ] || die "$1 is not a file"
-  for x in "$p" "$(dirname "$p")"; do
-    [ ! -w "$x" ] || die "$x is writable by this user; a service runs nothing it could have changed"
-    case "$(stat -c %u "$x")" in 0|"$OWNER_UID") ;; *) die "$x is not root's" ;; esac
-  done
-  printf '%s\n' "$p"
-}
+# safe FILE — service_safe_file, or the wake ends saying why.
+safe() { local out; out="$(service_safe_file "$1" "$OWNER_UID")" || die "$out"; printf '%s\n' "$out"; }
 
 # --- the agent, and its restricted call ----------------------------------------
 AGENT="$(tr -d '[:space:]' <"$DIR/agent" 2>/dev/null)"
 if ! [[ "$AGENT" =~ ^[a-z]{1,16}$ ]] || [ ! -f "$SHARED/conf/agents/$AGENT.conf" ]; then
   die "$DIR/agent names no agent profile ('$AGENT')"
 fi
-for f in "$SELF" "$SHARED/lib/services.sh" "$SHARED/lib/duty-chairs.sh" "$SHARED/conf/agents/$AGENT.conf" \
+for f in "$SELF" "$SHARED/lib/services.sh" "$SHARED/conf/agents/$AGENT.conf" \
          "$SHARED/bin/$SERVER_SCRIPT" "$SHARED/prompts/$ROLE-service.txt"; do
   safe "$f" >/dev/null
 done
@@ -167,9 +162,15 @@ case "$ROLE" in
       "$STAGED" >/dev/null 2>&1 || die "$STAGED holds no valid list of boxes; no remedy could be checked"
     HOME_REPO="$(jq -r .home "$STAGED")"
     BLOCK="$(jq -r '.diagnoses[] | "--- #\(.number) \(.title // "")\n\(.body // "")\n"' "$STAGED")"
-    # shellcheck source=shared/lib/duty-chairs.sh
-    . "$SHARED/lib/duty-chairs.sh"
-    RULES="$(MECHANIC_AUTONOMY="$AUTONOMY" _mechanic_rules)"
+    # The service's own words for the policy: it labels nothing — the host
+    # does, from its message (duty-chairs.sh's _mechanic_rules tells a boxed
+    # mechanic that labels the issue itself).
+    if [ "$AUTONOMY" = ring1 ]; then
+      RULES="under ring1 it runs hold, restart, restage and drain as soon as it has commented and labelled the issue; anything else waits for a person."
+    else
+      # shellcheck disable=SC2016  # the backticks are the prompt's literal prose
+      RULES='every action waits for a person to label the issue `approved`; it then runs once and the host comments what happened.'
+    fi
     PROMPT="$(cat "$SHARED/prompts/mechanic-service.txt")"
     PROMPT="${PROMPT//"{{HOME}}"/"$HOME_REPO"}"
     PROMPT="${PROMPT//"{{AUTONOMY_RULES}}"/"$RULES"}"
@@ -205,15 +206,23 @@ done
 
 # --- the wake ----------------------------------------------------------------------
 START="$(date +%s.%N)"
+# fd 9, the wake's lock, stays open in timeout, the CLI and the server they
+# start: a lock on an open file is held while ANY descriptor of it is open, so
+# while any process of this wake lives — the wake killed -9 included — a
+# second wake is refused. And the wake does not leave them behind when it can
+# help it: TERM, INT or HUP to the wake ends the CLI's process group (timeout
+# makes one of its own, with timeout's pid) before the wake exits.
 (
-  exec 9>&-
   cd "$DIR/work" || exit 1
   # shellcheck disable=SC2016  # the inner script's expansions are its own
   exec "$ENV_BIN" -i HOME="$DIR/home" PATH="$WAKE_PATH" LANG=C.UTF-8 TMPDIR="$DIR/tmp" ${SWITCHES[@]+"${SWITCHES[@]}"} \
     "$BASH_BIN" -c 'IFS= read -r c <"$1" || [ -n "$c" ] || exit 1; export "$2=$c"; unset c; shift 2; exec "$@"' \
     crew-service-cli "$DIR/credential" "$CRED_ENV" "$TIMEOUT_BIN" -k 10 "$TIMEOUT" "${BOT_CLI_SERVICE_CMD[@]}"
-) <"$RUN/prompt" >"$RUN/last-wake.out" 2>"$RUN/last-wake.err"
-RC=$?
+) <"$RUN/prompt" >"$RUN/last-wake.out" 2>"$RUN/last-wake.err" &
+CLI_PID=$!
+trap 'kill -TERM -- "-$CLI_PID" "$CLI_PID" 2>/dev/null; wait "$CLI_PID"; exit 143' TERM INT HUP
+wait "$CLI_PID"; RC=$?
+trap - TERM INT HUP
 END="$(date +%s.%N)"
 FIRST="$(find "$DIR/outbox/new" "$DIR/outbox/cur" -type f -newermt "@$START" -printf '%T@\n' 2>/dev/null | sort -n | head -1)"
 COUNT="$(find "$DIR/outbox/new" "$DIR/outbox/cur" -type f -newermt "@$START" 2>/dev/null | wc -l | tr -d ' ')"

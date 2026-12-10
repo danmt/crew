@@ -129,7 +129,8 @@ box (and later each fleet box):
   regular user would make every box door refuse.
 - **One folder per user, which root owns.** It sits under
   `/var/lib/crew-services/<fleet>/`, whose parents are root's with mode 0711,
-  so a role cannot even list which others exist.
+  so a role cannot list the other roles' folders. It can still learn which
+  roles exist (from `/etc/passwd` or `/proc`), but cannot reach their state.
   - The folder itself and its `outbox/` are root's with the role's group,
     mode 0750. The role can read in them but never create, rename or replace
     an entry, so root never writes through a path the role could have
@@ -143,11 +144,19 @@ box (and later each fleet box):
     the old one.
   - Provisioning refuses a symlink, or a file where a folder goes, before it
     runs `install` or `chown`, which follow symlinks.
-- **No credential but the model's, in any process of the role's user.**
-  - The wake's first act is to re-execute itself under `env -i` unless its
-    environment is already the allow-list. `runuser` without `-l` passes
-    root's environment through, and `/proc/<pid>/environ` keeps a process's
-    starting environment whatever the shell later unsets.
+- **No credential but the model's in the role's processes.**
+  - **The engine MUST start the wake with a clean environment**, as root:
+    `env -i runuser -u <user> -- crew-service-wake.sh …` (or
+    `setpriv --reset-env`). `runuser` without `-l` passes root's environment
+    through. From the moment the wake is a process of the role's uid until
+    its first line runs, another process of that uid can read its
+    environment in `/proc/<pid>/environ`. Nothing inside the script can close
+    that window; only the caller can. The drill starts it this way.
+  - As a backstop, the wake runs as `bash -p` (its `#!` line), so `BASH_ENV`,
+    `ENV` and exported functions are never read. It refuses to go on if it was
+    started some other way with `BASH_ENV` or `ENV` set. Then it re-executes
+    itself under `env -i` unless its environment is already the allow-list,
+    so it does not keep a caller's secrets for the length of the wake.
   - The CLI is exec'd through `env -i` with HOME, PATH, LANG, TMPDIR and the
     profile's switches. A fixed `bash -c` reads the model login from the
     staged file just before the exec, so it is never on a command line.
@@ -159,6 +168,12 @@ box (and later each fleet box):
   `bash`, `python3` and every crew file the wake reads must be root's and not
   writable by the role user, and so must their folders. Otherwise a single
   injected wake could plant a binary that every later wake runs.
+- **One wake per role at a time, for as long as any of its processes
+  lives.** The wake's lock descriptor stays open in `timeout`, the CLI and
+  the server. A lock on an open file is held while any descriptor of it is
+  open, so even a wake killed with `-9` keeps a second wake out until its
+  orphans exit. A wake sent TERM, INT or HUP ends the CLI's process group
+  first.
 - **The prompt comes on stdin,** from a 0600 file in `run/`. `claude -p` reads
   stdin when no prompt argument is given (checked live). The staged text is in
   no process's argv, where any user of the box could read it in
@@ -214,7 +229,8 @@ the diagnoses, never from a CLI session file.
    - the floor's `remedy` bus type: comment the reason and the `crew-action:`
      line, label `remedied`/`proposal` as the App;
    - the host tick staging diagnoses into the service folder and waking it in
-     the host box instead of the mechanic box;
+     the host box instead of the mechanic box, started clean
+     (`env -i runuser -u <user> -- …`, a MUST: see question 2);
    - the bus collecting a service user's outbox in a shared box, under the
      MUSTs in the message contract below;
    - `crew mechanic init` making a service, not a box;

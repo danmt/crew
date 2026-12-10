@@ -43,11 +43,11 @@ shared/lib/duty-hygiene.sh	hygiene,triage
 shared/lib/duty-reaper.sh	reaper
 shared/lib/duty-release.sh	release,builder
 shared/lib/duty-planner.sh	host-sched
-shared/lib/duty-chairs.sh	host-sched,services
+shared/lib/duty-chairs.sh	host-sched
 shared/lib/services.sh	services
 shared/lib/jq/*	builder,review,triage,builder-flow
 shared/lib/box-entry.sh	box-entry,cli-lifecycle,cli-reset,cli-store,cli-fleets,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,install-lifecycle,install-drill,drill,drill-teardown,floor-no-browser
-shared/lib/box-mint.sh	cli-lifecycle,cli-reset,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,box-entry
+shared/lib/box-mint.sh	cli-lifecycle,cli-reset,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,box-entry,services
 shared/lib/install-payload.sh	install-lifecycle,artifact,install-drill
 shared/lib/platform.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,cli-lifecycle,cli-reset,cli-store,host-tick,boot-gate,box-entry,drill-provision
 shared/lib/version-skew.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,cli-lifecycle,boot-gate,box-entry,install-lifecycle

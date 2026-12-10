@@ -143,6 +143,10 @@ EOF
 # diagnosis nobody gets to make.
 box_mint_fresh() { # NAME AGENT CPU MEMORY DISK
   local name="$1" agent="$2" cpu="$3" memory="$4" disk="$5" tenant_hint=""
+  # 1 once `box new` itself returned 0: a caller that cleans up after a failed
+  # mint removes a box only when this mint made it (drill/mechanic-service.sh).
+  # shellcheck disable=SC2034  # read by the caller
+  BOX_MINT_CREATED=0
   box_entry_resolve_mode || return 2
   if [ "$BOX_ENTRY_MODE_CACHED" = user ]; then
     tenant_hint=" --user $agent"
@@ -152,6 +156,8 @@ box_mint_fresh() { # NAME AGENT CPU MEMORY DISK
     box new --name "$name" --user "$agent" \
       --cpu "$cpu" --memory "$memory" --disk "$disk" </dev/null || return 1
   fi
+  # shellcheck disable=SC2034  # read by the caller
+  BOX_MINT_CREATED=1
   box_mint_converge_script "$agent" "$BOX_ENTRY_MODE_CACHED" | box root "$name" || {
     echo "crew: $name was minted but rig did not converge it as $agent-box." >&2
     echo "crew: the box is left standing; converge it by hand and re-run:" >&2

@@ -191,7 +191,7 @@ CREW_SERVICES_OWNER_UID="$(id -u)"
 TREE="$TMP/tree"
 mkdir -p "$TREE/shared/bin" "$TREE/shared/lib" "$TREE/shared/conf/agents" "$TREE/shared/prompts" "$TMP/clibin"
 cp "$SHARED/bin/crew-service-wake.sh" "$SHARED/bin/crew-mcp-mechanic.py" "$TREE/shared/bin/"
-cp "$SHARED/lib/services.sh" "$SHARED/lib/duty-chairs.sh" "$TREE/shared/lib/"
+cp "$SHARED/lib/services.sh" "$TREE/shared/lib/"
 cp "$SHARED"/conf/agents/*.conf "$TREE/shared/conf/agents/"
 cp "$SHARED/prompts/mechanic-service.txt" "$TREE/shared/prompts/"
 TWAKE="$TREE/shared/bin/crew-service-wake.sh"
@@ -217,6 +217,9 @@ put("argv.json", sys.argv[1:])
 put("env.json", dict(os.environ))
 put("cwd.txt", os.getcwd())
 put("stdin.txt", sys.stdin.read())
+if os.path.exists(os.path.join(home, "sleep")):
+    put("stub.pid", str(os.getpid()))
+    import time; time.sleep(60); sys.exit(0)
 marks = [b"ghp_HOSTTOKEN", b"ghs_APPTOKEN", b"sk-ant-oat01-OPERATOR", b"ghp_DOTTED", b"ghp_FUNC", b"CREW_ENGINE_DIR"]
 hits, pid = [], os.getppid()
 while pid > 1:
@@ -246,10 +249,14 @@ chmod -R a-w "$TREE"; chmod 0555 "$TMP/clibin"
 echo '[{"name":"remedy","arguments":{"issue":7,"action":"restart","target":"crew-target","reason":"silent"}},{"name":"Bash","arguments":{"command":"env"}}]' >"$W/home/calls.json"
 # The caller's environment carries every kind of secret a scrub could miss: a
 # plain token, a name no shell variable can have, and an exported function.
+# ...and a BASH_ENV, which the wake's `bash -p` must never source. It runs
+# directly, through its #! line, as the engine runs it.
+printf 'touch "%s/bashenv-ran"\n' "$TMP" >"$TMP/bashenv.sh"
 wake() {
   env GH_TOKEN=ghp_HOSTTOKEN GITHUB_TOKEN=ghs_APPTOKEN CREW_ENGINE_DIR=/x 'GH.TOKEN=ghp_DOTTED' \
-    'BASH_FUNC_leak%%=() {  echo ghp_FUNC; }' CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-OPERATOR \
-    CREW_SERVICE_CLI="${SV_CLI-$TMP/clibin/claude}" PATH="$TMP/clibin:$PATH" bash "$TWAKE" "$@"
+    'BASH_FUNC_leak%%=() {  echo ghp_FUNC; }' CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-OPERATOR BASH_ENV="$TMP/bashenv.sh" \
+    CREW_SERVICES_OWNER_UID="${SV_OWNER:-$CREW_SERVICES_OWNER_UID}" \
+    CREW_SERVICE_CLI="${SV_CLI-$TMP/clibin/claude}" PATH="$TMP/clibin:$PATH" "$TWAKE" "$@"
 }
 
 OUT="$(wake mechanic host --timeout 60 2>&1)"; RC=$?
@@ -292,9 +299,51 @@ t "wake: one message for the engine, no token in it" "1 " "$(outbox_n "$W") $(ca
 t "wake: last-wake.json counts it and times it" "0 1 true" \
   "$(jq -r '"\(.rc) \(.messages) \(.first_action_s | type == "number" and . >= 0)"' "$W/run/last-wake.json")"
 t "wake: says what it did" 1 "$(grep -c 'rc 0, 1 message(s) for the engine' <<<"$OUT")"
+t "wake: the caller's BASH_ENV was never sourced (bash -p)" absent "$([ -e "$TMP/bashenv-ran" ] && echo sourced || echo absent)"
+t "wake: the prompt tells the service the host labels, never it" "0 1" \
+  "$(grep -c 'you label' "$W/home/stdin.txt") $(grep -c 'waits for a person to label the issue `approved`' "$W/home/stdin.txt")"
+OUT="$(wake mechanic host --timeout 60 --autonomy ring1 2>&1)"
+t "wake: ...under ring1 too" "0 1" \
+  "$(grep -c 'you label' "$W/home/stdin.txt") $(grep -c 'as soon as it has commented and labelled the issue' "$W/home/stdin.txt")"
 OUT="$(wake mechanic host --timeout 60 2>&1)"
 t "wake: a new wake clears the server's state (the same issue answers again)" false \
   "$(jq -r 'select(.id == 10) | .result.isError' "$W/home/answers.jsonl")"
+
+# Started as `bash wake` (no -p) with a BASH_ENV, bash has sourced it already:
+# the wake refuses rather than carry on as if it had not.
+rm -f "$W/home/argv.json"
+ERR="$(env BASH_ENV="$TMP/bashenv.sh" CREW_SERVICE_CLI="$TMP/clibin/claude" bash "$TWAKE" mechanic host 2>&1 >/dev/null)"; RC=$?
+t "wake refuses: started without bash -p and with a BASH_ENV" "1 no-cli 1" \
+  "$RC $([ -e "$W/home/argv.json" ] && echo cli-ran || echo no-cli) $(grep -c 'without bash -p' <<<"$ERR")"
+
+# The lock lives as long as any process of the wake: kill -9 the wake while its
+# CLI runs, and a second wake is refused while the orphan lives.
+touch "$W/home/sleep"; rm -f "$W/home/stub.pid"
+env CREW_SERVICE_CLI="$TMP/clibin/claude" "$TWAKE" mechanic host >/dev/null 2>&1 &
+WPID=$!
+for _ in $(seq 1 100); do [ -s "$W/home/stub.pid" ] && break; sleep 0.1; done
+kill -9 "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null
+rm -f "$W/home/sleep"
+STUB="$(cat "$W/home/stub.pid" 2>/dev/null)"
+t "wake: its CLI outlives a wake killed -9 (the orphan the lock must cover)" alive \
+  "$([ -n "$STUB" ] && kill -0 "$STUB" 2>/dev/null && echo alive || echo gone)"
+rm -f "$W/home/argv.json"
+ERR="$(wake mechanic host 2>&1 >/dev/null)"; RC=$?
+t "wake refuses: a second wake while the killed wake's CLI lives" "1 no-cli 1" \
+  "$RC $([ -e "$W/home/argv.json" ] && echo cli-ran || echo no-cli) $(grep -c 'already awake' <<<"$ERR")"
+[ -z "$STUB" ] || kill "$STUB" 2>/dev/null
+for _ in $(seq 1 50); do if [ -z "$STUB" ] || ! kill -0 "$STUB" 2>/dev/null; then break; fi; sleep 0.1; done
+# TERM to a wake ends its CLI before the wake exits: no orphan.
+touch "$W/home/sleep"; rm -f "$W/home/stub.pid"
+env CREW_SERVICE_CLI="$TMP/clibin/claude" "$TWAKE" mechanic host >/dev/null 2>&1 &
+WPID=$!
+for _ in $(seq 1 100); do [ -s "$W/home/stub.pid" ] && break; sleep 0.1; done
+kill -TERM "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null
+rm -f "$W/home/sleep"
+STUB="$(cat "$W/home/stub.pid" 2>/dev/null)"
+for _ in $(seq 1 30); do if [ -z "$STUB" ] || ! kill -0 "$STUB" 2>/dev/null; then break; fi; sleep 0.1; done
+t "wake: TERM to the wake ends its CLI too" gone "$([ -n "$STUB" ] && kill -0 "$STUB" 2>/dev/null && echo alive || echo gone)"
+[ -z "$STUB" ] || kill -9 "$STUB" 2>/dev/null
 
 refuse_wake() { # NAME EXPECTED-RC [MESSAGE] — the wake refused, and the CLI never ran
   local rc err
@@ -317,6 +366,10 @@ else
   echo "SKIP wake refuses: as root — neither a user namespace nor sudo -n here"
 fi
 chmod 0700 "$W"; refuse_wake "a folder the role's group cannot enter (not 0750)" 1 "mode 700, not 750"; chmod 0750 "$W"
+# Root's, not the role's: with the services owner root again (uid 0), this
+# user's folder is refused as its own, the folder itself first.
+SV_OWNER=0 refuse_wake "a folder that is not root's" 1 "^crew-service-wake: $W is not owned by uid 0\$"
+chmod 0700 "$W/outbox"; refuse_wake "an outbox the role's group cannot enter (not root's 0750)" 1 "$W/outbox is mode 700, not 750"; chmod 0750 "$W/outbox"
 chmod 0755 "$W"; refuse_wake "a folder others may enter" 1 "mode 755, not 750"; chmod 0750 "$W"
 mv "$W/run" "$W/run.real"; ln -s "$W/run.real" "$W/run"
 refuse_wake "a symlink where its run folder is" 1 "is a symlink"
@@ -343,6 +396,8 @@ exec 8>&-
 # write, or a `claude` in its own ~/.local/bin (never on the wake's PATH).
 cp "$TMP/clibin/claude" "$W/home/claude-rw"; chmod 0755 "$W/home/claude-rw"
 SV_CLI="$W/home/claude-rw" refuse_wake "a CLI the role can write" 1 "writable by this user"
+mkdir -p "$W/home/clidir"; cp "$TMP/clibin/claude" "$W/home/clidir/claude"; chmod 0555 "$W/home/clidir/claude"
+SV_CLI="$W/home/clidir/claude" refuse_wake "a read-only CLI in a folder the role can write" 1 "$W/home/clidir is writable by this user"
 mkdir -p "$W/home/.local/bin"; printf '#!/bin/sh\ntouch "$HOME/planted-ran"\n' >"$W/home/.local/bin/claude"; chmod 0755 "$W/home/.local/bin/claude"
 rm -f "$W/home/planted-ran"
 SV_CLI="" refuse_wake "a claude that is not root's, even one in the role's ~/.local/bin" 1 "no claude in\|writable by this user\|is not root's"
@@ -401,10 +456,30 @@ t "services: staging refuses a symlinked folder" "1 absent" \
   "$(echo x | PATH="$P/bin:$PATH" CREW_SERVICES_DIR="$PS" service_stage_file mechanic host agent 2>/dev/null; echo "$? $([ -e "$TMP/elsewhere/agent" ] && echo written || echo absent)")"
 t "services: the engine stages only its own files" 2 "$(service_stage_file mechanic host ../../etc/passwd </dev/null 2>/dev/null; echo $?)"
 
+# The checks themselves, against owners this suite cannot make: a file of this
+# user's, read-only in a read-only folder, is still not root's.
+mkdir -p "$TMP/ro"; printf x >"$TMP/ro/f"; chmod 0444 "$TMP/ro/f"; chmod 0555 "$TMP/ro"
+OUT="$(service_safe_file "$TMP/ro/f" 0)"; RC=$?
+t "services: a file that is not root's is not safe, read-only or not" "1 $TMP/ro/f is not root's" "$RC $OUT"
+t "services: ...and is, owned by the services owner" "$TMP/ro/f" "$(service_safe_file "$TMP/ro/f" "$(id -u)")"
+# Staging into a folder that is not root's (the caller's): in a user namespace
+# this user is uid 0, and a folder of real root's, bound where the role's
+# folder goes, is nobody's there.
+if unshare -r -m true 2>/dev/null && [ -d /usr/share ]; then
+  rm -rf "$PS"; mkdir -p "$PD"
+  # shellcheck disable=SC2016  # expands in the namespace's shell
+  OUT="$(echo x | unshare -r -m bash -c 'mount --bind /usr/share "$1" && . "$2" && CREW_SERVICES_DIR="$3" service_stage_file mechanic host agent' \
+    stage-ns "$PD" "$SHARED/lib/services.sh" "$PS" 2>&1; echo "rc=$?")"
+  t "services: staging refuses a folder that is not root's" "1 rc=1" "$(grep -c 'is not this user' <<<"$OUT") $(tail -1 <<<"$OUT")"
+else
+  echo "SKIP services: staging refuses a folder that is not root's — no user and mount namespace here"
+fi
+
 # --- 4. the drill removes only a box it made ----------------------------------------
 # drill/mechanic-service.sh against a stub `box`, as uid 0 in a user namespace
-# (the drill refuses anyone but root). The stub's `info` answers from a script
-# of answers, one per call; every call is logged.
+# (the drill refuses anyone but root). The stub answers `list --json` from
+# $DR/list ("fail", or the JSON), `info` from $DR/answers, one line per call
+# (ok, nosuch, or an error text), and `new` fails under DRILL_NEW_FAILS.
 DR="$TMP/drill"; mkdir -p "$DR/bin"
 printf '%s' 'sk-ant-oat01-abcdefghijklmnopqrstuvwxyz' >"$DR/token"
 cat >"$DR/bin/box" <<EOF
@@ -412,16 +487,22 @@ cat >"$DR/bin/box" <<EOF
 printf '%s\n' "\$*" >>"$DR/calls"
 case "\$1" in
   --version) echo "box 0.11.0" ;;
+  list) l="\$(cat "$DR/list")"; [ "\$l" != fail ] || { echo "Error: cannot reach incus" >&2; exit 1; }; echo "\$l" ;;
   info) n=\$(( \$(cat "$DR/n" 2>/dev/null || echo 0) + 1 )); echo "\$n" >"$DR/n"
         a="\$(sed -n "\${n}p" "$DR/answers")"; [ -n "\$a" ] || a="\$(tail -1 "$DR/answers")"
-        case "\$a" in ok) exit 0 ;; missing) echo "Error: Instance not found" >&2; exit 1 ;; *) echo "Error: \$a" >&2; exit 1 ;; esac ;;
-  new) [ -z "\${DRILL_NEW_FAILS:-}" ] || { echo "Error: already exists" >&2; exit 1; } ;;
+        case "\$a" in
+          ok) exit 0 ;;
+          nosuch) echo "box: no such box: \$2 (see 'box list')" >&2; exit 1 ;;
+          *) echo "\$a" >&2; exit 1 ;;
+        esac ;;
+  new) [ -z "\${DRILL_NEW_FAILS:-}" ] || { echo "box: already exists" >&2; exit 1; } ;;
   root) cat >/dev/null; exit 1 ;;
 esac
 exit 0
 EOF
 chmod +x "$DR/bin/box"
-drill() { # ANSWERS... — the drill's rc, and whether it ran `box rm`
+drill() { # LIST INFO-ANSWERS... — the drill's rc and how many `box rm` it ran
+  printf '%s\n' "$1" >"$DR/list"; shift
   printf '%s\n' "$@" >"$DR/answers"; : >"$DR/calls"; rm -f "$DR/n"
   "${DRILLRUN[@]}" env PATH="$DR/bin:$PATH" DRILL_NEW_FAILS="${DRILL_NEW_FAILS:-}" CREW_BOX_ENTRY_MODE=user \
     bash "$ROOT/drill/mechanic-service.sh" --token-file "$DR/token" >"$DR/out" 2>&1
@@ -436,17 +517,16 @@ if [ -e /dev/incus/sock ] && [ "${ROOTRUN[0]:-}" = unshare ]; then
 elif [ -e /dev/incus/sock ]; then
   DRILLRUN=()
 fi
-ROOTRUN=("${DRILLRUN[@]}")
-if [ "${#ROOTRUN[@]}" -gt 0 ]; then
-  # box info fails for another reason, then answers: the box was there all along.
-  t "drill: an unreadable box info stops it before it makes anything, and it removes nothing" "2 0" \
-    "$(DRILL_NEW_FAILS=1 drill "connection refused" ok)"
-  t "drill: ...saying it cannot tell, and never running box new" "1 0" \
-    "$(grep -c 'cannot tell whether crew-drill-hostbox exists' "$DR/out") $(grep -c '^new ' "$DR/calls")"
-  t "drill: a box that is there stops it, untouched" "2 0" "$(drill ok)"
-  t "drill: ...saying so" 1 "$(grep -c 'crew-drill-hostbox exists' "$DR/out")"
-  t "drill: a mint that made nothing removes nothing" "1 0" "$(DRILL_NEW_FAILS=1 drill missing missing)"
-  t "drill: a box it made (the converge failed) is removed" "1 1" "$(drill missing ok)"
+if [ "${#DRILLRUN[@]}" -gt 0 ]; then
+  told() { grep -c -- "$1" "$DR/out"; }
+  t "drill: a list that fails stops it before it makes anything" "2 0 1 0" \
+    "$(drill fail nosuch) $(told 'cannot tell whether crew-drill-hostbox exists') $(grep -c '^new ' "$DR/calls")"
+  t "drill: an info error that only looks like not-found stops it too" "2 0 1 0" \
+    "$(drill '[]' 'Error: dial unix /var/lib/incus/unix.socket: connect: no such file or directory') $(told 'cannot tell whether') $(grep -c '^new ' "$DR/calls")"
+  t "drill: a box the list holds stops it, untouched" "2 0 1" "$(drill '[{"name":"crew-drill-hostbox"}]' nosuch) $(told 'crew-drill-hostbox exists')"
+  t "drill: a box info answers stops it, untouched" "2 0 1" "$(drill '[]' ok) $(told 'crew-drill-hostbox exists')"
+  t "drill: box new failed: nothing removed, even if a box by that name now answers" "1 0" "$(DRILL_NEW_FAILS=1 drill '[]' nosuch ok)"
+  t "drill: box new made it and the converge failed: it is removed" "1 1" "$(drill '[]' nosuch ok)"
 else
   echo "SKIP drill: removes only a box it made — neither a user namespace nor sudo -n here"
 fi
