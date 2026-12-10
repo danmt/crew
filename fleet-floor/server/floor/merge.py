@@ -158,7 +158,7 @@ def pinned(repo, tok, gh=None):
     except engine.EngineError as e:
         raise Refused(str(e), "error")
     if s["driver"] != "crew":
-        raise Refused("%s is driver=%s: the engine merges only for driver=crew repositories" % (repo, s["driver"]))
+        raise Refused("%s is driver=%s: the engine merges only in repositories on driver=crew" % (repo, s["driver"]))
     try:
         cdir = maintain.ensure_ceremony(s["pin"])
     except maintain.Refused as e:
