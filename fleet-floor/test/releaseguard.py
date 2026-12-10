@@ -19,6 +19,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TMP = tempfile.mkdtemp(prefix="crew-releaseguard-test.")
@@ -164,7 +165,9 @@ def main():
     w, asked, logs, _reads = watch(gh)
     t("poll-the-first-list-is-only-remembered", [], safe(lambda: w.poll("acme/site")))
     t("poll-the-first-list-sends-no-etag", ("acme/site", None), gh.calls[-1])
+    logs[:] = []
     t("poll-unchanged-asks-nothing", [], w.poll("acme/site"))
+    t("poll-a-304-logs-nothing-and-asks-nothing", ([], []), (logs, asked))
     t("poll-sends-the-held-etag", gh.lists["acme/site"][1], gh.calls[-1][1])
 
     gh.set("acme/site", [pr(1, head=HEAD2), pr(2), pr(3, labels=("release",)), pr(4)])
@@ -203,6 +206,57 @@ def main():
     gh.set("acme/site", [pr(2, head=HEAD, labels=("release",))])
     t("poll-back-after-a-fault-compares-with-the-held-list", [(2, "head moved to aaaaaaaaaaaa")],
       w.poll("acme/site"))
+
+    # --- a transient fault keeps the list: the change made meanwhile is still seen --------
+    for name, fault in (("a-timed-out-settings-read", engine.EngineError("GitHub could not be reached (timed out)")),
+                        ("a-503-settings-read", maintain.Unread("could not read .github/labels.conf (503: x)", 503)),
+                        ("a-secondary-limit-403", maintain.Unread("could not read .github/labels.conf (403: x)", 403))):
+        gh = GitHub()
+        gh.set("acme/site", [pr(2, labels=("release",))])
+        now, faults = [1000.0], {"next": None}
+
+        def drv(repo):
+            f, faults["next"] = faults["next"], None
+            return f or "crew"
+        w, asked, logs, reads = watch(gh, driver=drv, clock=lambda: now[0])
+        w.poll("acme/site")
+        gh.set("acme/site", [pr(2)])
+        now[0] += releaseguard.DRIVER_TTL_S
+        faults["next"] = fault
+        t("transient-%s-asks-nothing-and-is-said" % name, ([], True),
+          (safe(lambda: w.poll("acme/site")), any("not read this round" in m for m in logs)))
+        t("transient-%s-still-asks-next-round" % name, [(2, "release label removed")], safe(lambda: w.poll("acme/site")))
+        t("transient-%s-is-not-cached" % name, 3, len(reads))
+
+    gh = GitHub()
+    gh.set("acme/site", [pr(2, labels=("release",))])
+    mint = {"fail": False}
+
+    def remint(repo):
+        if mint["fail"]:
+            raise engine.EngineError("GitHub could not be reached (minting)")
+        return TOK
+    w, asked, logs, _ = watch(gh, token=remint)
+    w.poll("acme/site")
+    gh.set("acme/site", [pr(2)])
+    mint["fail"] = True
+    w.poll("acme/site")
+    mint["fail"] = False
+    t("transient-a-failed-token-mint-keeps-the-list", [(2, "release label removed")], safe(lambda: w.poll("acme/site")))
+
+    # maintain.read_file says which refusals are GitHub's moment and which the repository's.
+    saved = engine._request
+    for st, body, want in ((503, {"message": "x"}, ("Unread", 503)), (403, {"message": "secondary rate limit"},
+                                                                      ("Unread", 403)),
+                           (200, {"type": "dir"}, ("Refused", None))):
+        engine._request = lambda *a, st=st, body=body, **k: (st, body)
+        try:
+            maintain.read_file("acme/site", ".github/labels.conf", "ghs_APP")
+            got = ("NOT REFUSED", None)
+        except maintain.Refused as e:
+            got = (type(e).__name__, getattr(e, "status", None))
+        t("read-file-%s-is-%s" % (st if st != 200 else "not-a-file", want[0].lower()), want, got)
+    engine._request = saved
 
     # --- who is watched ---------------------------------------------------------------------
     gh = GitHub()
@@ -314,6 +368,46 @@ def main():
     asks.drain(10)
     t("asks-land-on-the-worker-and-collapse-while-queued", [("acme/site", "pr", 9), ("acme/site", "pr", 1)], ran)
 
+    # Outbox asks first: a box waits on each, and the watch's are the engine's own.
+    ran[:], gate = [], threading.Event()
+    asks = maintain.Asks(repos=lambda: ["acme/site"], run_item=run_item, log=lambda m: None)
+    asks.ask("acme/site", "pr", 50, "hold the worker")
+    for n in (1, 2):
+        asks.ask("acme/site", "pr", n, "release guard", low=True)
+    asks.ask("acme/site", "pr", 3, "outbox")
+    asks.ask("acme/site", "pr", 2, "outbox, for an item the watch already queued")
+    asks.ask("acme/site", "pr", 3, "release guard, for an item an outbox ask holds", low=True)
+    asks.submit(("rerun", "b1", "m1"), lambda: ran.append("rerun") or "x", "a rerun")
+    t("asks-pending-counts-both-queues", 5, asks.pending())
+    gate.set()
+    asks.drain(10)
+    t("asks-outbox-first-promoted-and-collapsed",
+      [("acme/site", "pr", 50), ("acme/site", "pr", 3), ("acme/site", "pr", 2), "rerun", ("acme/site", "pr", 1)], ran)
+    asks = maintain.Asks(repos=lambda: ["acme/site"], run_item=run_item, log=lambda m: None)
+    asks._started = True          # no worker: the ask stays queued
+    asks.ask("acme/site", "pr", 7, "release guard", low=True)
+    began = time.time()
+    t("asks-drain-waits-for-the-watch's-asks-too", (False, 1, True),
+      (asks.drain(0.3), asks.pending(), time.time() - began >= 0.25))
+
+    class Rec:
+        def __init__(self):
+            self.calls = []
+
+        def ask(self, *a, **k):
+            self.calls.append((a, k))
+    saved, maintain._ASKS = maintain._ASKS, Rec()
+    gh = GitHub()
+    gh.set("acme/site", [pr(1)])
+    w = releaseguard.Watch(repos=lambda: ["acme/site"], token=lambda repo: TOK, get=gh,
+                           settings=lambda repo, tok, deadline=None, ref=None: {"driver": "crew"}, log=lambda m: None)
+    w.round()
+    gh.set("acme/site", [pr(1, head=HEAD2)])
+    w.round()
+    t("watch-asks-go-to-the-floor's-asks-as-low", [(("acme/site", "pr", 1, "release guard: head moved to bbbbbbbbbbbb"),
+                                                     {"low": True})], maintain._ASKS.calls)
+    maintain._ASKS = saved
+
     # --- the loop and its switch ------------------------------------------------------------
     stop, rounds = threading.Event(), []
     w = releaseguard.Watch(repos=lambda: rounds.append(1) or stop.set() or [], log=lambda m: None)
@@ -321,6 +415,21 @@ def main():
     th.start()
     th.join(5)
     t("loop-runs-a-round-and-stops", (1, False), (len(rounds), th.is_alive()))
+
+    def bad_log(m):
+        raise OSError("the floor log is gone")
+    stop, rounds = threading.Event(), []
+
+    def bad_repos():
+        rounds.append(1)
+        if len(rounds) >= 3:
+            stop.set()
+        raise RuntimeError("registry")
+    w = releaseguard.Watch(repos=bad_repos, log=bad_log)
+    th = threading.Thread(target=lambda: w.loop(interval=0.01, stop=stop))
+    th.start()
+    th.join(5)
+    t("loop-survives-a-raising-logger", (3, False), (len(rounds), th.is_alive()))
     saved = releaseguard.WATCH_S
     releaseguard.WATCH_S = 0
     t("start-off-when-watch-s-is-0", None, releaseguard.Watch(repos=lambda: []).start())

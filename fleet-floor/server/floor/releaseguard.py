@@ -23,7 +23,8 @@ the last one, PR by PR, on what the guard judges:
   - a pull request not on the last list (opened, or reopened).
 
 Each difference queues `ceremony-maintain --pr N` on the floor's one Asks
-worker, which runs the guard and posts the check run (and whatever else
+worker, behind every outbox ask (a box waits on those; these are the
+engine's own), which runs the guard and posts the check run (and whatever else
 that item's pass does). Other label changes are not the guard's business,
 and the engine's own label writes would otherwise ask for a pass after
 every pass. The first list a floor reads is only remembered: what changed
@@ -33,8 +34,11 @@ WHICH REPOSITORIES. This fleet's registry, as the floor's Asks reads it.
 Whether one is on `driver=crew` is read through maintain.settings (labels.conf
 and the ceremony pin at the default branch) at most every DRIVER_TTL_S, so
 a repository moving on or off `driver=crew` is seen within that. One with no
-App, not on driver=crew, or refused (an old pin) is not polled; its reason
-is logged once, when it changes.
+App, not on driver=crew, or refused (an old pin) is not polled and its list
+is dropped. A read GitHub would not answer just now (unreachable, a 5xx, a
+rate limit: maintain.Unread, engine.EngineError, a token not minted) is
+not cached and drops nothing, so a change made meanwhile is still seen on
+the next good list. Reasons are logged once, when they change.
 
 Nothing is written here and nothing is kept on disk: a restarted floor
 starts from a fresh list, and the tick covers the gap. Stdlib only.
@@ -92,7 +96,7 @@ class Watch:
 
     def __init__(self, repos=None, ask=None, token=None, get=None, settings=None, clock=None, log=None):
         self._repos = repos or maintain.fleet_repos
-        self._ask = ask or (lambda repo, n, why: maintain.asks().ask(repo, "pr", n, why))
+        self._ask = ask or (lambda repo, n, why: maintain.asks().ask(repo, "pr", n, why, low=True))
         self._token = token or engine.repo_token
         self._get = get or engine.get_if_changed
         self._settings = settings or maintain.settings
@@ -114,21 +118,23 @@ class Watch:
         self._etag.pop(key, None)
 
     def _why_not(self, repo, key, tok):
-        """None when REPO is driver=crew, else why it is not watched; cached
-        for DRIVER_TTL_S."""
+        """(why, transient): why None when REPO is driver=crew, else why it
+        is not watched. A verdict about the repository (its driver, a pin
+        refused) is cached for DRIVER_TTL_S; a read GitHub would not answer
+        just now is transient: not cached, and the list held is kept."""
         now = self._clock()
         hit = self._driver.get(key)
         if hit and now - hit[1] < DRIVER_TTL_S:
-            return hit[0]
+            return hit[0], False
         try:
             s = self._settings(repo, tok["token"])
             why = None if s["driver"] == "crew" else "%s is driver=%s — not watched" % (repo, s["driver"])
+        except (maintain.Unread, engine.EngineError) as e:
+            return "%s not read this round — %s" % (repo, e), True
         except maintain.Refused as e:
             why = "%s not watched — %s" % (repo, e)
-        except engine.EngineError as e:
-            return "%s not watched this round — %s" % (repo, e)    # not cached: GitHub may be back next round
         self._driver[key] = (why, now)
-        return why
+        return why, False
 
     def poll(self, repo):
         """One look at REPO. Returns the [(number, why)] it asked passes for."""
@@ -136,16 +142,19 @@ class Watch:
         try:
             tok = self._token(repo)
         except engine.EngineError as e:
-            self._forget(key)
-            self._say(key, "%s not watched — %s" % (repo, e))
+            # A token GitHub would not mint just now (or an installation
+            # missing, which polls nothing either way): the list held stays,
+            # so a change made meanwhile is still seen when it comes back.
+            self._say(key, "%s not read this round — %s" % (repo, e))
             return []
         if tok is None:
             self._forget(key)
             self._say(key, None)
             return []
-        why = self._why_not(repo, key, tok)
+        why, transient = self._why_not(repo, key, tok)
         if why:
-            self._forget(key)
+            if not transient:
+                self._forget(key)
             self._say(key, why)
             return []
         try:
@@ -194,7 +203,13 @@ class Watch:
         interval = WATCH_S if interval is None else interval
         stop = stop or threading.Event()
         while not stop.is_set():
-            self.round()
+            try:
+                self.round()
+            except Exception as e:                          # noqa: BLE001 — the thread outlives any round
+                try:
+                    self._log("release guard: a round failed — %s: %s" % (type(e).__name__, e))
+                except Exception:                           # noqa: BLE001
+                    pass
             stop.wait(interval)
 
     def start(self):

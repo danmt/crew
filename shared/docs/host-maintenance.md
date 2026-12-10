@@ -621,7 +621,9 @@ check run. Ceremony states the rules (`bin/ceremony-maintain`, ceremony
   each (`floor/releaseguard.py`). An unchanged list costs no rate limit. A
   pull request whose head moved, whose `release` label came or went, that
   was retargeted, or that is new to the list gets its `--pr` pass at once,
-  and the pass posts the `release-label` check run. So a release label
+  queued after any outbox ask, and the pass posts the `release-label`
+  check run. A read GitHub refuses for a moment (a 5xx, a rate limit, a
+  timeout) loses nothing: the next good list is compared with the last. So a release label
   taken off (or put on) never leaves a stale verdict standing until the
   next five-minute step. Other label changes wait for the step. Whether a
   repository is `driver=crew` is re-read every 5 minutes.

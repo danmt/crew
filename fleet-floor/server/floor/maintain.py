@@ -128,6 +128,16 @@ class Refused(Exception):
     """A repository the engine will not run, said to the operator."""
 
 
+class Unread(Refused):
+    """Refused because GitHub would not answer a read just now (STATUS, an
+    HTTP status other than 200 or 404): it says nothing about the
+    repository, and the same read may succeed in a moment."""
+
+    def __init__(self, msg, status):
+        Refused.__init__(self, msg)
+        self.status = status
+
+
 # --------------------------------------------------------------------------
 # where it lives
 # --------------------------------------------------------------------------
@@ -173,7 +183,9 @@ def read_file(repo, path, token, deadline=None, ref=None):
                              bearer=token, timeout=time_left(deadline))
     if st == 404:
         return None
-    if st != 200 or not isinstance(js, dict) or js.get("type") != "file":
+    if st != 200:
+        raise Unread("could not read %s at its default branch (%s: %s)" % (path, st, engine._gh_message(js)), st)
+    if not isinstance(js, dict) or js.get("type") != "file":
         raise Refused("could not read %s at its default branch (%s: %s)"
                       % (path, st, engine._gh_message(js)))
     try:
@@ -1114,7 +1126,8 @@ class Asks:
         self._repos = repos or fleet_repos
         self._run_item = run_item or self._run
         self._log = log or _floor_log
-        self._queue = []
+        self._queue = []     # outbox asks: a box is waiting on each
+        self._low = []       # the engine's own (the release guard's watch): after every outbox ask
         self._cv = threading.Condition()
         self._started = False
         self._running = False
@@ -1146,21 +1159,29 @@ class Asks:
             return False
         return self.ask(repo, item[0], item[1], "%s from %s" % (mtype, box))
 
-    def ask(self, repo, kind, n, why=""):
+    def ask(self, repo, kind, n, why="", low=False):
         # An ask collapses into one still QUEUED for the same item, never into
         # one already running: that pass may have read the item before the
         # change this ask is about.
         return self.submit((repo.lower(), kind, n), lambda: self._run_item(repo, kind, n),
-                           "%s #%d (%s)" % (repo, n, why))
+                           "%s #%d (%s)" % (repo, n, why), low=low)
 
-    def submit(self, key, job, what):
+    def submit(self, key, job, what, low=False):
         """Queue JOB (a callable returning the line to log) unless one with
         KEY is still queued. Every job runs in this one worker, so nothing
-        the engine does for the bus runs beside another."""
+        the engine does for the bus runs beside another. LOW jobs (the
+        engine's own) run only when no outbox job waits; an outbox ask for
+        an item a low job already holds takes that job to the outbox queue."""
         with self._cv:
             if any(k == key for k, _ in self._queue):
                 return True
-            self._queue.append((key, (job, what)))
+            held = [e for e in self._low if e[0] == key]
+            if held:
+                if not low:
+                    self._low.remove(held[0])
+                    self._queue.append(held[0])
+                return True
+            (self._low if low else self._queue).append((key, (job, what)))
             self._cv.notify()
             if not self._started:
                 self._started = True
@@ -1170,22 +1191,22 @@ class Asks:
     def pending(self):
         """Asks queued or running."""
         with self._cv:
-            return len(self._queue) + (1 if self._running else 0)
+            return len(self._queue) + len(self._low) + (1 if self._running else 0)
 
     def drain(self, timeout=30):
         """Wait until nothing is queued or running (tests)."""
         end = time.time() + timeout
         with self._cv:
-            while (self._queue or self._running) and time.time() < end:
+            while (self._queue or self._low or self._running) and time.time() < end:
                 self._cv.wait(0.05)
-            return not (self._queue or self._running)
+            return not (self._queue or self._low or self._running)
 
     def _worker(self):
         while True:
             with self._cv:
-                while not self._queue:
+                while not (self._queue or self._low):
                     self._cv.wait()
-                _key, (job, what) = self._queue.pop(0)
+                _key, (job, what) = (self._queue or self._low).pop(0)
                 self._running = True
             try:
                 self._log("maintain: %s" % job())
