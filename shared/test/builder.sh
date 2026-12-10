@@ -2320,7 +2320,7 @@ declare -A doctrine_builder_occurrences=(
   [fragment-wait-rules-review.txt]=0
   [hygiene.txt]=0 [mention.txt]=0
   [rebase.txt]=0 [release.txt]=0 [resume.txt]=4 [review.txt]=0 [triage.txt]=0
-  [planner.txt]=0 [plan.txt]=0 [fragment-escalate.txt]=0 [sentinel.txt]=0 [mechanic.txt]=0
+  [planner.txt]=0 [plan.txt]=0 [fragment-escalate.txt]=0 [sentinel.txt]=0 [mechanic.txt]=0 [mechanic-service.txt]=0
 )
 for doctrine_prompt in "$SHARED"/prompts/*.txt; do
   doctrine_prompt_name="$(basename "$doctrine_prompt")"
