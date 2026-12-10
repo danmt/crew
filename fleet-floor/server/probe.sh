@@ -450,12 +450,15 @@ if [ "${PROBE_FULL:-0}" = 1 ]; then
     commons=""
     for wt in "$DUTY_DIR"/trees/*/* "$DUTY_DIR"/work/*; do
       [ -e "$wt/.git" ] || continue
-      c="$(cd "$wt" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || c=""
-      case " $commons " in *" $c "*) ;; *) [ -z "$c" ] || commons="$commons $c" ;; esac
+      # Unknown, never 0: a repo whose common dir cannot be read would have
+      # its stash and loose branches go uncounted.
+      if ! c="$(cd "$wt" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || [ -z "$c" ]; then
+        dirty=-1; break
+      fi
+      case " $commons " in *" $c "*) ;; *) commons="$commons $c" ;; esac
       if ! st="$(git -C "$wt" status --porcelain 2>/dev/null)"; then dirty=-1; break; fi
-      # Uncommitted work counts until a remote has it: a wip/ ref (a remote
-      # tracking ref under */wip/) whose tree is this tree's capture — what
-      # the preservation pushes, built the same way (scratch index, add -A).
+      # Uncommitted work counts until a remote has it: a wip/ ref whose tree
+      # is this tree's capture, confirmed on the remote (captured_on_remote).
       if [ -n "$st" ] && ! captured_on_remote "$wt"; then dirty=$((dirty + 1)); continue; fi
       st=""
       # A merge, rebase, cherry-pick or revert in progress is work in flight

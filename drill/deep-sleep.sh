@@ -36,6 +36,18 @@
 # shellcheck disable=SC2015  # pass/fail never fail
 set -uo pipefail
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(dirname "$HERE")"
+# The one door into a box (#792): box_in enters as the agent on box 0.11.0 and
+# later. A copy of this script with no shared/lib beside it keeps today's door.
+if [ -r "$ROOT/shared/lib/box-entry.sh" ]; then
+  # shellcheck disable=SC1091
+  . "$ROOT/shared/lib/box-entry.sh"
+else
+  # shellcheck disable=SC2317  # reached only without shared/lib
+  box_in() { local b="$1"; shift; box exec "$b" "$@"; }
+fi
+
 CREW="${CREW:-crew}"
 BOX=""; FLEET=""; FILL_MIB=256; FAILS=0
 while [ "$#" -gt 0 ]; do
@@ -58,7 +70,10 @@ done
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1${2:+ — $2}"; FAILS=$((FAILS + 1)); }
 crewf() { if [ -n "$FLEET" ]; then CREW_FLEET="$FLEET" "$CREW" "$@"; else "$CREW" "$@"; fi; }
-inbox() { box exec "$BOX" -- bash -lc "$1" </dev/null 2>/dev/null | tr -d '\r'; }
+inbox() { box_in "$BOX" -- bash -lc "$1" </dev/null 2>/dev/null | tr -d '\r'; }
+# inbox_says WORD CMD — CMD in the guest printed the line WORD. The output is
+# read whole, never piped into grep -q (a pipefail SIGPIPE false negative).
+inbox_says() { local out; out="$(inbox "$2")"; grep -qx -- "$1" <<<"$out"; }
 state() { box info "$BOX" --json 2>/dev/null | jq -r '(if type == "array" then .[0] else . end) | (.status // .state.status // "?") | ascii_downcase'; }
 used() { crewf disk --json 2>/dev/null | jq -r --arg b "$BOX" '.boxes[] | select(.box == $b) | .used_bytes // 0'; }
 indent() { while IFS= read -r l; do printf '  | %s\n' "$l"; done <<<"$1"; }
@@ -68,18 +83,18 @@ MARK="drill-$(date +%s)"
 crewf status "$BOX" >/dev/null 2>&1 || { echo "deep-sleep drill: no member named $BOX (crew status lists the roster)" >&2; exit 2; }
 crewf start "$BOX" >/dev/null 2>&1 || true
 [ "$(state)" = running ] && pass up || { fail up "the box is $(state) after crew start"; exit "$FAILS"; }
-inbox "mkdir -p ~/drill-deep-sleep && head -c $((FILL_MIB * 1048576)) /dev/urandom >~/drill-deep-sleep/fill && sync && echo ok" | grep -qx ok \
+inbox_says ok "mkdir -p ~/drill-deep-sleep && head -c $((FILL_MIB * 1048576)) /dev/urandom >~/drill-deep-sleep/fill && sync && echo ok" \
   && pass "fill ${FILL_MIB}MiB" || fail fill "could not write into the guest"
-inbox "mkdir -p ~/duty && printf '%s %s\n' 'drill/deep-sleep#1' '$MARK' >>~/duty/.seen-drill && echo ok" | grep -qx ok \
+inbox_says ok "mkdir -p ~/duty && printf '%s %s\n' 'drill/deep-sleep#1' '$MARK' >>~/duty/.seen-drill && echo ok" \
   && pass ledger-line || fail ledger-line "could not write ~/duty/.seen-drill"
 crewf disk trim "$BOX" >/dev/null 2>&1 || true
 # The hold a drain before a stop takes (#993 r2), across a real `box exec`:
 # the guest's duty lock is held after the exec returns, and released on ask.
 CREW_DRAIN_HOLD=1 crewf drain "$BOX" >/dev/null 2>&1 || true
-inbox 'flock -n ~/duty/.duty.lock true && echo free || echo held' | grep -qx held \
+inbox_says held 'flock -n ~/duty/.duty.lock true && echo free || echo held' \
   && pass drain-holds-the-duty-lock || fail drain-holds-the-duty-lock "the guest's duty lock is free after a holding drain (setsid/flock across box exec?)"
 # shellcheck disable=SC2016  # expands inside the box
-inbox 'f="${TMPDIR:-/tmp}/.crew-stop-hold"; [ -s "$f" ] && kill "$(cat "$f")"; rm -f "$f"; sleep 1; flock -n ~/duty/.duty.lock true && echo free' | grep -qx free \
+inbox_says free 'f="${TMPDIR:-/tmp}/.crew-stop-hold"; [ -s "$f" ] && kill "$(cat "$f")"; rm -f "$f"; sleep 1; flock -n ~/duty/.duty.lock true && echo free' \
   && pass drain-hold-released || fail drain-hold-released "the guest's duty lock is still held after the release"
 crewf drain "$BOX" >/dev/null 2>&1 && pass drained || fail drained "crew drain $BOX failed"
 box down "$BOX" </dev/null >/dev/null 2>&1 || true
@@ -94,7 +109,8 @@ grep -q "its last stop was not a clean drain" <<<"$OUT" && pass safe-path-draine
 crewf status 2>/dev/null | grep -E "^$BOX +deep-sleep " >/dev/null && pass status-says-deep-sleep || fail status-says-deep-sleep
 crewf host --json 2>/dev/null | jq -e --arg b "$BOX" 'any(.asleep[]; .box == $b)' >/dev/null && pass host-json-asleep || fail host-json-asleep
 # The dry-run tick reads the store's hold (read-only: nothing is started).
-crewf tick --dry-run 2>/dev/null | grep -F "$BOX: deep asleep since" | grep -q "its memory is held in the store" \
+DRY="$(crewf tick --dry-run 2>/dev/null)"
+[ "$(grep -F "$BOX: deep asleep since" <<<"$DRY" | grep -c "its memory is held in the store")" -gt 0 ] \
   && pass memory-held || fail memory-held "a dry-run tick does not say its memory is held"
 AFTER="$(used)"
 if [[ "$BEFORE" =~ ^[0-9]+$ ]] && [[ "$AFTER" =~ ^[0-9]+$ ]] && [ $((BEFORE - AFTER)) -ge $((FILL_MIB * 1048576 / 2)) ]; then
@@ -109,7 +125,8 @@ indent "$OUT"
 [ "$RC" -eq 0 ] && grep -q "awake from deep sleep" <<<"$OUT" && pass woke || fail woke "rc $RC"
 crewf host --json 2>/dev/null | jq -e --arg b "$BOX" 'any(.asleep[]; .box == $b) | not' >/dev/null && pass record-cleared || fail record-cleared
 [ -z "$(inbox 'ls ~/duty/.memory-pending 2>/dev/null')" ] && pass memory-pending-lifted || fail memory-pending-lifted
-inbox 'cat ~/duty/.seen-drill 2>/dev/null' | grep -qF "$MARK" && pass ledger-written-back || fail ledger-written-back "the drained line is not in ~/duty/.seen-drill"
+SEEN="$(inbox 'cat ~/duty/.seen-drill 2>/dev/null')"
+grep -qF "$MARK" <<<"$SEEN" && pass ledger-written-back || fail ledger-written-back "the drained line is not in ~/duty/.seen-drill"
 [ -z "$(inbox 'ls ~/drill-deep-sleep/fill 2>/dev/null')" ] && pass fill-gone || fail fill-gone "the disk is not the checkpoint's"
 
 # 4. Its first duty.

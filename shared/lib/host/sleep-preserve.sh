@@ -110,8 +110,12 @@ declare -A seen_repo=()
 for wt in "$DUTY_DIR"/trees/*/* "$DUTY_DIR"/work/*; do
   [ -e "$wt/.git" ] || continue
   repo_dir="${wt%/*}"; repo_dir="${repo_dir##*/}"
-  common="$(cd "$wt" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || common=""
-  [ -z "$common" ] || seen_repo[$common]="$wt"
+  # Fails closed: a repo whose common dir cannot be read would have its stash
+  # and loose branches go unchecked, so the run fails rather than skip them.
+  if ! common="$(cd "$wt" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || [ -z "$common" ]; then
+    fail "$wt: its repository could not be read (git common dir) — its stash and branches cannot be checked"; continue
+  fi
+  seen_repo[$common]="$wt"
   op=""
   for o in MERGE_HEAD rebase-merge rebase-apply CHERRY_PICK_HEAD REVERT_HEAD; do
     if (cd "$wt" 2>/dev/null && p="$(git rev-parse --git-path "$o" 2>/dev/null)" && [ -e "$p" ]); then op="$o"; break; fi

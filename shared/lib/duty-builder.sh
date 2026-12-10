@@ -1237,7 +1237,7 @@ _wt_value_fake() {
 # placeholder. Each match is weighed on its own: one real token on a line is
 # a hit, whatever placeholder or label sits beside it.
 _wt_line_secret() {
-  local line="$1" m rest re whole
+  local line="$1" m rest re matched
   while IFS= read -r m; do
     [ -n "$m" ] || continue
     _wt_token_fake "$m" || return 0
@@ -1251,12 +1251,12 @@ _wt_line_secret() {
       # The value group is the last one that matched something; the AWS
       # shape's trailing group is its delimiter, so take the one before.
       case "$re" in aws*) m="${BASH_REMATCH[1]}" ;; *) m="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}" ;; esac
-      whole="${BASH_REMATCH[0]}" # the check below runs its own =~
+      matched="${BASH_REMATCH[0]}" # the check below runs its own =~
       if ! _wt_value_fake "$m"; then
         [ "$had_nocase" -eq 1 ] || shopt -u nocasematch
         return 0
       fi
-      rest="${rest#*"$whole"}"
+      rest="${rest#*"$matched"}"
     done
   done
   [ "$had_nocase" -eq 1 ] || shopt -u nocasematch
