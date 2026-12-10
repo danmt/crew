@@ -355,16 +355,23 @@ if [ "${PROBE_FULL:-0}" = 1 ]; then
   if [ "${PROBE_HOLD_LOCK:-0}" = 1 ]; then
     held=0
     hold="${TMPDIR:-/tmp}/.crew-stop-hold"
-    # A pidfile alone proves nothing (#993 r4): its pid must be alive and a
-    # holder's own (`sleep` or `flock`), and the lock must really be held.
+    # A pidfile alone proves nothing (#993 r4, r5): its pid must be alive, a
+    # holder's own (`sleep` or `flock`), the lock must really be held, and
+    # held by THIS pid — it keeps the lock file open (the probe's holder on
+    # fd 3, the preservation's on fd 9). No /proc to read: not a hold.
     hold_live() {
-      local pid c
+      local pid c lk fd
       pid="$(cat "$hold" 2>/dev/null)"
       case "$pid" in ''|*[!0-9]*) return 1 ;; esac
       kill -0 "$pid" 2>/dev/null || return 1
       c="$(cat "/proc/$pid/comm" 2>/dev/null || ps -o comm= -p "$pid" 2>/dev/null)"
       case "$c" in sleep|flock) ;; *) return 1 ;; esac
-      command -v flock >/dev/null 2>&1 && ! flock -n "$DUTY_DIR/.duty.lock" true 2>/dev/null
+      command -v flock >/dev/null 2>&1 && ! flock -n "$DUTY_DIR/.duty.lock" true 2>/dev/null || return 1
+      lk="$(readlink -f "$DUTY_DIR/.duty.lock" 2>/dev/null)" && [ -n "$lk" ] || return 1
+      for fd in "/proc/$pid/fd/"*; do
+        [ "$(readlink "$fd" 2>/dev/null)" = "$lk" ] && return 0
+      done
+      return 1
     }
     if hold_live; then
       held=1

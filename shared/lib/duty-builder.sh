@@ -1209,15 +1209,15 @@ _wt_placeholder_word() {
 # _wt_token_fake MATCH — 0 when a prefix-shaped MATCH (WT_TOKEN_RE) is plainly
 # a placeholder. Its body (after the prefix) weighs: one or two distinct
 # characters (`ghp_000…`, `sk-XXXX…`), a placeholder word as the whole body,
-# or AWS's documented `…EXAMPLE` keys (upper case, which a random token holds
-# by chance about once in 10^12). A word merely inside a random body never
+# or one of AWS's documented example keys (`AKIA` + 9 + `EXAMPLE`). A word merely inside a random body never
 # makes it fake, and a private key block never is one.
 _wt_token_fake() {
   local v="$1"
   case "$v" in *PRIVATE\ KEY*) return 1 ;; esac
+  # AWS's documented example keys (AKIA…EXAMPLE), and only those (#993 r5).
+  [[ "$1" =~ AKIA[0-9A-Z]{9}EXAMPLE ]] && return 0
   v="$(printf '%s' "$v" | sed -E 's/^[^A-Za-z0-9]+//; s/^(gh[pousr]_|github_pat_|npm_|sk-ant-(api[0-9]+-)?|sk-|[sr]k_(live|test)_|xox[baprs]-|glpat-|AKIA|AIza|hooks\.slack\.com\/services\/)//')"
   _wt_placeholder_word "$v" && return 0
-  case "$v" in *EXAMPLE*) return 0 ;; esac
   [ "$(printf '%s' "$v" | tr -d '_=+/-' | fold -w1 | sort -u | wc -l)" -le 2 ]
 }
 

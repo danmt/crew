@@ -1588,6 +1588,14 @@ t probe-remote-gone-refuses-the-fast-path 1 "$(
 # ...and an unreachable remote (offline) counts it too.
 git -C "$SQT/build-3" push -q origin "$(git -C "$SQT/build-3" rev-parse refs/remotes/origin/wip/build/3):refs/heads/wip/build/3"
 t probe-counts-nothing-once-back-on-the-remote 0 "$(sq_probe)"
+# r5: the remote ref force-moved to another commit with the SAME tree: not the
+# commit the tracking ref names, so the work counts.
+SQ_WIP="$(git -C "$SQ/remote.git" rev-parse refs/heads/wip/build/3)"
+SQ_OTHER="$(git -C "$SQ/remote.git" -c user.name=o -c user.email=o@x commit-tree "$SQ_WIP^{tree}" -m moved)"
+git -C "$SQ/remote.git" update-ref refs/heads/wip/build/3 "$SQ_OTHER"
+t probe-remote-ref-moved-same-tree-counts 1 "$(sq_probe)"
+git -C "$SQ/remote.git" update-ref refs/heads/wip/build/3 "$SQ_WIP"
+t probe-counts-nothing-once-moved-back 0 "$(sq_probe)"
 mv "$SQ/remote.git" "$SQ/remote.away"
 t probe-remote-unreachable-counts-the-work 1 "$(sq_probe)"
 mv "$SQ/remote.away" "$SQ/remote.git"
@@ -1663,6 +1671,16 @@ echo "$SQ_STALE" >"$SQ/tmp/.crew-stop-hold"
 sq_release
 t release-non-holder-pidfile-kills-nothing 1 "$(kill -0 "$SQ_STALE" 2>/dev/null && echo 1 || echo 0)"
 t release-non-holder-pidfile-leaves-the-duty 1 "$(kill -0 "$SQ_DUTY" 2>/dev/null && echo 1 || echo 0)"
+# r5: ...nor a pidfile naming an unrelated `sleep` — alive, a holder's name,
+# the lock held, but not by it (it has no fd on the lock): the probe takes no
+# borrowed hold (its own fails: busy), and the release kills nothing.
+echo "$SQ_SLEEPER" >"$SQ/tmp/.crew-stop-hold"
+SQ_P="$( ( cd "$SQ/home" && HOME="$SQ/home" DUTY_DIR="$SQ/home/duty" TMPDIR="$SQ/tmp" PROBE_FULL=1 PROBE_LOG_FROM=1 PROBE_HOLD_LOCK=1 bash "$ROOT/fleet-floor/server/probe.sh" </dev/null 2>/dev/null ) | sed -n 's/^::lockheld //p')"
+t probe-unrelated-sleep-with-the-lock-taken-is-unheld 0 "$SQ_P"
+echo "$SQ_SLEEPER" >"$SQ/tmp/.crew-stop-hold"
+sq_release
+t release-unrelated-sleep-with-the-lock-taken-kills-nothing 1 "$(kill -0 "$SQ_SLEEPER" 2>/dev/null && echo 1 || echo 0)"
+t release-unrelated-sleep-leaves-the-duty 1 "$(kill -0 "$SQ_DUTY" 2>/dev/null && echo 1 || echo 0)"
 kill "$SQ_DUTY" 2>/dev/null; pkill -f "flock -n $SQ/home/duty/.duty.lock sleep 30" 2>/dev/null
 kill "$SQ_STALE" "$SQ_SLEEPER" 2>/dev/null; wait "$SQ_STALE" "$SQ_SLEEPER" 2>/dev/null
 # Ignored files are not preserved, and what each tree drops is recorded.

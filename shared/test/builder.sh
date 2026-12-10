@@ -4321,6 +4321,28 @@ printf 'more\n' >"$P_WT/more.md"
 p_secret_case secret-merge
 t secret-evil-merge-refused 3 "$P_SEC_RC"
 t secret-evil-merge-named 1 "$(grep -c 'token-shaped content in: a.txt' <<<"$P_SEC_ERR")"
+# r5: EXAMPLE makes a placeholder only of AWS's documented example keys.
+_wt_token_fake "gh""p_$(p_rand 10)EXAMPLE$(p_rand 19)" && r1=SKIPPED || r1=refused
+t secret-r5-ghp-with-EXAMPLE-refused refused "$r1"
+# r5: only the unpushed range's messages are read: a pushed commit's message
+# is not flagged, and an unpushed merge commit's is.
+_p168_fixture secret-msg-pushed
+printf 'p\n' >"$P_WT/p.txt"; git -C "$P_WT" add p.txt
+git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm "old" -m "token: $P_GH_TOKEN"
+git -C "$P_WT" push -q origin "build/secret-msg-pushed" 2>/dev/null
+printf 'more\n' >"$P_WT/more.md"
+p_secret_case secret-msg-pushed
+t secret-pushed-commit-message-not-flagged 0 "$P_SEC_RC"
+_p168_fixture secret-msg-merge
+git -C "$P_WT" checkout -q -b side
+printf 's\n' >"$P_WT/s.txt"; git -C "$P_WT" add s.txt; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm side
+git -C "$P_WT" checkout -q "build/secret-msg-merge"
+printf 'b\n' >"$P_WT/b.txt"; git -C "$P_WT" add b.txt; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm main
+git -C "$P_WT" -c user.name=f -c user.email=f@x merge -q --no-ff side -m "merge side" -m "token: $P_GH_TOKEN" >/dev/null 2>&1
+printf 'more\n' >"$P_WT/more.md"
+p_secret_case secret-msg-merge
+t secret-merge-commit-message-refused 3 "$P_SEC_RC"
+t secret-merge-commit-message-named 1 "$(grep -c "token-shaped content in: commit message $(git -C "$P_WT" rev-parse HEAD | cut -c1-12)" <<<"$P_SEC_ERR")"
 # r4: a commit's message is published with it, and read.
 _p168_fixture secret-message
 printf 'm\n' >"$P_WT/m.txt"; git -C "$P_WT" add m.txt

@@ -112,17 +112,25 @@ sleep_note_drain() { # BOX DIRTYTREES LOCKHELD [STARTED_AT]
 }
 # sleep_hold_release_sh — the guest script that ends a stop's duty-lock hold
 # (${TMPDIR:-/tmp}/.crew-stop-hold). The pid is killed only when it is alive,
-# a holder's own (`sleep` or `flock`), and the lock really is held (#993 r4);
-# a stale pidfile is removed and nothing is killed.
+# a holder's own (`sleep` or `flock`), the lock really is held (#993 r4), and
+# this pid holds it: it keeps the lock file open (#993 r5). A stale pidfile is
+# removed and nothing is killed.
 sleep_hold_release_sh() {
   # shellcheck disable=SC2016  # expands inside the box
   printf '%s\n' 'f="${TMPDIR:-/tmp}/.crew-stop-hold"; dlock="${DUTY_DIR:-$HOME/duty}/.duty.lock"
 pid="$(cat "$f" 2>/dev/null)"
 case "$pid" in ""|*[!0-9]*) pid="" ;; esac
+mine=0
 if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
   c="$(cat "/proc/$pid/comm" 2>/dev/null || ps -o comm= -p "$pid" 2>/dev/null)"
-  case "$c" in sleep|flock) command -v flock >/dev/null 2>&1 && ! flock -n "$dlock" true 2>/dev/null && kill "$pid" 2>/dev/null ;; esac
+  lk="$(readlink -f "$dlock" 2>/dev/null)"
+  case "$c" in sleep|flock)
+    if [ -n "$lk" ] && command -v flock >/dev/null 2>&1 && ! flock -n "$dlock" true 2>/dev/null; then
+      for fd in "/proc/$pid/fd/"*; do [ "$(readlink "$fd" 2>/dev/null)" = "$lk" ] && mine=1; done
+    fi ;;
+  esac
 fi
+[ "$mine" = 1 ] && kill "$pid" 2>/dev/null
 rm -f "$f"'
 }
 
