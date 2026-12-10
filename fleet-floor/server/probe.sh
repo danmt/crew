@@ -342,7 +342,52 @@ echo "::logend"
 #
 # A file whose last line has no newline gets one, so `::fileend` never lands
 # on the same line as the file's last byte.
+#
+# PROBE_HOLD_LOCK=1 (a drain right before a stop, #993 r2) takes the box's
+# duty lock FIRST and keeps it, in a process of its own, until the stop ends
+# the guest (or PROBE_HOLD_S, 300s, passes): no duty can start between what
+# this reads and the stop, so a clean count here is still true at the stop.
+# `::lockheld 1` says it was taken; 0 that a duty held it (or no flock), and
+# the host proves nothing from this drain. A hold already standing (the
+# preservation's, handed on to this drain, #993 r3) is reused, never replaced:
+# its holder keeps the lock, and its pidfile is the one way to release it.
 if [ "${PROBE_FULL:-0}" = 1 ]; then
+  if [ "${PROBE_HOLD_LOCK:-0}" = 1 ]; then
+    held=0
+    hold="${TMPDIR:-/tmp}/.crew-stop-hold"
+    # A pidfile alone proves nothing (#993 r4, r5): its pid must be alive, a
+    # holder's own (`sleep` or `flock`), the lock must really be held, and
+    # held by THIS pid — it keeps the lock file open (the probe's holder on
+    # fd 3, the preservation's on fd 9). No /proc to read: not a hold.
+    hold_live() {
+      local pid c lk fd
+      pid="$(cat "$hold" 2>/dev/null)"
+      case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+      kill -0 "$pid" 2>/dev/null || return 1
+      c="$(cat "/proc/$pid/comm" 2>/dev/null || ps -o comm= -p "$pid" 2>/dev/null)"
+      case "$c" in sleep|flock) ;; *) return 1 ;; esac
+      command -v flock >/dev/null 2>&1 && ! flock -n "$DUTY_DIR/.duty.lock" true 2>/dev/null || return 1
+      lk="$(readlink -f "$DUTY_DIR/.duty.lock" 2>/dev/null)" && [ -n "$lk" ] || return 1
+      for fd in "/proc/$pid/fd/"*; do
+        [ "$(readlink "$fd" 2>/dev/null)" = "$lk" ] && return 0
+      done
+      return 1
+    }
+    if hold_live; then
+      held=1
+    elif command -v flock >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1; then
+      rm -f "$hold" 2>/dev/null || :
+      # shellcheck disable=SC2016  # $$ is the holder's own pid
+      setsid flock -n "$DUTY_DIR/.duty.lock" sh -c 'echo $$ >"$1"; exec sleep "$2"' _ "$hold" "${PROBE_HOLD_S:-300}" \
+        </dev/null >/dev/null 2>&1 &
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -s "$hold" ] && { held=1; break; }
+        kill -0 "$!" 2>/dev/null || break
+        sleep 0.2
+      done
+    fi
+    emit lockheld "$held"
+  fi
   probe_file() { # NAME PATH
     echo "::filestart $1"
     tr -d '\r' <"$2" 2>/dev/null || :
@@ -360,11 +405,94 @@ if [ "${PROBE_FULL:-0}" = 1 ]; then
             "$DUTY_DIR"/.identity "$DUTY_DIR"/.idle-ticks \
             "$DUTY_DIR"/.handoff-* "$DUTY_DIR"/.wait-* "$DUTY_DIR"/.session-continue.* \
             "$DUTY_DIR"/.release-* "$DUTY_DIR"/.panel-sized-* \
-            "$DUTY_DIR"/.memory-pending "$DUTY_DIR"/.mentions-since; do
+            "$DUTY_DIR"/.memory-pending "$DUTY_DIR"/.mentions-since \
+            "$DUTY_DIR"/.trim-owed "$DUTY_DIR"/.sleep-preserved; do
     [ -f "$sf" ] || continue
     statefiles="$statefiles ${sf##*/}"
   done
   emit statefiles "${statefiles# }"
+  # Work held nowhere else (#993): in every worktree under trees/ and clone
+  # under work/, uncommitted or untracked changes, a git operation in
+  # progress, or a HEAD (on a branch or detached) with commits no remote ref
+  # has; and in each of their repositories, every stash entry and every local
+  # branch checked out nowhere that no remote ref has. A deep sleep restores
+  # the disk to its checkpoint, so the host sleeps a box straight from its
+  # last drain only when that drain counted none. -1 is "could not tell",
+  # which the host reads as dirty. shared/lib/host/sleep-preserve.sh pushes
+  # exactly what this counts.
+  # captured_on_remote WT — 0 when WT's uncommitted work is on a remote: a
+  # wip/ ref there holds its capture (the tree the preservation builds: a
+  # scratch index, add -A). The local tracking ref only says where to look
+  # (#993 r4): the remote is asked (`ls-remote`), and must still hold that
+  # very commit. Offline, an error, a ref gone or moved: the work counts.
+  captured_on_remote() { # WT
+    local idx tree ref sha r rest got
+    idx="$(mktemp "${TMPDIR:-/tmp}/probe-idx.XXXXXX" 2>/dev/null)" || return 1
+    if GIT_INDEX_FILE="$idx" git -C "$1" read-tree HEAD 2>/dev/null \
+       && GIT_INDEX_FILE="$idx" git -C "$1" add -A 2>/dev/null; then
+      tree="$(GIT_INDEX_FILE="$idx" git -C "$1" write-tree 2>/dev/null)"
+    fi
+    rm -f "$idx"
+    [ -n "${tree:-}" ] || return 1
+    while read -r ref sha; do
+      for r in $(git -C "$1" remote 2>/dev/null); do
+        rest="${ref#refs/remotes/"$r"/}"
+        [ "$rest" != "$ref" ] || continue
+        got="$(GIT_TERMINAL_PROMPT=0 timeout 30 git -C "$1" ls-remote "$r" "refs/heads/$rest" 2>/dev/null | awk 'NR==1{print $1}')"
+        [ -n "$got" ] && [ "$got" = "$sha" ] && return 0
+      done
+    done < <(git -C "$1" for-each-ref --format='%(refname) %(objectname) %(tree)' refs/remotes 2>/dev/null \
+      | awk -v t="$tree" '$1 ~ /\/wip\// && $3 == t { print $1, $2 }')
+    return 1
+  }
+  dirty=0
+  if command -v git >/dev/null 2>&1; then
+    commons=""
+    for wt in "$DUTY_DIR"/trees/*/* "$DUTY_DIR"/work/*; do
+      [ -e "$wt/.git" ] || continue
+      # Unknown, never 0: a repo whose common dir cannot be read would have
+      # its stash and loose branches go uncounted.
+      if ! c="$(cd "$wt" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || [ -z "$c" ]; then
+        dirty=-1; break
+      fi
+      case " $commons " in *" $c "*) ;; *) commons="$commons $c" ;; esac
+      if ! st="$(git -C "$wt" status --porcelain 2>/dev/null)"; then dirty=-1; break; fi
+      # Uncommitted work counts until a remote has it: a wip/ ref whose tree
+      # is this tree's capture, confirmed on the remote (captured_on_remote).
+      if [ -n "$st" ] && ! captured_on_remote "$wt"; then dirty=$((dirty + 1)); continue; fi
+      st=""
+      # A merge, rebase, cherry-pick or revert in progress is work in flight
+      # whatever the tree looks like.
+      for op in MERGE_HEAD rebase-merge rebase-apply CHERRY_PICK_HEAD REVERT_HEAD; do
+        # From inside the tree: --git-path may answer relative to it.
+        if (cd "$wt" 2>/dev/null && p="$(git rev-parse --git-path "$op" 2>/dev/null)" && [ -e "$p" ]); then st=op; break; fi
+      done
+      if [ -n "$st" ]; then dirty=$((dirty + 1)); continue; fi
+      if git -C "$wt" rev-parse -q --verify HEAD >/dev/null 2>&1 \
+         && [ -n "$(git -C "$wt" rev-list -1 HEAD --not --remotes 2>/dev/null || echo unknown)" ]; then
+        dirty=$((dirty + 1))
+      fi
+    done
+    if [ "$dirty" -ge 0 ]; then
+      for c in $commons; do
+        while read -r sha; do
+          [ -n "$sha" ] || continue
+          [ -z "$(git --git-dir="$c" rev-list -1 "$sha" --not --remotes 2>/dev/null || echo unknown)" ] || dirty=$((dirty + 1))
+        done <<EOF
+$(git --git-dir="$c" log -g --format=%H refs/stash 2>/dev/null)
+EOF
+        while read -r b where; do
+          { [ -n "$b" ] && [ -z "${where:-}" ]; } || continue
+          [ -z "$(git --git-dir="$c" rev-list -1 "refs/heads/$b" --not --remotes 2>/dev/null || echo unknown)" ] || dirty=$((dirty + 1))
+        done <<EOF
+$(git --git-dir="$c" for-each-ref --format='%(refname:short) %(worktreepath)' refs/heads 2>/dev/null)
+EOF
+      done
+    fi
+  elif [ -d "$DUTY_DIR/trees" ] || [ -d "$DUTY_DIR/work" ]; then
+    dirty=-1
+  fi
+  emit dirtytrees "$dirty"
   for name in $statefiles; do
     probe_file "$name" "$DUTY_DIR/$name"
   done

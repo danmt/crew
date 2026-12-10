@@ -997,7 +997,140 @@ policy:
 
 B1 here deletes snapshots only. Orphaned volumes and unused cached images are
 itemized by `pool-holders.sh` (below) and left for the operator to delete,
-because finding them needs root. B2 (deep sleep, D8) is #993's second part.
+because finding them needs root.
+
+**B2, deep sleep (D8).** A member idle past `DEEP_SLEEP_AFTER` (7 days; a
+roster line's `sleep=<n>d` or `sleep=<n>h` overrides it, and `sleep=never`,
+`sleep=0` or `DEEP_SLEEP_AFTER=0` turns it off for that member, warn-ahead
+sleeps included) is put into cold storage on every pass, at any level. The
+sleep puts the disk back to the checkpoint, so **nothing may live only on
+that disk first**:
+
+1. **Its memory and its work are somewhere else.** A drain counts the work
+   held nowhere else: in every worktree under `~/duty/trees` and clone under
+   `~/duty/work`, uncommitted or untracked changes, a git operation in
+   progress, a HEAD (on a branch or detached) with commits no remote ref has;
+   and in each repository, every stash entry and every local branch checked
+   out nowhere with commits no remote has (uncommitted work whose capture a
+   `wip/` ref holds does not count, but only once `git ls-remote` confirms
+   the remote still has that commit; offline, it counts). A drain
+   right before a stop also takes the box's duty lock (or reuses a hold
+   already standing) and keeps it until the stop ends the guest, so no duty
+   starts between the count and the stop; any failure to stop lets it go. If
+   the box's last stop was one crew made right after such a drain that
+   counted nothing, within 300s of the drain's start (the hold lasts a
+   minute longer), and the box has not started since (incus's
+   `last_used_at`), the store already has everything. Otherwise
+   (`crew down --force`, a host reboot, a crashed guest, a drain that counted
+   work), the box is **started** first. In the guest, every piece of that
+   work is pushed to a `wip/` ref, never forced, and recorded in
+   `~/duty/.sleep-preserved`. The preservation takes the duty lock and hands
+   it on, unbroken, to the drain and the stop: from the first tree read to
+   the stop no duty runs, and the drain must count nothing left. That start is not asked of the disk guard: it grows nothing, and
+   it is the way to the sleep that frees the disk. It is weighed against the
+   memory budget like any admission, though, and a host short of the room
+   skips the member this pass. If any step fails (a push, a secret, the
+   drain, work the drain still counts, a merge or rebase in progress in some
+   tree), the member is **not** slept, and the reason is said. A duty that
+   took the lock before the hold is a skip, not a failure: it is tried again
+   next pass. A failed member is not tried again for `DEEP_SLEEP_RETRY_AFTER` (24h), so a box that always fails
+   is neither booted every pass nor first in line every pass. The failure
+   does not count against the pass's cap, and the sentinel shows it as a
+   `sleep-failed` finding until a sleep of it lands.
+
+   **What is never preserved:**
+   - **Secrets.** A `wip/` ref goes to the bot's remote, often a public fork.
+     Every push is read first, for new secret-shaped paths (`.env*` other
+     than `.env.example`, `.env.sample` and `.env.template`; `.npmrc`,
+     `.netrc`, `.pypirc`, `.yarnrc.yml`, `.pgpass`, `*.tfvars`; keys,
+     certificates and keystores; `*credentials*`; anything under `.ssh/`,
+     `.aws/` or `.config/gh/`; `.docker/config.json`, `.kube/config`) and for
+     token-shaped added lines (GitHub, npm, Anthropic, OpenAI-style, Stripe,
+     Google, GitLab, Slack tokens and webhooks, AWS keys and secrets, npm and
+     docker auth values, private key blocks), commit messages included.
+     Binary files, files a `.gitattributes` marks `-diff` and textconv
+     drivers hide nothing. A value that is plainly a placeholder (one
+     character repeated, or a placeholder word as the whole value, such as
+     `xxxx…` or `changeme`) is not a token; a keyed value is weighed whole; there is no in-tree allow list, since a checkout holds
+     PR-written code. A hit is not pushed, and fails the preservation, so the
+     box does not sleep. The builder's release of a done worktree goes
+     through the same gate and keeps the tree.
+   - **Ignored files.** `.gitignore` says they are re-derivable
+     (`node_modules`, build output) or never to be pushed (a local `.env`),
+     and the restore drops them. What each tree drops is counted per
+     top-level entry in `~/duty/.sleep-preserved`.
+2. The store **holds** its memory, the same hold a reset takes.
+3. While the box is stopped (read again just before), its disk goes back to
+   its own `armed` checkpoint. On btrfs that re-clones the instance from the
+   snapshot, copy-on-write, so every block written since the cut goes back to
+   the pool.
+4. A record under `<state>/sleep/asleep/<box>` says since when and why.
+
+The box itself is kept. Removing the instance would free nothing more,
+because the checkpoint it would be re-cloned from has to stay and holds the
+same blocks. It would also destroy the snapshots the keep list protects.
+
+A member sleeps only if all of these hold: it is on duty, its box is stopped,
+it is not a chair, it has no work in this very pass (a candidate is left be),
+its `armed` checkpoint passes the reset's own checks (the label is there, and
+the version recorded beside it is a version and not stale), its store holds
+its memory, and no reset write-back is owed. Idleness counts from the latest
+of: its newest session in the store, its last wake, and the first pass that
+saw it. A per-box lock under `<state>/sleep/lock/` keeps a sleep and a start
+of the same box from crossing: the tick's admission and `crew start` wait
+for it, and the floor's starts are refused while it is held.
+
+**Past the warn mark** the longest-idle members sleep first, ahead of their
+own threshold, down to `DEEP_SLEEP_WARN_AFTER` (24h). These warn-ahead sleeps
+stop once the pool reads back under the mark's margin. A `sleep=never` line is
+named and kept, and so is a member deep sleep is off for. At most `DEEP_SLEEP_PER_PASS` (2) members sleep per pass. This
+runs **ahead of the B1 prune**: a sleep loses nothing but ignored files,
+while a prune deletes a rollback point. A sleep only shrinks a disk, so it also runs at critical and
+on a blind pool.
+
+**Waking needs no separate decision.** The tick reads the board for a sleeper
+as for any stopped member. The host pass admits at most
+`DEEP_SLEEP_WAKES_PER_PASS` (1) sleepers per pass, so a fleet that wakes all at
+once is spread out. A sleeper's stored waits and due release cuts are read
+like any stopped member's (its store copy was drained just before it slept),
+so it is woken for them on time. Once the guest answers, and before its first
+duty:
+
+1. its pool credentials go back;
+2. its memory is written back from the store under its duty lock. This is the
+   reset's own write-back. The checkpoint carries `.memory-pending`, so the
+   box's cron holds until it is done. The write-back applies only while that
+   marker still stands. A box whose own duty already ran past the marker's
+   grace ran from its checkpoint, without its memory. What it has is not
+   derived from the store's, so the store's copy stays authoritative and
+   held:
+   - its trees are pushed as `wip/` refs;
+   - its `~/duty` state is set aside on the host under
+     `<state>/sleep/superseded/` (removed after 30 days, never while the
+     member is still diverged);
+   - it is stopped again, still asleep, and its wakes are held.
+
+   The sentinel opens `sleep-diverged`, which needs a human.
+   `crew disk restore-superseded <box> --yes` puts its disk back to `armed`
+   and wakes it with the store's memory. It fails closed: it refuses unless
+   the preservation's output proves every tree was pushed and the set-aside
+   `box-duty.tar` is a non-empty tar that lists, and without `--yes` it asks
+   (or, with no terminal, refuses).
+
+Only the tick's admission, `crew start` (the floor's Start) and `crew reset`
+wake a sleeper. Starts that would not write its memory back refuse one:
+`crew restart`, the floor's Restart and wake (both ask `crew disk gate`), and
+`crew upgrade`, which skips it. `crew up` leaves it asleep. A sleeper found
+running by some other route is finished by the next tick. A write-back that
+fails stops the box again, still asleep. A wake grows a disk, so at critical
+the host pass holds it and `crew start` refuses, like any other start.
+
+A sleeper shows as `deep-sleep` in `crew status`, with a `deep sleep:` line in
+`crew status <box>`. `crew host --json` lists sleepers under `asleep`, and each
+box carries `asleep`. Credentials set on the box since its checkpoint was cut,
+by anything other than the pool, cannot be carried across a sleep: they live
+only on the box's disk (#765), and a stopped box cannot be read. Re-cut with
+`crew reset --cut <box>` after such a change.
 
 A level clears only two points under its mark (critical at 90% holds until
 the pool reads under 88%), so a pool at the edge does not flap. A pool that
@@ -1058,8 +1191,44 @@ CLI's verbs ask the gate in-process and never fail open that way.
 `DISK_TRIM_HOURS` and before every snapshot crew cuts, so space a guest freed
 reaches the pool. At most two are trimmed per host pass, the longest untrimmed
 first; the rest are taken in the passes after. `crew disk trim <box>` trims one
-now. The trim after a box cleanup comes with that cleanup, in #993's second
-part.
+now.
+
+After a box cleanup, the engine writes `~/duty/.trim-owed` ("epoch bytes"),
+which reaches the store with every full pull (`probe.sh` carries it). A box whose `.trim-owed` is newer
+than its last trim is trimmed first, whether or not it is due.
+
+**Cleanup inside the box (A).** The engine cleans up what its own sessions
+leave behind:
+
+- **Review checkouts.** `review.txt` asks the session to remove
+  `review-<N>` after the verdict, and the tick already reclaims a *clean*
+  leftover. A *dirty* one, though, was moved to `kept-review-<N>-<sha>` and
+  kept for as long as it stayed dirty, along with its `node_modules` and build
+  output. This is the likeliest filler of the 35 GiB reviewer. Now every
+  reviewer tick removes a checkout that is done and **clean**: its PR is
+  closed or merged, the reviewer's verdict stands at the PR's current head, or
+  it is older than `REVIEW_WT_MAX_HOURS` (24). A done checkout that is
+  **dirty is never removed** (D3 stands). It is kept and said once, with its
+  size, so the operator can look at it and remove it by hand. A deep sleep
+  pushes its dirt to a `wip/` ref before the disk goes back. A live detached
+  run protects its repository's checkouts, and a git operation in progress
+  protects its own.
+- **Parked-run outputs.** A `run_detached` stamp and log that no park owns
+  (the session never declared one) and that is not running goes once it is
+  older than the same cap.
+- **Builder worktrees.** These go with their branch once its PR is merged or
+  closed (`_wt_release`, every tick, so a PR merged while the box was asleep
+  is caught on its first tick). `node_modules` and ignored build output go
+  with the tree.
+- **The daily reaper.** On top of transcripts and caches by last use, it now
+  covers bun's, pnpm's and yarn's stores, caps every cache root together at
+  `REAPER_CACHE_MAX_MB` (8192), least recently used first, and removes session
+  logs older than `REAPER_LOG_DAYS` (14). The cap evicts by unit: a cache
+  root's child, or, for one bigger than an eighth of the cap (pnpm's
+  `store/v3`, npm's `_cacache`, `ms-playwright`), its own children, down to
+  shards, packages or browser versions. It holds while a session is live,
+  while a detached run (a parked test run) may still be running, and on a root
+  whose atimes do not advance.
 
 **Visibility (C).** `crew disk` (and the disk block of `crew status`, `crew host`, and `crew host
 --json`, which the floor reads) shows the pool, its level, and the **gap**: pool
@@ -1080,7 +1249,11 @@ picks up snapshot sizes incus cannot give.
 
 The real-host drill is `sudo bash drill/disk-guard.sh [--trim-box <box>]`: it
 fills a 4GiB test pool through ok, warn and critical and checks the readings,
-the sentinel's findings and the held admission, then removes the pool.
+the sentinel's findings and the held admission, then removes the pool. Deep
+sleep has its own, `sudo bash drill/deep-sleep.sh --box <member>`: it puts a
+member to sleep, checks that its disk went back to `armed` and that its
+memory is held, wakes it, and checks that its memory is back before its first
+duty runs.
 
 ## Backups (#984)
 

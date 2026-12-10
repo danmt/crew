@@ -3484,6 +3484,14 @@ else
   r1=UNWIRED
 fi
 t wt-hygiene-block-calls-release wired "$r1"
+# #993 A: a released worktree's bytes (node_modules and build output go with
+# it — p168-ignored-only-* below proves ignored files leave with the tree) are
+# told to the host, read BEFORE the release and noted only when it succeeded.
+HYG="$(awk '/WORKTREE hygiene/,/^  fi$/' "$BMOD")"
+t wt-hygiene-measures-before-release 1 "$(awk '/wt_bytes="\$\(tree_bytes "\$wt_path"\)"/{m=NR} /_wt_release "\$dir"/{r=NR} END{print (m && r && m < r) ? 1 : 0}' <<<"$HYG")"
+t wt-hygiene-notes-trim-only-on-release 1 "$(grep -cE '^ +if _wt_release .*; then$' <<<"$HYG")"
+# shellcheck disable=SC2016  # the literal the module contains
+t wt-hygiene-notes-the-trim-owed 1 "$(grep -c 'trim_owed_note "\$wt_bytes"' <<<"$HYG")"
 # The PR the record goes on comes from the lookup that decided the branch was
 # done — one query, so the record can never name a different PR than the removal
 # was decided on, and the rare refusal path costs no second API call.
@@ -4125,6 +4133,253 @@ case "$P_RECFN" in *'"$BIN_DIR/post-once.sh"'*) r1=post_once ;; *) r1=RAW ;; esa
 t p168-record-uses-post-once post_once "$r1"
 t p168-record-never-posts-raw 0 \
   "$(printf '%s\n' "$P_RECFN" | grep -v '^[[:space:]]*#' | grep -c 'issues/.*comments')"
+
+# --- the secrets gate (#993 r2) ----------------------------------------------
+# A wip/ ref goes to the bot's remote, often a PUBLIC fork: nothing
+# secret-shaped is ever pushed. Each case: the push refused (no wip ref on the
+# bare remote), rc 3, the path named on stderr and the secret never printed.
+# Tokens are assembled at run time so this file holds no token shape itself.
+# Random, as a real one is: a run of one character is a placeholder and passes.
+p_rand() { head -c 400 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c "$1"; }
+P_GH_TOKEN="gh""p_$(p_rand 36)"
+P_NPM_TOKEN="np""m_$(p_rand 36)"
+p_secret_case() { # NAME -> sets P_SEC_RC P_SEC_ERR; P_WT already dirtied
+  P_SEC_RC=0
+  P_SEC_ERR="$(_wt_preserve "$P_WT" "build/$1" 2>&1 >/dev/null)" || P_SEC_RC=$?
+}
+_p168_fixture secret-env
+printf 'work\n' >"$P_WT/work.txt"
+printf 'GH_TOKEN=%s\n' "$P_GH_TOKEN" >"$P_WT/.env.local"
+p_secret_case secret-env
+t secret-env-local-refused 3 "$P_SEC_RC"
+t secret-env-local-nothing-pushed 0 "$(_p168_wip_refs "$P_BARE")"
+t secret-env-local-names-the-path 1 "$(grep -c 'secret-shaped path: .env.local' <<<"$P_SEC_ERR")"
+t secret-env-local-never-prints-it 0 "$(grep -c "$P_GH_TOKEN" <<<"$P_SEC_ERR")"
+_p168_fixture secret-npmrc
+printf '//registry.npmjs.org/:_authToken=%s\n' "$P_NPM_TOKEN" >"$P_WT/.npmrc"
+p_secret_case secret-npmrc
+t secret-npmrc-refused 3 "$P_SEC_RC"
+t secret-npmrc-nothing-pushed 0 "$(_p168_wip_refs "$P_BARE")"
+t secret-npmrc-names-the-path 1 "$(grep -c 'secret-shaped path: .npmrc' <<<"$P_SEC_ERR")"
+# The path half on its own: a secret-shaped file whose content has no token
+# shape (a password is not a pattern).
+_p168_fixture secret-pathonly
+printf 'DB_PASSWORD=hunter2\n' >"$P_WT/.env.production"
+p_secret_case secret-pathonly
+t secret-path-alone-refused 3 "$P_SEC_RC"
+t secret-path-alone-nothing-pushed 0 "$(_p168_wip_refs "$P_BARE")"
+t secret-path-alone-names-it 1 "$(grep -c 'secret-shaped path: .env.production' <<<"$P_SEC_ERR")"
+# The content half on its own: a token pasted into a TRACKED file whose name
+# is nothing special.
+_p168_fixture secret-pasted
+printf 'engine\ntoken: %s\n' "$P_GH_TOKEN" >"$P_WT/README.md"
+p_secret_case secret-pasted
+t secret-pasted-token-refused 3 "$P_SEC_RC"
+t secret-pasted-token-nothing-pushed 0 "$(_p168_wip_refs "$P_BARE")"
+t secret-pasted-token-names-the-file 1 "$(grep -c 'token-shaped content in: README.md' <<<"$P_SEC_ERR")"
+t secret-pasted-token-never-prints-it 0 "$(grep -c "$P_GH_TOKEN" <<<"$P_SEC_ERR")"
+# A private key block and an AWS key id, each in an ordinary file.
+_p168_fixture secret-key
+printf -- '-----BEGIN OPENSSH %s KEY-----\nabc\n' PRIVATE >"$P_WT/notes.txt"
+p_secret_case secret-key
+t secret-private-key-block-refused 3 "$P_SEC_RC"
+_p168_fixture secret-commit
+# Committed, not pushed: the capture's parent chain would carry it.
+printf 'k=%s\n' "$P_NPM_TOKEN" >"$P_WT/conf.txt"
+git -C "$P_WT" add conf.txt; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm conf
+printf 'more\n' >"$P_WT/more.txt"
+p_secret_case secret-commit
+t secret-in-an-unpushed-commit-refused 3 "$P_SEC_RC"
+t secret-in-an-unpushed-commit-names-it 1 "$(grep -c 'token-shaped content in: conf.txt' <<<"$P_SEC_ERR")"
+# What is not a secret still goes: an .env.example, and a doc that mentions a
+# token's prefix without a token's length.
+_p168_fixture secret-example
+printf 'GH_TOKEN=\n' >"$P_WT/.env.example"
+printf 'set GH_TOKEN=ghp_… in your shell\n' >"$P_WT/HOWTO.md"
+p_secret_case secret-example
+t secret-env-example-still-pushed 0 "$P_SEC_RC"
+t secret-env-example-on-the-remote 1 "$(_p168_wip_refs "$P_BARE")"
+t secret-env-example-carried ".env.example" "$(git -C "$P_BARE" ls-tree --name-only refs/heads/wip/build/secret-example -- .env.example)"
+# The builder's release path: refused for a secret, the tree is KEPT (never
+# forced), nothing recorded, and it says so once, path only.
+_p168_fixture secret-release
+printf 'GH_TOKEN=%s\n' "$P_GH_TOKEN" >"$P_WT/.env.local"
+P_LG="$P168/ledger-secret"
+P_SEC_LOG="$(log() { printf 'LOG %s\n' "$*"; }; _wt_release "$P_CLONE" o/r build/secret-release "$P_WT" 61 "$P_LG" 2>&1)" && r1=RELEASED || r1=kept
+t secret-release-keeps-the-tree kept "$r1"
+t secret-release-tree-still-there there "$([ -f "$P_WT/.env.local" ] && echo there || echo GONE)"
+t secret-release-pushes-nothing 0 "$(_p168_wip_refs "$P_BARE")"
+t secret-release-records-nothing 0 "$(grep -c 'o/r#61' "$P168_PO_CALLS")"
+t secret-release-says-why 1 "$(grep -c 'holds secret-shaped content (secret-shaped path: .env.local[;)]' <<<"$P_SEC_LOG")"
+t secret-release-never-prints-it 0 "$(grep -c "$P_GH_TOKEN" <<<"$P_SEC_LOG")"
+t secret-release-said-once 0 "$(log() { printf 'LOG %s\n' "$*"; }; _wt_release "$P_CLONE" o/r build/secret-release "$P_WT" 61 "$P_LG" 2>&1 | grep -c 'secret-shaped')"
+# r3: content git would not show as text is read all the same — a token in a
+# binary file, and in a text file a .gitattributes (itself in the capture)
+# marks -diff; and an added line that starts with "++ " is a line, not a
+# header.
+_p168_fixture secret-binary
+printf 'x\0y %s\0z' "$P_GH_TOKEN" >"$P_WT/blob.dat"
+p_secret_case secret-binary
+t secret-in-a-binary-file-refused 3 "$P_SEC_RC"
+t secret-in-a-binary-file-named 1 "$(grep -c 'token-shaped content in: blob.dat' <<<"$P_SEC_ERR")"
+_p168_fixture secret-nodiff
+printf '*.txt -diff\n' >"$P_WT/.gitattributes"; printf 'k %s\n' "$P_GH_TOKEN" >"$P_WT/notes.txt"
+p_secret_case secret-nodiff
+t secret-in-a-minus-diff-file-refused 3 "$P_SEC_RC"
+t secret-in-a-minus-diff-file-named 1 "$(grep -c 'token-shaped content in: notes.txt' <<<"$P_SEC_ERR")"
+_p168_fixture secret-plusplus
+printf '++ %s\n' "$P_GH_TOKEN" >"$P_WT/plus.md"
+p_secret_case secret-plusplus
+t secret-on-a-plusplus-line-refused 3 "$P_SEC_RC"
+# Placeholders pass: a run of one character, EXAMPLE, a word that merely has
+# "sk-" inside it. A real-looking one beside them is still refused.
+_p168_fixture secret-fakes
+printf 'GH_TOKEN=gh''p_%s\nAWS=AKI''AIOSFODNN7EXAMPLE\nrisk-assessmentwithaverylongidentifier01\nnpm_%s\n' \
+  "$(printf '0%.0s' $(seq 36))" "$(printf 'x%.0s' $(seq 36))" >"$P_WT/README.md"
+p_secret_case secret-fakes
+t secret-placeholders-pass 0 "$P_SEC_RC"
+_p168_fixture secret-fakes-and-real
+printf 'example: gh''p_%s\nreal: %s\n' "$(printf '0%.0s' $(seq 36))" "$P_GH_TOKEN" >"$P_WT/README.md"
+p_secret_case secret-fakes-and-real
+t secret-a-real-one-beside-a-placeholder-refused 3 "$P_SEC_RC"
+for P_TOK in "gh""p_000000000000000000000000000000000000" "AKI""AIOSFODNN7EXAMPLE" "sk-""XXXXXXXXXXXXXXXXXXXXXXXXXX" "sk-""your_token_here_for_the_demo" "gh""p_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"; do
+  _wt_token_fake "$P_TOK" && r1=fake || r1=REAL
+  t "secret-placeholder-${P_TOK:0:7}" fake "$r1"
+done
+_wt_token_fake "$P_GH_TOKEN" && r1=FAKE || r1=real
+t secret-a-random-ghp-is-real real "$r1"
+# r3: more shapes — tokens, keyed values, and paths.
+for P_LINE in "key=AI""za$(p_rand 35)" "sk_""live_$(p_rand 24)" "rk_""test_$(p_rand 24)" "glp""at-$(p_rand 20)" \
+  "https://hooks.slack"".com/services/T$(p_rand 8)/B$(p_rand 8)/$(p_rand 24)" "-----BEGIN ""PRIVATE KEY-----" "-----BEGIN EC ""PRIVATE KEY-----" \
+  "sk-""proj-$(p_rand 30)"; do
+  grep -qaE "$WT_TOKEN_RE" <<<"$P_LINE" && r1=token || r1=MISSED
+  t "secret-token-shape-r3-${P_LINE:0:9}" token "$r1"
+done
+for P_LINE in "aws_secret_access_key = $(p_rand 40)" "AWS_SECRET_ACCESS_KEY: \"$(p_rand 40)\"" "//registry.npmjs.org/:_authToken=$(p_rand 30)" \
+  "npmAuthToken: $(p_rand 30)" "_auth = $(p_rand 24)" '"auth": "'"$(p_rand 24)"'"' '{"auths":{"r.io":{"auth":"'"$(p_rand 24)"'=="}}}'; do
+  grep -qaiE "$WT_TOKEN_RE_I" <<<"$P_LINE" && r1=token || r1=MISSED
+  t "secret-keyed-shape-${P_LINE:0:12}" token "$r1"
+done
+# shellcheck disable=SC2016  # a literal ${…}, as an .npmrc holds it
+for P_LINE in '_authToken=${NPM_TOKEN}' '"auths": {}' 'aws_region = us-east-1' "the task-identifiersarelongerthantwentychars"; do
+  { grep -qaE "$WT_TOKEN_RE" <<<"$P_LINE" || grep -qaiE "$WT_TOKEN_RE_I" <<<"$P_LINE"; } && r1=FLAGGED || r1=fine
+  t "secret-not-a-shape-${P_LINE:0:12}" fine "$r1"
+done
+# r4: a keyed value is weighed whole, never cut inside, and the word list
+# makes a placeholder only as the whole body. Each line alone, through the
+# same check the gate uses.
+p_b64() { head -c "$1" /dev/urandom | base64 -w0; }
+for P_LINE in "_auth=$(p_b64 31)" "_password=\"$(p_b64 22)\"" "      \"auth\": \"$(p_b64 28)\"" \
+  "aws_secret_access_key = $(p_rand 37)/$(p_rand 2)" "gh""p_$(p_rand 14)fake$(p_rand 18)" \
+  "EXAMPLE_GH_TOKEN=gh""p_$(p_rand 36)" "# fake example: gh""p_$(p_rand 36)" \
+  "sk-""svcacct-$(p_rand 30)" "sk-""admin-$(p_rand 30)" "sk-""proj-$(p_rand 30)"; do
+  _wt_line_secret "$P_LINE" && r1=refused || r1=SKIPPED
+  t "secret-r4-real-${P_LINE:0:14}" refused "$r1"
+done
+for P_LINE in "gh""p_$(printf 'x%.0s' $(seq 36))" "_auth=xxxxxxxxxxxx" '_password=changeme' "_auth=$(printf 'A%.0s' $(seq 20))==" "AKI""AIOSFODNN7EXAMPLE"; do
+  _wt_line_secret "$P_LINE" && r1=REFUSED || r1=skipped
+  t "secret-r4-placeholder-${P_LINE:0:14}" skipped "$r1"
+done
+# ...200 random base64 values per keyed shape: none taken for a placeholder.
+P_MISS=0
+for _ in $(seq 200); do
+  for P_LINE in "_auth=$(p_b64 $((16 + RANDOM % 24)))" "\"auth\": \"$(p_b64 $((12 + RANDOM % 30)))\"" \
+    "aws_secret_access_key=$(p_b64 300 | tr -d '=' | head -c 40)"; do
+    _wt_line_secret "$P_LINE" || P_MISS=$((P_MISS + 1))
+  done
+done
+t secret-r4-random-keyed-values-never-skipped 0 "$P_MISS"
+# r4: through the gate — a padded base64 _auth in a TRACKED .npmrc (not a new
+# path: only the content half sees it).
+_p168_fixture secret-tracked-npmrc
+printf 'registry=https://registry.npmjs.org/\n' >"$P_WT/.npmrc"
+git -C "$P_WT" add .npmrc; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm npmrc
+git -C "$P_WT" push -q origin "build/secret-tracked-npmrc" 2>/dev/null
+printf '_auth=%s\n' "$(p_b64 31)" >>"$P_WT/.npmrc"
+p_secret_case secret-tracked-npmrc
+t secret-tracked-npmrc-refused 3 "$P_SEC_RC"
+t secret-tracked-npmrc-by-content 1 "$(grep -c 'token-shaped content in: .npmrc' <<<"$P_SEC_ERR")"
+# r4: a textconv driver the box configured cannot hide a committed token.
+_p168_fixture secret-textconv
+printf '*.txt diff=hide\n' >"$P_WT/.gitattributes"; printf 'k %s\n' "$P_GH_TOKEN" >"$P_WT/notes.txt"
+git -C "$P_WT" config diff.hide.textconv true
+git -C "$P_WT" add .gitattributes notes.txt; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm notes
+printf 'more\n' >"$P_WT/more.md"
+p_secret_case secret-textconv
+t secret-textconv-cannot-hide-it 3 "$P_SEC_RC"
+t secret-textconv-named 1 "$(grep -c 'token-shaped content in: notes.txt' <<<"$P_SEC_ERR")"
+# r4: an evil merge — the token is in the merge commit alone, in neither parent.
+_p168_fixture secret-merge
+git -C "$P_WT" checkout -q -b side
+printf 'side\n' >"$P_WT/a.txt"; git -C "$P_WT" add a.txt; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm side
+git -C "$P_WT" checkout -q "build/secret-merge"
+printf 'main\n' >"$P_WT/b.txt"; git -C "$P_WT" add b.txt; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm main
+git -C "$P_WT" -c user.name=f -c user.email=f@x merge -q --no-commit side >/dev/null 2>&1
+printf 'k %s\n' "$P_GH_TOKEN" >>"$P_WT/a.txt"; git -C "$P_WT" add a.txt
+git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm merged
+printf 'more\n' >"$P_WT/more.md"
+p_secret_case secret-merge
+t secret-evil-merge-refused 3 "$P_SEC_RC"
+t secret-evil-merge-named 1 "$(grep -c 'token-shaped content in: a.txt' <<<"$P_SEC_ERR")"
+# r5: EXAMPLE makes a placeholder only of AWS's documented example keys.
+_wt_token_fake "gh""p_$(p_rand 10)EXAMPLE$(p_rand 19)" && r1=SKIPPED || r1=refused
+t secret-r5-ghp-with-EXAMPLE-refused refused "$r1"
+# r5: only the unpushed range's messages are read: a pushed commit's message
+# is not flagged, and an unpushed merge commit's is.
+_p168_fixture secret-msg-pushed
+printf 'p\n' >"$P_WT/p.txt"; git -C "$P_WT" add p.txt
+git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm "old" -m "token: $P_GH_TOKEN"
+git -C "$P_WT" push -q origin "build/secret-msg-pushed" 2>/dev/null
+printf 'more\n' >"$P_WT/more.md"
+p_secret_case secret-msg-pushed
+t secret-pushed-commit-message-not-flagged 0 "$P_SEC_RC"
+_p168_fixture secret-msg-merge
+git -C "$P_WT" checkout -q -b side
+printf 's\n' >"$P_WT/s.txt"; git -C "$P_WT" add s.txt; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm side
+git -C "$P_WT" checkout -q "build/secret-msg-merge"
+printf 'b\n' >"$P_WT/b.txt"; git -C "$P_WT" add b.txt; git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm main
+git -C "$P_WT" -c user.name=f -c user.email=f@x merge -q --no-ff side -m "merge side" -m "token: $P_GH_TOKEN" >/dev/null 2>&1
+printf 'more\n' >"$P_WT/more.md"
+p_secret_case secret-msg-merge
+t secret-merge-commit-message-refused 3 "$P_SEC_RC"
+t secret-merge-commit-message-named 1 "$(grep -c "token-shaped content in: commit message $(git -C "$P_WT" rev-parse HEAD | cut -c1-12)" <<<"$P_SEC_ERR")"
+# r4: a commit's message is published with it, and read.
+_p168_fixture secret-message
+printf 'm\n' >"$P_WT/m.txt"; git -C "$P_WT" add m.txt
+git -C "$P_WT" -c user.name=f -c user.email=f@x commit -qm "wire it up" -m "token: $P_GH_TOKEN"
+printf 'more\n' >"$P_WT/more.md"
+p_secret_case secret-message
+t secret-in-a-commit-message-refused 3 "$P_SEC_RC"
+t secret-in-a-commit-message-named 1 "$(grep -c 'token-shaped content in: commit message [0-9a-f]\{12\}' <<<"$P_SEC_ERR")"
+t secret-in-a-commit-message-never-printed 0 "$(grep -c "$P_GH_TOKEN" <<<"$P_SEC_ERR")"
+
+# ...and the keyed ones through the gate itself: an AWS secret in a config.
+_p168_fixture secret-aws
+printf '[default]\naws_secret_access_key = %s\n' "$(p_rand 40)" >"$P_WT/settings.ini"
+p_secret_case secret-aws
+t secret-aws-secret-refused 3 "$P_SEC_RC"
+for P_SHAPE in .yarnrc.yml .docker/config.json prod.tfvars .pgpass .kube/config id_dsa app.jks release.keystore; do
+  _wt_secret_path "$P_SHAPE" && r1=secret || r1=MISSED
+  t "secret-shape-r3-$P_SHAPE" secret "$r1"
+done
+_p168_fixture secret-tfvars
+printf 'region = "eu"\n' >"$P_WT/prod.tfvars"
+p_secret_case secret-tfvars
+t secret-tfvars-path-refused 3 "$P_SEC_RC"
+
+# The shapes, one by one.
+for P_SHAPE in .env .env.production .envrc id_rsa id_ed25519.pub server.pem tls.key cert.p12 a.pfx .netrc .pypirc aws_credentials.json db.kdbx .git-credentials .ssh/config .aws/config .config/gh/hosts.yml sub/.npmrc; do
+  _wt_secret_path "$P_SHAPE" && r1=secret || r1=MISSED
+  t "secret-shape-$P_SHAPE" secret "$r1"
+done
+for P_SHAPE in .env.example .env.sample .env.template README.md src/env.ts keyboard.ts; do
+  _wt_secret_path "$P_SHAPE" && r1=FLAGGED || r1=fine
+  t "secret-shape-not-$P_SHAPE" fine "$r1"
+done
+for P_TOK in "gh""o_$(printf 'c%.0s' $(seq 30))" "github_""pat_$(printf 'd%.0s' $(seq 30))" "sk-""ant-api03-$(printf 'e%.0s' $(seq 20))" "sk-""$(printf 'f%.0s' $(seq 32))" "xox""b-1234567890-abcdef" "AKI""A$(printf 'G%.0s' $(seq 16))"; do
+  grep -qE "$WT_TOKEN_RE" <<<"x=$P_TOK" && r1=token || r1=MISSED
+  t "secret-token-shape-${P_TOK:0:6}" token "$r1"
+done
 
 BIN_DIR="$P168_BIN_SAVED"
 # --- wiring (#45/#17) --------------------------------------------------------

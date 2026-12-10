@@ -100,7 +100,7 @@ tmp="$(mktemp)"; GITHUB_OUTPUT="$tmp" "$PLAN" --all >/dev/null; t plan-writes-gi
 # The store's module and the pause shell plan the suites that drive them
 # through the CLI, not the floor's alone (#763 round 5).
 out="$(plan fleet-floor/server/floor/store.py)"
-t plan-the-store-plans-its-cli-suites "bus,cli-lifecycle,cli-reset,cli-store,floor-no-browser,host-sched,host-tick" "$(suites_of "$out")"
+t plan-the-store-plans-its-cli-suites "bus,cli-disk,cli-lifecycle,cli-reset,cli-store,floor-no-browser,host-sched,host-tick" "$(suites_of "$out")"
 out="$(plan shared/lib/host/pause.sh)"
 t plan-the-pause-shell-plans-its-callers "cli-lifecycle,cli-reset,floor-no-browser,host-tick" "$(suites_of "$out")"
 out="$(plan fleet-floor/server/floor/roster.py)"

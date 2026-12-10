@@ -272,6 +272,18 @@ disk_trim() {
   return "$rc"
 }
 
+# disk_trim_owed BOX FLEET — the epoch of BOX's engine's last cleanup that
+# freed space (its ~/duty/.trim-owed, "epoch bytes", as its fleet's store last
+# pulled it), or nothing.
+disk_trim_owed() {
+  local dir="" id d v
+  while IFS=$'\t' read -r id d; do [ "$id" != "$2" ] || dir="$d"; done < <(sched_fleets)
+  [ -n "$dir" ] || return 0
+  v="$(CONFIG_DIR="$dir" store_py state --box "$1" --name .trim-owed 2>/dev/null | head -1 | awk '{print $1}')"
+  [[ "$v" =~ ^[0-9]+$ ]] && echo "$v"
+  return 0
+}
+
 # disk_trim_due BOX — rc 0 when BOX's last trim is older than DISK_TRIM_HOURS
 # (0 turns the schedule off), or it has none.
 disk_trim_due() {
@@ -513,14 +525,21 @@ disk_guard_pass() {
     DISK_LEVEL=critical; DISK_PCT="?"
     echo "disk: pool $(disk_pool_name) cannot be read — HELD at critical since $(disk_level_held_since), its last reading, until it reads back under or the operator releases it (crew disk release)"
   fi
-  # The due members, the longest untrimmed first (never trimmed: 0).
-  local at queue=""
-  while read -r b _f _r; do
+  # The due members, the longest untrimmed first (never trimmed: 0). A box
+  # whose engine cleaned up since its last trim (its `.trim-owed`, #993 A)
+  # goes first, due or not: what it freed reaches the pool only by a trim.
+  local at queue="" owed fl
+  while read -r b fl _r; do
     [ -n "$b" ] || continue
-    [ "$(box_state "$b")" = running ] || continue
-    disk_trim_due "$b" || continue
+    [ "$(box_state "$b" </dev/null)" = running ] || continue
     read -r at _ <<<"$(disk_trim_last "$b")"
     [[ "${at:-}" =~ ^[0-9]+$ ]] || at=0
+    owed="$(disk_trim_owed "$b" "$fl" </dev/null)"
+    if [ -n "$owed" ] && [ "$owed" -gt "$at" ]; then
+      queue="${queue}0 $b"$'\n'
+      continue
+    fi
+    disk_trim_due "$b" || continue
     queue="$queue$at $b"$'\n'
   done <<<"$(disk_members)"
   while read -r at b; do
@@ -532,6 +551,18 @@ disk_guard_pass() {
     disk_trim "$b" || true
   done <<<"$(sort -n -k1,1 <<<"$queue")"
   [ "$due" -le "$trims" ] || echo "  $((due - trims)) more trim(s) due — taken in the next passes, $DISK_TRIMS_PER_PASS at a time"
+  # Deep sleep (#993 B2), every pass and at every level, a blind one too: a
+  # member idle past its threshold, and past the warn mark the longest idle
+  # first. Ahead of the prune: a sleep loses nothing, a prune a rollback point.
+  sleep_pass "$dry" "$DISK_LEVEL"
+  if [ "$SLEEP_SLEPT" -gt 0 ] && [ -n "${t:-}" ]; then
+    read -r t u p <<<"$(disk_pool_read || true)"
+    if [ -n "${t:-}" ]; then
+      read -r DISK_LEVEL DISK_PCT <<<"$(disk_level "$u" "$t" "$DISK_LEVEL")"
+      [ "$dry" -eq 1 ] || disk_level_record "$DISK_LEVEL" "$DISK_PCT"
+      echo "  $SLEEP_SLEPT member(s) deep-slept: the pool reads ${DISK_PCT}% now — ${DISK_LEVEL^^}"
+    fi
+  fi
   if [ -n "${t:-}" ] && { [ "$DISK_LEVEL" = warn ] || [ "$DISK_LEVEL" = critical ]; }; then
     while read -r b _f _r; do
       [ -n "$b" ] || continue

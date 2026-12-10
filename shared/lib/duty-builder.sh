@@ -1151,6 +1151,188 @@ _wt_commit() { # $1=path $2=tree $3=parent $4=message -> commit sha
     commit-tree "$2" -p "$3" -m "$4" 2>/dev/null
 }
 
+# --- the secrets gate (#993 r2, r3) ------------------------------------------
+#
+# A wip/ ref goes to the bot's remote, and that is often a PUBLIC fork. The
+# capture is `add -A` filtered only by .gitignore, so an untracked .env.local
+# or .npmrc not in it would ride along. Before any push, what the push would
+# publish is read twice:
+#
+#   - its NEW paths (untracked, or added since HEAD) against the shapes
+#     secrets live in (_wt_secret_path), and
+#   - every added line, binary files and files a .gitattributes marks -diff
+#     included (--text, no textconv, no attributes file of the box's), against
+#     the shapes tokens take: WT_TOKEN_RE, and WT_TOKEN_RE_I for the ones
+#     keyed by a name (an AWS secret, an npm auth value, a docker auth). The
+#     shapes are anchored on their prefix and need the length a real one has,
+#     so a doc saying "ghp_…" is not one, and a value that is plainly a
+#     placeholder (one or two distinct characters after the prefix, or
+#     EXAMPLE, fake, dummy, xxxx, placeholder, redacted, sample in it) is
+#     skipped (_wt_token_fake).
+#
+# There is no in-tree allow list, by design: a review checkout holds code a
+# PR wrote, and a file in it could exempt itself.
+#
+# A hit is never pushed: the preservation fails, which is what keeps the
+# builder's release from forcing the tree away and a deep sleep from taking
+# the box. The hit is named by PATH only — the secret itself is never printed.
+WT_TOKEN_RE='gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{36}|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}|[sr]k_(live|test)_[0-9A-Za-z]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
+# The shapes keyed by a name, read case-insensitively. Each is `name, then the
+# value`, and the value is always the LAST parenthesised group: that group is
+# what the placeholder test weighs, whole — never a cut inside it (#993 r4).
+WT_KEYED_RES=(
+  'aws[A-Za-z0-9_.-]{0,30}["'"'"']?[[:space:]]*[=:][[:space:]]*["'"'"']?([A-Za-z0-9/+]{40})([^A-Za-z0-9/+]|$)'
+  '(_authtoken|npmauthtoken|_auth|_password)["'"'"']?[[:space:]]*[=:][[:space:]]*["'"'"']?([^[:space:]"'"'"'$]{8,})'
+  '"auths"[[:space:]]*:[[:space:]]*\{.*"auth"[[:space:]]*:[[:space:]]*"([A-Za-z0-9+/=]{8,})"'
+  '"auth"[[:space:]]*:[[:space:]]*"([A-Za-z0-9+/=]{8,})"'
+)
+WT_TOKEN_RE_I="$(IFS='|'; printf '%s' "${WT_KEYED_RES[*]}")"
+
+# _wt_secret_path PATH — 0 when PATH (repo-relative) is a place secrets live.
+_wt_secret_path() {
+  local p="${1,,}" b
+  b="${p##*/}"
+  case "/$p" in */.ssh/*|*/.aws/*|*/.config/gh/*|*/.docker/config.json|*/.kube/config) return 0 ;; esac
+  case "$b" in
+    .env.example|.env.sample|.env.template) return 1 ;;
+    .env*|*.pem|*.key|*.p12|*.pfx|*.jks|*.keystore|id_rsa*|id_dsa*|id_ed25519*|id_ecdsa*|.npmrc|.yarnrc.yml|.netrc|.pypirc|.pgpass|*.tfvars|*credentials*|*.kdbx) return 0 ;;
+  esac
+  return 1
+}
+
+# _wt_placeholder_word BODY — 0 when BODY is, whole, a placeholder word.
+_wt_placeholder_word() {
+  local b="${1,,}"
+  [[ "$b" =~ ^(x+|fake|example|dummy|placeholder|changeme|redacted|your[_-]?(token|key|secret)[_a-z]*)$ ]]
+}
+
+# _wt_token_fake MATCH — 0 when a prefix-shaped MATCH (WT_TOKEN_RE) is plainly
+# a placeholder. Its body (after the prefix) weighs: one or two distinct
+# characters (`ghp_000…`, `sk-XXXX…`), a placeholder word as the whole body,
+# or one of AWS's documented example keys (`AKIA` + 9 + `EXAMPLE`). A word merely inside a random body never
+# makes it fake, and a private key block never is one.
+_wt_token_fake() {
+  local v="$1"
+  case "$v" in *PRIVATE\ KEY*) return 1 ;; esac
+  # AWS's documented example keys (AKIA…EXAMPLE), and only those (#993 r5).
+  [[ "$1" =~ AKIA[0-9A-Z]{9}EXAMPLE ]] && return 0
+  v="$(printf '%s' "$v" | sed -E 's/^[^A-Za-z0-9]+//; s/^(gh[pousr]_|github_pat_|npm_|sk-ant-(api[0-9]+-)?|sk-|[sr]k_(live|test)_|xox[baprs]-|glpat-|AKIA|AIza|hooks\.slack\.com\/services\/)//')"
+  _wt_placeholder_word "$v" && return 0
+  [ "$(printf '%s' "$v" | tr -d '_=+/-' | fold -w1 | sort -u | wc -l)" -le 2 ]
+}
+
+# _wt_value_fake VALUE — 0 when a keyed VALUE (the value group of a
+# WT_KEYED_RES shape, whole) is plainly a placeholder: empty, one character
+# repeated (base64 padding aside), or a placeholder word as the whole value.
+# No distinct-character count: a real base64 value can look plain.
+_wt_value_fake() {
+  local v="$1"
+  while [ "${v%=}" != "$v" ]; do v="${v%=}"; done # trailing padding only
+  [ -n "$v" ] || return 0
+  _wt_placeholder_word "$v" && return 0
+  [ "$(printf '%s' "$v" | fold -w1 | sort -u | wc -l)" -le 1 ]
+}
+
+# _wt_line_secret LINE — 0 when LINE holds a token that is not plainly a
+# placeholder. Each match is weighed on its own: one real token on a line is
+# a hit, whatever placeholder or label sits beside it.
+_wt_line_secret() {
+  local line="$1" m rest re matched
+  while IFS= read -r m; do
+    [ -n "$m" ] || continue
+    _wt_token_fake "$m" || return 0
+  done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$line")
+  local had_nocase=0
+  shopt -q nocasematch && had_nocase=1
+  shopt -s nocasematch
+  for re in "${WT_KEYED_RES[@]}"; do
+    rest="$line"
+    while [[ "$rest" =~ $re ]]; do
+      # The value group is the last one that matched something; the AWS
+      # shape's trailing group is its delimiter, so take the one before.
+      case "$re" in aws*) m="${BASH_REMATCH[1]}" ;; *) m="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}" ;; esac
+      matched="${BASH_REMATCH[0]}" # the check below runs its own =~
+      if ! _wt_value_fake "$m"; then
+        [ "$had_nocase" -eq 1 ] || shopt -u nocasematch
+        return 0
+      fi
+      rest="${rest#*"$matched"}"
+    done
+  done
+  [ "$had_nocase" -eq 1 ] || shopt -u nocasematch
+  return 1
+}
+
+# _wt_scan_tagged FILE — FILE holds `TAG<tab>LINE` lines; prints each TAG
+# with a line that holds a real token, once.
+_wt_scan_tagged() {
+  local f line
+  { LC_ALL=C grep -aE -- "	.*($WT_TOKEN_RE)" "$1"; LC_ALL=C grep -aiE -- "	.*($WT_TOKEN_RE_I)" "$1"; } 2>/dev/null \
+    | sort -u | while IFS=$'\t' read -r f line; do
+        _wt_line_secret "$line" && printf '%s\n' "$f"
+      done | sort -u
+}
+
+# _wt_secret_hits PATH SPEC… — what a push from PATH would publish, read for
+# secrets. A SPEC is `A..B` (the diff between two trees or commits) or
+# `log:SHA` (every commit of SHA no remote ref has, merges against their first
+# parent, so a stash's index and untracked commits are read too). Prints one
+# line per hit, naming the path and never the content; prints "unscanned …"
+# and counts as a hit when git could not answer. rc 0 hits (said) · 1 clean.
+_wt_secret_hits() {
+  local path="$1" spec hits="" names f line m tagged; shift
+  # The box's own attributes and textconv never decide what is read.
+  local -a g=(git -C "$path" -c core.quotepath=off -c core.attributesFile=/dev/null)
+  for spec in "$@"; do
+    local -a range=()
+    case "$spec" in
+      log:*) range=(log --no-renames --diff-merges=first-parent --format= "${spec#log:}" --not --remotes) ;;
+      *..*) range=(diff-tree -r --no-renames "${spec%%..*}" "${spec#*..}") ;;
+      *) continue ;;
+    esac
+    if ! names="$("${g[@]}" "${range[@]}" --diff-filter=A --name-only 2>/dev/null)"; then
+      hits="${hits}unscanned: git could not list what $spec adds"$'\n'; continue
+    fi
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      ! _wt_secret_path "$f" || hits="${hits}secret-shaped path: $f"$'\n'
+    done <<<"$names"
+    # Every added line, tagged with its file. A `+++ ` line is a file header
+    # only inside a file's header block (from `diff --git` to its first
+    # `@@`), so an added line that itself starts with "++ " is still read.
+    tagged="$(mktemp "${TMPDIR:-/tmp}/wt-secret.XXXXXX")" || { hits="${hits}unscanned: no scratch file"$'\n'; continue; }
+    if ! (set -o pipefail; "${g[@]}" "${range[@]}" -p --text --no-textconv --no-color --no-ext-diff 2>/dev/null \
+      | LC_ALL=C awk '/^diff --git /{ h = 1; next }
+             h && /^\+\+\+ /{ f = substr($0, 5); sub(/^b\//, "", f); next }
+             h && /^@@/{ h = 0; next }
+             h { next }
+             /^\+/{ print f "\t" substr($0, 2) }' >"$tagged"); then
+      rm -f "$tagged"; hits="${hits}unscanned: git could not read what $spec adds"$'\n'; continue
+    fi
+    while IFS= read -r f; do
+      [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
+    done < <(_wt_scan_tagged "$tagged")
+    # A commit's message is published with it: read it too (#993 r4).
+    case "$spec" in
+      log:*)
+        local sha
+        : >"$tagged"
+        while IFS= read -r sha; do
+          [ -n "$sha" ] || continue
+          "${g[@]}" log -1 --format=%B "$sha" 2>/dev/null | sed "s/^/commit message ${sha:0:12}	/" >>"$tagged"
+        done < <("${g[@]}" rev-list "${spec#log:}" --not --remotes 2>/dev/null)
+        while IFS= read -r f; do
+          [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
+        done < <(_wt_scan_tagged "$tagged")
+        ;;
+    esac
+    rm -f "$tagged"
+  done
+  [ -n "$hits" ] || return 1
+  printf '%s' "$hits" | sort -u
+  return 0
+}
+
 # _wt_preserve PATH BRANCH — capture PATH's uncommitted content and push it as
 # `wip/BRANCH`. Prints "<remote> <ref> <sha> <url> <staged-sha-or-dash>" and
 # returns 0 ONLY once the remote has it; every other path returns nonzero, which
@@ -1186,6 +1368,15 @@ _wt_preserve() {
   rm -f "$idx"
   [ -n "${tree:-}" ] || return 1
   idx_tree="$(_wt_index_tree "$path")" || return 1
+  # Never publish a secret (#993 r2): the capture, the staged snapshot and the
+  # commits under them no remote has are what this push would carry. A hit
+  # fails the preservation — no push, so no force — and goes to stderr, path
+  # only. rc 3 says "refused for a secret" to a caller that tells them apart.
+  local secret_hits
+  if secret_hits="$(_wt_secret_hits "$path" "$head_tree..$tree" "$head_tree..$idx_tree" "log:$head")"; then
+    printf 'secret: %s\n' "${secret_hits//$'\n'/; }" >&2
+    return 3
+  fi
   # The staged snapshot earns its own commit only where it holds something the
   # other two do not: equal to HEAD's tree it is nothing, equal to the capture
   # it is already the tip, and a duplicate commit for either would be noise in
@@ -1354,12 +1545,14 @@ _wt_record() {
 # ref) and retries the record.
 _wt_release() {
   local dir="$1" repo="$2" branch="$3" path="$4" pr="$5" ledger="$6"
-  local preserved remote ref sha url staged staged_note=""
+  local preserved remote ref sha url staged staged_note="" errf secret
   if git -C "$dir" worktree remove "$path" 2>/dev/null; then
     git -C "$dir" branch -D "$branch" 2>/dev/null || true
     return 0
   fi
-  if preserved="$(_wt_preserve "$path" "$branch")"; then
+  errf="$(mktemp "${TMPDIR:-/tmp}/wt-preserve-err.XXXXXX" 2>/dev/null)" || errf=/dev/null
+  if preserved="$(_wt_preserve "$path" "$branch" 2>"$errf")"; then
+    [ "$errf" = /dev/null ] || rm -f "$errf"
     read -r remote ref sha url staged <<<"$preserved"
     # The line has to be enough on its own: whoever reads it a week later is
     # not holding this box, and the worktree it names is gone.
@@ -1387,6 +1580,14 @@ _wt_release() {
     fi
     _wt_say_once "$ledger" "force-survived:$repo:$branch@$sha" \
       "$repo: $path survived a forced removal after $ref was pushed; leaving it — the work is on $remote either way"
+    return 1
+  fi
+  secret="$(sed -n 's/^secret: //p' "$errf" 2>/dev/null | head -1)"
+  [ "$errf" = /dev/null ] || rm -f "$errf"
+  if [ -n "$secret" ]; then
+    # Never published (#993 r2): the tree stays, said once per (tree, finding).
+    _wt_say_once "$ledger" "secret:$repo:$branch:$(printf '%s' "$secret" | cksum | cut -d' ' -f1)" \
+      "$repo: $path holds secret-shaped content ($secret) — its uncommitted work was NOT pushed and the worktree is kept; move the secret out of the tree (or into .gitignore) and the next tick preserves and removes it"
     return 1
   fi
   # No push, no force: today's behaviour, said once per (worktree, dirt).
@@ -3382,7 +3583,7 @@ _builder_repo() {
   # so the newest is the one the worktree was last living under. ---
   if [ -d "$dir/.git" ]; then
     git -C "$dir" worktree prune 2>/dev/null || true
-    local wt_branch wt_path wt_prs pr_states pr_num
+    local wt_branch wt_path wt_prs pr_states pr_num wt_bytes
     while read -r wt_branch wt_path; do
       [ -z "$wt_branch" ] && continue
       wt_prs="$(gh pr list -R "$R" --author "$ME" --head "$wt_branch" \
@@ -3397,7 +3598,13 @@ _builder_repo() {
         *)
           pr_num="$(printf '%s' "$wt_prs" | jq -r 'max_by(.number).number // empty' 2>/dev/null)"
           log "$R: $wt_branch is done ($pr_states) — removing worktree $wt_path"
-          _wt_release "$dir" "$R" "$wt_branch" "$wt_path" "$pr_num" "$DUTY_DIR/.seen-wt-dirty" || true
+          # Whatever the tree holds goes with it — node_modules and build
+          # output included (`git worktree remove` deletes ignored files) —
+          # and the host is told there is space to trim back (#993 A).
+          wt_bytes="$(tree_bytes "$wt_path")"
+          if _wt_release "$dir" "$R" "$wt_branch" "$wt_path" "$pr_num" "$DUTY_DIR/.seen-wt-dirty"; then
+            trim_owed_note "$wt_bytes"
+          fi
           git -C "$dir" worktree prune 2>/dev/null || true
           ;;
       esac

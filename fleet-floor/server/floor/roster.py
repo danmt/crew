@@ -182,9 +182,13 @@ def read_roster():
                     model = next((t[len("model="):] for t in rest if t.startswith("model=")), "")
                     # A `size=<spec>` token (#922): the member's box size.
                     size = next((t[len("size="):] for t in rest if t.startswith("size=")), "")
-                    frm = next((t for t in rest if not t.startswith(("creds=", "model=", "size="))), "")
+                    # A `sleep=<n>d|<n>h|never` token (#993): when the member
+                    # deep-sleeps; the host's sleep.sh is its reader.
+                    sleep = next((t[len("sleep="):] for t in rest if t.startswith("sleep=")), "")
+                    frm = next((t for t in rest if not t.startswith(("creds=", "model=", "size=", "sleep="))), "")
                     out.append({"box": parts[0], "agent": parts[1], "room": parts[2],
-                                "from": frm, "creds": creds, "model": model, "size": size})
+                                "from": frm, "creds": creds, "model": model, "size": size,
+                                "sleep": sleep})
     except OSError as e:
         log("cannot read roster: %s" % e)
     return out
@@ -218,6 +222,7 @@ RE_CREDS = re.compile(r"^(gh|agent):[A-Za-z0-9][A-Za-z0-9._-]{0,63}(,(gh|agent):
 # A member's size (#922): a preset, or <cpu>/<memory>/<disk> — the CLI's own
 # rule (shared/lib/host/size.sh size_resolve), so a line the console saves is
 # one `crew new` and `crew resize` read.
+RE_SLEEP = re.compile(r"^(never|0|[1-9][0-9]{0,3}d|[1-9][0-9]{0,4}h)$")
 RE_SIZE = re.compile(r"^(s|m|l|xl|[1-9][0-9]{0,3}/[1-9][0-9]{0,6}(MiB|GiB|TiB)/[1-9][0-9]{0,6}(MiB|GiB|TiB))$")
 ROSTER_JOURNAL = os.path.join(CONFIG_DIR, ".roster-journal.log")
 _ROSTER_LOCK = threading.Lock()
@@ -330,6 +335,14 @@ def _roster_validate(members, before=None):
         creds = str(m.get("creds", "") or "").strip()
         model = str(m.get("model", "") or "").strip()
         size = str(m.get("size", "") or "").strip()
+        # A save that does not carry `sleep` at all keeps the line's token
+        # (#993 r1): the editors that predate it write every member without
+        # one, and a save from them must not wake a `sleep=never` member's
+        # policy back to the host's default. An explicit "" clears it.
+        if "sleep" in m:
+            sleep = str(m.get("sleep") or "").strip()
+        else:
+            sleep = str(((before or {}).get(box) or {}).get("sleep", "") or "").strip()
         if not RE_BOX.match(box):
             return None, ("box name %r is refused: lowercase letters, digits and hyphens, "
                           "a letter first, 63 at most (incus's own rule)" % box)
@@ -366,8 +379,11 @@ def _roster_validate(members, before=None):
         if size and not RE_SIZE.match(size):
             return None, ("box %s: size %r is not a size (s, m, l, xl, or <cpu>/<memory>/<disk> "
                           "like 6/12GiB/80GiB)" % (box, size))
+        if sleep and not RE_SLEEP.match(sleep):
+            return None, ("box %s: sleep %r is not a deep-sleep threshold (7d, 36h, 0 or never)"
+                          % (box, sleep))
         clean.append({"box": box, "agent": agent, "room": ",".join(rr), "from": frm,
-                      "creds": creds, "model": model, "size": size})
+                      "creds": creds, "model": model, "size": size, "sleep": sleep})
     if not clean:
         return None, ("a roster names at least one member — remove boxes one at a time; "
                       "an empty fleet is a definition to retire by hand")
@@ -410,11 +426,12 @@ def _roster_format(clean):
     """The member lines, aligned."""
     wb = max([len(m["box"]) for m in clean] + [12])
     wa = max([len(m["agent"]) for m in clean] + [6])
-    return {m["box"]: "%-*s %-*s %s%s%s%s%s" % (wb, m["box"], wa, m["agent"], m["room"],
+    return {m["box"]: "%-*s %-*s %s%s%s%s%s%s" % (wb, m["box"], wa, m["agent"], m["room"],
                                             ("  " + m["from"]) if m["from"] else "",
                                             ("  creds=" + m["creds"]) if m.get("creds") else "",
                                             ("  model=" + m["model"]) if m.get("model") else "",
-                                            ("  size=" + m["size"]) if m.get("size") else "")
+                                            ("  size=" + m["size"]) if m.get("size") else "",
+                                            ("  sleep=" + m["sleep"]) if m.get("sleep") else "")
             for m in clean}
 
 
