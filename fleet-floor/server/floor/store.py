@@ -1606,6 +1606,24 @@ def main(argv=None):
         for line in reversed(run):
             print(line)
         return 0
+    if verb == "last-session":
+        # When the member last did work (#993, deep sleep): the end of its
+        # newest stored session, as ISO. Nothing stored is rc 1 and nothing
+        # printed — the host then counts its idleness from what it saw itself.
+        box = _arg(argv, "--box")
+        if not box:
+            raise SystemExit("store.py last-session: --box is required")
+        if not os.path.exists(store_path()):
+            return 1
+        conn = connect(readonly=True)
+        try:
+            row = conn.execute("SELECT MAX(ts_end) FROM sessions WHERE box=?", (box,)).fetchone()
+        finally:
+            conn.close()
+        if not row or not row[0]:
+            return 1
+        print(row[0])
+        return 0
     if verb == "sessions-count":
         box, kind = _arg(argv, "--box"), _arg(argv, "--kind")
         since = _arg(argv, "--since", "24h")

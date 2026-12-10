@@ -290,6 +290,156 @@ review_cleanup_mutation_copies() { # $1=review-worktree parent $2=repo
   return 0
 }
 
+# --- Done review checkouts and parked-run outputs (#993 A) ---------------------
+#
+# What filled the 35 GiB reviewer, read off the code paths (the host was not
+# readable from where this was written):
+#   * review.txt asks the SESSION to remove its review-<N> checkout after the
+#     verdict. A session that forgets leaves a full checkout. The tick's
+#     reclaim above takes a CLEAN one back on the next tick — but a DIRTY one
+#     (a test output the repo does not ignore, a scratch file) is moved to
+#     kept-review-<N>-<sha> and preserved where it stands for as long as it is
+#     dirty: forever, with everything under it (node_modules, build output).
+#   * run_detached writes a stamp and a log per long command; a park consumes
+#     them, but a run that was never declared as a park (a malformed
+#     declaration, a session that died) is owned by nothing, and its log stays.
+# The prompt's instruction stays; the ENGINE now enforces it. A checkout is
+# DONE when its PR is closed or merged, when this reviewer's verdict stands at
+# the PR's current head, or when it is older than REVIEW_WT_MAX_HOURS — and a
+# done checkout that is CLEAN is removed. A done checkout that is DIRTY is
+# never removed here (D3 stands: a dirty review checkout is not deleted): it
+# is kept, and said once in .review-dirty-said's ledger, so the operator sees
+# what holds the disk. Only its parked-run outputs go. A deep sleep pushes
+# such a tree's dirt to a wip/ ref before the disk goes back (#993 r1). A
+# live detached run protects a checkout of its repository exactly as it does
+# for the reclaim, and so does a git operation in progress.
+REVIEW_WT_MAX_HOURS_DEFAULT=24
+REVIEW_RECLAIM_LOOKUPS_DEFAULT=10
+
+# _review_pr_done REPO N — why REPO#N's checkout is done ("its PR is closed",
+# "its PR is merged", "its verdict stands at the head"), or nothing (open and
+# owed, or unreadable: an unreadable PR is not a done one).
+_review_pr_done() {
+  local repo="$1" n="$2" row state merged head verdicts
+  row="$(gh api "repos/$repo/pulls/$n" --jq '"\(.state) \(.merged) \(.head.sha)"' 2>/dev/null)" || return 0
+  read -r state merged head <<<"$row"
+  case "$state" in
+    closed) [ "$merged" = true ] && echo "its PR is merged" || echo "its PR is closed"; return 0 ;;
+    open) ;;
+    *) return 0 ;;
+  esac
+  [ -n "${ME:-}" ] && [ -n "$head" ] || return 0
+  verdicts="$(gh api "repos/$repo/pulls/$n/reviews" --paginate \
+    --jq ".[] | select(.user.login == \"$ME\") | \"\(.commit_id) \(.state)\"" 2>/dev/null)" || return 0
+  if grep -qE "^$head (APPROVED|CHANGES_REQUESTED)$" <<<"$verdicts"; then
+    echo "its verdict stands at the head"
+  fi
+  return 0
+}
+
+# _review_release_checkout CAND COMMON REPO N HEAD WHY — a done checkout:
+# removed when clean, kept and said (once) when dirty. rc 0 when it is gone.
+_review_release_checkout() {
+  local cand="$1" common_dir="$2" repo="$3" n="$4" head="$5" why="$6" ledger id
+  if git --git-dir="$common_dir" worktree remove "$cand" >/dev/null 2>&1; then
+    log "review: removed review checkout $cand ($repo#$n at ${head:0:12}): $why"
+    return 0
+  fi
+  ledger="$DUTY_DIR/.review-dirty-said"
+  id="$repo#$n@${head:0:12} $cand"
+  if ! grep -qxF -- "$id" "$ledger" 2>/dev/null; then
+    printf '%s\n' "$id" >>"$ledger" 2>/dev/null || true
+    warn "review: $cand is done ($why) but DIRTY — kept, never force-removed; it holds $(tree_bytes "$cand") bytes. Look at it (git -C $cand status) and remove it by hand once nothing in it is wanted"
+  fi
+  return 1
+}
+
+# _review_prune_detached_outputs MAX_S — parked-run outputs nothing owns: a
+# run that is not running, whose subject holds no park, older than MAX_S.
+# The bytes freed come back in REVIEW_PRUNED_BYTES, not on stdout: every
+# report here is a `log` line, and log writes to stdout, so a caller that
+# captured stdout would swallow them.
+_review_prune_detached_outputs() {
+  local max_s="$1" now stamp repo pr head digest park age freed=0 log_f
+  now="$(date +%s)"
+  while IFS= read -r -d '' stamp; do
+    repo="$(_detached_field "$stamp" repo)"
+    pr="$(_detached_field "$stamp" pr)"
+    head="$(_detached_field "$stamp" head)"
+    digest="$(_detached_field "$stamp" digest)"
+    _detached_valid_subject "$repo" "$pr" "$head" || continue
+    _detached_valid_digest "$digest" || continue
+    detached_run_read "$repo" "$pr" "$head" "$digest" >/dev/null
+    [ "$DETACHED_RUN_STATE" != running ] || continue
+    park="$(_review_park_path "$repo" "$pr" "$head")"
+    [ ! -f "$park" ] || continue
+    age=$((now - $(stat -c %Y "$stamp" 2>/dev/null || echo "$now")))
+    [ "$age" -ge "$max_s" ] || continue
+    log_f="$(_detached_run_dir "$repo" "$pr" "$head")/$digest.log"
+    freed=$((freed + $(tree_bytes "$log_f") + $(tree_bytes "$stamp")))
+    detached_run_abandon "$repo" "$pr" "$head" "$digest"
+    log "review: removed the parked-run output nothing owns: $repo#$pr@${head:0:12} $digest ($((age / 3600))h old, no park)"
+  done < <(find "$DUTY_DIR/.detached-runs" -type f -name '*.stamp' -print0 2>/dev/null)
+  find "$DUTY_DIR/.detached-runs" -mindepth 1 -type d -empty -delete 2>/dev/null || true
+  REVIEW_PRUNED_BYTES="$freed"
+}
+
+# review_reclaim_done_checkouts — run every reviewer tick, after the sessions.
+review_reclaim_done_checkouts() {
+  local max_h max_s lookups=0 cap parent cand base n top head git_dir common_dir
+  local repo why age bytes freed=0 now
+  max_h="${REVIEW_WT_MAX_HOURS:-$REVIEW_WT_MAX_HOURS_DEFAULT}"
+  [[ "$max_h" =~ ^[1-9][0-9]{0,3}$ ]] || { warn "review: REVIEW_WT_MAX_HOURS=$max_h is not a whole number of hours; using $REVIEW_WT_MAX_HOURS_DEFAULT"; max_h="$REVIEW_WT_MAX_HOURS_DEFAULT"; }
+  cap="${REVIEW_RECLAIM_LOOKUPS:-$REVIEW_RECLAIM_LOOKUPS_DEFAULT}"
+  [[ "$cap" =~ ^[0-9]{1,3}$ ]] || cap="$REVIEW_RECLAIM_LOOKUPS_DEFAULT"
+  max_s=$((max_h * 3600)); now="$(date +%s)"
+  for parent in "$TREES_DIR"/*/; do
+    parent="${parent%/}"
+    if [ ! -d "$parent" ] || [ -L "$parent" ]; then continue; fi
+    while IFS= read -r -d '' cand; do
+      base="${cand##*/}"
+      case "$base" in
+        review-[0-9]*) n="${base#review-}" ;;
+        kept-review-[0-9]*) n="${base#kept-review-}"; n="${n%%-*}" ;;
+        *) continue ;;
+      esac
+      [[ "$n" =~ ^[0-9]+$ ]] || continue
+      cand="$(cd "$cand" 2>/dev/null && pwd -P)" || continue
+      top="$(git -C "$cand" rev-parse --show-toplevel 2>/dev/null || true)"
+      [ "$top" = "$cand" ] || continue
+      # A branch checkout is builder state, never a review throwaway.
+      ! git -C "$cand" symbolic-ref -q HEAD >/dev/null 2>&1 || continue
+      head="$(git -C "$cand" rev-parse HEAD 2>/dev/null || true)"
+      git_dir="$(git -C "$cand" rev-parse --absolute-git-dir 2>/dev/null || true)"
+      common_dir="$(_review_common_dir "$cand" || true)"
+      if [ -z "$head" ] || [ -z "$git_dir" ] || [ -z "$common_dir" ]; then continue; fi
+      _review_git_operation_in_progress "$git_dir" && continue
+      if _review_detached_run_protects "$cand"; then continue; fi
+      repo="$(_review_remote_repo "$cand")" || continue
+      why=""
+      age=$((now - $(stat -c %Y "$cand/.git" 2>/dev/null || echo "$now")))
+      if [ "$age" -ge "$max_s" ]; then
+        why="older than ${max_h}h ($((age / 3600))h)"
+      elif [ "$lookups" -lt "$cap" ]; then
+        lookups=$((lookups + 1))
+        why="$(_review_pr_done "$repo" "$n")"
+      fi
+      [ -n "$why" ] || continue
+      bytes="$(tree_bytes "$cand")"
+      if _review_release_checkout "$cand" "$common_dir" "$repo" "$n" "$head" "$why"; then
+        freed=$((freed + bytes))
+      fi
+    done < <(find "$parent" -mindepth 1 -maxdepth 1 -type d \( -name 'review-*' -o -name 'kept-review-*' \) -print0 2>/dev/null)
+  done
+  REVIEW_PRUNED_BYTES=0; _review_prune_detached_outputs "$max_s"; bytes="$REVIEW_PRUNED_BYTES"
+  freed=$((freed + ${bytes:-0}))
+  if [ "$freed" -gt 0 ]; then
+    log "review: done checkouts and parked-run outputs freed $freed bytes — the host trims this box next (.trim-owed)"
+    trim_owed_note "$freed"
+  fi
+  return 0
+}
+
 # Repos where I author an open PR — read off the sweep's own pulls pages at
 # zero extra API cost (claude-bot's cast#143 fix). Consumed by duty-builder.
 REVIEW_MY_PR_REPOS=""
@@ -641,6 +791,8 @@ $(printf '%s' "$page" | jq -r --arg me "$ME" --arg sr "$SR" \
     printf '' | report_suppressed_if_complete "$sweep_complete" \
       "$DUTY_DIR/.suppressed-review" "review"
     log "review: no outstanding review requests anywhere"
+    # The quiet tick is when done checkouts are likeliest to be lying about.
+    review_reclaim_done_checkouts
     return 0
   fi
 
@@ -883,4 +1035,8 @@ $key $updated"
     SRa="${ap%#*}"; Na="${ap##*#}"
     _mark_addressing "$SRa" "$Na"
   done
+
+  # Done checkouts and parked-run outputs go, whatever the session did with
+  # them (#993 A): after this tick's verdicts, so a verdict just landed counts.
+  review_reclaim_done_checkouts
 }

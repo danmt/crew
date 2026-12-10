@@ -244,6 +244,9 @@ sched_host_pass() {
   local decisions="$run/decisions"; : >"$decisions"
   # The disk guard (#993) first: the trims and prunes it owes, and the level
   # this pass admits under.
+  # A member that is a candidate this pass has work: the deep sleep inside
+  # the guard leaves it be (#993 r1).
+  SLEEP_SKIP_BOXES="$(cut -f3 "$run/candidates" 2>/dev/null || true)"
   disk_guard_pass "$dry"
   echo "host: memory $(size_human "$amem") of $(size_human "$budget") awake ($arun boxes) · cpu $acpu of $cpub${cap:+ · at most $cap boxes}"
 
@@ -259,7 +262,7 @@ sched_host_pass() {
 
   # Greedy: the best remaining candidate, admitted or held, then the next.
   local -a LEFT=("${!C[@]}")
-  local pos=0
+  local pos=0 sleepers_woken=0
   while [ "${#LEFT[@]}" -gt 0 ]; do
     best=""; bkey=""
     for i in "${LEFT[@]}"; do
@@ -278,6 +281,10 @@ sched_host_pass() {
     [ "$frun" -ge "$crun" ] || frun="$crun"
     if [ -n "$(disk_admission_hold)" ]; then
       why_held="$(disk_admission_hold)"   # past the critical mark: every candidate, chairs too
+    elif sleep_is_asleep "$cb" && sleep_diverged "$cb"; then
+      why_held="deep sleep: its last wake found it had run without its memory — held until the operator runs crew disk restore-superseded $cb"
+    elif sleep_is_asleep "$cb" && [ -n "$(sleep_wakes_held "$sleepers_woken")" ]; then
+      why_held="$(sleep_wakes_held "$sleepers_woken")"   # a fleet of sleepers waking at once (#993)
     elif sched_is_chair "$cf"; then
       why_held=""   # a chair's slot is reserved
     elif [ "$frun" -ge "$ccap" ]; then
@@ -294,7 +301,7 @@ sched_host_pass() {
       why_held="the host has $(size_human "$(host_mem_bytes available)") available, short of $(size_human "$cmem") and its reserve"
     fi
     # Not enough room on resources: stop idle boxes ranked clearly below.
-    if [ -n "$why_held" ] && [ "$DISK_LEVEL" != critical ] && ! sched_is_chair "$cf" && [ "$frun" -lt "$ccap" ]; then
+    if [ -n "$why_held" ] && [ "$DISK_LEVEL" != critical ] && [ "${why_held#deep sleep:}" = "$why_held" ] && ! sched_is_chair "$cf" && [ "$frun" -lt "$ccap" ]; then
       local need=0
       [ $((amem + cmem)) -le "$budget" ] || need=$((amem + cmem - budget))
       if [ "$need" -gt 0 ] || { [ -n "$cap" ] && [ "$arun" -ge "$cap" ]; }; then
@@ -324,6 +331,7 @@ sched_host_pass() {
     amem=$((amem + cmem)); acpu=$((acpu + ccpu)); arun=$((arun + 1))
     FMEM[$cf]=$(( ${FMEM[$cf]:-0} + cmem )); FRUN[$cf]=$(( frun + 1 ))
     SCHED_STARTED=$((SCHED_STARTED + 1))
+    ! sleep_is_asleep "$cb" || sleepers_woken=$((sleepers_woken + 1))
     sched_decision "$decisions" "$cb" "$cf" "$cwhy" "$ccls" "$cpr" "$eff" "$waited" admitted "" "$pos" "$cmem"
     if [ "$dry" -eq 1 ]; then
       echo "  $cb: starting why=$cwhy"
@@ -393,6 +401,33 @@ sched_host_has() {
   [ "$avail" -gt 0 ] || return 0
   reserve="$(size_bytes "$(policy_value HOST_MEMORY_RESERVE)" 2>/dev/null || echo 0)"
   [ "$avail" -ge $(( $1 + reserve )) ]
+}
+
+# sched_start_fits BOX DIR — rc 0 when starting BOX outside the admission
+# (a deep sleep's start to drain it, #993 r2) keeps the host inside what the
+# admission holds every candidate to: the memory budget, the host cap, and
+# memory the host has available beyond its reserve. Otherwise prints why.
+sched_start_fits() {
+  local box="$1" dir="$2" amem=0 arun=0 line mem need budget cap
+  budget="$(policy_memory_budget)"
+  cap="$(policy_value HOST_MAX_RUNNING)"
+  while read -r line; do
+    [ -n "$line" ] || continue
+    read -r _ _ _ _ mem _ <<<"$line"
+    amem=$((amem + ${mem:-0})); arun=$((arun + 1))
+  done < <(sched_awake </dev/null)
+  read -r _ need <<<"$(sched_weight "$dir" "$box" stopped </dev/null)"
+  case "${need:-}" in ''|*[!0-9]*) need=0 ;; esac
+  if [ -n "$cap" ] && [ "$arun" -ge "$cap" ]; then
+    echo "host cap: $arun of $cap boxes running across the host's fleets"; return 1
+  fi
+  if [ $((amem + need)) -gt "$budget" ]; then
+    echo "memory: $(size_human "$amem") of $(size_human "$budget") awake, it needs $(size_human "$need")"; return 1
+  fi
+  if ! sched_host_has "$need"; then
+    echo "the host has $(size_human "$(host_mem_bytes available)") available, short of $(size_human "$need") and its reserve"; return 1
+  fi
+  return 0
 }
 
 # sched_make_room NEED CLASS PRIO FOR STAY DRY AWAKE… — stop idle awake boxes

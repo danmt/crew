@@ -204,3 +204,34 @@ validate_sha() {
     *) [ "${#1}" -eq 40 ] ;;
   esac
 }
+
+# trim_owed_note BYTES — a cleanup on this box freed BYTES (#993 A). The space
+# reaches the host's pool only once the guest discards the freed blocks, and
+# that takes root (`fstrim -av`), which the host has and the engine does not.
+# So the engine says so: `$DUTY_DIR/.trim-owed` holds "epoch bytes": when the
+# last cleanup freed space, and every byte freed so far. It rides to the host's store
+# with every pull. The host's disk guard trims a box whose `.trim-owed` is
+# newer than its last trim first, ahead of the schedule. Zero or unreadable
+# bytes write nothing: there is nothing to give back.
+trim_owed_note() {
+  local bytes="${1:-0}" f _prev_at prev_bytes tmp
+  [[ "$bytes" =~ ^[0-9]+$ ]] && [ "$bytes" -gt 0 ] || return 0
+  f="$DUTY_DIR/.trim-owed"
+  [ ! -r "$f" ] || read -r _prev_at prev_bytes <"$f" 2>/dev/null || true
+  [[ "${prev_bytes:-}" =~ ^[0-9]+$ ]] || prev_bytes=0
+  tmp="$f.tmp.$$"
+  if printf '%s %s\n' "$(date +%s)" "$((prev_bytes + bytes))" >"$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+  else
+    rm -f "$tmp" 2>/dev/null
+  fi
+  return 0
+}
+
+# tree_bytes PATH — apparent size of PATH in bytes, or 0: what a cleanup is
+# about to free, read before it goes.
+tree_bytes() {
+  local b
+  b="$(LC_ALL=C du -sb -- "$1" 2>/dev/null | cut -f1)"
+  [[ "$b" =~ ^[0-9]+$ ]] && echo "$b" || echo 0
+}
