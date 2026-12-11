@@ -280,12 +280,15 @@ MECHSVC_WATCH='sd=$1; digest=$2; shift 2
 "$@" >"$sd/last-wake.log" 2>&1 </dev/null
 rc=$?
 printf "%s\n" "$rc" >"$sd/last-wake.rc"
-if [ "$rc" -eq 0 ]; then
-  printf "%s\n" "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures" "$sd/gave-up"
-else
-  n=0; read -r c _ <"$sd/wake.failures" 2>/dev/null && [[ "$c" =~ ^[0-9]+$ ]] && n=$c
-  printf "%s %s\n" "$((n + 1))" "$(date +%s)" >"$sd/wake.failures"
-fi
+{
+  flock -w 30 9
+  if [ "$rc" -eq 0 ]; then
+    printf "%s\n" "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures" "$sd/gave-up"
+  else
+    n=0; read -r c _ <"$sd/wake.failures" 2>/dev/null && [[ "$c" =~ ^[0-9]+$ ]] && n=$c
+    printf "%s %s\n" "$((n + 1))" "$(date +%s)" >"$sd/wake.failures"
+  fi
+} 9>>"$sd/.failures.lock"
 exit "$rc"'
 
 # The backoff after failed wakes: the waits after the 1st, 2nd, 3rd...
@@ -311,7 +314,11 @@ mechsvc_failures() {
 }
 
 # mechsvc_clear_failures SD — a person's word: the count and the give-up gone.
-mechsvc_clear_failures() { rm -f "$1/wake.failures" "$1/gave-up"; }
+# Under service/.failures.lock, as every write of them is: a retry landing
+# while a tick decides is never undone by that tick.
+mechsvc_clear_failures() {
+  { flock -w 30 9 || return 1; rm -f "$1/wake.failures" "$1/gave-up"; } 9>>"$1/.failures.lock"
+}
 
 # mechsvc_backoff SD — nothing when a wake may run now; else why not:
 # `wait <epoch it may>` or `gave-up <count>`.
@@ -374,7 +381,11 @@ mechsvc_pass() {
   case "$backoff" in
     gave-up*)
       # Said where a person looks: Needs you lists this file (floor/queue.py).
-      [ -e "$sd/gave-up" ] || printf '%s %s\n' "${backoff#gave-up }" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$sd/gave-up"
+      # Written under the lock, and only if it still holds there: a retry
+      # (Needs you's Dismiss) that cleared the count meanwhile wins.
+      if ! { flock -w 30 9 && case "$(mechsvc_backoff "$sd")" in gave-up*) [ -e "$sd/gave-up" ] || printf '%s %s\n' "${backoff#gave-up }" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$sd/gave-up" ;; *) false ;; esac; } 9>>"$sd/.failures.lock"; then
+        echo "  mechanic service: its failed wakes were cleared meanwhile (crew mechanic service retry) — woken on the next tick"; return 0
+      fi
       echo "  mechanic service: GAVE UP after ${backoff#gave-up } failed wakes in a row — NO MECHANIC ANSWERS $nums until a person clears it: crew mechanic service retry (its output: $sd/last-wake.log)"; return 0 ;;
     wait*) echo "  mechanic service: its last wake failed ($(mechsvc_failures "$sd" | cut -d' ' -f1) in a row) — $nums wait; backing off until $(date -u -d "@${backoff#wait }" +%H:%MZ)"; return 0 ;;
   esac

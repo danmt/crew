@@ -6045,6 +6045,9 @@ tick_run() { # DRY_RUN
     echo "  the mechanic service in $svc_box cannot be woken ($svc_broken) — the mechanic box answers meanwhile"
     svc_box=""
   fi
+  # A box re-staged for it (below) is marked so, once; the marks go once the
+  # service can be woken again (or is off), so a later breakage re-stages.
+  [ "$fleet_id" != mechanic ] || [ -n "$svc_broken" ] || rm -f "$CONFIG_DIR"/service/restaged.*
   if [ -z "$run" ]; then
     run="$(sched_run_new)" || die "cannot create the host scheduler's run under $(sched_dir)"
     own_run=1
@@ -6066,13 +6069,19 @@ tick_run() { # DRY_RUN
       esac
       continue
     fi
-    # A mechanic box answering for a service that cannot (above), up: staged
-    # again now, so its own duty, told to stand down, answers again.
-    if [ -n "$svc_broken" ] && [ "$dry" -eq 0 ] && [ "$(box_state "$name")" = running ]; then
-      tick_restage "$name" >/dev/null || echo "  $name: could not be re-staged — its duty may still stand down"
-    fi
     roles="${roles//,/ }"
     intent="$(intent_of "$name")"
+    # A mechanic box answering for a service that cannot (above), up and on
+    # duty: staged again, once (service/restaged.<box>), so its own duty, told
+    # to stand down, answers again. A box held off is not touched.
+    if [ -n "$svc_broken" ] && [ "$dry" -eq 0 ] && [ "$intent" = on-duty ] \
+       && [ ! -e "$CONFIG_DIR/service/restaged.$name" ] && [ "$(box_state "$name")" = running ]; then
+      if tick_restage "$name" >/dev/null; then
+        mkdir -p "$CONFIG_DIR/service" && : >"$CONFIG_DIR/service/restaged.$name"
+      else
+        echo "  $name: could not be re-staged — its duty may still stand down"
+      fi
+    fi
     if [ "$intent" != on-duty ]; then
       # The operator's intent HOLDS (#898): nothing here starts the member,
       # and its board is not read for it. What is left for the tick is to

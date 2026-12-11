@@ -132,6 +132,16 @@ case "$*" in
 esac
 EOF
 chmod +x "$SHIM/systemctl"
+# flock: the real one; MS_RACE=FILE: the failures lock's first taker removes
+# FILE first (a retry that held the lock just before).
+cat >"$SHIM/flock" <<'EOF'
+#!/usr/bin/env bash
+if [ -n "${MS_RACE:-}" ] && [ "$*" = "-w 30 9" ] && [ ! -e "$MS_STATE/raced" ]; then
+  : >"$MS_STATE/raced"; rm -f "$MS_RACE"
+fi
+exec /usr/bin/flock "$@"
+EOF
+chmod +x "$SHIM/flock"
 export CREW_SYSTEMCTL="$SHIM/systemctl"
 export PATH="$SHIM:$PATH"
 capture() { OUT="$(bash "$CLI" "$@" 2>&1)"; RC=$?; [ -z "${MS_DEBUG:-}" ] || printf '### crew %s (rc %s)\n%s\n' "$*" "$RC" "$OUT" >>"$MS_DEBUG"; }
@@ -309,6 +319,22 @@ CREW_MECHANIC_WAKE_BACKOFF="0 0 0 0" capture tick
 wait_wake; wait_asleep
 t backoff-woken-after-a-retry 1 "$(grep -c '^  mechanic service: staged #5 #7 and woke it' <<<"$OUT")"
 t backoff-a-good-wake-clears-the-count 0 "$([ -e "$SVC/wake.failures" ] && echo 1 || echo 0)"
+# A good wake clears a give-up left behind too (the watcher, on rc 0).
+D7q="${D7/10:00:00Z/13:10:00Z}"; diags "[$D5,$D7q]"
+echo '5 2026-12-11T00:00:00Z' >"$SVC/gave-up"
+reset
+capture tick
+wait_wake; wait_asleep
+t backoff-a-good-wake-clears-a-give-up "0 0" "$(cat "$SVC/last-wake.rc") $([ -e "$SVC/gave-up" ] && echo 1 || echo 0)"
+# A retry (Needs you's Dismiss) landing while a tick decides to give up wins:
+# the flock shim clears the count as the tick takes the lock, as a retry that
+# held it first would; the tick writes no give-up after it.
+D7r2="${D7/10:00:00Z/13:20:00Z}"; diags "[$D5,$D7r2]"
+printf '5 %s\n' "$(( $(date +%s) - 86400 ))" >"$SVC/wake.failures"; rm -f "$SVC/gave-up"
+reset
+rm -f "$STATE/raced"
+MS_RACE="$SVC/wake.failures" capture tick
+t backoff-a-retry-meanwhile-wins "0 1" "$([ -e "$SVC/gave-up" ] && echo 1 || echo 0) $(grep -c '^  mechanic service: its failed wakes were cleared meanwhile (crew mechanic service retry) — woken on the next tick$' <<<"$OUT")"
 
 # ring1: the wake is told so.
 bash "$CLI" policy set MECHANIC_AUTONOMY=ring1 >/dev/null 2>&1
@@ -393,11 +419,24 @@ t killmode-the-box-is-staged-to-answer "" "$(sed -n 's/^MECHANIC_SERVICE_BOX=//p
 t killmode-the-staging-names-the-switch-then-overrides 2 "$(grep -c '^MECHANIC_SERVICE_BOX=' "$STATE/conf.mech-1" 2>/dev/null || echo 0)"
 # Up, with nothing to wake it for: staged at once all the same, so its own
 # cron's duty answers the next diagnosis rather than standing down.
-diags "[$D6]"; rm -f "$STATE/conf.mech-1"
+diags "[$D6]"; rm -f "$STATE/conf.mech-1" "$SVC"/restaged.*
 reset
 MS_KILLMODE=control-group capture tick
 t killmode-an-idle-up-box-is-re-staged "0 " "$(calls 'wake mech-1') $(sed -n 's/^MECHANIC_SERVICE_BOX=//p' "$STATE/conf.mech-1" 2>/dev/null | tail -1)"
 t killmode-an-idle-up-box-has-a-staging 1 "$([ -s "$STATE/conf.mech-1" ] && echo 1 || echo 0)"
+t killmode-the-re-staging-is-marked 1 "$([ -e "$SVC/restaged.mech-1" ] && echo 1 || echo 0)"
+# Once: the next tick does not stage it again (each is ~8 box calls).
+rm -f "$STATE/conf.mech-1"
+reset
+MS_KILLMODE=control-group capture tick
+t killmode-re-staged-once-only 0 "$([ -e "$STATE/conf.mech-1" ] && echo 1 || echo 0)"
+# A box the operator holds off (stopped, off duty) is not touched.
+rm -f "$SVC"/restaged.*
+mkdir -p "$FLEETS/mechanic/store/intent"; echo "off-duty 2026-12-11T00:00:00Z op" >"$FLEETS/mechanic/store/intent/mech-1"
+reset
+MS_KILLMODE=control-group capture tick
+t killmode-a-held-box-is-not-re-staged "0 0" "$([ -e "$STATE/conf.mech-1" ] && echo 1 || echo 0) $([ -e "$SVC/restaged.mech-1" ] && echo 1 || echo 0)"
+rm -f "$FLEETS/mechanic/store/intent/mech-1"; echo running >"$STATE/mech-1.state"; reset
 diags "[$D5,$D7j]"
 MS_KILLMODE=control-group capture mechanic service
 t killmode-status-says-so 1 "$(grep -c '^  NOT WOKEN: crew-tick.service is KillMode=control-group' <<<"$OUT")"
@@ -411,9 +450,11 @@ MS_KILLMODE=control-group capture tick
 t killmode-a-stopped-box-is-started "1 1" "$(grep -c '^  mech-1: starting why=remedy#o/mech#' <<<"$OUT") $(calls 'start mech-1')"
 echo stopped >"$STATE/mech-1.state"
 reset
+: >"$SVC/restaged.mech-1"
 MS_UNIT=absent capture tick
 wait_wake; wait_asleep
 t killmode-no-unit-is-woken 1 "$(grep -c '^  mechanic service: staged #5 #7 and woke it' <<<"$OUT")"
+t killmode-fixed-the-marks-go 0 "$(find "$SVC" -maxdepth 1 -name 'restaged.*' | wc -l)"
 
 # The mechanic box up under the switch (started by hand): never woken; staged
 # the switch (its own duty stands down on it), then drained and stopped — but

@@ -444,15 +444,22 @@ collects the service's outbox.
 - **When both mechanics answered one diagnosis,** with an App remedy line
   and a mechanic box's line both present, `remedy_pass` decides like this:
   - **A person approved after the newest answer:** that answer runs.
-    "After" means the issue's last `approved` label event is newer than
-    the newest of the two lines.
+    The issue must still carry `approved`, and its last `approved` label
+    event must be newer than the newest of the two lines. If the label
+    events cannot be read, the issue is left as it is for that tick and
+    nothing is written.
+  - **Otherwise, an issue already labelled `ambiguous` waits for a
+    person.** Only an approval releases it; the switch coming on later
+    does not. If it still carries `approved` (taking it off failed, or an
+    answer came after the approval), the host takes `approved` off again.
   - **Otherwise, the switch is set and the App's line is the newer:** the
     App's line runs, and the outcome says the box's line was set aside.
   - **Otherwise the issue is ambiguous**, because the box's line is the
     newer or the service is off. The host says so once on the issue,
-    labels it `ambiguous` and takes `approved` off. Needs you then lists
-    it under propose and ring1 alike (`floor/queue.py`). Approving it
-    there runs the newest answer; rejecting it closes it.
+    naming the newest answer, labels it `ambiguous` and takes `approved`
+    off. Needs you then lists it under propose and ring1 alike
+    (`floor/queue.py`). Approving it there runs the newest answer;
+    rejecting it closes it.
 
   This rule keeps an App remedy that a person rejected before turning the
   service off from running later, after the box answers.
@@ -496,9 +503,13 @@ collects the service's outbox.
   - The give-up shows in the tick, in `crew mechanic service` and in Needs
     you (`service/gave-up`). Dismissing it there runs
     `crew mechanic service retry`.
-  - Only a wake that ends 0 clears the count on its own. A person clears
-    it with `crew mechanic service retry`, `crew mechanic init --service`
-    or `crew mechanic service off`.
+  - Only a wake that ends 0 clears the count (and a give-up) on its own.
+    A person clears it with `crew mechanic service retry`,
+    `crew mechanic init --service` or `crew mechanic service off`.
+  - Every write of the count and the give-up holds
+    `service/.failures.lock`. The tick writes a give-up only if the count
+    still calls for one under that lock, so a retry that lands while a
+    tick decides is not undone.
 - **While the tick's unit has the wrong kill mode, the mechanic box
   answers.** Each tick checks `KillMode` again. While it is not `process`,
   the service is not woken and the tick says what to run.
@@ -507,6 +518,9 @@ collects the service's outbox.
   - Every staging of the box (its start, its wake, and at once when it is
     up) ends its `fleet.conf` with `MECHANIC_SERVICE_BOX=`, so its own
     duty answers rather than standing down.
+  - An up box is re-staged once, and only while on duty. The tick marks it
+    with `service/restaged.<box>`, and the marks go once the kill mode is
+    right again or the service is off.
   - `retire` is refused.
 - **The service's box is started when it is down,** like any member.
 - **The remedies come back through PR A:** the floor posts them as the App,

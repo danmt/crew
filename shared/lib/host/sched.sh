@@ -689,18 +689,21 @@ remedy_line() (
     END { if (a != "" && b != "") print "both\t" last "\t" a "\t" b "\t" t; else if (a != "") print a; else if (b != "") print b }'
 )
 # remedy_approved_at HOME N — when the issue was last labelled `approved`
-# (its label events, every page), or nothing: never labelled, or unreadable.
-remedy_approved_at() {
+# (its label events, every page), or nothing when it never was. Fails (1)
+# when the events could not be read: never read as "not approved", which
+# would take a person's approval off.
+remedy_approved_at() (
+  set -o pipefail
   remedy_gh api --paginate "repos/$1/issues/$2/events" \
     --jq '.[] | select(.event == "labeled" and .label.name == "approved") | .created_at' 2>/dev/null | sort | tail -1
-}
-# remedy_ambiguous HOME N APP-LINE BOX-LINE — both mechanics answered and the
+)
+# remedy_ambiguous HOME N APP-LINE BOX-LINE NEWEST(app|box) — both mechanics answered and the
 # host will not choose: said once on the issue, labelled `ambiguous`, and
 # `approved` taken off, so Needs you lists it (floor/queue.py) under propose
 # and ring1 alike. Approving it there runs the newest line: the approval is
 # then newer than every answer.
 remedy_ambiguous() {
-  remedy_gh api -X POST "repos/$1/issues/$2/comments" -f body="Two mechanics answered this diagnosis: the service (the engine's App) with \`${3#crew-action: }\` and a mechanic box with \`${4#crew-action: }\`. The host runs neither on its own. Approve it again to run the newest answer, or reject it." >/dev/null 2>&1 || true
+  remedy_gh api -X POST "repos/$1/issues/$2/comments" -f body="Two mechanics answered this diagnosis: the service (the engine's App) with \`${3#crew-action: }\` and a mechanic box with \`${4#crew-action: }\`. The newest is the $([ "$5" = app ] && echo "service's" || echo "box's"), \`$([ "$5" = app ] && echo "${3#crew-action: }" || echo "${4#crew-action: }")\`: approving it again runs that one. The host runs neither on its own; reject it to run nothing." >/dev/null 2>&1 || true
   remedy_gh api -X POST "repos/$1/issues/$2/labels" -f "labels[]=ambiguous" >/dev/null 2>&1 || true
   remedy_gh api -X DELETE "repos/$1/issues/$2/labels/approved" >/dev/null 2>&1 || true
 }
@@ -728,21 +731,32 @@ remedy_pass() { # DRY
     # host's guess: an App remedy a person rejected must not run later because
     # the box answered after the switch went off.
     # A person who approved after the newest answer chose it: it runs.
+    # Only the `approved` label still on the issue, set after the newest
+    # answer, chooses; once labelled `ambiguous` nothing but that releases it
+    # (not the switch coming on later).
     also=""
     if [[ "$line" == both$'\t'* ]]; then
       IFS=$'\t' read -r _ newest aline bline newest_at <<<"$line"
-      approved_at="$(remedy_approved_at "$home" "$n")"
-      if [ -n "$approved_at" ] && [ -n "$newest_at" ] && [[ "$approved_at" > "$newest_at" ]]; then
+      if ! approved_at="$(remedy_approved_at "$home" "$n")"; then
+        echo "  mechanic: #$n — two mechanics answered, and its label events could not be read — left as it is this tick"; continue
+      fi
+      if [[ ",$labels," == *",approved,"* ]] && [ -n "$approved_at" ] && [ -n "$newest_at" ] && [[ "$approved_at" > "$newest_at" ]]; then
         echo "  mechanic: #$n — both mechanics answered; approved at $approved_at, after the newest answer ($newest_at): it runs"
         if [ "$newest" = app ]; then line="$aline"; also="$bline"; else line="$bline"; fi
+      elif [[ ",$labels," == *",ambiguous,"* ]]; then
+        echo "  mechanic: #$n — still ambiguous (two mechanics answered) — waits for a person (Needs you)"
+        # `approved` still on it from before (its removal failed): taken off
+        # again, or Needs you would not list it.
+        if [[ ",$labels," == *",approved,"* ]] && [ "${1:-0}" -eq 0 ]; then
+          remedy_gh api -X DELETE "repos/$home/issues/$n/labels/approved" >/dev/null 2>&1 || true
+        fi
+        continue
       elif [ "$newest" = app ] && declare -F mechsvc_box >/dev/null && [ -n "$(mechsvc_box "$mdir")" ]; then
         echo "  mechanic: #$n — the service (the engine's App) and a mechanic box both answered; the service is on and its line is the newest: the App's line is the action, the box's ($bline) is set aside"
         line="$aline"; also="$bline"
-      elif [[ ",$labels," == *",ambiguous,"* ]]; then
-        echo "  mechanic: #$n — still ambiguous (two mechanics answered) — waits for a person (Needs you)"; continue
       else
         echo "  mechanic: #$n — the service (the engine's App) and a mechanic box both answered ($([ "$newest" = box ] && echo "the box's line is the newest" || echo "the service is off")) — ambiguous, left for a person (Needs you)"
-        [ "${1:-0}" -eq 1 ] || remedy_ambiguous "$home" "$n" "$aline" "$bline"
+        [ "${1:-0}" -eq 1 ] || remedy_ambiguous "$home" "$n" "$aline" "$bline" "$newest"
         continue
       fi
     fi
