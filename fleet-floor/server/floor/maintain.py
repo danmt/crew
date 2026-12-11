@@ -1440,7 +1440,7 @@ def fleet_repos():
 
 
 # Bus types whose own hook services them: never also a pass for their item.
-OWN_SERVICE = ("rerun", "merge-approved")
+OWN_SERVICE = ("rerun", "merge-approved", "remedy")
 
 
 class Asks:
@@ -1470,9 +1470,9 @@ class Asks:
     def from_message(self, box, mtype, msg, msg_id=None):
         """The bus's accept hook: a message whose `repo` and `ref` name an
         item queues that item. Anything else is not an ask for a pass, and
-        neither is a `rerun` or a `merge-approved`: each has its own hook
-        (floor/rerun.py, floor/merge.py), and a pass beside it would race it
-        (a merge queues the pass after itself)."""
+        neither is a `rerun`, a `merge-approved` or a `remedy`: each has its
+        own hook (floor/rerun.py, floor/merge.py, floor/remedy.py), and a pass
+        beside it would race it (a merge queues the pass after itself)."""
         if not isinstance(msg, dict) or mtype in OWN_SERVICE:
             return False
         repo, ref = msg.get("repo"), msg.get("ref")

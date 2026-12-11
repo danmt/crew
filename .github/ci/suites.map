@@ -102,6 +102,10 @@ fleet-floor/server/floor/rerun.py	maintain,floor-no-browser
 fleet-floor/test/rerun.py	maintain
 fleet-floor/server/floor/merge.py	maintain,floor-no-browser
 fleet-floor/test/merge.py	maintain
+fleet-floor/server/floor/remedy.py	maintain,floor-no-browser
+fleet-floor/server/floor/services.py	maintain,bus,floor-no-browser
+fleet-floor/test/remedy.py	maintain
+shared/bin/crew-service-outbox-watch.py	bus
 fleet-floor/server/floor/releaseguard.py	maintain,floor-no-browser
 fleet-floor/test/releaseguard.py	maintain
 fleet-floor/test/enginedown.py	maintain

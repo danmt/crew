@@ -783,6 +783,21 @@ def serve(bind, port, user, password, interval):
                 except Exception as e:                      # noqa: BLE001
                     print("floor: %s asks could not be recovered: %s: %s" % (kind.TYPE, type(e).__name__, e),
                           file=sys.stderr)
+            # Role services (#994): `remedy` is registered everywhere, so a
+            # box that posts one hears why it is refused (only the mechanic's
+            # service stream carries one). The service streams themselves run
+            # only in the fleet whose fleet.conf names the box a service runs
+            # in (MECHANIC_SERVICE_BOX, the mechanic's chair fleet): read as
+            # the role's own unix user, never as the box's agent.
+            from floor import remedy, services
+            remedy.register()
+            if services.configured():
+                fleet.on_box_up.append(services.poker(services.bus([remedy.on_message]).start()))
+                try:
+                    remedy.recover()
+                except Exception as e:                      # noqa: BLE001
+                    print("floor: remedy asks could not be recovered: %s: %s" % (type(e).__name__, e),
+                          file=sys.stderr)
         # A push or a `release` label change on a pull request of a
         # repository on `driver=crew` runs its pass at once, so the release
         # guard's check run never waits for the five-minute tick (#985,

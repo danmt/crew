@@ -227,12 +227,12 @@ the diagnoses, never from a CLI session file.
    folder, the tests, and the drill.
 2. **The mechanic (part 2):** the engine's half and the cut-over:
    - the floor's `remedy` bus type: comment the reason and the `crew-action:`
-     line, label `remedied`/`proposal` as the App;
+     line, label `remedied`/`proposal` as the App (PR A);
    - the host tick staging diagnoses into the service folder and waking it in
      the host box instead of the mechanic box, started clean
      (`env -i runuser -u <user> -- …`, a MUST: see question 2);
    - the bus collecting a service user's outbox in a shared box, under the
-     MUSTs in the message contract below;
+     MUSTs in the message contract below (PR A);
    - `crew mechanic init` making a service, not a box;
    - the mechanic box retired.
 3. **The sentinel:** read-only input (the staged evidence) and one tool,
@@ -261,32 +261,65 @@ crew-post-shaped, so the bus takes it as it is:
 - **No `crew-action:` line in `body`.** `remedy_pass` acts on the last such
   line of the thread, so the server refuses a reason that carries one.
 
-**Nothing collects these messages yet.** Part 1 stops at the outbox:
+**How the engine collects them (part 2, PR A).** The MUSTs part 1 set, and
+how each is met:
 
-- `bus.TYPES` has no `remedy` type, so the bus today would reject one as
-  unknown.
-- `crew-outbox-watch.sh` reads only `$DUTY_DIR/outbox`, as the box's agent.
-  It cannot read a role's folder, which only that role's group may enter.
-- The bus takes a message's roles from the box it came from
-  (`bus.roles_of(box)`). In a shared host box that would let any role there
-  (an injected sentinel, say) post a `remedy` that is accepted as the
-  mechanic's.
-
-Part 2 MUST therefore:
-
-- **Take the sender's identity and authority from the role's unix user, never
-  from the box.** A message is the mechanic's because it was read from the
-  mechanic user's own outbox, in a folder only that user can write. The
-  `remedy` type is accepted for the mechanic role alone, on that basis.
-- **Read each role's `outbox/new` without following links.** Refuse anything
-  that is not a regular file owned by that role's uid (open with
-  `O_NOFOLLOW`), because a role could plant a symlink there to make root read
-  a file of root's into a message.
-- Register `remedy` in `bus.TYPES` and in maintain's `OWN_SERVICE`, so an
+- **The sender's identity and authority come from the role's unix user,
+  never from the box.** `fleet-floor/server/floor/services.py` runs one
+  service stream per configured service. It enters the box as the role's own
+  user (`box exec --user crew-svc-mechanic-host`, so box 0.11.0 or later)
+  and runs the watcher from a clean environment
+  (`/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I`), from the box's
+  root-owned crew tree, `/opt/crew`. The event log stores the sender as
+  `<box>/<user>`. Its one role is the one the floor configured for that user
+  (`mechanic` for `crew-svc-mechanic-host`), whatever the box's roster says.
+- **`remedy` is a service type.** `bus.register_type(…, via="service")`: the
+  bus takes it only from a service stream and only for the mechanic role. A
+  box stream that sends one is refused. That covers today's mechanic box,
+  whose roster role is `mechanic`, and anything else sharing the host box.
+  An injected sentinel there is another unix user: it can write neither the
+  mechanic's outbox nor a stream the floor reads as the mechanic's.
+- **Outboxes are read without following links, as the role.** The watcher,
+  `shared/bin/crew-service-outbox-watch.py`, refuses to run as root. It
+  opens the service folder and `outbox/` (root's, not writable by the role)
+  and `outbox/new/` and `cur/` (the role's, 0700) once, `O_DIRECTORY |
+  O_NOFOLLOW`, and holds them. Each entry is opened `O_NOFOLLOW` and sent
+  only when it is a regular file owned by the role with one link. A symlink,
+  a hard link, a FIFO or anything else is skipped and left where it is. It
+  speaks the box watcher's protocol, so the host's `bus.serve_stream` reads
+  it unchanged. Replies go to the role's `run/replies/`, because a service
+  has no inbox.
+- **`remedy` is in `bus.TYPES` and in maintain's `OWN_SERVICE`**, so an
   accepted remedy never also queues a maintain pass for its issue.
-- Validate the message again on the engine's side (the vocabulary, the
-  staged issue, the rosters), as `remedy_pass` already does before it runs an
-  action.
+- **The engine validates the message again** (`floor/remedy.py`), against
+  its own facts and never the box's:
+  - the repo is the mechanic's home (the first entry of its chair fleet's
+    `repos.txt`);
+  - the issue is in the host's own copy of what it staged
+    (`<mechanic fleet>/service/mechanic-staged.json`, written beside the
+    staging in PR B);
+  - the action is in the vocabulary;
+  - the target is a box the host staged and, read now, a project fleet's
+    member;
+  - a hold's lane and time are well formed;
+  - the reason is plain text.
+  The `crew-action:` line is rebuilt from those fields; the message's own
+  `line` is never posted.
+- **The engine posts as the App, exactly as the mechanic box does today.**
+  The reason is commented ending in that line, marked with the message id so
+  a restart never posts twice. The issue is labelled `remedied`, plus
+  `proposal` unless `MECHANIC_AUTONOMY` is `ring1` (an unreadable policy
+  counts as propose). Only then does an issue that was open, `needs-action`
+  and not `remedied` count as answered. `remedy_pass` runs it unchanged. The
+  outcome (`posted`, `refused`, `error`) is recorded once with its reply, and
+  a floor restart re-queues what was accepted and not yet answered.
+
+**It is off until a host opts in.** The service streams run only in the floor
+of the fleet whose `fleet.conf` sets `MECHANIC_SERVICE_BOX=<box>` (the
+mechanic's chair fleet). Unset, nothing in this section runs, and the
+mechanic box answers diagnoses as before. Waking the service from the host
+tick, staging into it, installing `/opt/crew` in the box, and setting the
+switch (`crew mechanic init --service`) are part 2's PR B.
 
 ## Measured: before and after
 
