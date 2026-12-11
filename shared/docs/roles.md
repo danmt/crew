@@ -94,6 +94,8 @@ one when it clears, never per tick.
   once the diagnosis is `approved` (`MECHANIC_AUTONOMY=propose`, the default)
   or at once under `ring1`; it comments what happened and closes the issue.
 - **Wakes on:** `remedy#<repo>#<n>`.
+- **As a service** (#994): its own MCP server, no shell, its own unix user —
+  [role-services.md](role-services.md).
 
 ### Foreman (0.1.5)
 
