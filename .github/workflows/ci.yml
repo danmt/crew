@@ -135,8 +135,9 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
           fi
+          # Fails rather than warns: the namespace checks must not silently stop running.
           if unshare -r -m true; then echo "user and mount namespaces: available"
-          else echo "::warning title=user namespaces::unavailable on this runner — the namespace checks skip"; fi
+          else echo "::error title=user namespaces::still unavailable after the sysctl — the namespace checks would skip"; exit 1; fi
       - run: .github/ci/run-suite.sh "${{ matrix.suite }}"
 
   ci-shell:

@@ -255,44 +255,59 @@ reset
 capture tick
 t failed-wake-then-ok-not-woken-again 1 "$(grep -c '^  mechanic service: #5 #7 already handed to its last wake' <<<"$OUT")"
 
-# Backoff (5m, 15m, 1h, 4h, then it gives up) on a set whose wakes keep
-# failing — a wake that times out is a whole session on the subscription.
+# Backoff (5m, 15m, 1h, 4h, then it gives up) on failed wakes IN A ROW,
+# whatever set each was handed — the sentinel updates diagnoses in place, and
+# a count per set would buy every update five more sessions. Only a wake that
+# ends 0, or a person, clears it.
 D7k="${D7/10:00:00Z/12:40:00Z}"; diags "[$D5,$D7k]"
 reset
 MS_WAKE_RC=1 capture tick
 wait_wake; wait_asleep
-t backoff-a-failure-is-counted 1 "$(cut -d' ' -f2 "$SVC/wake.failures")"
+t backoff-a-failure-is-counted 1 "$(cut -d' ' -f1 "$SVC/wake.failures")"
 reset
 capture tick
-t backoff-not-woken-right-after-a-failure 1 "$(grep -c '^  mechanic service: its last wake on #5 #7 failed (1 so far) — backing off until [0-9][0-9]:[0-9][0-9]Z$' <<<"$OUT")"
+t backoff-not-woken-right-after-a-failure 1 "$(grep -c '^  mechanic service: its last wake failed (1 in a row) — #5 #7 wait; backing off until [0-9][0-9]:[0-9][0-9]Z$' <<<"$OUT")"
 t backoff-nothing-staged 0 "$(grep -c . "$STATE/exec.log" 2>/dev/null || echo 0)"
+# A set that moves (an update in place) does not reset the wait.
+D7m="${D7/10:00:00Z/12:45:00Z}"; diags "[$D5,$D7m]"
+reset
+capture tick
+t backoff-an-updated-set-still-waits "1 0" "$(grep -c 'its last wake failed (1 in a row) — #5 #7 wait; backing off' <<<"$OUT") $(grep -c . "$STATE/exec.log" 2>/dev/null || echo 0)"
 capture mechanic service
-t backoff-status-says-so 1 "$(grep -c '^  wakes failing: 1 in a row on the same diagnoses — next try after .*; gives up after 4$' <<<"$OUT")"
-# Its wait over: woken again; failing again counts 2.
-KD="$(cut -d' ' -f1 "$SVC/wake.failures")"
-printf '%s 1 %s\n' "$KD" "$(( $(date +%s) - 301 ))" >"$SVC/wake.failures"
+t backoff-status-says-so 1 "$(grep -c '^  wakes failing: 1 in a row — next try after .*; gives up after 4 (crew mechanic service retry tries at once)$' <<<"$OUT")"
+# Its wait over: woken again; failing again counts 2 — on another set too.
+printf '1 %s\n' "$(( $(date +%s) - 301 ))" >"$SVC/wake.failures"
 reset
 MS_WAKE_RC=1 capture tick
 wait_wake; wait_asleep
 t backoff-woken-once-its-wait-is-over 1 "$(grep -c '^  mechanic service: staged #5 #7 and woke it' <<<"$OUT")"
-t backoff-a-second-failure-counts-2 2 "$(cut -d' ' -f2 "$SVC/wake.failures")"
+t backoff-a-second-failure-counts-2 2 "$(cut -d' ' -f1 "$SVC/wake.failures")"
 reset
 capture tick
-t backoff-the-second-wait-is-longer 1 "$(grep -c 'failed (2 so far) — backing off until' <<<"$OUT")"
-# Past the last wait: it gives up on the set, said, and in the status.
-printf '%s 5 %s\n' "$KD" "$(( $(date +%s) - 86400 ))" >"$SVC/wake.failures"
+t backoff-the-second-wait-is-longer 1 "$(grep -c 'failed (2 in a row) — #5 #7 wait; backing off until' <<<"$OUT")"
+# Past the last wait: it gives up, said in the tick, the status and (the
+# gave-up file) Needs you — and a new set right after does not wake it.
+printf '5 %s\n' "$(( $(date +%s) - 86400 ))" >"$SVC/wake.failures"
 reset
 capture tick
-t backoff-gives-up 1 "$(grep -c '^  mechanic service: GAVE UP on #5 #7 after 5 failed wakes — not woken again until one moves' <<<"$OUT")"
+t backoff-gives-up 1 "$(grep -c '^  mechanic service: GAVE UP after 5 failed wakes in a row — NO MECHANIC ANSWERS #5 #7 until a person clears it: crew mechanic service retry' <<<"$OUT")"
 t backoff-gave-up-nothing-staged 0 "$(grep -c . "$STATE/exec.log" 2>/dev/null || echo 0)"
+t backoff-gave-up-for-needs-you 5 "$(cut -d' ' -f1 "$SVC/gave-up" 2>/dev/null)"
 capture mechanic service
-t backoff-status-gave-up 1 "$(grep -c '^  WAKES FAILING: 5 in a row on the same diagnoses — GAVE UP until one of them moves' <<<"$OUT")"
-# A set that moves starts again; a wake that ends 0 clears the count.
+t backoff-status-gave-up 1 "$(grep -c '^  WAKES FAILING: 5 in a row — GAVE UP; no mechanic answers until crew mechanic service retry' <<<"$OUT")"
 D7l="${D7/10:00:00Z/12:50:00Z}"; diags "[$D5,$D7l]"
 reset
 capture tick
+t backoff-a-new-set-after-a-give-up-is-not-woken "1 0" "$(grep -c '^  mechanic service: GAVE UP after 5 failed wakes in a row' <<<"$OUT") $(grep -c . "$STATE/exec.log" 2>/dev/null || echo 0)"
+# A person clears it: retry, and the next tick wakes; a good wake clears all.
+capture mechanic service retry
+t backoff-retry-says-so 1 "$(grep -c '^mechanic service: failed wakes cleared — the next tick wakes it' <<<"$OUT")"
+t backoff-retry-clears "0 0" "$([ -e "$SVC/wake.failures" ] && echo 1 || echo 0) $([ -e "$SVC/gave-up" ] && echo 1 || echo 0)"
+printf '2 %s\n' "$(date +%s)" >"$SVC/wake.failures"
+reset
+CREW_MECHANIC_WAKE_BACKOFF="0 0 0 0" capture tick
 wait_wake; wait_asleep
-t backoff-a-new-set-is-woken 1 "$(grep -c '^  mechanic service: staged #5 #7 and woke it' <<<"$OUT")"
+t backoff-woken-after-a-retry 1 "$(grep -c '^  mechanic service: staged #5 #7 and woke it' <<<"$OUT")"
 t backoff-a-good-wake-clears-the-count 0 "$([ -e "$SVC/wake.failures" ] && echo 1 || echo 0)"
 
 # ring1: the wake is told so.
@@ -363,19 +378,37 @@ wait_asleep
 
 # The tick's unit still KillMode=control-group (a host upgraded without
 # `crew service setup`): every wake would be killed with its tick. Not woken,
-# said with what to run — and the mechanic box, up, is not stood down for a
-# service that cannot answer. No such unit (cron ticks): woken as ever.
+# said with what to run — and a mechanic answers: the box path resumes as
+# with the switch unset, its staging overriding the switch so its duty does
+# not stand down. No such unit (cron ticks): woken as ever.
 D7j="${D7/10:00:00Z/16:30:00Z}"; diags "[$D5,$D7j]"
-echo running >"$STATE/mech-1.state"
+echo running >"$STATE/mech-1.state"; rm -f "$STATE/conf.mech-1"
 reset
 MS_KILLMODE=control-group capture tick
-t killmode-not-woken 1 "$(grep -c '^  mechanic service: NOT WOKEN — crew-tick.service is KillMode=control-group, which kills the wake when the tick ends — run: sudo crew service setup' <<<"$OUT")"
+t killmode-not-woken 1 "$(grep -c '^  mechanic service: NOT WOKEN — crew-tick.service is KillMode=control-group, which kills the wake when the tick ends — run: sudo crew service setup .*; the mechanic box answers meanwhile$' <<<"$OUT")"
 t killmode-nothing-staged 0 "$(grep -c . "$STATE/exec.log" 2>/dev/null || echo 0)"
-t killmode-the-box-is-left-up "1 0" "$(grep -c '^  mech-1: left up — the service cannot be woken until the tick.s unit is fixed' <<<"$OUT") $(calls 'down mech-1')"
+t killmode-the-box-answers-meanwhile 1 "$(grep -c '^  the mechanic service in crew-host cannot be woken (crew-tick.service is KillMode=control-group.*) — the mechanic box answers meanwhile$' <<<"$OUT")"
+t killmode-the-box-is-not-stood-down 0 "$(calls 'down mech-1')"
+t killmode-the-box-is-staged-to-answer "" "$(sed -n 's/^MECHANIC_SERVICE_BOX=//p' "$STATE/conf.mech-1" 2>/dev/null | tail -1)"
+t killmode-the-staging-names-the-switch-then-overrides 2 "$(grep -c '^MECHANIC_SERVICE_BOX=' "$STATE/conf.mech-1" 2>/dev/null || echo 0)"
+# Up, with nothing to wake it for: staged at once all the same, so its own
+# cron's duty answers the next diagnosis rather than standing down.
+diags "[$D6]"; rm -f "$STATE/conf.mech-1"
+reset
+MS_KILLMODE=control-group capture tick
+t killmode-an-idle-up-box-is-re-staged "0 " "$(calls 'wake mech-1') $(sed -n 's/^MECHANIC_SERVICE_BOX=//p' "$STATE/conf.mech-1" 2>/dev/null | tail -1)"
+t killmode-an-idle-up-box-has-a-staging 1 "$([ -s "$STATE/conf.mech-1" ] && echo 1 || echo 0)"
+diags "[$D5,$D7j]"
 MS_KILLMODE=control-group capture mechanic service
 t killmode-status-says-so 1 "$(grep -c '^  NOT WOKEN: crew-tick.service is KillMode=control-group' <<<"$OUT")"
 MS_KILLMODE=control-group capture mechanic retire
 t killmode-retire-refused "1 0" "$RC $(calls 'down mech-1')"
+# A stopped mechanic box is started on the diagnosis, as the box path does.
+echo stopped >"$STATE/mech-1.state"
+rm -rf "$CREW_HOST_STATE_DIR/sched" "$FLEETS"/*/store/wake
+reset
+MS_KILLMODE=control-group capture tick
+t killmode-a-stopped-box-is-started "1 1" "$(grep -c '^  mech-1: starting why=remedy#o/mech#' <<<"$OUT") $(calls 'start mech-1')"
 echo stopped >"$STATE/mech-1.state"
 reset
 MS_UNIT=absent capture tick
@@ -421,7 +454,9 @@ t retire-keeps-the-member 1 "$(grep -c '^mech-1 ' "$FLEETS/mechanic/fleet.roster
 capture mechanic service
 t status-on 1 "$(grep -c '^mechanic service: on, in crew-host (MECHANIC_SERVICE_BOX)$' <<<"$OUT")"
 t status-retired 1 "$(grep -c '^  the mechanic box was retired ' <<<"$OUT")"
+printf '5 1\n' >"$SVC/wake.failures"; echo '5 x' >"$SVC/gave-up"
 capture mechanic service off
+t off-clears-a-give-up "0 0" "$([ -e "$SVC/wake.failures" ] && echo 1 || echo 0) $([ -e "$SVC/gave-up" ] && echo 1 || echo 0)"
 t off-unsets-the-switch 0 "$(grep -c 'MECHANIC_SERVICE_BOX' "$FLEETS/mechanic/fleet.conf")"
 t off-keeps-the-rest-of-the-conf 1 "$([ -s "$FLEETS/mechanic/fleet.conf" ] && echo 1 || echo 0)"
 D7i="${D7/10:00:00Z/18:00:00Z}"; diags "[$D5,$D7i]"
@@ -452,9 +487,11 @@ t notminted-nothing-installed 0 "$(find "$STATE" -maxdepth 1 -name 'root.*.sh' |
 # switch; the mechanic box, up, is staged the switch and stopped.
 rm -f "$STATE/crew-host.state"; touch "$STATE/crew-host.absent"; rm -f "$STATE"/root.*
 echo running >"$STATE/mech-1.state"; rm -f "$STATE/conf.mech-1"
+printf '5 1\n' >"$SVC/wake.failures"; echo '5 x' >"$SVC/gave-up"
 reset
 capture mechanic init --service
 t init-exits-0 0 "$RC"
+t init-clears-a-give-up "0 0" "$([ -e "$SVC/wake.failures" ] && echo 1 || echo 0) $([ -e "$SVC/gave-up" ] && echo 1 || echo 0)"
 t init-stops-the-mechanic-box "drain mech-1|down mech-1" "$(grep -E '^(drain|down) mech-1' "$STATE/calls" | paste -sd'|' -)"
 t init-stages-the-switch-into-it 1 "$(grep -cx 'MECHANIC_SERVICE_BOX=crew-host' "$STATE/conf.mech-1" 2>/dev/null || echo 0)"
 t init-records-the-mint crew-host "$(cat "$SVC/minted")"

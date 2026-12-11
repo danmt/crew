@@ -442,13 +442,20 @@ collects the service's outbox.
   once no duty holds its lock. A chair's box is otherwise never stopped for
   idleness.
 - **When both mechanics answered one diagnosis,** with an App remedy line
-  and a mechanic box's line both present, `remedy_pass` runs the App's line
-  only if two things hold: the switch is set, and the App's line is the
-  newer of the two. The outcome then says the box's line was set aside.
-  In every other case the issue is ambiguous and left for a person: the
-  box's line is the newer, or the service is off. This rule keeps an App
-  remedy that a person rejected before turning the service off from
-  running later, after the box answers.
+  and a mechanic box's line both present, `remedy_pass` decides like this:
+  - **A person approved after the newest answer:** that answer runs.
+    "After" means the issue's last `approved` label event is newer than
+    the newest of the two lines.
+  - **Otherwise, the switch is set and the App's line is the newer:** the
+    App's line runs, and the outcome says the box's line was set aside.
+  - **Otherwise the issue is ambiguous**, because the box's line is the
+    newer or the service is off. The host says so once on the issue,
+    labels it `ambiguous` and takes `approved` off. Needs you then lists
+    it under propose and ring1 alike (`floor/queue.py`). Approving it
+    there runs the newest answer; rejecting it closes it.
+
+  This rule keeps an App remedy that a person rejected before turning the
+  service off from running later, after the box answers.
 - **The host pass (`mechsvc_pass`, after the sentinel's pass and before
   `remedy_pass`) does the rest:**
   - It reads the home's open diagnoses: labelled `needs-action`, not
@@ -479,18 +486,28 @@ collects the service's outbox.
 - **A wake that fails is retried with backoff.** A failed wake can cost a
   whole session on the subscription (a timeout is 15 minutes), so it is
   never retried every tick or forever:
-  - Failures are counted per set of diagnoses (`service/wake.failures`).
+  - Failures are counted **in a row, for the service**
+    (`service/wake.failures`), whatever diagnoses each wake was handed. The
+    sentinel updates its diagnoses in place, so a count per set would buy
+    every update a fresh run of sessions.
   - The waits after the 1st to 4th failure are 5 minutes, 15 minutes, 1
-    hour and 4 hours. After the 5th failure the host gives up on the set
-    until one of its diagnoses moves.
-  - A set that moves starts again at zero, and a wake that ends 0 clears
-    the count.
-  - The tick says it is backing off or has given up, and `crew mechanic
-    service` shows the count and the next try.
-- **No wake runs while the tick's unit has the wrong kill mode.** Each pass
-  checks `KillMode` again and wakes nothing while it is not `process`. It
-  says what to run, a mechanic box that is up is left up, and `retire` is
-  refused.
+    hour and 4 hours. After the 5th failure the host gives up: NO MECHANIC
+    ANSWERS.
+  - The give-up shows in the tick, in `crew mechanic service` and in Needs
+    you (`service/gave-up`). Dismissing it there runs
+    `crew mechanic service retry`.
+  - Only a wake that ends 0 clears the count on its own. A person clears
+    it with `crew mechanic service retry`, `crew mechanic init --service`
+    or `crew mechanic service off`.
+- **While the tick's unit has the wrong kill mode, the mechanic box
+  answers.** Each tick checks `KillMode` again. While it is not `process`,
+  the service is not woken and the tick says what to run.
+  - The box path resumes as if the switch were unset: the box is woken and
+    is a candidate, and a stopped box is started on a diagnosis.
+  - Every staging of the box (its start, its wake, and at once when it is
+    up) ends its `fleet.conf` with `MECHANIC_SERVICE_BOX=`, so its own
+    duty answers rather than standing down.
+  - `retire` is refused.
 - **The service's box is started when it is down,** like any member.
 - **The remedies come back through PR A:** the floor posts them as the App,
   and `remedy_pass` runs them once approved.
@@ -507,7 +524,8 @@ From the next tick the mechanic box is a chair candidate again, started on
 the next diagnosis, a retired box included. Restart the floor so the
 mechanic fleet stops collecting the service. The service's box, tree and
 user stay, and `crew mechanic init --service` turns the service back on.
-`crew mechanic service` says where it stands.
+`crew mechanic service` says where it stands, and `crew mechanic service
+retry` clears failed wakes and a give-up.
 
 **Upgrades are manual** while upgrade convergence is off (crew#1001). After
 crew is upgraded on the host, re-run `crew mechanic init --service`. It

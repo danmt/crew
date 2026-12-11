@@ -5,7 +5,12 @@ sources, merged newest first:
 
   planner   its open proposals (issues labelled `proposal`, not `approved`)
   mechanic  its remedies waiting for approval (labelled `remedied`, not
-            `approved` or `done`) — only under MECHANIC_AUTONOMY=propose
+            `approved` or `done`), under propose and ring1 alike. One the
+            host would not choose (two mechanics answered, #994) is labelled
+            `ambiguous` and listed as such; approving it runs the newest
+            answer. And the mechanic service when its host gave up waking it
+            (`<mechanic fleet>/service/gave-up`): no mechanic answers until
+            `crew mechanic service retry`.
   sentinel  the instruments' open findings that need a human, unless an
             operator dismissed that opening of it
 
@@ -73,6 +78,50 @@ def _acks(state):
         return {}
 
 
+def mechanic_items(issues, home):
+    """Needs you's mechanic items from the home's open `remedied` issues:
+    every one not `approved` or `done`. Nothing here reads the autonomy: an
+    `ambiguous` one (#994) is listed under ring1 as under propose."""
+    out = []
+    for i in issues or []:
+        names = [(l or {}).get("name") for l in i.get("labels") or [] if isinstance(l, dict)]
+        if "approved" in names or "done" in names:
+            continue
+        amb = "ambiguous" in names
+        out.append({"source": "mechanic", "kind": "ambiguous" if amb else "remedy", "ref": i["number"], "repo": home,
+                    "title": ("two mechanics answered — approve to run the newest: " if amb else "") + (i.get("title") or ""),
+                    "url": i.get("html_url") or "", "at": i.get("updated_at") or "", "actions": ["approve", "reject"]})
+    return out
+
+
+def service_gave_up(mdir):
+    """The mechanic service's give-up (#994), as a Needs you item, or None."""
+    try:
+        with open(os.path.join(mdir, "service", "gave-up"), encoding="utf-8") as f:
+            words = f.read().split()
+    except OSError:
+        return None
+    n = words[0] if words and words[0].isdigit() else "?"
+    at = words[1] if len(words) > 1 else ""
+    return {"source": "mechanic", "kind": "service", "ref": "service-gave-up", "repo": "",
+            "title": "the mechanic service gave up after %s failed wakes in a row — no mechanic answers diagnoses; "
+                     "Dismiss tries again (crew mechanic service retry; its output: service/last-wake.log)" % n,
+            "url": "", "at": at, "actions": ["dismiss"]}
+
+
+def retry_service(actor):
+    """Dismissing the give-up: `crew mechanic service retry`, the next tick wakes it."""
+    try:
+        p = subprocess.run(["bash", CLI, "mechanic", "service", "retry"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, start_new_session=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 500, {"ok": False, "error": "crew mechanic service retry: %s" % e}
+    out = p.stdout.decode("utf-8", "replace").strip()
+    if p.returncode != 0:
+        return 500, {"ok": False, "error": out or "crew mechanic service retry failed"}
+    return 200, {"ok": True, "message": out, "by": actor}
+
+
 def snapshot():
     items, errors = [], []
     pl = host_planner.snapshot()
@@ -87,17 +136,16 @@ def snapshot():
             tok = engine.token_for(home.split("/", 1)[0])
             st, js = engine._request("GET", "/repos/%s/issues?labels=remedied&state=open&per_page=30" % home, bearer=tok)
             if st == 200 and isinstance(js, list):
-                for i in js:
-                    names = [l.get("name") for l in i.get("labels") or []]
-                    if "approved" in names or "done" in names:
-                        continue
-                    items.append({"source": "mechanic", "kind": "remedy", "ref": i["number"], "repo": home,
-                                  "title": i.get("title") or "", "url": i.get("html_url") or "",
-                                  "at": i.get("updated_at") or "", "actions": ["approve", "reject"]})
+                items.extend(mechanic_items(js, home))
             else:
                 errors.append("mechanic: %s's remedies unreadable (%s)" % (home, st))
         except engine.EngineError as e:
             errors.append("mechanic: %s" % e)
+    for fid, d in list_fleets():
+        if fid == "mechanic":
+            g = service_gave_up(d)
+            if g:
+                items.append(g)
     state = _state_dir()
     acks = _acks(state) if state else {}
     for f in _cli_json(["sentinel", "--json"]) or []:
@@ -127,6 +175,8 @@ def approve(source, ref, actor):
 
 
 def dismiss(ref, actor):
+    if ref == "service-gave-up":
+        return retry_service(actor)
     state = _state_dir()
     if not state:
         return 500, {"ok": False, "error": "the host's state directory is unreadable"}

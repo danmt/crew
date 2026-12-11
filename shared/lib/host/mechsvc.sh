@@ -281,36 +281,43 @@ MECHSVC_WATCH='sd=$1; digest=$2; shift 2
 rc=$?
 printf "%s\n" "$rc" >"$sd/last-wake.rc"
 if [ "$rc" -eq 0 ]; then
-  printf "%s\n" "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures"
+  printf "%s\n" "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures" "$sd/gave-up"
 else
-  n=0; read -r d c _ <"$sd/wake.failures" 2>/dev/null && [ "$d" = "$digest" ] && n=$c
-  printf "%s %s %s\n" "$digest" "$((n + 1))" "$(date +%s)" >"$sd/wake.failures"
+  n=0; read -r c _ <"$sd/wake.failures" 2>/dev/null && [[ "$c" =~ ^[0-9]+$ ]] && n=$c
+  printf "%s %s\n" "$((n + 1))" "$(date +%s)" >"$sd/wake.failures"
 fi
 exit "$rc"'
 
-# The backoff after failed wakes on one set of diagnoses: the waits after the
-# 1st, 2nd, 3rd... failure, in seconds; past the last, the host gives up on
-# that set until one of its diagnoses moves (a new set starts at none). A
-# wake that times out costs a whole session on the subscription: never every
-# tick, never forever. CREW_MECHANIC_WAKE_BACKOFF overrides (the suite).
+# The backoff after failed wakes: the waits after the 1st, 2nd, 3rd...
+# failure IN A ROW, in seconds, whatever diagnoses each wake was handed (the
+# sentinel updates its diagnoses in place: a count per set would buy every
+# update a fresh run of sessions). Past the last wait the host gives up —
+# said in the tick, `crew mechanic service` and Needs you — until a person
+# clears it (`crew mechanic service retry`, `init --service`, `service off`).
+# Only a wake that ends 0 clears it on its own. A wake that times out costs
+# a whole session on the subscription: never every tick, never forever.
+# CREW_MECHANIC_WAKE_BACKOFF overrides (the suite).
 MECHSVC_BACKOFF_DEFAULT="300 900 3600 14400"
 
-# mechsvc_failures SD DIGEST — "<count> <epoch of the last>" of the failed
-# wakes on DIGEST, or "0 0".
+# mechsvc_failures SD — "<count> <epoch of the last>" of the failed wakes in
+# a row, or "0 0".
 mechsvc_failures() {
-  local d c at
-  if read -r d c at <"$1/wake.failures" 2>/dev/null && [ "$d" = "$2" ] && [[ "$c" =~ ^[0-9]+$ ]] && [[ "$at" =~ ^[0-9]+$ ]]; then
+  local c at
+  if read -r c at <"$1/wake.failures" 2>/dev/null && [[ "$c" =~ ^[0-9]+$ ]] && [[ "$at" =~ ^[0-9]+$ ]]; then
     echo "$c $at"
   else
     echo "0 0"
   fi
 }
 
-# mechsvc_backoff SD DIGEST — nothing when a wake may run now; else why not:
+# mechsvc_clear_failures SD — a person's word: the count and the give-up gone.
+mechsvc_clear_failures() { rm -f "$1/wake.failures" "$1/gave-up"; }
+
+# mechsvc_backoff SD — nothing when a wake may run now; else why not:
 # `wait <epoch it may>` or `gave-up <count>`.
 mechsvc_backoff() {
   local c at waits w
-  read -r c at <<<"$(mechsvc_failures "$1" "$2")"
+  read -r c at <<<"$(mechsvc_failures "$1")"
   [ "$c" -gt 0 ] || return 0
   read -r -a waits <<<"${CREW_MECHANIC_WAKE_BACKOFF:-$MECHSVC_BACKOFF_DEFAULT}"
   if [ "$c" -gt "${#waits[@]}" ]; then echo "gave-up $c"; return 0; fi
@@ -349,7 +356,7 @@ mechsvc_pass() {
   sd="$(mechsvc_state_dir "$mdir")" || { echo "  mechanic service: cannot write $mdir/service — not woken"; return 0; }
   local km
   km="$(mechsvc_killmode_why)"
-  [ -z "$km" ] || { echo "  mechanic service: NOT WOKEN — $km"; return 0; }
+  [ -z "$km" ] || { echo "  mechanic service: NOT WOKEN — $km; the mechanic box answers meanwhile"; return 0; }
   if mechsvc_awake "$sd"; then echo "  mechanic service: awake in $box — nothing staged while its wake runs"; return 0; fi
   engine_prime "$home" >/dev/null 2>&1 || true
   if ! diags="$(mechsvc_diagnoses "$home")" || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$diags"; then
@@ -363,10 +370,13 @@ mechsvc_pass() {
     echo "  mechanic service: $nums already handed to its last wake — not woken again until one moves"; return 0
   fi
   local backoff
-  backoff="$(mechsvc_backoff "$sd" "$digest")"
+  backoff="$(mechsvc_backoff "$sd")"
   case "$backoff" in
-    gave-up*) echo "  mechanic service: GAVE UP on $nums after ${backoff#gave-up } failed wakes — not woken again until one moves (its output: $sd/last-wake.log)"; return 0 ;;
-    wait*) echo "  mechanic service: its last wake on $nums failed ($(mechsvc_failures "$sd" "$digest" | cut -d' ' -f1) so far) — backing off until $(date -u -d "@${backoff#wait }" +%H:%MZ)"; return 0 ;;
+    gave-up*)
+      # Said where a person looks: Needs you lists this file (floor/queue.py).
+      [ -e "$sd/gave-up" ] || printf '%s %s\n' "${backoff#gave-up }" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$sd/gave-up"
+      echo "  mechanic service: GAVE UP after ${backoff#gave-up } failed wakes in a row — NO MECHANIC ANSWERS $nums until a person clears it: crew mechanic service retry (its output: $sd/last-wake.log)"; return 0 ;;
+    wait*) echo "  mechanic service: its last wake failed ($(mechsvc_failures "$sd" | cut -d' ' -f1) in a row) — $nums wait; backing off until $(date -u -d "@${backoff#wait }" +%H:%MZ)"; return 0 ;;
   esac
   if [ "$dry" -eq 1 ]; then echo "  mechanic service: would stage $nums and wake it in $box"; return 0; fi
   # The box is the service's: started like any member when it is down, so a
@@ -499,6 +509,8 @@ mechsvc_init() {
   grep '^crew-install: ' <<<"$out" | sed 's/^crew-install: /mechanic: /'
   # The folder may be new (a box minted again): the login is sent, not assumed.
   rm -f "$sd/credential.$box.digest"
+  # A person set it up again: what failed before is tried afresh.
+  mechsvc_clear_failures "$sd"
   if why="$(mechsvc_credential "$mdir" "$box")"; then
     echo "mechanic: the service's login: ${why:-already current}"
   elif [ "$(box_state "$name")" != "?" ] && [ -z "$(mechsvc_box "$mdir")" ]; then
@@ -555,18 +567,29 @@ mechsvc_status() {
   echo "  user: $MECHSVC_USER · tree: $MECHSVC_TREE · staged: $(jq -r '[.diagnoses[].number | "#\(.)"] | join(" ")' "$sd/mechanic-staged.json" 2>/dev/null || echo nothing)"
   if mechsvc_awake "$sd"; then echo "  awake now"; else echo "  asleep; last wake: $(tail -1 "$sd/last-wake.log" 2>/dev/null || echo none)$([ ! -s "$sd/last-wake.rc" ] || echo " (rc $(cat "$sd/last-wake.rc"))")"; fi
   [ ! -f "$sd/box-retired" ] || echo "  the mechanic box was retired $(cat "$sd/box-retired")"
-  # Failed wakes on the diagnoses last staged (a new set starts at none).
-  local d c at n waits
-  if read -r d c at <"$sd/wake.failures" 2>/dev/null && [[ "$c" =~ ^[0-9]+$ ]]; then
+  # Failed wakes in a row (only a wake that ends 0, or a person, clears them).
+  local c at n waits
+  read -r c at <<<"$(mechsvc_failures "$sd")"
+  if [ "$c" -gt 0 ]; then
     read -r -a waits <<<"${CREW_MECHANIC_WAKE_BACKOFF:-$MECHSVC_BACKOFF_DEFAULT}"
     n="${#waits[@]}"
     if [ "$c" -gt "$n" ]; then
-      echo "  WAKES FAILING: $c in a row on the same diagnoses — GAVE UP until one of them moves (the wake's output: $sd/last-wake.log)"
+      echo "  WAKES FAILING: $c in a row — GAVE UP; no mechanic answers until crew mechanic service retry (the wake's output: $sd/last-wake.log)"
     else
-      echo "  wakes failing: $c in a row on the same diagnoses — next try after $(date -u -d "@$((at + waits[c - 1]))" +%Y-%m-%dT%H:%MZ); gives up after $n"
+      echo "  wakes failing: $c in a row — next try after $(date -u -d "@$((at + waits[c - 1]))" +%Y-%m-%dT%H:%MZ); gives up after $n (crew mechanic service retry tries at once)"
     fi
   fi
   [ -z "$(mechsvc_killmode_why)" ] || echo "  NOT WOKEN: $(mechsvc_killmode_why)"
+}
+
+# mechsvc_retry MDIR — `crew mechanic service retry`: the failed wakes and a
+# give-up cleared, so the next pass wakes the service at once.
+mechsvc_retry() {
+  local sd
+  sd="$(mechsvc_state_dir "$1")" || die "cannot write $1/service"
+  mechsvc_clear_failures "$sd"
+  [ -n "$(mechsvc_box "$1")" ] || { echo "mechanic service: off — nothing to retry (crew mechanic init --service turns it on)"; return 0; }
+  echo "mechanic service: failed wakes cleared — the next tick wakes it on the diagnoses that wait"
 }
 
 # mechsvc_off MDIR — `crew mechanic service off`: the switch unset.
@@ -575,6 +598,7 @@ mechsvc_off() {
   [ -n "$(mechsvc_box "$mdir")" ] || { echo "mechanic service: already off"; return 0; }
   mechsvc_switch_write "$mdir" || die "could not unset MECHANIC_SERVICE_BOX in $mdir/fleet.conf"
   rm -f "$(mechsvc_state_dir "$mdir")/box-retired"
+  mechsvc_clear_failures "$(mechsvc_state_dir "$mdir")"
   echo "mechanic service: off — the mechanic box answers diagnoses again from the next tick (started on the next one if it is stopped)"
   echo "  the service's box, its tree and its user stay; crew mechanic init --service turns it back on"
   echo "  restart the floor (systemctl restart crew-floor.service) so the mechanic fleet's floor stops collecting the service"

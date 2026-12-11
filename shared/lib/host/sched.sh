@@ -669,27 +669,43 @@ remedy_authors() {
 # partial read could hold only an older action.
 # Both stand (the service and a mechanic box answered the same diagnosis, the
 # switch flipped mid-thread): one line, `both<TAB><app|box: whose is the
-# newest><TAB><the App's last line><TAB><the box's last line>`, and
-# remedy_pass decides.
+# newest><TAB><the App's last line><TAB><the box's last line><TAB><when the
+# newest was written>`, and remedy_pass decides.
 remedy_line() (
   set -o pipefail
-  local pages who type b64 body
+  local pages who type at b64 body
   pages="$(remedy_gh api --paginate "repos/$1/issues/$2/comments" \
-    --jq '.[] | "\(.user.login)\t\(.user.type)\t\(.body | @base64)"' 2>/dev/null)" || exit 1
-  while IFS=$'\t' read -r who type b64; do
+    --jq '.[] | "\(.user.login)\t\(.user.type)\t\(.created_at)\t\(.body | @base64)"' 2>/dev/null)" || exit 1
+  while IFS=$'\t' read -r who type at b64; do
     [ -n "$who" ] || continue
     body="$(printf '%s' "$b64" | base64 -d 2>/dev/null | tr -d '\r')" || exit 1
     if [ "$type" = Bot ] && grep -qixF -- "app $who" <<<"$3"; then
-      printf '%s\n' "$body" | awk '{ a[NR] = $0 } END { n = NR; while (n > 0 && a[n] == "") n--
-        if (n >= 2 && a[n-1] ~ /^<!-- crew-remedy [A-Za-z0-9][A-Za-z0-9._-]* -->$/ && a[n] ~ /^crew-action: /) print "app\t" a[n] }'
+      printf '%s\n' "$body" | awk -v at="$at" '{ a[NR] = $0 } END { n = NR; while (n > 0 && a[n] == "") n--
+        if (n >= 2 && a[n-1] ~ /^<!-- crew-remedy [A-Za-z0-9][A-Za-z0-9._-]* -->$/ && a[n] ~ /^crew-action: /) print "app\t" a[n] "\t" at }'
     elif grep -qixF -- "box $who" <<<"$3"; then
-      { printf '%s\n' "$body" | grep -E '^crew-action: ' || true; } | sed 's/^/box\t/'
+      { printf '%s\n' "$body" | grep -E '^crew-action: ' || true; } | sed "s/\$/\t$at/; s/^/box\t/"
     fi
-  done <<<"$pages" | awk -F'\t' '$1 == "app" { a = $2; last = "app" } $1 == "box" { b = $2; last = "box" }
-    END { if (a != "" && b != "") print "both\t" last "\t" a "\t" b; else if (a != "") print a; else if (b != "") print b }'
+  done <<<"$pages" | awk -F'\t' '$1 == "app" { a = $2; last = "app"; t = $3 } $1 == "box" { b = $2; last = "box"; t = $3 }
+    END { if (a != "" && b != "") print "both\t" last "\t" a "\t" b "\t" t; else if (a != "") print a; else if (b != "") print b }'
 )
+# remedy_approved_at HOME N — when the issue was last labelled `approved`
+# (its label events, every page), or nothing: never labelled, or unreadable.
+remedy_approved_at() {
+  remedy_gh api --paginate "repos/$1/issues/$2/events" \
+    --jq '.[] | select(.event == "labeled" and .label.name == "approved") | .created_at' 2>/dev/null | sort | tail -1
+}
+# remedy_ambiguous HOME N APP-LINE BOX-LINE — both mechanics answered and the
+# host will not choose: said once on the issue, labelled `ambiguous`, and
+# `approved` taken off, so Needs you lists it (floor/queue.py) under propose
+# and ring1 alike. Approving it there runs the newest line: the approval is
+# then newer than every answer.
+remedy_ambiguous() {
+  remedy_gh api -X POST "repos/$1/issues/$2/comments" -f body="Two mechanics answered this diagnosis: the service (the engine's App) with \`${3#crew-action: }\` and a mechanic box with \`${4#crew-action: }\`. The host runs neither on its own. Approve it again to run the newest answer, or reject it." >/dev/null 2>&1 || true
+  remedy_gh api -X POST "repos/$1/issues/$2/labels" -f "labels[]=ambiguous" >/dev/null 2>&1 || true
+  remedy_gh api -X DELETE "repos/$1/issues/$2/labels/approved" >/dev/null 2>&1 || true
+}
 remedy_pass() { # DRY
-  local mdir home auto rows n labels line act box lane when epoch dir out rc authors also newest aline bline
+  local mdir home auto rows n labels line act box lane when epoch dir out rc authors also newest aline bline newest_at approved_at
   mdir="$(fleets_dir)/mechanic"
   [ -f "$mdir/repos.txt" ] || return 0
   home="$(registry_entries "$mdir/repos.txt" | head -1)"
@@ -711,14 +727,22 @@ remedy_pass() { # DRY
     # or any App line once the service is off, is a person's call — never the
     # host's guess: an App remedy a person rejected must not run later because
     # the box answered after the switch went off.
+    # A person who approved after the newest answer chose it: it runs.
     also=""
     if [[ "$line" == both$'\t'* ]]; then
-      IFS=$'\t' read -r _ newest aline bline <<<"$line"
-      if [ "$newest" = app ] && declare -F mechsvc_box >/dev/null && [ -n "$(mechsvc_box "$mdir")" ]; then
+      IFS=$'\t' read -r _ newest aline bline newest_at <<<"$line"
+      approved_at="$(remedy_approved_at "$home" "$n")"
+      if [ -n "$approved_at" ] && [ -n "$newest_at" ] && [[ "$approved_at" > "$newest_at" ]]; then
+        echo "  mechanic: #$n — both mechanics answered; approved at $approved_at, after the newest answer ($newest_at): it runs"
+        if [ "$newest" = app ]; then line="$aline"; also="$bline"; else line="$bline"; fi
+      elif [ "$newest" = app ] && declare -F mechsvc_box >/dev/null && [ -n "$(mechsvc_box "$mdir")" ]; then
         echo "  mechanic: #$n — the service (the engine's App) and a mechanic box both answered; the service is on and its line is the newest: the App's line is the action, the box's ($bline) is set aside"
         line="$aline"; also="$bline"
+      elif [[ ",$labels," == *",ambiguous,"* ]]; then
+        echo "  mechanic: #$n — still ambiguous (two mechanics answered) — waits for a person (Needs you)"; continue
       else
-        echo "  mechanic: #$n — the service (the engine's App) and a mechanic box both answered ($([ "$newest" = box ] && echo "the box's line is the newest" || echo "the service is off")) — ambiguous, left for a person"
+        echo "  mechanic: #$n — the service (the engine's App) and a mechanic box both answered ($([ "$newest" = box ] && echo "the box's line is the newest" || echo "the service is off")) — ambiguous, left for a person (Needs you)"
+        [ "${1:-0}" -eq 1 ] || remedy_ambiguous "$home" "$n" "$aline" "$bline"
         continue
       fi
     fi

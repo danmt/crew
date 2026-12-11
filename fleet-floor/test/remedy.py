@@ -644,6 +644,34 @@ try:
     t("recover-never-puts-back-a-remedied-a-person-took-off", ("refused", [], ["needs-action"]),
       ((inbox(KEY, "cr1") or {}).get("outcome"), crash.posted()[before:], [x["name"] for x in crash.issue["labels"]]))
     t("and-that-outcome-is-final", False, remedy.unanswered("cr1"))
+    # Needs you (floor/queue.py, #994): an `ambiguous` remedy (two mechanics
+    # answered, the host would not choose) is listed whatever the autonomy —
+    # nothing in it reads MECHANIC_AUTONOMY — and the service's give-up too.
+    from floor import queue
+    iss = [{"number": 18, "title": "lane:b", "labels": [{"name": "remedied"}, {"name": "ambiguous"}]},
+           {"number": 19, "title": "x", "labels": [{"name": "remedied"}, {"name": "approved"}]},
+           {"number": 20, "title": "y", "labels": [{"name": "remedied"}]}]
+    got = queue.mechanic_items(iss, "acme/home")
+    t("needs-you-lists-an-ambiguous-remedy", [(18, "ambiguous"), (20, "remedy")], [(i["ref"], i["kind"]) for i in got])
+    t("needs-you-an-ambiguous-one-says-so", True, got[0]["title"].startswith("two mechanics answered"))
+    mdir = os.path.join(FLEETS, "mechanic")
+    t("needs-you-no-give-up-no-item", None, queue.service_gave_up(mdir))
+    os.makedirs(os.path.join(mdir, "service"), exist_ok=True)
+    with open(os.path.join(mdir, "service", "gave-up"), "w") as f:
+        f.write("5 2026-12-11T10:00:00Z\n")
+    g = queue.service_gave_up(mdir) or {}
+    t("needs-you-lists-the-give-up", ("mechanic", "service", "service-gave-up", "2026-12-11T10:00:00Z", ["dismiss"]),
+      (g.get("source"), g.get("kind"), g.get("ref"), g.get("at"), g.get("actions")))
+    t("needs-you-the-give-up-says-no-mechanic-answers", True, "no mechanic answers diagnoses" in g.get("title", ""))
+    # Dismissing it is `crew mechanic service retry`.
+    ran = []
+    real = queue.subprocess.run
+    queue.subprocess.run = lambda argv, **kw: ran.append(argv[1:]) or type("P", (), {"returncode": 0, "stdout": b"cleared"})()
+    try:
+        st, _js = queue.dismiss("service-gave-up", "op")
+    finally:
+        queue.subprocess.run = real
+    t("needs-you-dismissing-the-give-up-retries", (200, [[queue.CLI, "mechanic", "service", "retry"]]), (st, ran))
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 
