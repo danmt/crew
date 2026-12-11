@@ -667,15 +667,19 @@ remedy_authors() {
 # log in a finding) is never an action. From a mechanic box's own login, any
 # such line, as before. Fails (1) when the thread could not be read whole: a
 # partial read could hold only an older action.
+# A comment is dated by the later of its creation and its last edit: a line
+# edited after an approval is newer than that approval. Each side's line is
+# its most recently written one.
+# One side only: `one<TAB><app|box><TAB><its line><TAB><when written>`.
 # Both stand (the service and a mechanic box answered the same diagnosis, the
-# switch flipped mid-thread): one line, `both<TAB><app|box: whose is the
-# newest><TAB><the App's last line><TAB><the box's last line><TAB><when the
-# newest was written>`, and remedy_pass decides.
+# switch flipped mid-thread): `both<TAB><app|box: whose is the
+# newest><TAB><the App's line><TAB><the box's line><TAB><when the
+# newest was written>`, and remedy_pass decides. Neither: nothing.
 remedy_line() (
   set -o pipefail
   local pages who type at b64 body
   pages="$(remedy_gh api --paginate "repos/$1/issues/$2/comments" \
-    --jq '.[] | "\(.user.login)\t\(.user.type)\t\(.created_at)\t\(.body | @base64)"' 2>/dev/null)" || exit 1
+    --jq '.[] | "\(.user.login)\t\(.user.type)\t\([.created_at, .updated_at] | max)\t\(.body | @base64)"' 2>/dev/null)" || exit 1
   while IFS=$'\t' read -r who type at b64; do
     [ -n "$who" ] || continue
     body="$(printf '%s' "$b64" | base64 -d 2>/dev/null | tr -d '\r')" || exit 1
@@ -685,8 +689,9 @@ remedy_line() (
     elif grep -qixF -- "box $who" <<<"$3"; then
       { printf '%s\n' "$body" | grep -E '^crew-action: ' || true; } | sed "s/\$/\t$at/; s/^/box\t/"
     fi
-  done <<<"$pages" | awk -F'\t' '$1 == "app" { a = $2; last = "app"; t = $3 } $1 == "box" { b = $2; last = "box"; t = $3 }
-    END { if (a != "" && b != "") print "both\t" last "\t" a "\t" b "\t" t; else if (a != "") print a; else if (b != "") print b }'
+  done <<<"$pages" | awk -F'\t' '$1 == "app" && $3 >= ta { a = $2; ta = $3; if ($3 >= t) { last = "app"; t = $3 } }
+    $1 == "box" && $3 >= tb { b = $2; tb = $3; if ($3 >= t) { last = "box"; t = $3 } }
+    END { if (a != "" && b != "") print "both\t" last "\t" a "\t" b "\t" t; else if (a != "") print "one\tapp\t" a "\t" ta; else if (b != "") print "one\tbox\t" b "\t" tb }'
 )
 # remedy_approved_at HOME N — when the issue was last labelled `approved`
 # (its label events, every page), or nothing when it never was. Fails (1)
@@ -733,25 +738,32 @@ remedy_pass() { # DRY
     # A person who approved after the newest answer chose it: it runs.
     # Only the `approved` label still on the issue, set after the newest
     # answer, chooses; once labelled `ambiguous` nothing but that releases it
-    # (not the switch coming on later).
-    also=""
-    if [[ "$line" == both$'\t'* ]]; then
-      IFS=$'\t' read -r _ newest aline bline newest_at <<<"$line"
-      if ! approved_at="$(remedy_approved_at "$home" "$n")"; then
-        echo "  mechanic: #$n — two mechanics answered, and its label events could not be read — left as it is this tick"; continue
-      fi
-      if [[ ",$labels," == *",approved,"* ]] && [ -n "$approved_at" ] && [ -n "$newest_at" ] && [[ "$approved_at" > "$newest_at" ]]; then
-        echo "  mechanic: #$n — both mechanics answered; approved at $approved_at, after the newest answer ($newest_at): it runs"
+    # — not the switch coming on later, nor one of the two answers no longer
+    # read (an App unconfigured, a login unread, a comment deleted).
+    also=""; newest=""; aline=""; bline=""; newest_at=""; approved_at=""
+    case "$line" in
+      both$'\t'*) IFS=$'\t' read -r _ newest aline bline newest_at <<<"$line" ;;
+      one$'\t'*) IFS=$'\t' read -r _ newest line newest_at <<<"$line" ;;
+    esac
+    if { [ -n "$aline" ] || [[ ",$labels," == *",ambiguous,"* ]]; } && ! approved_at="$(remedy_approved_at "$home" "$n")"; then
+      echo "  mechanic: #$n — two mechanics answered, and its label events could not be read — left as it is this tick"; continue
+    fi
+    if [[ ",$labels," == *",approved,"* ]] && [ -n "$approved_at" ] && [ -n "$newest_at" ] && [[ "$approved_at" > "$newest_at" ]]; then
+      echo "  mechanic: #$n — $([ -n "$aline" ] && echo "both mechanics answered" || echo ambiguous); approved at $approved_at, after the newest answer ($newest_at): it runs"
+      if [ -n "$aline" ]; then
         if [ "$newest" = app ]; then line="$aline"; also="$bline"; else line="$bline"; fi
-      elif [[ ",$labels," == *",ambiguous,"* ]]; then
-        echo "  mechanic: #$n — still ambiguous (two mechanics answered) — waits for a person (Needs you)"
-        # `approved` still on it from before (its removal failed): taken off
-        # again, or Needs you would not list it.
-        if [[ ",$labels," == *",approved,"* ]] && [ "${1:-0}" -eq 0 ]; then
-          remedy_gh api -X DELETE "repos/$home/issues/$n/labels/approved" >/dev/null 2>&1 || true
-        fi
-        continue
-      elif [ "$newest" = app ] && declare -F mechsvc_box >/dev/null && [ -n "$(mechsvc_box "$mdir")" ]; then
+      fi
+    elif [[ ",$labels," == *",ambiguous,"* ]]; then
+      echo "  mechanic: #$n — still ambiguous (two mechanics answered) — waits for a person (Needs you)"
+      # `approved` still on it from before (its removal failed, or an answer
+      # came or was edited after it): taken off again, or Needs you would not
+      # list it.
+      if [[ ",$labels," == *",approved,"* ]] && [ "${1:-0}" -eq 0 ]; then
+        remedy_gh api -X DELETE "repos/$home/issues/$n/labels/approved" >/dev/null 2>&1 || true
+      fi
+      continue
+    elif [ -n "$aline" ]; then
+      if [ "$newest" = app ] && declare -F mechsvc_box >/dev/null && [ -n "$(mechsvc_box "$mdir")" ]; then
         echo "  mechanic: #$n — the service (the engine's App) and a mechanic box both answered; the service is on and its line is the newest: the App's line is the action, the box's ($bline) is set aside"
         line="$aline"; also="$bline"
       else

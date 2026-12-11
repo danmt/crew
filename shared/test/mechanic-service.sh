@@ -133,9 +133,11 @@ esac
 EOF
 chmod +x "$SHIM/systemctl"
 # flock: the real one; MS_RACE=FILE: the failures lock's first taker removes
-# FILE first (a retry that held the lock just before).
+# FILE first (a retry that held the lock just before). MS_FLOCK_FAIL: the
+# failures lock is never had (another holder past the wait).
 cat >"$SHIM/flock" <<'EOF'
 #!/usr/bin/env bash
+[ -z "${MS_FLOCK_FAIL:-}" ] || [ "$*" != "-w 30 9" ] || exit 1
 if [ -n "${MS_RACE:-}" ] && [ "$*" = "-w 30 9" ] && [ ! -e "$MS_STATE/raced" ]; then
   : >"$MS_STATE/raced"; rm -f "$MS_RACE"
 fi
@@ -335,6 +337,16 @@ reset
 rm -f "$STATE/raced"
 MS_RACE="$SVC/wake.failures" capture tick
 t backoff-a-retry-meanwhile-wins "0 1" "$([ -e "$SVC/gave-up" ] && echo 1 || echo 0) $(grep -c '^  mechanic service: its failed wakes were cleared meanwhile (crew mechanic service retry) — woken on the next tick$' <<<"$OUT")"
+# The lock not had: said so (never "cleared meanwhile"), nothing woken; a
+# retry then fails naming the lock, and clears nothing.
+rm -f "$SVC/gave-up" "$STATE/raced"
+printf '5 %s\n' "$(( $(date +%s) - 86400 ))" >"$SVC/wake.failures"
+reset
+MS_FLOCK_FAIL=1 capture tick
+t backoff-lock-not-had-says-so "1 0 1 0" "$(grep -c "^  mechanic service: could not take $SVC/.failures.lock (not writable, or held over 30s) — the give-up is not recorded for Needs you this tick$" <<<"$OUT") $(grep -c 'cleared meanwhile' <<<"$OUT") $(grep -c '^  mechanic service: GAVE UP after 5' <<<"$OUT") $(grep -c . "$STATE/exec.log" 2>/dev/null || echo 0)"
+MS_FLOCK_FAIL=1 capture mechanic service retry
+t backoff-retry-lock-not-had-fails "1 1 1" "$RC $(grep -c "^mechanic service: could not take $SVC/.failures.lock (not writable, or held over 30s) — the failed wakes are NOT cleared; run it again$" <<<"$OUT") $([ -e "$SVC/wake.failures" ] && echo 1 || echo 0)"
+capture mechanic service retry
 
 # ring1: the wake is told so.
 bash "$CLI" policy set MECHANIC_AUTONOMY=ring1 >/dev/null 2>&1

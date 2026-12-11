@@ -445,12 +445,16 @@ collects the service's outbox.
   and a mechanic box's line both present, `remedy_pass` decides like this:
   - **A person approved after the newest answer:** that answer runs.
     The issue must still carry `approved`, and its last `approved` label
-    event must be newer than the newest of the two lines. If the label
+    event must be newer than the newest of the two lines. A comment is
+    dated by its last edit when it was edited, so an action edited after
+    the approval is newer than it. If the label
     events cannot be read, the issue is left as it is for that tick and
     nothing is written.
   - **Otherwise, an issue already labelled `ambiguous` waits for a
-    person.** Only an approval releases it; the switch coming on later
-    does not. If it still carries `approved` (taking it off failed, or an
+    person.** Only an approval as above releases it. The switch coming on
+    later does not, nor one of the two answers no longer being read (the
+    App unconfigured, a login unread, a comment deleted): with one line
+    left, an `ambiguous` issue still waits for that approval. If it still carries `approved` (taking it off failed, or an
     answer came after the approval), the host takes `approved` off again.
   - **Otherwise, the switch is set and the App's line is the newer:** the
     App's line runs, and the outcome says the box's line was set aside.
@@ -505,7 +509,8 @@ collects the service's outbox.
     `crew mechanic service retry`.
   - Only a wake that ends 0 clears the count (and a give-up) on its own.
     A person clears it with `crew mechanic service retry`,
-    `crew mechanic init --service` or `crew mechanic service off`.
+    `crew mechanic init --service` or `crew mechanic service off`. If the
+    lock cannot be had, these say so, naming it, and fail.
   - Every write of the count and the give-up holds
     `service/.failures.lock`. The tick writes a give-up only if the count
     still calls for one under that lock, so a retry that lands while a

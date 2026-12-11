@@ -316,8 +316,12 @@ mechsvc_failures() {
 # mechsvc_clear_failures SD — a person's word: the count and the give-up gone.
 # Under service/.failures.lock, as every write of them is: a retry landing
 # while a tick decides is never undone by that tick.
+# Fails (1), said on stderr naming the lock, when the lock cannot be taken.
 mechsvc_clear_failures() {
-  { flock -w 30 9 || return 1; rm -f "$1/wake.failures" "$1/gave-up"; } 9>>"$1/.failures.lock"
+  if ! { flock -w 30 9 && rm -f "$1/wake.failures" "$1/gave-up"; } 9>>"$1/.failures.lock" 2>/dev/null; then
+    echo "mechanic service: could not take $1/.failures.lock (not writable, or held over 30s) — the failed wakes are NOT cleared; run it again" >&2
+    return 1
+  fi
 }
 
 # mechsvc_backoff SD — nothing when a wake may run now; else why not:
@@ -383,9 +387,17 @@ mechsvc_pass() {
       # Said where a person looks: Needs you lists this file (floor/queue.py).
       # Written under the lock, and only if it still holds there: a retry
       # (Needs you's Dismiss) that cleared the count meanwhile wins.
-      if ! { flock -w 30 9 && case "$(mechsvc_backoff "$sd")" in gave-up*) [ -e "$sd/gave-up" ] || printf '%s %s\n' "${backoff#gave-up }" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$sd/gave-up" ;; *) false ;; esac; } 9>>"$sd/.failures.lock"; then
-        echo "  mechanic service: its failed wakes were cleared meanwhile (crew mechanic service retry) — woken on the next tick"; return 0
-      fi
+      local lrc=0
+      ( flock -w 30 9 || exit 3
+        case "$(mechsvc_backoff "$sd")" in
+          gave-up*) [ -e "$sd/gave-up" ] || printf '%s %s\n' "${backoff#gave-up }" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$sd/gave-up" ;;
+          *) exit 4 ;;
+        esac ) 9>>"$sd/.failures.lock" 2>/dev/null || lrc=$?
+      case "$lrc" in
+        0) ;;
+        4) echo "  mechanic service: its failed wakes were cleared meanwhile (crew mechanic service retry) — woken on the next tick"; return 0 ;;
+        *) echo "  mechanic service: could not take $sd/.failures.lock (not writable, or held over 30s) — the give-up is not recorded for Needs you this tick" ;;
+      esac
       echo "  mechanic service: GAVE UP after ${backoff#gave-up } failed wakes in a row — NO MECHANIC ANSWERS $nums until a person clears it: crew mechanic service retry (its output: $sd/last-wake.log)"; return 0 ;;
     wait*) echo "  mechanic service: its last wake failed ($(mechsvc_failures "$sd" | cut -d' ' -f1) in a row) — $nums wait; backing off until $(date -u -d "@${backoff#wait }" +%H:%MZ)"; return 0 ;;
   esac
