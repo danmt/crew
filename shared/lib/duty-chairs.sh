@@ -45,6 +45,12 @@ _mechanic_rules() {
 
 duty_mechanic() {
   local home dir ledger="$DUTY_DIR/.seen-mechanic" rows fresh prompt block propose rules
+  # The mechanic as a service (#994): while the host's switch names a service
+  # box (staged into this box's conf/fleet.conf), the service answers and this
+  # box stands down — one mechanic, not two.
+  if [ -n "${MECHANIC_SERVICE_BOX:-}" ]; then
+    log "mechanic: the mechanic runs as a service in $MECHANIC_SERVICE_BOX — this box stands down (no session)"; return 0
+  fi
   home="$(read_repo_list "$REPOS_FILE" | head -1)"
   [ -n "$home" ] || { warn "mechanic: no repository staged — its home goes first in repos.txt"; return 0; }
   rows="$(gh issue list -R "$home" --state open --label needs-action --limit 20 \

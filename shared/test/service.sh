@@ -118,6 +118,8 @@ t unit-tick-runs-the-cli "ExecStart=$CLI tick" "$(grep '^ExecStart=' "$CREW_SYST
 # #993: the disk guard counts a blind pass only from this timer's own runs.
 t unit-tick-marks-the-timer-source 1 "$(grep -cx 'Environment=CREW_TICK_SOURCE=timer' "$CREW_SYSTEMD_DIR/crew-tick.service")"
 t unit-only-the-tick-marks-the-timer-source 0 "$(cat "$CREW_SYSTEMD_DIR"/crew-{restart,reset}.service | grep -c 'CREW_TICK_SOURCE' || true)"
+t unit-tick-leaves-the-mechanic-wake-running 1 "$(grep -cx 'KillMode=process' "$CREW_SYSTEMD_DIR/crew-tick.service")"
+t unit-only-the-tick-is-killmode-process 0 "$(cat "$CREW_SYSTEMD_DIR"/crew-{restart,reset}.service | grep -c 'KillMode' || true)"
 t unit-restart-is-all "ExecStart=$CLI restart --all" "$(grep '^ExecStart=' "$CREW_SYSTEMD_DIR/crew-restart.service")"
 t unit-skips-and-nothing-are-not-failures 3 "$(cat "$CREW_SYSTEMD_DIR"/crew-{tick,restart,reset}.service | grep -cx 'SuccessExitStatus=3 4')"
 # #985: the boards the engine keeps, on their own unit, off the tick's grid.

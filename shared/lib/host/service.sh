@@ -141,6 +141,7 @@ Group=$group
 Environment=HOME=$data
 Environment=CREW_ETC_DIR=$etc
 $([ "$kind" != tick ] || printf '%s\n%s' "# The disk guard counts a blind pass only from this timer (#993)." "Environment=CREW_TICK_SOURCE=timer")
+$([ "$kind" != tick ] || printf '%s\n%s\n%s' "# The mechanic service's wake (#994) runs on past the tick that started it:" "# only the tick's own process is stopped with it, never what it left running." "KillMode=process")
 ExecStart=$cli $verb
 # 3 is "a box was skipped busy", 4 "nothing to do": reported, not failures.
 SuccessExitStatus=3 4

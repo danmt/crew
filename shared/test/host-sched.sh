@@ -199,6 +199,8 @@ case "$*" in
     printf '%s\t%s\t%s\n' "${HS_REMEDY_AUTHOR:-mech-bot}" "${HS_REMEDY_TYPE:-User}" \
       "$(printf '%s' "${HS_REMEDY_BODY:-$(printf 'the reason\n%s' "${HS_REMEDY_ACTION:-}")}" | base64 -w0)"
     [ -z "${HS_REMEDY_STRANGER:-}" ] || printf 'stranger\tUser\t%s\n' "$(printf '%s' "$HS_REMEDY_STRANGER" | base64 -w0)"
+    # HS_REMEDY_ALSO: a later comment by the mechanic box's own login.
+    [ -z "${HS_REMEDY_ALSO:-}" ] || printf 'mech-bot\tUser\t%s\n' "$(printf '%s' "$HS_REMEDY_ALSO" | base64 -w0)"
     exit 0 ;;
   "api -X POST repos/o/mech/"*|"api -X PATCH repos/o/mech/"*) echo "gh $*" >>"$HS_STATE/ghwrites"; exit 0 ;;
 esac
@@ -568,6 +570,17 @@ export HS_REMEDY_ROWS="14 needs-action,remedied,approved" HS_REMEDY_TYPE=User
 export HS_REMEDY_BODY=$'<!-- crew-remedy m1 -->\ncrew-action: drain b-build'
 capture tick
 t remedy-a-user-with-the-apps-name-is-not-the-app 1 "$(grep -c "^  mechanic: #14 names no action" <<<"$OUT")"
+# The service (the App) and a mechanic box both answered (#994): the App's
+# line is the action, said so, the box's later one set aside.
+export HS_REMEDY_ROWS="18 needs-action,remedied,approved" HS_REMEDY_TYPE=Bot HS_REMEDY_ALSO="crew-action: drain b-build"
+export HS_REMEDY_BODY=$'<!-- crew-remedy m2 -->\ncrew-action: restage b-build'
+: >"$STATE/calls"; : >"$STATE/ghwrites"
+capture tick
+t remedy-both-answered-the-apps-line-runs "1 0" "$(grep -c "^  mechanic: ran 'restage b-build' for #18" <<<"$OUT") $(grep -c "ran 'drain" <<<"$OUT")"
+t remedy-both-answered-says-so 1 "$(grep -c "^  mechanic: #18 — the service (the engine's App) and a mechanic box both answered; the App's line is the action, the box's (crew-action: drain b-build) is set aside$" <<<"$OUT")"
+# shellcheck disable=SC2016  # literal backticks, as the comment writes them
+t remedy-both-answered-the-comment-says-so 1 "$(grep -c 'the line of the engine App ran, and a mechanic box line (`crew-action: drain b-build`) was set aside' "$STATE/ghwrites")"
+unset HS_REMEDY_ALSO
 unset HS_REMEDY_BODY HS_REMEDY_TYPE
 # A thread that could not be read whole runs nothing (a partial read could
 # hold only an older action).
@@ -628,6 +641,14 @@ unset HS_REMEDY_ROWS HS_REMEDY_ACTION HS_REMEDY_AUTHOR
   # shellcheck disable=SC2016  # literal backticks, as the prompt writes them
   t mechanic-duty-proposes-by-default 1 "$(grep -c 'remedied` and `proposal`' "$DUTY_DIR/prompt.mechanic")"
   t mechanic-duty-no-slot-left 0 "$(grep -c '{{' "$DUTY_DIR/prompt.mechanic")"
+  # The mechanic as a service (#994): the switch staged into the box's conf
+  # stands its duty down — no session, said — and only while it is set.
+  : >"$DUTY_DIR/sessions"; rm -f "$DUTY_DIR/.seen-mechanic"
+  OUTD="$(MECHANIC_SERVICE_BOX=crew-host duty_mechanic)"
+  t mechanic-duty-stands-down-while-the-service-answers "" "$(cat "$DUTY_DIR/sessions")"
+  t mechanic-duty-says-it-stands-down 1 "$(grep -c '^LOG mechanic: the mechanic runs as a service in crew-host — this box stands down (no session)$' <<<"$OUTD")"
+  duty_mechanic >/dev/null
+  t mechanic-duty-answers-again-once-it-is-unset "SESSION mechanic o/mech" "$(cat "$DUTY_DIR/sessions")"
   suite_finish >"$TMP/chair.result"
 )
 CHAIR_RESULT="$(cat "$TMP/chair.result" 2>/dev/null)"

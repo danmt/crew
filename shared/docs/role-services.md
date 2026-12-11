@@ -375,10 +375,16 @@ order:
    - the member's agent has no verified restricted call (only claude has
      one today);
    - box is older than 0.11.0 (`box exec --user`);
-   - `--box` names the mechanic's own box.
+   - `--box` names a box on any fleet's roster (the mechanic's own, a
+     project member, another chair);
+   - `--box` names a box that exists but that crew did not mint for the
+     service. Root installs into the box and the service's login lives
+     there, so only a box crew made for this is used.
 2. **It mints the box when it is absent.** The box gets the agent's tenant,
    2 CPU, 4 GiB of memory and 20 GiB of disk (`box_mint_fresh`, as the drill
-   does). A stopped box is started.
+   does). The mint is recorded in `<mechanic fleet>/service/minted`, and a
+   later run (an upgrade) uses only a box recorded there. A stopped box is
+   started.
 3. **It installs crew's files at `/opt/crew` through the root door**
    (`box root`, the script on stdin).
    - Every folder above the tree (`/`, `/usr`, `/usr/local`,
@@ -388,19 +394,37 @@ order:
      watcher, the root helper, `services.sh`, the agent profiles, the
      prompt and `VERSION`. Nothing else of crew's is copied.
    - The tar is extracted into `/opt/crew.new` with no owner or mode of its
-     own, then made `root:root` and `go-w`, then renamed over `/opt/crew`.
+     own, then made `root:root` and `go-w`. Two renames swap it in: the
+     old tree moves to `/opt/crew.old`, then the new one to `/opt/crew`.
+     Between them there is a moment with no `/opt/crew`; a wake that starts
+     then fails and is woken again on the next pass.
 4. **It puts the agent's CLI on the system PATH.** The tenant's
-   `~/.local/bin/claude` is copied to `/usr/local/bin/claude`, root's,
-   mode 0755.
+   `~/.local/bin/claude` becomes `/usr/local/bin/claude`, root's, mode
+   0755. Two safeguards apply:
+   - It is used only if it resolves to a regular file inside the tenant's
+     home that the tenant owns and that has no other name (no hard link).
+     A link that leads anywhere else refuses the install.
+   - It is read as the tenant (`runuser -u claude -- cat`), never as root.
+     A link swapped in after the checks can only read what the tenant
+     could already read.
 5. **It provisions the service user and folder and stages the agent's
    name.** It uses `shared/bin/crew-service-root.sh`, root's helper in the
    box, which does only `provision` and `stage` (both from `services.sh`).
-6. **It sends the login.** The mechanic member's own `agent:` pool entry,
-   if one is assigned, goes over stdin into the folder's `credential`. Its
-   kind must be the one the wake exports: claude's `oauth-token`.
+6. **It sends the login.** The mechanic member's own `agent:` pool entry
+   goes over stdin into the folder's `credential`. Its kind must be the one
+   the wake exports: claude's `oauth-token`. If the mechanic box exists, it
+   answers diagnoses today. Without a login that is assigned, of that kind
+   and staged, init stops here, the switch stays unset, and the box keeps
+   answering. (A chair made by this same command has no box yet. It gets
+   the switch, and the tick sends the login once one is assigned.)
 7. **Only then does it set the switch,** `MECHANIC_SERVICE_BOX=<box>` in the
    mechanic fleet's `fleet.conf`. An install that fails leaves the switch as
    it was.
+8. **It stands the mechanic box down.** A running box is staged its fleet
+   definition, which now carries the switch. Its own `duty_mechanic` stands
+   down while that is set (no session). The box is then drained to the
+   store and stopped. A box in the middle of a run is left to finish, and
+   the tick stops it once it is idle.
 
 **Restart the floor afterwards** (`systemctl restart crew-floor.service`).
 The mechanic fleet's floor reads the switch when it starts, and only then
@@ -409,7 +433,12 @@ collects the service's outbox.
 **Each tick, while the switch is set:**
 
 - **The mechanic box is never woken and never a candidate.** A mechanic box
-  that is still up is named on every tick until it is retired.
+  found up (started by hand) is staged the switch, then drained and stopped
+  once no duty holds its lock. A chair's box is otherwise never stopped for
+  idleness. `remedy_pass` also covers the case where both mechanics
+  answered: if a diagnosis carries both an App remedy line and a mechanic
+  box's line, the App's line runs and the outcome says the box's was set
+  aside.
 - **The host pass (`mechsvc_pass`, after the sentinel's pass and before
   `remedy_pass`) does the rest:**
   - It reads the home's open diagnoses: labelled `needs-action`, not
@@ -430,17 +459,24 @@ collects the service's outbox.
     ```
 
     The background wake closes every descriptor the tick holds (the host
-    maintenance lock among them) before it starts.
+    maintenance lock among them) before it starts. It runs under a watcher
+    whose pid the tick records before it goes on. The tick's unit is
+    `KillMode=process`, so the wake outlives the tick that started it.
 - **It wakes once per set of diagnoses** (their numbers and `updatedAt`),
-  never while a wake runs, and never on a home it could not read.
+  never while a wake runs, and never on a home it could not read. A set
+  counts as handed only when its wake ends 0: the watcher writes
+  `woken.digest` and `last-wake.rc`. A wake that fails is woken again on
+  the next pass.
 - **The service's box is started when it is down,** like any member.
 - **The remedies come back through PR A:** the floor posts them as the App,
   and `remedy_pass` runs them once approved.
 
 **`crew mechanic retire`** drains each mechanic box to the store and stops
-it. It is refused unless the switch is set, so the host never ends up with
-no mechanic. Nothing is removed: the roster line, the store and the box
-stay.
+it (init has usually done so already), then records the box as retired. It
+is refused unless the switch is set, so the host never ends up with no
+mechanic. If a box cannot be stopped (mid-run, a failed drain or stop), it
+says NOT retired, records nothing and exits 1; re-run it. Nothing is
+removed: the roster line, the store and the box stay.
 
 **The way back is `crew mechanic service off`.** It unsets the switch.
 From the next tick the mechanic box is a chair candidate again, started on
@@ -451,8 +487,9 @@ user stay, and `crew mechanic init --service` turns the service back on.
 
 **Upgrades are manual** while upgrade convergence is off (crew#1001). After
 crew is upgraded on the host, re-run `crew mechanic init --service`. It
-installs the tree again, whole and in one rename, refreshes the system CLI
-from the tenant's copy, and sends the login again. The service runs from
+installs the tree again, whole (built beside the old one, then swapped in
+by two renames), refreshes the system CLI from the tenant's copy, and sends
+the login again. The service runs from
 `/opt/crew`, never from the host's crew, so until that re-run it runs the
 version it was installed with.
 

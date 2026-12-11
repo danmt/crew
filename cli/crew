@@ -4222,7 +4222,7 @@ chair_cmd() {
   case "$size" in s|m|l|xl) ;; *) usage_error "--size is s, m, l or xl" ;; esac
   # The mechanic as a service (#994) on a chair that exists: its member and
   # home stay as they are; only the service is set up.
-  if [ "$service" -eq 1 ] && [ -f "$dir/fleet.roster" ]; then mechsvc_init "$dir" "$svcbox"; return; fi
+  if [ "$service" -eq 1 ] && [ -f "$dir/fleet.roster" ]; then mechsvc_init_as "$dir" "$svcbox"; return; fi
   validate_profiles "$agent" "$chair"
   if [ ! -f "$dir/fleet.roster" ]; then
     CREW_FLEET_WALK=1 "$CREW_ROOT/cli/crew" init --fleet "$chair" || die "could not make the $chair's fleet"
@@ -4248,10 +4248,20 @@ chair_cmd() {
   if [ "$service" -eq 1 ]; then
     # The mechanic as a service (#994): its box is never brought up; the
     # member's line keeps its agent and its pool login for the service.
-    mechsvc_init "$dir" "$svcbox"
+    mechsvc_init_as "$dir" "$svcbox"
     return
   fi
   echo "next: crew --fleet $chair up $name, then its credentials (crew --fleet $chair creds assign $name …); its login needs issue write on $repo$([ "$chair" = planner ] && echo " and every project repository"), nothing more"
+}
+
+# mechsvc_init_as MDIR BOX — mechsvc_init run as the mechanic fleet (its
+# store, its door): it stages and drains the mechanic box. cli/crew
+# re-executes so when the caller is another fleet, as retire does.
+mechsvc_init_as() {
+  if [ "$(cd "$CONFIG_DIR" 2>/dev/null && pwd -P)" != "$(cd "$1" && pwd -P)" ]; then
+    CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$1" exec "$CREW_ROOT/cli/crew" mechanic init --service --box "$2"
+  fi
+  mechsvc_init "$1" "$2"
 }
 
 # The walk's host section: the host pass, then the sentinel over what it left.
@@ -6031,9 +6041,14 @@ tick_run() { # DRY_RUN
   while read -r name _agent roles _rest; do
     [ -n "$name" ] || continue
     if [ -n "$svc_box" ]; then
+      # Never woken, never a candidate; a box found up (started by hand) is
+      # staged the switch and stopped once idle — the box's own idle-stop,
+      # which a chair's box otherwise never has.
+      echo "  $name: the mechanic runs as a service in $svc_box — its box is not woken"
       case "$(box_state "$name")" in
-        running|frozen) echo "  $name: the mechanic runs as a service in $svc_box — its box is not woken, but it is still up (crew mechanic retire drains and stops it)" ;;
-        *) echo "  $name: the mechanic runs as a service in $svc_box — its box is not woken" ;;
+        running)
+          if mechsvc_standdown "$name" "$dry" | sed 's/^/  /' && [ "$dry" -eq 0 ]; then stopped=$((stopped + 1)); running=$((running - 1)); fi ;;
+        frozen) echo "  $name: paused (frozen) — left alone; crew resume, and the next tick stops it" ;;
       esac
       continue
     fi

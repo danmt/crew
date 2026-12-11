@@ -10,8 +10,10 @@
 # and the mechanic box answers diagnoses as it always has. Set:
 #
 #   - the tick never wakes the mechanic box, and never makes it a candidate
-#     (tick_run): one mechanic answers, not two. A mechanic box still running
-#     is said every tick until `crew mechanic retire` drains and stops it;
+#     (tick_run): one mechanic answers, not two. A mechanic box found running
+#     (started by hand) is staged the switch, then drained and stopped once
+#     idle (mechsvc_standdown); its own duty_mechanic stands down while its
+#     staged fleet.conf names a service box (shared/lib/duty-chairs.sh);
 #   - each host pass (mechsvc_pass) reads the mechanic's home for open
 #     diagnoses (needs-action, not remedied), stages them into the service's
 #     folder in that box, writes the host's own copy beside it (what the
@@ -34,7 +36,11 @@
 # passes root's environment through, and until the wake's first line runs a
 # process of the role's uid could read it. The PATH given is the wake's own
 # allow-list. The wake runs in the background (it may take minutes); one at a
-# time, by its own lock in the box and by the host's pid file here.
+# time, by its own lock in the box and by the host's pid file here. Only a
+# wake that ends 0 marks its diagnoses handed (woken.digest, written by the
+# background watcher): a wake that failed is woken again on the next pass.
+# The tick's unit is KillMode=process (shared/lib/host/service.sh) so the
+# wake outlives the tick that started it.
 #
 # THE TREE, /opt/crew in the box: crew's files the service runs from, root's
 # and not group- or other-writable, with every folder above them root's too —
@@ -43,7 +49,15 @@
 # the system PATH (/usr/local/bin, root's, 0755), and provisions the service
 # user and folder (shared/lib/services.sh). Upgrades are manual while upgrade
 # convergence is off (#1001): re-run `crew mechanic init --service` after an
-# upgrade, and it installs the tree again, whole, in one rename.
+# upgrade, and it installs the tree again, whole: built beside the old one,
+# then swapped in by two renames (the old tree moved aside, the new one into
+# its place). The CLI is read from the box tenant's ~/.local/bin AS THE
+# TENANT (runuser), and only when it is a file of the tenant's own inside its
+# home: root reads nothing on the tenant's behalf.
+#
+# THE BOX is one crew minted for the service (`init --service` records it in
+# service/minted): never a box on any fleet's roster, never one crew did not
+# make for this.
 #
 # THE LOGIN the service runs on is the mechanic member's own `agent:` pool
 # entry (shared/lib/host/pool.sh), sent into the folder's `credential` over
@@ -53,10 +67,13 @@
 #
 # The host's own files, under the mechanic fleet's definition, service/ (0700):
 #   mechanic-staged.json   what it last staged (floor/services.py staged_path)
-#   woken.digest           the diagnoses (number, updatedAt) its last wake had
+#   woken.digest           the diagnoses (number, updatedAt) of the last wake
+#                          that ended 0
+#   minted                 the boxes crew minted for the service, one a line
 #   credential.<box>.digest  the login's digest that box holds (forgotten at
 #                          each install: a new folder holds none)
-#   wake.pid, last-wake.log  the wake in flight, and its output
+#   wake.pid, last-wake.log, last-wake.rc  the wake's watcher in flight, the
+#                          wake's output, and how it ended
 
 MECHSVC_ROLE=mechanic
 MECHSVC_FLEET=host
@@ -155,10 +172,23 @@ if [ -d $MECHSVC_TREE ]; then mv $MECHSVC_TREE $MECHSVC_TREE.old; fi
 mv $MECHSVC_TREE.new $MECHSVC_TREE
 rm -rf $MECHSVC_TREE.old
 # The agent's CLI on the system PATH, root's: the wake runs nothing the role
-# (or the box's tenant) could change. The tenant's own copy is where rig put it.
-cli="\$(readlink -f "\$(getent passwd $agent | cut -d: -f6)/.local/bin/$agent" 2>/dev/null || true)"
-if [ -n "\$cli" ] && [ -f "\$cli" ] && [ -x "\$cli" ]; then
-  install -m 0755 -o root -g root "\$cli" /usr/local/bin/$agent.new && mv -f /usr/local/bin/$agent.new /usr/local/bin/$agent
+# (or the box's tenant) could change. The tenant's own copy is where rig put it
+# (~/.local/bin/$agent, a link into ~/.local/share): only a file of the
+# tenant's own, inside its home, with no other name, and READ AS THE TENANT —
+# a link swapped in after these checks reads only what the tenant may.
+home="\$(getent passwd $agent | cut -d: -f6)"
+uid="\$(getent passwd $agent | cut -d: -f3)"
+if [ -n "\$home" ] && [ -n "\$uid" ] && { [ -e "\$home/.local/bin/$agent" ] || [ -L "\$home/.local/bin/$agent" ]; }; then
+  cli="\$(readlink -f "\$home/.local/bin/$agent" 2>/dev/null || true)"
+  case "\$cli" in "\${home%/}"/*) ;; *) echo "crew-install: the tenant's ~/.local/bin/$agent leads outside its home (\${cli:-nowhere}) — nothing installed" >&2; exit 1 ;; esac
+  [ -f "\$cli" ] && [ ! -L "\$cli" ] && [ "\$(stat -c %u "\$cli")" = "\$uid" ] && [ "\$(stat -c %h "\$cli")" = 1 ] \\
+    || { echo "crew-install: \$cli is not a file of the tenant's own (another owner, or another name for it) — nothing installed" >&2; exit 1; }
+  rm -f /usr/local/bin/$agent.new
+  ( umask 077; /usr/bin/env -i /usr/sbin/runuser -u $agent -- /usr/bin/cat -- "\$cli" >/usr/local/bin/$agent.new ) \\
+    || { rm -f /usr/local/bin/$agent.new; echo "crew-install: \$cli could not be read as $agent — nothing installed" >&2; exit 1; }
+  chown root:root /usr/local/bin/$agent.new
+  chmod 0755 /usr/local/bin/$agent.new
+  mv -f /usr/local/bin/$agent.new /usr/local/bin/$agent
 elif [ -x /usr/local/bin/$agent ] && [ "\$(stat -c %u /usr/local/bin/$agent)" = 0 ]; then
   echo "crew-install: no $agent in the tenant's ~/.local/bin — keeping /usr/local/bin/$agent"
 else
@@ -216,12 +246,24 @@ mechsvc_credential() (
   echo "sent $entry"
 )
 
-# mechsvc_awake SD — the wake in flight: its host-side process still alive.
+# mechsvc_awake SD — the wake in flight: its host-side watcher still alive.
 mechsvc_awake() {
   local pid
   pid="$(cat "$1/wake.pid" 2>/dev/null)"
   [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q 'crew-service-wake'
 }
+
+# The watcher the wake runs under (bash -c's program; its $0 names it so
+# mechsvc_awake knows it): the wake's output in last-wake.log, how it ended
+# in last-wake.rc, and the diagnoses it was handed marked as handed
+# (woken.digest) ONLY when it ended 0 — a wake that failed is woken again.
+# shellcheck disable=SC2016  # expanded by the watcher's own bash
+MECHSVC_WATCH='sd=$1; digest=$2; shift 2
+"$@" >"$sd/last-wake.log" 2>&1 </dev/null
+rc=$?
+printf "%s\n" "$rc" >"$sd/last-wake.rc"
+[ "$rc" -ne 0 ] || printf "%s\n" "$digest" >"$sd/woken.digest"
+exit "$rc"'
 
 # mechsvc_diagnoses HOME — the open diagnoses on HOME that wait for a remedy
 # (needs-action, not remedied), as a JSON array; 1 when unreadable.
@@ -291,15 +333,61 @@ mechsvc_pass() {
   # In the background, holding nothing of the tick's: every descriptor above
   # stderr is closed first — the host maintenance lock among them, which a
   # wake of minutes would otherwise hold past the tick and skip the next one.
+  # The watcher's pid is written here, before the tick goes on: the next pass
+  # sees the wake in flight however soon it runs.
   (
     for fd in /proc/"$BASHPID"/fd/*; do
       fd="${fd##*/}"; [[ "$fd" =~ ^[0-9]+$ ]] && [ "$fd" -gt 2 ] && eval "exec $fd>&-" 2>/dev/null
     done
-    setsid "${MECHSVC_WAKE_ARGV[@]}" >"$sd/last-wake.log" 2>&1 </dev/null &
-    printf '%s\n' "$!" >"$sd/wake.pid"
-  )
-  printf '%s\n' "$digest" >"$sd/woken.digest"
+    exec setsid -w bash -c "$MECHSVC_WATCH" crew-service-wake-watch "$sd" "$digest" "${MECHSVC_WAKE_ARGV[@]}" </dev/null >/dev/null 2>&1
+  ) &
+  printf '%s\n' "$!" >"$sd/wake.pid"
   echo "  mechanic service: staged $nums and woke it in $box as $MECHSVC_USER ($auto)${why:+; $why}"
+}
+
+# mechsvc_standdown NAME DRY — a mechanic box while the switch is set: never
+# woken, and stopped. Run as the mechanic fleet (CONFIG_DIR is its
+# definition). A running box is first staged its fleet definition — the
+# switch in it, so its own duty_mechanic stands down should anything start it
+# again — then drained to the store and stopped once no duty holds its lock.
+# Says what it did; 0 when the box is down (or absent), 2 while it finishes a
+# run, 1 when it could not be stopped.
+mechsvc_standdown() {
+  local name="$1" dry="${2:-0}" st pstate
+  st="$(box_state "$name")"
+  case "$st" in
+    running) ;;
+    stopped) echo "$name: the mechanic runs as a service — its box is stopped"; return 0 ;;
+    "?") echo "$name: the mechanic runs as a service — it has no box"; return 0 ;;
+    *) echo "$name: the mechanic runs as a service — its box is $st, left alone"; return 1 ;;
+  esac
+  if [ "$dry" -eq 1 ]; then echo "$name: the mechanic runs as a service — its box is up, and would be drained and stopped"; return 0; fi
+  stage_fleet_definition "$name" >/dev/null 2>&1 \
+    || echo "$name: its fleet definition (the switch) could not be staged — stopping it all the same"
+  read -r pstate _ <<<"$(drain_probe "$name")"
+  if [ "$pstate" != idle ]; then
+    echo "$name: the mechanic runs as a service — its box is finishing a run ($pstate); stopped once it is idle"; return 2
+  fi
+  if ! ( CREW_DRAIN_HOLD=1 cmd_drain "$name" ) >/dev/null 2>&1; then
+    echo "$name: the mechanic runs as a service — drain failed; not stopping a box whose evidence the store does not hold"; return 1
+  fi
+  if ! box down "$name" </dev/null >/dev/null 2>&1; then
+    drain_hold_release "$name"; echo "$name: the mechanic runs as a service — stop FAILED"; return 1
+  fi
+  sleep_note_stop "$name" 1
+  sched_awake_drop "$name"
+  echo "$name: the mechanic runs as a service — its box was drained to the store and stopped"
+}
+
+# mechsvc_fleet_box BOX — the fleet whose roster lists BOX, any fleet's (a
+# chair's included), or nothing.
+mechsvc_fleet_box() {
+  local r
+  for r in "$(fleets_dir)"/*/fleet.roster; do
+    [ -f "$r" ] || continue
+    if awk -v b="$1" '!/^[[:space:]]*(#|$)/ && $1 == b {f=1} END {exit !f}' "$r"; then basename "$(dirname "$r")"; return 0; fi
+  done
+  return 1
 }
 
 # --- the operator's steps -------------------------------------------------------
@@ -312,9 +400,12 @@ mechsvc_init() {
   read -r name agent <<<"$(mechsvc_member "$mdir")"
   [ -n "$name" ] || die "the mechanic has no member (crew mechanic init first)"
   [[ "$box" =~ $MECHSVC_BOX_RE ]] || usage_error "--box takes a box name, not '$box'"
-  if grep -qx -- "$box" <<<"$(awk '!/^[[:space:]]*(#|$)/ {print $1}' "$mdir/fleet.roster")"; then
-    die "$box is the mechanic's own box; the service runs in another (the host box), and this one is retired"
+  local of sd
+  if of="$(mechsvc_fleet_box "$box")"; then
+    [ "$of" != mechanic ] || die "$box is the mechanic's own box; the service runs in another (the host box), and this one is retired"
+    die "$box is a member of fleet $of; the service runs in a box of its own, minted by crew for it"
   fi
+  sd="$(mechsvc_state_dir "$mdir")" || die "cannot write $mdir/service"
   # shellcheck disable=SC1090
   ( . "$CREW_ROOT/shared/conf/agents/$agent.conf" 2>/dev/null; declare -F bot_cli_service_cmd >/dev/null && bot_cli_service_cmd /dev/null x "" >/dev/null 2>&1 ) \
     || die "the mechanic runs on $agent, and $agent has no verified way to run with only an MCP server's tools — only claude does today"
@@ -328,7 +419,12 @@ mechsvc_init() {
     jq -e --arg b "$box" 'any(.[]; .name == $b)' >/dev/null <<<"$out" && die "$box exists but its state cannot be read — nothing changed"
     echo "mechanic: minting $box for the service ($agent tenant, 2 CPU, 4GiB memory, 20GiB disk)"
     box_mint_fresh "$box" "$agent" 2 4GiB 20GiB || die "could not mint $box"
+    grep -qx -- "$box" "$sd/minted" 2>/dev/null || printf '%s\n' "$box" >>"$sd/minted"
     state="$(box_state "$box")"
+  elif ! grep -qx -- "$box" "$sd/minted" 2>/dev/null; then
+    # Root runs crew's install in it, and the service's login lives there:
+    # only a box crew made for this, never one somebody else holds.
+    die "$box was not minted by crew for the service — name a box that does not exist yet (crew mints it), or crew mechanic init --service --box <new-name>"
   fi
   if [ "$state" = stopped ]; then box start "$box" </dev/null >/dev/null || die "could not start $box"; state=running; fi
   [ "$state" = running ] || die "$box is $state — start it, then re-run"
@@ -337,15 +433,25 @@ mechsvc_init() {
   grep -q '^crew-install: ok ' <<<"$out" || die "the install in $box failed: $(grep '^crew-install:' <<<"$out" | tail -1 | cut -c1-300)"
   grep '^crew-install: ' <<<"$out" | sed 's/^crew-install: /mechanic: /'
   # The folder may be new (a box minted again): the login is sent, not assumed.
-  rm -f "$(mechsvc_state_dir "$mdir")/credential.$box.digest"
+  rm -f "$sd/credential.$box.digest"
   if why="$(mechsvc_credential "$mdir" "$box")"; then
     echo "mechanic: the service's login: ${why:-already current}"
+  elif [ "$(box_state "$name")" != "?" ] && [ -z "$(mechsvc_box "$mdir")" ]; then
+    # The mechanic box answers today: the switch would turn it off for a
+    # service that cannot run. Nothing is switched until the service can.
+    die "the service has no usable login — $why. The mechanic box keeps answering; assign an oauth-token login ($agent setup-token, then crew --fleet mechanic creds add agent <entry> $agent and crew --fleet mechanic creds assign $name agent:<entry>), then re-run crew mechanic init --service"
   else
     echo "mechanic: the service has no login yet — $why; the tick sends it once assigned"
   fi
   mechsvc_switch_write "$mdir" "$box" || die "could not set MECHANIC_SERVICE_BOX in $mdir/fleet.conf"
   echo "mechanic: MECHANIC_SERVICE_BOX=$box — the mechanic now runs as a service in $box; its box is no longer woken"
-  echo "next: restart the floor (systemctl restart crew-floor.service) — the mechanic fleet's floor reads the switch at its start, and only then collects the service's remedies; then crew mechanic retire drains and stops the mechanic box"
+  # One mechanic answers: the box's own is staged the switch and stopped.
+  local m _r
+  while read -r m _r; do
+    [ -n "$m" ] || continue
+    mechsvc_standdown "$m" 0 | sed 's/^/mechanic: /' || true   # said; the tick finishes a box still in a run
+  done < <(grep -vE '^[[:space:]]*(#|$)' "$mdir/fleet.roster" 2>/dev/null)
+  echo "next: restart the floor (systemctl restart crew-floor.service) — the mechanic fleet's floor reads the switch at its start, and only then collects the service's remedies; crew mechanic retire records the mechanic box retired"
 }
 
 # mechsvc_retire MDIR — `crew mechanic retire`, run as the mechanic fleet
@@ -354,31 +460,21 @@ mechsvc_init() {
 # roster, the store and the box stay, and `crew mechanic service off` brings
 # the box path back on the next tick.
 mechsvc_retire() {
-  local mdir="$1" box name _rest st rc=0
+  local mdir="$1" box name _rest rc=0
   box="$(mechsvc_box "$mdir")"
   [ -n "$box" ] || die "the mechanic does not run as a service (MECHANIC_SERVICE_BOX is unset) — retiring its box would leave no mechanic; crew mechanic init --service first"
   while read -r name _rest; do
     [ -n "$name" ] || continue
-    st="$(box_state "$name")"
-    case "$st" in
-      running)
-        # The caller runs as the mechanic fleet (cli/crew re-executes so):
-        # cmd_drain drains into its store.
-        if ! ( CREW_DRAIN_HOLD=1 cmd_drain "$name" ) >/dev/null 2>&1; then
-          echo "mechanic: $name — drain failed; not stopping a box whose evidence the store does not hold"; rc=1; continue
-        fi
-        if box down "$name" </dev/null >/dev/null 2>&1; then
-          echo "mechanic: $name drained to the store and stopped"
-        else
-          drain_hold_release "$name"; echo "mechanic: $name — stop FAILED"; rc=1; continue
-        fi ;;
-      stopped) echo "mechanic: $name is already stopped" ;;
-      *) echo "mechanic: $name is $st — left alone"; rc=1; continue ;;
-    esac
+    # The caller runs as the mechanic fleet (cli/crew re-executes so):
+    # cmd_drain drains into its store.
+    mechsvc_standdown "$name" 0 | sed 's/^/mechanic: /' || rc=1
   done < <(grep -vE '^[[:space:]]*(#|$)' "$mdir/fleet.roster" 2>/dev/null)
+  if [ "$rc" -ne 0 ]; then
+    echo "mechanic: NOT retired — a mechanic box is still up (above); the service in $box answers meanwhile, and the tick stops the box once it can. Re-run crew mechanic retire"
+    return 1
+  fi
   ( umask 077; date -u +%Y-%m-%dT%H:%M:%SZ >"$(mechsvc_state_dir "$mdir")/box-retired" ) || true
   echo "mechanic: retired — the service in $box answers diagnoses. The way back: crew mechanic service off (the box is started on the next diagnosis)"
-  return "$rc"
 }
 
 # mechsvc_status MDIR — `crew mechanic service`.
@@ -389,7 +485,7 @@ mechsvc_status() {
   sd="$(mechsvc_state_dir "$mdir")"
   echo "mechanic service: on, in $box (MECHANIC_SERVICE_BOX)"
   echo "  user: $MECHSVC_USER · tree: $MECHSVC_TREE · staged: $(jq -r '[.diagnoses[].number | "#\(.)"] | join(" ")' "$sd/mechanic-staged.json" 2>/dev/null || echo nothing)"
-  if mechsvc_awake "$sd"; then echo "  awake now"; else echo "  asleep; last wake: $(tail -1 "$sd/last-wake.log" 2>/dev/null || echo none)"; fi
+  if mechsvc_awake "$sd"; then echo "  awake now"; else echo "  asleep; last wake: $(tail -1 "$sd/last-wake.log" 2>/dev/null || echo none)$([ ! -s "$sd/last-wake.rc" ] || echo " (rc $(cat "$sd/last-wake.rc"))")"; fi
   [ ! -f "$sd/box-retired" ] || echo "  the mechanic box was retired $(cat "$sd/box-retired")"
 }
 

@@ -39,7 +39,10 @@ SECRET='sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789'
 
 # box: a box's state is <box>.state (stopped when absent; <box>.absent: no
 # such box). exec: one line per call in exec.log (argv joined by spaces), its
-# stdin in stdin.<n>; a wake records wake.argv and sleeps MS_WAKE_SLEEP. root:
+# stdin in stdin.<n>; a wake records wake.argv, then, under MS_WAKE_HOLD,
+# waits for wake.release (a wake in flight for as long as the suite says),
+# and ends MS_WAKE_RC (0). A running box's staged fleet.conf lands in
+# conf.<box>; MS_BUSY: a duty holds its lock. root:
 # each script in root.<n>.sh, answered "crew-install: ok" for the install
 # unless MS_INSTALL_FAIL.
 cat >"$SHIM/box" <<'EOF'
@@ -78,12 +81,17 @@ case "$cmd" in
         case "$*" in *" stage "*) [ -z "${MS_STAGE_FAIL:-}" ] || exit 1 ;; esac ;;
       *crew-service-wake.sh*)
         printf '%s\n' "exec $name -- $*" >>"$MS_STATE/exec.log"; printf '%s\n' "exec $name -- $*" >"$MS_STATE/wake.argv"
-        sleep "${MS_WAKE_SLEEP:-0}"; echo "crew-service-wake: mechanic (host) on claude — rc 0, 1 message(s) for the engine" ;;
+        if [ -n "${MS_WAKE_HOLD:-}" ]; then
+          for _ in $(seq 1 600); do [ -e "$MS_STATE/wake.release" ] && break; sleep 0.05; done
+        fi
+        echo "crew-service-wake: mechanic (host) on claude — rc ${MS_WAKE_RC:-0}"; exit "${MS_WAKE_RC:-0}" ;;
       *"/etc/passwd"*) echo claude ;;
-      *) script="${*: -1}"; cat >/dev/null 2>&1 || true
+      *) script="${*: -1}"
+         case "$script" in *'$HOME/duty/conf/fleet.conf'*) cat >"$MS_STATE/conf.$name"; exit 0 ;; esac
+         cat >/dev/null 2>&1 || true
          case "$script" in
            true) exit 0 ;;
-           *'flock -n "$lock" true'*) echo "idle 0" ;;
+           *'flock -n "$lock" true'*) if [ -n "${MS_BUSY:-}" ]; then echo "busy 1"; else echo "idle 0"; fi ;;
            *'echo "::logstart"'*) echo "drain $name" >>"$MS_STATE/calls"; printf '::engine 9.9.9\n::now 2026-12-04T10:00:00Z\n::logstart\n::logend\n' ;;
            *'.wake-reason'*) echo "wake $name" >>"$MS_STATE/calls" ;;
            *'.idle-ticks'*) echo 0 ;;
@@ -118,8 +126,12 @@ calls() { grep -c "^$1" "$STATE/calls" 2>/dev/null || true; }
 stage_calls() { grep -c " stage mechanic host $1\$" "$STATE/exec.log" 2>/dev/null || true; }
 # stdin_of FILE — what the last `stage … FILE` call was handed.
 stdin_of() { local n; n="$(grep -n "crew-service-root.sh" "$STATE/exec.log" | grep " stage mechanic host $1\$" | tail -1 | cut -d: -f1)"; [ -n "$n" ] && cat "$STATE/stdin.$n"; }
-wait_wake() { local _i; for _i in $(seq 1 50); do [ -s "$STATE/wake.argv" ] && return 0; sleep 0.1; done; return 1; }
-wait_asleep() { local _i; for _i in $(seq 1 100); do pgrep -f "$SHIM/box exec crew-host" >/dev/null || return 0; sleep 0.1; done; }
+# The wake's start, and its end: the watcher the host recorded in wake.pid
+# (before its tick returned) gone — so its rc and woken.digest are written.
+# Each waits for the event itself, bounded; none sleeps a guess.
+wait_wake() { local _i; for _i in $(seq 1 600); do [ -s "$STATE/wake.argv" ] && return 0; sleep 0.05; done; return 1; }
+wait_asleep() { local _i pid; pid="$(cat "$SVC/wake.pid" 2>/dev/null)"; [ -n "$pid" ] || return 0
+  for _i in $(seq 1 600); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.05; done; return 1; }
 diags() { printf '%s\n' "$1" >"$STATE/diags.json"; }
 reset() { rm -f "$STATE/exec.log" "$STATE"/stdin.* "$STATE/exec.n" "$STATE/wake.argv" "$STATE/calls"; : >"$STATE/calls"; }
 SVC="$FLEETS/mechanic/service"
@@ -198,16 +210,37 @@ wait_wake
 t rotated-the-new-login-is-sent "${SECRET}X" "$(stdin_of credential)"
 wait_asleep
 
-# A wake in flight: nothing staged, nobody woken, until it ends.
+# A wake in flight (held until the suite releases it): nothing staged, nobody
+# woken, until it ends — however long the tick in between takes.
 D7c="${D7/10:00:00Z/12:00:00Z}"; diags "[$D5,$D7c]"
-reset
-MS_WAKE_SLEEP=4 bash "$CLI" tick >/dev/null 2>&1
+reset; rm -f "$STATE/wake.release" "$SVC/last-wake.rc"
+MS_WAKE_HOLD=1 bash "$CLI" tick >/dev/null 2>&1
 wait_wake
 D7d="${D7/10:00:00Z/13:00:00Z}"; diags "[$D5,$D7d]"
 capture tick
 t inflight-nothing-staged-while-a-wake-runs 1 "$(grep -c '^  mechanic service: awake in crew-host — nothing staged while its wake runs$' <<<"$OUT")"
 t inflight-one-wake 1 "$(grep -c 'crew-service-wake.sh' "$STATE/exec.log")"
-wait_asleep
+t inflight-not-ended-while-held 0 "$([ -e "$SVC/last-wake.rc" ] && echo 1 || echo 0)"
+touch "$STATE/wake.release"; wait_asleep; rm -f "$STATE/wake.release"
+t inflight-the-watcher-says-how-it-ended 0 "$(cat "$SVC/last-wake.rc")"
+
+# A wake that fails is not marked handed: the next pass wakes it again (the
+# same diagnoses), and only a wake that ends 0 marks them.
+D7r="${D7/10:00:00Z/12:30:00Z}"; diags "[$D5,$D7r]"
+cp "$SVC/woken.digest" "$TMP/digest.before"
+reset
+MS_WAKE_RC=1 capture tick
+wait_wake; wait_asleep
+t failed-wake-ends-1 1 "$(cat "$SVC/last-wake.rc")"
+t failed-wake-is-not-marked-handed "$(cat "$TMP/digest.before")" "$(cat "$SVC/woken.digest")"
+reset
+capture tick
+wait_wake; wait_asleep
+t failed-wake-is-woken-again 1 "$(grep -c '^  mechanic service: staged #5 #7 and woke it in crew-host' <<<"$OUT")"
+t failed-wake-then-ok-is-marked 0 "$(cat "$SVC/last-wake.rc")"
+reset
+capture tick
+t failed-wake-then-ok-not-woken-again 1 "$(grep -c '^  mechanic service: #5 #7 already handed to its last wake' <<<"$OUT")"
 
 # ring1: the wake is told so.
 bash "$CLI" policy set MECHANIC_AUTONOMY=ring1 >/dev/null 2>&1
@@ -275,20 +308,40 @@ t boxdown-started 1 "$(calls 'start crew-host')"
 t boxdown-then-woken 1 "$(grep -c '^  mechanic service: staged #5 #7 and woke it in crew-host' <<<"$OUT")"
 wait_asleep
 
-# The mechanic box still up under the switch: said, never woken.
+# The mechanic box up under the switch (started by hand): never woken; staged
+# the switch (its own duty stands down on it), then drained and stopped — but
+# never mid-run.
 echo running >"$STATE/mech-1.state"
 D7h="${D7/10:00:00Z/17:00:00Z}"; diags "[$D5,$D7h]"
+reset; rm -f "$STATE/conf.mech-1"
+MS_BUSY=1 capture tick
+wait_wake; wait_asleep
+t up-busy-not-stopped-mid-run "1 0" "$(grep -c '^  mech-1: the mechanic runs as a service — its box is finishing a run (busy); stopped once it is idle$' <<<"$OUT") $(calls 'down mech-1')"
+t up-never-woken 0 "$(calls 'wake mech-1')"
+t up-busy-staged-the-switch 1 "$(grep -cx 'MECHANIC_SERVICE_BOX=crew-host' "$STATE/conf.mech-1" 2>/dev/null || echo 0)"
+reset; rm -f "$STATE/conf.mech-1"
+capture tick --dry-run
+t up-dry-would-stop "1 0" "$(grep -c '^  mech-1: the mechanic runs as a service — its box is up, and would be drained and stopped$' <<<"$OUT") $(calls 'down mech-1')"
 reset
 capture tick
-wait_wake
-t up-said 1 "$(grep -c '^  mech-1: the mechanic runs as a service in crew-host — its box is not woken, but it is still up (crew mechanic retire drains and stops it)$' <<<"$OUT")"
-t up-never-woken 0 "$(calls 'wake mech-1')"
-wait_asleep
+t up-idle-staged-the-switch 1 "$(grep -cx 'MECHANIC_SERVICE_BOX=crew-host' "$STATE/conf.mech-1" 2>/dev/null || echo 0)"
+t up-idle-drained-and-stopped "drain mech-1|down mech-1" "$(grep -E '^(drain|down) mech-1' "$STATE/calls" | paste -sd'|' -)"
+t up-idle-says-so 1 "$(grep -c '^  mech-1: the mechanic runs as a service — its box was drained to the store and stopped$' <<<"$OUT")"
+t up-never-woken-idle 0 "$(calls 'wake mech-1')"
 
 # ── retire, and the way back ────────────────────────────────────────────────
+# A box that cannot be stopped yet: not retired, and nothing recorded.
+echo running >"$STATE/mech-1.state"
+reset
+MS_BUSY=1 capture mechanic retire
+t retire-partial-fails 1 "$RC"
+t retire-partial-says-not-retired "1 0" "$(grep -c '^mechanic: NOT retired' <<<"$OUT") $(grep -c '^mechanic: retired' <<<"$OUT")"
+t retire-partial-records-nothing 0 "$([ -e "$SVC/box-retired" ] && echo 1 || echo 0)"
 reset
 capture mechanic retire
+t retire-exits-0 0 "$RC"
 t retire-drains-and-stops "drain mech-1|down mech-1" "$(grep -E '^(drain|down) mech-1' "$STATE/calls" | paste -sd'|' -)"
+t retire-records-it 1 "$([ -s "$SVC/box-retired" ] && echo 1 || echo 0)"
 t retire-says-the-way-back 1 "$(grep -c '^mechanic: retired — the service in crew-host answers diagnoses. The way back: crew mechanic service off' <<<"$OUT")"
 t retire-keeps-the-member 1 "$(grep -c '^mech-1 ' "$FLEETS/mechanic/fleet.roster")"
 capture mechanic service
@@ -309,11 +362,28 @@ t retire-refused-says-why 1 "$(grep -c 'the mechanic does not run as a service (
 echo stopped >"$STATE/mech-1.state"
 
 # ── crew mechanic init --service ────────────────────────────────────────────
-# The box absent: minted with the agent's tenant, then the tree, then the switch.
+# Only a box crew mints for the service: never a fleet's member, never one
+# that was there already (root installs into it; the login lives in it).
+reset
+capture mechanic init --service --box b-build
+t rosterbox-refused "1 0" "$RC $(grep -c . "$STATE/calls")"
+t rosterbox-says-why 1 "$(grep -c 'b-build is a member of fleet b; the service runs in a box of its own, minted by crew for it' <<<"$OUT")"
+echo running >"$STATE/crew-host.state"
+reset
+capture mechanic init --service
+t notminted-refused "1 0" "$RC $(grep -c 'MECHANIC_SERVICE_BOX' "$FLEETS/mechanic/fleet.conf")"
+t notminted-says-why 1 "$(grep -c 'crew-host was not minted by crew for the service' <<<"$OUT")"
+t notminted-nothing-installed 0 "$(find "$STATE" -maxdepth 1 -name 'root.*.sh' | wc -l)"
+# The box absent: minted with the agent's tenant, then the tree, then the
+# switch; the mechanic box, up, is staged the switch and stopped.
 rm -f "$STATE/crew-host.state"; touch "$STATE/crew-host.absent"; rm -f "$STATE"/root.*
+echo running >"$STATE/mech-1.state"; rm -f "$STATE/conf.mech-1"
 reset
 capture mechanic init --service
 t init-exits-0 0 "$RC"
+t init-stops-the-mechanic-box "drain mech-1|down mech-1" "$(grep -E '^(drain|down) mech-1' "$STATE/calls" | paste -sd'|' -)"
+t init-stages-the-switch-into-it 1 "$(grep -cx 'MECHANIC_SERVICE_BOX=crew-host' "$STATE/conf.mech-1" 2>/dev/null || echo 0)"
+t init-records-the-mint crew-host "$(cat "$SVC/minted")"
 t init-mints-the-box 1 "$(grep -c '^new --name crew-host --cpu 2 --memory 4GiB --disk 20GiB$' "$STATE/calls")"
 INSTALL="$(grep -l 'crew-service-root.sh provision' "$STATE"/root.*.sh | tail -1)"
 t init-sets-the-switch-last 1 "$(grep -cx 'MECHANIC_SERVICE_BOX=crew-host' "$FLEETS/mechanic/fleet.conf")"
@@ -324,7 +394,7 @@ t init-the-tree-is-nobody-else-s-to-write 1 "$(grep -cx 'chmod -R go-w /opt/crew
 t init-the-tree-lands-in-one-rename 1 "$(grep -cx 'mv /opt/crew.new /opt/crew' "$INSTALL")"
 t init-every-folder-above-is-checked 1 "$(grep -c '^for d in / /usr /usr/local /usr/local/bin; do$' "$INSTALL")"
 # shellcheck disable=SC2016  # the script's own "$cli", read as text
-t init-the-cli-is-root-s-on-the-system-path 1 "$(grep -c 'install -m 0755 -o root -g root "$cli" /usr/local/bin/claude.new' "$INSTALL")"
+t init-the-cli-is-read-as-the-tenant 1 "$(grep -c '/usr/bin/env -i /usr/sbin/runuser -u claude -- /usr/bin/cat -- "$cli" >/usr/local/bin/claude.new' "$INSTALL")"
 t init-provisions-the-user-and-folder 1 "$(grep -cx '/opt/crew/shared/bin/crew-service-root.sh provision mechanic host' "$INSTALL")"
 t init-stages-the-agent 1 "$(grep -cx "printf '%s\\\\n' claude | /opt/crew/shared/bin/crew-service-root.sh stage mechanic host agent" "$INSTALL")"
 t init-keeps-the-chairs-home o/mech "$(registry_home)"
@@ -355,8 +425,21 @@ t again-exits-0 0 "$RC"
 t again-mints-nothing 0 "$(calls 'new ')"
 t again-one-switch-line 1 "$(grep -c 'MECHANIC_SERVICE_BOX' "$FLEETS/mechanic/fleet.conf")"
 
-# An install that fails leaves the switch as it was.
+# No usable login while the mechanic box exists (it answers today): refused,
+# the switch left unset — the box keeps answering.
 bash "$CLI" mechanic service off >/dev/null 2>&1
+bash "$CLI" --fleet mechanic creds unassign mech-1 agent:mechlogin >/dev/null 2>&1
+reset
+capture mechanic init --service
+t nologin-init-refused "1 0" "$RC $(grep -c 'MECHANIC_SERVICE_BOX' "$FLEETS/mechanic/fleet.conf")"
+t nologin-init-says-why 1 "$(grep -c 'the service has no usable login — no agent login is assigned to mech-1 .* The mechanic box keeps answering' <<<"$OUT")"
+bash "$CLI" --fleet mechanic creds assign mech-1 agent:mechlogin >/dev/null 2>&1
+reset
+MS_STAGE_FAIL=1 capture mechanic init --service
+t stagefail-init-refused "1 0" "$RC $(grep -c 'MECHANIC_SERVICE_BOX' "$FLEETS/mechanic/fleet.conf")"
+t stagefail-init-says-why 1 "$(grep -c 'the service has no usable login — agent:mechlogin could not be staged into crew-host' <<<"$OUT")"
+
+# An install that fails leaves the switch as it was.
 reset
 MS_INSTALL_FAIL=1 capture mechanic init --service
 t installfail-refused 1 "$RC"
@@ -381,5 +464,74 @@ capture mechanic init --service
 t codex-refused "1 0" "$RC $(grep -c . "$STATE/calls")"
 t codex-says-why 1 "$(grep -c 'the mechanic runs on codex, and codex has no verified way to run with only an MCP server.s tools' <<<"$OUT")"
 cp "$TMP/roster.bak" "$FLEETS/mechanic/fleet.roster"
+
+# ── the install script, run: as root of a user and mount namespace, in a root
+# of its own (chroot) — /, /usr, /usr/local, /usr/local/bin and /opt are this
+# suite's, so it reads what the script makes, not what it says. The host's
+# /usr is bound read-only in; runuser is a stand-in that logs and runs the
+# command (the namespace has one uid); the tail from provisioning on is the
+# root helper's, driven by the services suite.
+# ns_install KNOB... — NS_OUT (its output, then `rc=N`, then `stat` lines
+# "mode uid path" of what it made, then the runuser log). Knobs: opt=MODE
+# (an /opt already there), usrlocal=MODE, cli=link|outside|hardlink.
+ns_install() {
+  local T="$TMP/ns" R k opt="" usrlocal=0755 cli=link d
+  for k in "$@"; do case "$k" in opt=*) opt="${k#opt=}" ;; usrlocal=*) usrlocal="${k#usrlocal=}" ;; cli=*) cli="${k#cli=}" ;; esac; done
+  rm -rf "$T"; R="$T/root"
+  ( umask 022; mkdir -p "$R"/{etc,tmp,dev,shim,usr/local/bin,home/claude/.local/bin,home/claude/.local/share/claude/versions} )
+  chmod 1777 "$R/tmp"; chmod "$usrlocal" "$R/usr/local"
+  [ -z "$opt" ] || { mkdir -p "$R/opt"; chmod "$opt" "$R/opt"; }
+  for d in bin sbin lib lib64 lib32 libx32; do
+    if [ -L "/$d" ]; then ln -s "$(readlink "/$d")" "$R/$d"; elif [ -d "/$d" ]; then mkdir -p "$R/$d"; fi
+  done
+  for d in bin sbin lib lib64 lib32 libx32 libexec share; do [ -d "/usr/$d" ] && [ ! -L "/usr/$d" ] && mkdir -p "$R/usr/$d"; done
+  printf 'root:x:0:0::/root:/bin/bash\nclaude:x:0:0::/home/claude:/bin/bash\n' >"$R/etc/passwd"
+  printf 'root:x:0:\nclaude:x:0:\n' >"$R/etc/group"
+  printf 'passwd: files\ngroup: files\n' >"$R/etc/nsswitch.conf"
+  printf 'root-only secret\n' >"$R/etc/secret"; chmod 0600 "$R/etc/secret"
+  # shellcheck disable=SC2016  # the stand-in's own "$@"
+  printf '#!/bin/bash\necho "$*" >>/tmp/runuser.log\nwhile [ "$1" != -- ]; do shift; done; shift; exec "$@"\n' >"$R/shim/runuser"; chmod 0755 "$R/shim/runuser"
+  printf 'CLI-BYTES\n' >"$R/home/claude/.local/share/claude/versions/1.0"; chmod 0755 "$R/home/claude/.local/share/claude/versions/1.0"
+  case "$cli" in
+    link) ln -s ../share/claude/versions/1.0 "$R/home/claude/.local/bin/claude" ;;
+    outside) ln -s /etc/secret "$R/home/claude/.local/bin/claude" ;;
+    hardlink) ln "$R/home/claude/.local/share/claude/versions/1.0" "$R/home/claude/.local/share/claude/versions/1.0-again"
+              ln -s ../share/claude/versions/1.0 "$R/home/claude/.local/bin/claude" ;;
+  esac
+  sed '/crew-service-root.sh provision/,$d' "$INSTALL" >"$T/script"; echo 'echo INSTALL-DONE' >>"$T/script"
+  # shellcheck disable=SC2016  # expands in the namespace's shell
+  NS_OUT="$(unshare -r -m bash -c '
+    R=$1
+    for d in bin sbin lib lib64 lib32 libx32; do [ ! -L "/$d" ] && [ -d "/$d" ] && mount --rbind "/$d" "$R/$d"; done
+    for d in bin sbin lib lib64 lib32 libx32 libexec share; do [ -d "/usr/$d" ] && [ ! -L "/usr/$d" ] && mount --rbind "/usr/$d" "$R/usr/$d"; done
+    mount --bind "$R/shim/runuser" "$R/usr/sbin/runuser"
+    mount --rbind /dev "$R/dev"
+    chroot "$R" /usr/bin/env -i PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -s <"$2" 2>&1; echo "rc=$?"
+    chroot "$R" /usr/bin/find /opt /usr/local/bin -printf "stat %m %U %p\n" 2>/dev/null
+    sed "s/^/runuser /" "$R/tmp/runuser.log" 2>/dev/null
+    true' ns-install "$R" "$T/script" 2>&1)"
+}
+if unshare -r -m true 2>/dev/null && [ -x /usr/sbin/runuser ] && command -v chroot >/dev/null; then
+  ns_install opt=0777
+  t ns-installs "rc=0 1" "$(grep '^rc=' <<<"$NS_OUT") $(grep -c '^INSTALL-DONE$' <<<"$NS_OUT")"
+  t ns-an-opt-already-there-is-made-root-s-alone "stat 755 0 /opt" "$(grep -x 'stat [0-7]* [0-9]* /opt' <<<"$NS_OUT")"
+  t ns-the-tree-is-root-s "stat 755 0 /opt/crew" "$(grep -x 'stat [0-7]* [0-9]* /opt/crew' <<<"$NS_OUT")"
+  t ns-the-wake-is-root-s-and-runs "stat 755 0 /opt/crew/shared/bin/crew-service-wake.sh" "$(grep -x 'stat [0-7]* [0-9]* /opt/crew/shared/bin/crew-service-wake.sh' <<<"$NS_OUT")"
+  t ns-nothing-in-the-tree-another-may-write 0 "$(awk '$1 == "stat" && $4 ~ "^/opt" { m = $2; if (substr(m, length(m) - 1, 1) ~ /[2367]/ || substr(m, length(m), 1) ~ /[2367]/ || $3 != "0") n++ } END { print n + 0 }' <<<"$NS_OUT")"
+  t ns-no-new-or-old-tree-left 0 "$(grep -cE '^stat .* /opt/crew\.(new|old)' <<<"$NS_OUT")"
+  t ns-the-cli-is-root-s-on-the-path "stat 755 0 /usr/local/bin/claude" "$(grep -x 'stat [0-7]* [0-9]* /usr/local/bin/claude' <<<"$NS_OUT")"
+  t ns-the-cli-is-the-tenant-s CLI-BYTES "$(cat "$TMP/ns/root/usr/local/bin/claude" 2>/dev/null)"
+  t ns-the-cli-is-read-as-the-tenant "runuser -u claude -- /usr/bin/cat -- /home/claude/.local/share/claude/versions/1.0" "$(grep '^runuser ' <<<"$NS_OUT")"
+  ns_install usrlocal=0775
+  t ns-a-folder-above-others-may-write-is-refused "1 rc=1" "$(grep -c "crew-install: /usr/local is not root's alone" <<<"$NS_OUT") $(grep '^rc=' <<<"$NS_OUT")"
+  t ns-refused-installs-nothing 0 "$(grep -cE '^stat .* (/opt.*|/usr/local/bin/claude)$' <<<"$NS_OUT")"
+  ns_install cli=outside
+  t ns-a-cli-link-out-of-the-home-is-refused "1 rc=1" "$(grep -c "crew-install: the tenant's ~/.local/bin/claude leads outside its home (/etc/secret)" <<<"$NS_OUT") $(grep '^rc=' <<<"$NS_OUT")"
+  t ns-a-root-only-file-is-never-copied 0 "$(grep -c '/usr/local/bin/claude$' <<<"$NS_OUT")"
+  ns_install cli=hardlink
+  t ns-a-cli-with-another-name-is-refused "1 rc=1" "$(grep -c "is not a file of the tenant's own" <<<"$NS_OUT") $(grep '^rc=' <<<"$NS_OUT")"
+else
+  echo "SKIP ns-install: no user and mount namespace (or runuser, chroot) here"
+fi
 
 suite_finish

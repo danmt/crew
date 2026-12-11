@@ -667,6 +667,10 @@ remedy_authors() {
 # log in a finding) is never an action. From a mechanic box's own login, any
 # such line, as before. Fails (1) when the thread could not be read whole: a
 # partial read could hold only an older action.
+# Both stand (the service and a mechanic box answered the same diagnosis, the
+# switch flipped mid-thread): the App's last line is the action — the
+# service's, the mechanic the switch names — and a second line,
+# `box-also<TAB><the box's line>`, says the box's was set aside.
 remedy_line() (
   set -o pipefail
   local pages who type b64 body
@@ -677,14 +681,15 @@ remedy_line() (
     body="$(printf '%s' "$b64" | base64 -d 2>/dev/null | tr -d '\r')" || exit 1
     if [ "$type" = Bot ] && grep -qixF -- "app $who" <<<"$3"; then
       printf '%s\n' "$body" | awk '{ a[NR] = $0 } END { n = NR; while (n > 0 && a[n] == "") n--
-        if (n >= 2 && a[n-1] ~ /^<!-- crew-remedy [A-Za-z0-9][A-Za-z0-9._-]* -->$/ && a[n] ~ /^crew-action: /) print a[n] }'
+        if (n >= 2 && a[n-1] ~ /^<!-- crew-remedy [A-Za-z0-9][A-Za-z0-9._-]* -->$/ && a[n] ~ /^crew-action: /) print "app\t" a[n] }'
     elif grep -qixF -- "box $who" <<<"$3"; then
-      printf '%s\n' "$body" | grep -E '^crew-action: ' || true
+      { printf '%s\n' "$body" | grep -E '^crew-action: ' || true; } | sed 's/^/box\t/'
     fi
-  done <<<"$pages" | tail -1
+  done <<<"$pages" | awk -F'\t' '$1 == "app" { a = $2 } $1 == "box" { b = $2 }
+    END { if (a != "") { print a; if (b != "") print "box-also\t" b } else if (b != "") print b }'
 )
 remedy_pass() { # DRY
-  local mdir home auto rows n labels line act box lane when epoch dir out rc authors
+  local mdir home auto rows n labels line act box lane when epoch dir out rc authors also
   mdir="$(fleets_dir)/mechanic"
   [ -f "$mdir/repos.txt" ] || return 0
   home="$(registry_entries "$mdir/repos.txt" | head -1)"
@@ -701,6 +706,8 @@ remedy_pass() { # DRY
     if ! line="$(remedy_line "$home" "$n" "$authors")"; then
       echo "  mechanic: #$n — its thread could not be read whole — left for a person"; continue
     fi
+    also="$(sed -n '2s/^box-also\t//p' <<<"$line")"; line="$(head -1 <<<"$line")"
+    [ -z "$also" ] || echo "  mechanic: #$n — the service (the engine's App) and a mechanic box both answered; the App's line is the action, the box's ($also) is set aside"
     read -r _ act box lane _until when <<<"$line"
     case "$act" in
       none|"") echo "  mechanic: #$n names no action — left for a person"; continue ;;
@@ -723,7 +730,7 @@ remedy_pass() { # DRY
       hold)    out="$(CREW_SCHED_INTERNAL=1 CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$dir" "$CREW_ROOT/cli/crew" tick --hold "$box" "$lane" "$epoch" 2>&1)" || rc=$? ;;
     esac
     echo "  mechanic: ran '$act $box' for #$n — $([ "$rc" -eq 0 ] && echo ok || echo "FAILED (rc $rc)")"
-    remedy_gh api -X POST "repos/$home/issues/$n/comments" -f body="The host ran \`$act $box\` ($([ "$rc" -eq 0 ] && echo ok || echo "failed, rc $rc")):
+    remedy_gh api -X POST "repos/$home/issues/$n/comments" -f body="The host ran \`$act $box\` ($([ "$rc" -eq 0 ] && echo ok || echo "failed, rc $rc"))${also:+; the line of the engine App ran, and a mechanic box line (\`$also\`) was set aside}:
 
 \`\`\`
 $(tail -n 12 <<<"$out")
