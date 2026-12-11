@@ -6047,7 +6047,11 @@ tick_run() { # DRY_RUN
       echo "  $name: the mechanic runs as a service in $svc_box — its box is not woken"
       case "$(box_state "$name")" in
         running)
-          if mechsvc_standdown "$name" "$dry" | sed 's/^/  /' && [ "$dry" -eq 0 ]; then stopped=$((stopped + 1)); running=$((running - 1)); fi ;;
+          # A service whose wake the tick's unit would kill cannot answer: the
+          # box that can is not stood down for it (mechsvc_pass says why).
+          if [ -n "$(mechsvc_killmode_why)" ]; then
+            echo "  $name: left up — the service cannot be woken until the tick's unit is fixed (crew mechanic service says how)"
+          elif mechsvc_standdown "$name" "$dry" | sed 's/^/  /' && [ "$dry" -eq 0 ]; then stopped=$((stopped + 1)); running=$((running - 1)); fi ;;
         frozen) echo "  $name: paused (frozen) — left alone; crew resume, and the next tick stops it" ;;
       esac
       continue

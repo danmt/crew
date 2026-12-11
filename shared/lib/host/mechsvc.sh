@@ -116,6 +116,23 @@ mechsvc_switch_write() {
   mv -f "$tmp" "$conf"
 }
 
+# mechsvc_killmode_why — nothing when a wake can outlive the tick that starts
+# it; else why not, with what to run. The tick's systemd unit
+# (<prefix>-tick.service, written by `crew service setup`) must be
+# KillMode=process: under a oneshot's default every process the tick left is
+# killed when it ends, the wake among them — every wake would die, and be
+# retried, while the mechanic box stands down. A host with no such unit (no
+# systemd, or ticks from cron) kills nothing. CREW_SYSTEMCTL: the suite's.
+mechsvc_killmode_why() {
+  local unit out load km
+  unit="$(service_conf_value CREW_UNIT_PREFIX 2>/dev/null)"; unit="${unit:-crew}-tick.service"
+  out="$("${CREW_SYSTEMCTL:-systemctl}" show -p LoadState -p KillMode "$unit" 2>/dev/null)" || return 0
+  load="$(sed -n 's/^LoadState=//p' <<<"$out")"; km="$(sed -n 's/^KillMode=//p' <<<"$out")"
+  [ "$load" = loaded ] || return 0
+  [ "$km" = process ] && return 0
+  echo "$unit is KillMode=${km:-unknown}, which kills the wake when the tick ends — run: sudo crew service setup (it rewrites the unit with KillMode=process and reloads systemd)"
+}
+
 mechsvc_state_dir() { # MDIR
   ( umask 077; mkdir -p "$1/service" ) && printf '%s/service\n' "$1"
 }
@@ -181,8 +198,9 @@ uid="\$(getent passwd $agent | cut -d: -f3)"
 if [ -n "\$home" ] && [ -n "\$uid" ] && { [ -e "\$home/.local/bin/$agent" ] || [ -L "\$home/.local/bin/$agent" ]; }; then
   cli="\$(readlink -f "\$home/.local/bin/$agent" 2>/dev/null || true)"
   case "\$cli" in "\${home%/}"/*) ;; *) echo "crew-install: the tenant's ~/.local/bin/$agent leads outside its home (\${cli:-nowhere}) — nothing installed" >&2; exit 1 ;; esac
-  [ -f "\$cli" ] && [ ! -L "\$cli" ] && [ "\$(stat -c %u "\$cli")" = "\$uid" ] && [ "\$(stat -c %h "\$cli")" = 1 ] \\
-    || { echo "crew-install: \$cli is not a file of the tenant's own (another owner, or another name for it) — nothing installed" >&2; exit 1; }
+  [ -f "\$cli" ] && [ ! -L "\$cli" ] || { echo "crew-install: \$cli is not a regular file — nothing installed" >&2; exit 1; }
+  [ "\$(stat -c %u "\$cli")" = "\$uid" ] || { echo "crew-install: \$cli is not the tenant's own (owner uid \$(stat -c %u "\$cli"), the tenant's \$uid) — nothing installed" >&2; exit 1; }
+  [ "\$(stat -c %h "\$cli")" = 1 ] || { echo "crew-install: \$cli has another name (a hard link) — nothing installed" >&2; exit 1; }
   rm -f /usr/local/bin/$agent.new
   ( umask 077; /usr/bin/env -i /usr/sbin/runuser -u $agent -- /usr/bin/cat -- "\$cli" >/usr/local/bin/$agent.new ) \\
     || { rm -f /usr/local/bin/$agent.new; echo "crew-install: \$cli could not be read as $agent — nothing installed" >&2; exit 1; }
@@ -262,8 +280,43 @@ MECHSVC_WATCH='sd=$1; digest=$2; shift 2
 "$@" >"$sd/last-wake.log" 2>&1 </dev/null
 rc=$?
 printf "%s\n" "$rc" >"$sd/last-wake.rc"
-[ "$rc" -ne 0 ] || printf "%s\n" "$digest" >"$sd/woken.digest"
+if [ "$rc" -eq 0 ]; then
+  printf "%s\n" "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures"
+else
+  n=0; read -r d c _ <"$sd/wake.failures" 2>/dev/null && [ "$d" = "$digest" ] && n=$c
+  printf "%s %s %s\n" "$digest" "$((n + 1))" "$(date +%s)" >"$sd/wake.failures"
+fi
 exit "$rc"'
+
+# The backoff after failed wakes on one set of diagnoses: the waits after the
+# 1st, 2nd, 3rd... failure, in seconds; past the last, the host gives up on
+# that set until one of its diagnoses moves (a new set starts at none). A
+# wake that times out costs a whole session on the subscription: never every
+# tick, never forever. CREW_MECHANIC_WAKE_BACKOFF overrides (the suite).
+MECHSVC_BACKOFF_DEFAULT="300 900 3600 14400"
+
+# mechsvc_failures SD DIGEST — "<count> <epoch of the last>" of the failed
+# wakes on DIGEST, or "0 0".
+mechsvc_failures() {
+  local d c at
+  if read -r d c at <"$1/wake.failures" 2>/dev/null && [ "$d" = "$2" ] && [[ "$c" =~ ^[0-9]+$ ]] && [[ "$at" =~ ^[0-9]+$ ]]; then
+    echo "$c $at"
+  else
+    echo "0 0"
+  fi
+}
+
+# mechsvc_backoff SD DIGEST — nothing when a wake may run now; else why not:
+# `wait <epoch it may>` or `gave-up <count>`.
+mechsvc_backoff() {
+  local c at waits w
+  read -r c at <<<"$(mechsvc_failures "$1" "$2")"
+  [ "$c" -gt 0 ] || return 0
+  read -r -a waits <<<"${CREW_MECHANIC_WAKE_BACKOFF:-$MECHSVC_BACKOFF_DEFAULT}"
+  if [ "$c" -gt "${#waits[@]}" ]; then echo "gave-up $c"; return 0; fi
+  w="${waits[$((c - 1))]}"
+  [ "$(date +%s)" -ge $((at + w)) ] || echo "wait $((at + w))"
+}
 
 # mechsvc_diagnoses HOME — the open diagnoses on HOME that wait for a remedy
 # (needs-action, not remedied), as a JSON array; 1 when unreadable.
@@ -294,6 +347,9 @@ mechsvc_pass() {
   home="$(registry_entries "$mdir/repos.txt" | head -1)"
   [ -n "$home" ] || { echo "  mechanic service: no home repository (the mechanic fleet's repos.txt) — not woken"; return 0; }
   sd="$(mechsvc_state_dir "$mdir")" || { echo "  mechanic service: cannot write $mdir/service — not woken"; return 0; }
+  local km
+  km="$(mechsvc_killmode_why)"
+  [ -z "$km" ] || { echo "  mechanic service: NOT WOKEN — $km"; return 0; }
   if mechsvc_awake "$sd"; then echo "  mechanic service: awake in $box — nothing staged while its wake runs"; return 0; fi
   engine_prime "$home" >/dev/null 2>&1 || true
   if ! diags="$(mechsvc_diagnoses "$home")" || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$diags"; then
@@ -306,6 +362,12 @@ mechsvc_pass() {
   if [ "$digest" = "$(cat "$sd/woken.digest" 2>/dev/null)" ]; then
     echo "  mechanic service: $nums already handed to its last wake — not woken again until one moves"; return 0
   fi
+  local backoff
+  backoff="$(mechsvc_backoff "$sd" "$digest")"
+  case "$backoff" in
+    gave-up*) echo "  mechanic service: GAVE UP on $nums after ${backoff#gave-up } failed wakes — not woken again until one moves (its output: $sd/last-wake.log)"; return 0 ;;
+    wait*) echo "  mechanic service: its last wake on $nums failed ($(mechsvc_failures "$sd" "$digest" | cut -d' ' -f1) so far) — backing off until $(date -u -d "@${backoff#wait }" +%H:%MZ)"; return 0 ;;
+  esac
   if [ "$dry" -eq 1 ]; then echo "  mechanic service: would stage $nums and wake it in $box"; return 0; fi
   # The box is the service's: started like any member when it is down, so a
   # box that died is up again on the next pass.
@@ -411,6 +473,9 @@ mechsvc_init() {
     || die "the mechanic runs on $agent, and $agent has no verified way to run with only an MCP server's tools — only claude does today"
   mechsvc_cred_kind "$agent" >/dev/null || die "the $agent profile names no login that travels in the environment"
   [ "$(box_entry_mode)" = user ] || die "a service needs box 0.11.0 or later (box exec --user) — upgrade box first"
+  local km
+  km="$(mechsvc_killmode_why)"
+  [ -z "$km" ] || die "the service's wake would not survive the tick: $km; then re-run crew mechanic init --service"
   state="$(box_state "$box")"
   if [ "$state" = "?" ]; then
     if ! out="$(box list --json </dev/null 2>/dev/null)" || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$out"; then
@@ -463,6 +528,9 @@ mechsvc_retire() {
   local mdir="$1" box name _rest rc=0
   box="$(mechsvc_box "$mdir")"
   [ -n "$box" ] || die "the mechanic does not run as a service (MECHANIC_SERVICE_BOX is unset) — retiring its box would leave no mechanic; crew mechanic init --service first"
+  local km
+  km="$(mechsvc_killmode_why)"
+  [ -z "$km" ] || die "the service cannot be woken, so retiring its box would leave no mechanic: $km"
   while read -r name _rest; do
     [ -n "$name" ] || continue
     # The caller runs as the mechanic fleet (cli/crew re-executes so):
@@ -487,6 +555,18 @@ mechsvc_status() {
   echo "  user: $MECHSVC_USER · tree: $MECHSVC_TREE · staged: $(jq -r '[.diagnoses[].number | "#\(.)"] | join(" ")' "$sd/mechanic-staged.json" 2>/dev/null || echo nothing)"
   if mechsvc_awake "$sd"; then echo "  awake now"; else echo "  asleep; last wake: $(tail -1 "$sd/last-wake.log" 2>/dev/null || echo none)$([ ! -s "$sd/last-wake.rc" ] || echo " (rc $(cat "$sd/last-wake.rc"))")"; fi
   [ ! -f "$sd/box-retired" ] || echo "  the mechanic box was retired $(cat "$sd/box-retired")"
+  # Failed wakes on the diagnoses last staged (a new set starts at none).
+  local d c at n waits
+  if read -r d c at <"$sd/wake.failures" 2>/dev/null && [[ "$c" =~ ^[0-9]+$ ]]; then
+    read -r -a waits <<<"${CREW_MECHANIC_WAKE_BACKOFF:-$MECHSVC_BACKOFF_DEFAULT}"
+    n="${#waits[@]}"
+    if [ "$c" -gt "$n" ]; then
+      echo "  WAKES FAILING: $c in a row on the same diagnoses — GAVE UP until one of them moves (the wake's output: $sd/last-wake.log)"
+    else
+      echo "  wakes failing: $c in a row on the same diagnoses — next try after $(date -u -d "@$((at + waits[c - 1]))" +%Y-%m-%dT%H:%MZ); gives up after $n"
+    fi
+  fi
+  [ -z "$(mechsvc_killmode_why)" ] || echo "  NOT WOKEN: $(mechsvc_killmode_why)"
 }
 
 # mechsvc_off MDIR — `crew mechanic service off`: the switch unset.

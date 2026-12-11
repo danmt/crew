@@ -668,9 +668,9 @@ remedy_authors() {
 # such line, as before. Fails (1) when the thread could not be read whole: a
 # partial read could hold only an older action.
 # Both stand (the service and a mechanic box answered the same diagnosis, the
-# switch flipped mid-thread): the App's last line is the action — the
-# service's, the mechanic the switch names — and a second line,
-# `box-also<TAB><the box's line>`, says the box's was set aside.
+# switch flipped mid-thread): one line, `both<TAB><app|box: whose is the
+# newest><TAB><the App's last line><TAB><the box's last line>`, and
+# remedy_pass decides.
 remedy_line() (
   set -o pipefail
   local pages who type b64 body
@@ -685,11 +685,11 @@ remedy_line() (
     elif grep -qixF -- "box $who" <<<"$3"; then
       { printf '%s\n' "$body" | grep -E '^crew-action: ' || true; } | sed 's/^/box\t/'
     fi
-  done <<<"$pages" | awk -F'\t' '$1 == "app" { a = $2 } $1 == "box" { b = $2 }
-    END { if (a != "") { print a; if (b != "") print "box-also\t" b } else if (b != "") print b }'
+  done <<<"$pages" | awk -F'\t' '$1 == "app" { a = $2; last = "app" } $1 == "box" { b = $2; last = "box" }
+    END { if (a != "" && b != "") print "both\t" last "\t" a "\t" b; else if (a != "") print a; else if (b != "") print b }'
 )
 remedy_pass() { # DRY
-  local mdir home auto rows n labels line act box lane when epoch dir out rc authors also
+  local mdir home auto rows n labels line act box lane when epoch dir out rc authors also newest aline bline
   mdir="$(fleets_dir)/mechanic"
   [ -f "$mdir/repos.txt" ] || return 0
   home="$(registry_entries "$mdir/repos.txt" | head -1)"
@@ -706,8 +706,22 @@ remedy_pass() { # DRY
     if ! line="$(remedy_line "$home" "$n" "$authors")"; then
       echo "  mechanic: #$n — its thread could not be read whole — left for a person"; continue
     fi
-    also="$(sed -n '2s/^box-also\t//p' <<<"$line")"; line="$(head -1 <<<"$line")"
-    [ -z "$also" ] || echo "  mechanic: #$n — the service (the engine's App) and a mechanic box both answered; the App's line is the action, the box's ($also) is set aside"
+    # Both mechanics answered (#994). The App's line is the action only while
+    # the switch names the service AND it is the newest; a box's newer line,
+    # or any App line once the service is off, is a person's call — never the
+    # host's guess: an App remedy a person rejected must not run later because
+    # the box answered after the switch went off.
+    also=""
+    if [[ "$line" == both$'\t'* ]]; then
+      IFS=$'\t' read -r _ newest aline bline <<<"$line"
+      if [ "$newest" = app ] && declare -F mechsvc_box >/dev/null && [ -n "$(mechsvc_box "$mdir")" ]; then
+        echo "  mechanic: #$n — the service (the engine's App) and a mechanic box both answered; the service is on and its line is the newest: the App's line is the action, the box's ($bline) is set aside"
+        line="$aline"; also="$bline"
+      else
+        echo "  mechanic: #$n — the service (the engine's App) and a mechanic box both answered ($([ "$newest" = box ] && echo "the box's line is the newest" || echo "the service is off")) — ambiguous, left for a person"
+        continue
+      fi
+    fi
     read -r _ act box lane _until when <<<"$line"
     case "$act" in
       none|"") echo "  mechanic: #$n names no action — left for a person"; continue ;;

@@ -379,7 +379,12 @@ order:
      project member, another chair);
    - `--box` names a box that exists but that crew did not mint for the
      service. Root installs into the box and the service's login lives
-     there, so only a box crew made for this is used.
+     there, so only a box crew made for this is used;
+   - the tick's systemd unit (`<prefix>-tick.service`) is loaded and is
+     not `KillMode=process`. Under a oneshot's default kill mode, systemd
+     kills everything the tick started when it ends, the wake included.
+     The refusal names the fix: `sudo crew service setup`. A host with no
+     such unit (ticks from cron) kills nothing and passes.
 2. **It mints the box when it is absent.** The box gets the agent's tenant,
    2 CPU, 4 GiB of memory and 20 GiB of disk (`box_mint_fresh`, as the drill
    does). The mint is recorded in `<mechanic fleet>/service/minted`, and a
@@ -435,10 +440,15 @@ collects the service's outbox.
 - **The mechanic box is never woken and never a candidate.** A mechanic box
   found up (started by hand) is staged the switch, then drained and stopped
   once no duty holds its lock. A chair's box is otherwise never stopped for
-  idleness. `remedy_pass` also covers the case where both mechanics
-  answered: if a diagnosis carries both an App remedy line and a mechanic
-  box's line, the App's line runs and the outcome says the box's was set
-  aside.
+  idleness.
+- **When both mechanics answered one diagnosis,** with an App remedy line
+  and a mechanic box's line both present, `remedy_pass` runs the App's line
+  only if two things hold: the switch is set, and the App's line is the
+  newer of the two. The outcome then says the box's line was set aside.
+  In every other case the issue is ambiguous and left for a person: the
+  box's line is the newer, or the service is off. This rule keeps an App
+  remedy that a person rejected before turning the service off from
+  running later, after the box answers.
 - **The host pass (`mechsvc_pass`, after the sentinel's pass and before
   `remedy_pass`) does the rest:**
   - It reads the home's open diagnoses: labelled `needs-action`, not
@@ -465,8 +475,22 @@ collects the service's outbox.
 - **It wakes once per set of diagnoses** (their numbers and `updatedAt`),
   never while a wake runs, and never on a home it could not read. A set
   counts as handed only when its wake ends 0: the watcher writes
-  `woken.digest` and `last-wake.rc`. A wake that fails is woken again on
-  the next pass.
+  `woken.digest` and `last-wake.rc`.
+- **A wake that fails is retried with backoff.** A failed wake can cost a
+  whole session on the subscription (a timeout is 15 minutes), so it is
+  never retried every tick or forever:
+  - Failures are counted per set of diagnoses (`service/wake.failures`).
+  - The waits after the 1st to 4th failure are 5 minutes, 15 minutes, 1
+    hour and 4 hours. After the 5th failure the host gives up on the set
+    until one of its diagnoses moves.
+  - A set that moves starts again at zero, and a wake that ends 0 clears
+    the count.
+  - The tick says it is backing off or has given up, and `crew mechanic
+    service` shows the count and the next try.
+- **No wake runs while the tick's unit has the wrong kill mode.** Each pass
+  checks `KillMode` again and wakes nothing while it is not `process`. It
+  says what to run, a mechanic box that is up is left up, and `retire` is
+  refused.
 - **The service's box is started when it is down,** like any member.
 - **The remedies come back through PR A:** the floor posts them as the App,
   and `remedy_pass` runs them once approved.

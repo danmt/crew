@@ -195,6 +195,8 @@ case "$*" in
   "api --paginate repos/o/mech/issues/"*"/comments"*"--jq"*)
     printf 'sent-bot\tUser\t%s\n' "$(printf 'diagnosis follows' | base64 -w0)"
     [ -z "${HS_REMEDY_B64_BAD:-}" ] || { printf 'mech-bot\tUser\t!!not-base64!!\n'; exit 0; }
+    # HS_REMEDY_BEFORE: an earlier comment by the mechanic box's own login.
+    [ -z "${HS_REMEDY_BEFORE:-}" ] || printf 'mech-bot\tUser\t%s\n' "$(printf '%s' "$HS_REMEDY_BEFORE" | base64 -w0)"
     [ -z "${HS_REMEDY_READ_FAIL:-}" ] || { printf 'mech-bot\tUser\t%s\n' "$(printf 'crew-action: drain b-build' | base64 -w0)"; exit 1; }
     printf '%s\t%s\t%s\n' "${HS_REMEDY_AUTHOR:-mech-bot}" "${HS_REMEDY_TYPE:-User}" \
       "$(printf '%s' "${HS_REMEDY_BODY:-$(printf 'the reason\n%s' "${HS_REMEDY_ACTION:-}")}" | base64 -w0)"
@@ -570,17 +572,39 @@ export HS_REMEDY_ROWS="14 needs-action,remedied,approved" HS_REMEDY_TYPE=User
 export HS_REMEDY_BODY=$'<!-- crew-remedy m1 -->\ncrew-action: drain b-build'
 capture tick
 t remedy-a-user-with-the-apps-name-is-not-the-app 1 "$(grep -c "^  mechanic: #14 names no action" <<<"$OUT")"
-# The service (the App) and a mechanic box both answered (#994): the App's
-# line is the action, said so, the box's later one set aside.
-export HS_REMEDY_ROWS="18 needs-action,remedied,approved" HS_REMEDY_TYPE=Bot HS_REMEDY_ALSO="crew-action: drain b-build"
-export HS_REMEDY_BODY=$'<!-- crew-remedy m2 -->\ncrew-action: restage b-build'
+# The service (the App) and a mechanic box both answered (#994). The App
+# posted `restart b-rev`, a person rejected it and turned the service off;
+# the box then answered `hold`, approved: the App's older line must not run.
+# The box's line the newest: ambiguous, left for a person — switch or not.
+export HS_REMEDY_ROWS="18 needs-action,remedied,approved" HS_REMEDY_TYPE=Bot HS_REMEDY_ALSO="crew-action: hold b-build build until $when"
+export HS_REMEDY_BODY=$'<!-- crew-remedy m2 -->\ncrew-action: restart b-rev'
 : >"$STATE/calls"; : >"$STATE/ghwrites"
 capture tick
-t remedy-both-answered-the-apps-line-runs "1 0" "$(grep -c "^  mechanic: ran 'restage b-build' for #18" <<<"$OUT") $(grep -c "ran 'drain" <<<"$OUT")"
-t remedy-both-answered-says-so 1 "$(grep -c "^  mechanic: #18 — the service (the engine's App) and a mechanic box both answered; the App's line is the action, the box's (crew-action: drain b-build) is set aside$" <<<"$OUT")"
-# shellcheck disable=SC2016  # literal backticks, as the comment writes them
-t remedy-both-answered-the-comment-says-so 1 "$(grep -c 'the line of the engine App ran, and a mechanic box line (`crew-action: drain b-build`) was set aside' "$STATE/ghwrites")"
+t remedy-both-answered-off-the-apps-older-line-never-runs 0 "$(grep -c "^  mechanic: ran " <<<"$OUT")"
+t remedy-both-answered-off-left-for-a-person 1 "$(grep -c "^  mechanic: #18 — the service (the engine's App) and a mechanic box both answered (the box's line is the newest) — ambiguous, left for a person$" <<<"$OUT")"
+t remedy-both-answered-off-nothing-written 0 "$(grep -c 'issues/18' "$STATE/ghwrites")"
 unset HS_REMEDY_ALSO
+# The App's line the newest, the service off: still a person's call.
+export HS_REMEDY_ROWS="19 needs-action,remedied,approved" HS_REMEDY_BEFORE="crew-action: drain b-build"
+export HS_REMEDY_BODY=$'<!-- crew-remedy m3 -->\ncrew-action: restage b-build'
+capture tick
+t remedy-app-newest-service-off-left-for-a-person "1 0" "$(grep -c "^  mechanic: #19 — .* both answered (the service is off) — ambiguous, left for a person$" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+# ...and with the service on, the App's newest line is the action, said so.
+printf 'MECHANIC_SERVICE_BOX=crew-host\n' >>"$FLEETS/mechanic/fleet.conf"
+: >"$STATE/ghwrites"
+capture tick
+t remedy-app-newest-service-on-runs "1 0" "$(grep -c "^  mechanic: ran 'restage b-build' for #19" <<<"$OUT") $(grep -c "ran 'drain" <<<"$OUT")"
+t remedy-app-newest-service-on-says-so 1 "$(grep -c "^  mechanic: #19 — .* the service is on and its line is the newest: the App's line is the action, the box's (crew-action: drain b-build) is set aside$" <<<"$OUT")"
+# shellcheck disable=SC2016  # literal backticks, as the comment writes them
+t remedy-app-newest-service-on-the-comment-says-so 1 "$(grep -c 'the line of the engine App ran, and a mechanic box line (`crew-action: drain b-build`) was set aside' "$STATE/ghwrites")"
+# The box's line the newest though the service is on (the box answered
+# despite standing down): ambiguous, left for a person.
+unset HS_REMEDY_BEFORE
+export HS_REMEDY_ROWS="20 needs-action,remedied,approved" HS_REMEDY_ALSO="crew-action: drain b-build"
+capture tick
+t remedy-box-newest-service-on-left-for-a-person "1 0" "$(grep -c "^  mechanic: #20 — .* both answered (the box's line is the newest) — ambiguous, left for a person$" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+unset HS_REMEDY_ALSO
+sed -i '/^MECHANIC_SERVICE_BOX=/d' "$FLEETS/mechanic/fleet.conf"
 unset HS_REMEDY_BODY HS_REMEDY_TYPE
 # A thread that could not be read whole runs nothing (a partial read could
 # hold only an older action).
