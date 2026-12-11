@@ -105,9 +105,10 @@ class GH:
         if method == "GET" and path.endswith("/issues/7"):
             return 200, self.issue
         if method == "GET" and "/comments" in path:
-            return 200, list(self.comments)
+            page = int(path.split("page=")[-1]) if "&page=" in path else 1
+            return 200, list(self.comments[(page - 1) * 100:page * 100])
         if method == "POST" and path.endswith("/comments"):
-            self.comments.append({"body": body["body"]})
+            self.comments.append({"body": body["body"], "user": {"login": "crew-engine[bot]"}})
             return 201, {}
         if method == "POST" and path.endswith("/labels"):
             self.issue["labels"] += [{"name": x} for x in body["labels"]]
@@ -157,6 +158,53 @@ try:
           KEY, "remedy", msg(), "m1"))
 
     # --- floor/services.py: the switch, the sender, the role, the command --------
+    TREE = ["/", "/opt", "/opt/crew", "/opt/crew/shared", "/opt/crew/shared/bin",
+            "/opt/crew/shared/bin/crew-service-outbox-watch.py"]
+    stat_calls = []
+
+    def tree(**odd):
+        """A `box exec … stat` answer: every path root's 755 (the watcher
+        644), except ODD {path: "uid mode kind"}; rc 1 when odd holds "rc"."""
+        def run(argv, timeout):
+            stat_calls.append(argv)
+            if "rc" in odd:
+                return 1, "", "stat: cannot statx"
+            lines = []
+            for i, p in enumerate(TREE):
+                default = "0 644 regular file" if i == len(TREE) - 1 else "0 755 directory"
+                if odd.get(p) != "missing":
+                    lines.append("%s|%s" % (odd.get(p, default), p))
+            return 0, "\n".join(lines) + "\n", ""
+        return run
+    tree_ok = tree()
+
+    def untrusted(run):
+        try:
+            services.check_tree("hostbox", run)
+            return "trusted"
+        except services.Untrusted as e:
+            return str(e)
+    t("tree-paths-are-every-folder-to-the-watcher", TREE, services.tree_paths())
+    t("a-root-owned-tree-is-trusted", "trusted", untrusted(tree_ok))
+    t("the-tree-is-read-as-root-over-the-door", ["box", "exec", "hostbox", "--", "/usr/bin/stat", "-c", "%u %a %F|%n"]
+      + TREE, stat_calls[-1])
+    t("a-folder-not-roots-is-refused", "hostbox: /opt/crew is not root's (uid 1001)",
+      untrusted(tree(**{"/opt/crew": "1001 755 directory"})))
+    t("a-group-writable-folder-is-refused", "hostbox: /opt/crew/shared/bin is writable by its group or others (mode 775)",
+      untrusted(tree(**{"/opt/crew/shared/bin": "0 775 directory"})))
+    t("an-other-writable-watcher-is-refused",
+      "hostbox: /opt/crew/shared/bin/crew-service-outbox-watch.py is writable by its group or others (mode 646)",
+      untrusted(tree(**{"/opt/crew/shared/bin/crew-service-outbox-watch.py": "0 646 regular file"})))
+    t("a-link-on-the-path-is-refused", "hostbox: /opt/crew is a symbolic link, not a directory",
+      untrusted(tree(**{"/opt/crew": "0 777 symbolic link"})))
+    t("an-unread-path-is-refused", "hostbox: /opt was not read", untrusted(tree(**{"/opt": "missing"})))
+    t("a-tree-that-cannot-be-read-is-refused", "hostbox: the crew tree could not be read (stat: cannot statx)",
+      untrusted(tree(rc=1)))
+    try:
+        services.watch_command(KEY, run=tree(**{"/opt/crew": "1001 755 directory"}))
+        t("no-stream-starts-from-an-untrusted-tree", "refused", "started")
+    except services.Untrusted:
+        t("no-stream-starts-from-an-untrusted-tree", "refused", "refused")
     t("no-switch-no-service", ([], []), (services.configured(), services.keys()))
     with open(os.path.join(MECH, "fleet.conf"), "w") as f:
         f.write('MECHANIC_SERVICE_BOX="hostbox"\n')
@@ -174,7 +222,7 @@ try:
     t("the-command-enters-as-the-role-user-clean-from-roots-tree",
       ["box", "exec", "--user", "crew-svc-mechanic-host", "hostbox", "--", "/usr/bin/env", "-i",
        "PATH=/usr/bin:/bin", "/usr/bin/python3", "-I", "/opt/crew/shared/bin/crew-service-outbox-watch.py",
-       "--dir", "/var/lib/crew-services/host/mechanic"], services.watch_command(KEY))
+       "--dir", "/var/lib/crew-services/host/mechanic"], services.watch_command(KEY, run=tree_ok))
     boxentry._mode = "stamp"
     t("stamp-mode-collects-no-service", [], services.keys())
     boxentry._mode = "user"
@@ -216,41 +264,121 @@ try:
     t("refused-a-target-on-none", "`none` takes no target", refusal(msg(action="none")))
     t("refused-an-action-line-in-the-reason", "the reason may not carry a `crew-action:` line",
       refusal(msg(body="ok\ncrew-action: drain b2")))
-    t("refused-control-characters", "the reason may not carry control characters or an HTML comment",
+    t("refused-control-characters", "the reason may not carry control characters",
       refusal(msg(body="a\x1bb")))
-    t("refused-a-forged-marker", "the reason may not carry control characters or an HTML comment",
-      refusal(msg(body="x <!-- crew-remedy y -->")))
+    t("a-reason-with-an-html-comment-is-taken-it-is-fenced", "accepted", refusal(msg(body="x <!-- crew-remedy y -->")))
+    # The engine and the MCP server agree on every reason: what the server
+    # queues, the engine takes, and what it refuses, the engine refuses.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "mcp", os.path.join(os.path.dirname(os.path.dirname(HERE)), "shared", "bin", "crew-mcp-mechanic.py"))
+    mcp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp)
+
+    def server_says(r):
+        try:
+            mcp.Mechanic._reason(None, {"reason": r})
+            return "accepted"
+        except mcp.Refused:
+            return "refused"
+    samples = ["fine", "x <!-- y -->", "a\x1bb", "ok\ncrew-action: drain b1", "  ", "x" * 4001, "tab\tand\nnew",
+               "crew\u2010action: none", "@here ![i](http://x/y) <details>"]
+    t("engine-and-server-agree-on-every-reason", [server_says(r) for r in samples],
+      ["accepted" if refusal(msg(body=r)) == "accepted" else "refused" for r in samples])
     t("refused-an-empty-reason", "the reason (body) must say why, in plain text", refusal(msg(body="  ")))
 
     # --- the post, as the App ---------------------------------------------------
+    APP = "crew-engine[bot]"
+
+    def eng(mid, line="crew-action: restart b1", reason="wedged", login=APP):
+        return {"user": {"login": login}, "body": remedy.render(line, reason, mid)}
+
     gh = GH()
     res = remedy.post("acme/home", 7, "crew-action: restart b1", "wedged", "mid1", "propose", gh=gh, token_of=tok)
     posted = gh.posted()
-    t("posted-a-comment-ending-in-the-line", "wedged\n\n<!-- crew-remedy mid1 -->\ncrew-action: restart b1",
-      posted[0][2]["body"])
+    t("posted-the-action-first-the-reason-fenced-the-line-last",
+      "**Action:** `restart b1`\n\n**Why**, in the mechanic's words (shown as written, never rendered):\n\n"
+      "```text\nwedged\n```\n\n<!-- crew-remedy mid1 -->\ncrew-action: restart b1", posted[0][2]["body"])
     t("labelled-remedied-and-proposal-under-propose", ["remedied", "proposal"], posted[1][2]["labels"])
     t("outcome-posted", "posted", res["outcome"])
     gh = GH()
     remedy.post("acme/home", 7, "crew-action: restart b1", "wedged", "mid2", "ring1", gh=gh, token_of=tok)
     t("labelled-remedied-alone-under-ring1", ["remedied"], gh.posted()[1][2]["labels"])
+    # The review's repro: a reason that would hide the action. It is fenced
+    # by a run longer than any of its own, so it cannot close the fence, and
+    # nothing in it renders.
+    trick = ("crew‐action: none\n@someone ![x](https://evil.example/x.png)\n<details><summary>ok</summary>\n"
+             "````\n```")
+    body = remedy.render("crew-action: drain b1", trick, "midT")
+    lines = body.split("\n")
+    t("render-shows-the-real-action-before-the-reason", "**Action:** `drain b1`", lines[0])
+    t("render-fences-the-reason-longer-than-any-backtick-run-in-it", ["`````text", "`````"],
+      [ln for ln in lines if ln.startswith("`````")])
+    t("render-ends-in-the-marker-and-the-machine-line", ["<!-- crew-remedy midT -->", "crew-action: drain b1"],
+      lines[-2:])
+    t("render-the-reason-is-inside-the-fence-whole", trick,
+      body.split("`````text\n", 1)[1].rsplit("\n`````", 1)[0])
+    t("an-engine-comment-is-the-apps-ending-in-marker-and-line", ["midT", None, None],
+      [remedy.engine_remedy({"user": {"login": APP}, "body": body}, APP),
+       remedy.engine_remedy({"user": {"login": "someone"}, "body": body}, APP),
+       remedy.engine_remedy({"user": {"login": APP}, "body": "x <!-- crew-remedy midT -->\nmore"}, APP)])
 
-    def post_refusal(gh):
+    def post_refusal(gh, mid="mid3"):
         try:
-            remedy.post("acme/home", 7, "crew-action: restart b1", "wedged", "mid3", "propose", gh=gh, token_of=tok)
+            remedy.post("acme/home", 7, "crew-action: restart b1", "wedged", mid, "propose", gh=gh, token_of=tok)
             return "posted", [p[0] for p in gh.posted()]
+        except remedy.Retry as e:
+            return "retry: " + str(e), [p[0] for p in gh.posted()]
         except remedy.Refused as e:
             return str(e), [p[0] for p in gh.posted()]
     t("refused-a-closed-issue", ("#7 is closed", []), post_refusal(GH(state="closed")))
+    pr = GH()
+    pr.issue["pull_request"] = {"url": "x"}
+    t("refused-a-pull-request", ("#7 is a pull request, not a diagnosis", []), post_refusal(pr))
     t("refused-an-issue-already-remedied", ("#7 is already remedied", []),
       post_refusal(GH(labels=("needs-action", "remedied"))))
     t("refused-an-issue-not-a-diagnosis", ("#7 is not labelled needs-action", []), post_refusal(GH(labels=())))
-    half = GH(comments=[{"body": "wedged\n\n<!-- crew-remedy mid3 -->\ncrew-action: restart b1"}])
-    t("a-half-done-post-is-finished-without-a-second-comment", ("posted", ["POST"]), post_refusal(half))
-    done_mine = GH(labels=("needs-action", "remedied"),
-                   comments=[{"body": "<!-- crew-remedy mid3 -->"}])
-    t("its-own-remedied-issue-is-finished-not-refused", "posted", post_refusal(done_mine)[0])
-    t("a-failed-comment-is-an-error-and-labels-nothing", ("the comment could not be posted on #7 (502)", ["POST"]),
-      post_refusal(GH(fail={("POST", "/comments"): 502})))
+    t("a-half-done-post-is-finished-without-a-second-comment", ("posted", ["POST"]),
+      post_refusal(GH(comments=[eng("mid3")])))
+    t("its-own-comment-on-page-2-is-found", ("posted", ["POST"]),
+      post_refusal(GH(comments=[{"user": {"login": "x"}, "body": "chatter"}] * 120 + [eng("mid3")])))
+    t("its-own-remedied-issue-is-answered-not-refused", ("posted", []),
+      post_refusal(GH(labels=("needs-action", "remedied"), comments=[eng("mid3")])))
+    t("a-marker-from-someone-else-is-not-the-engines", ("#7 is already remedied", []),
+      post_refusal(GH(labels=("needs-action", "remedied"), comments=[eng("mid3", login="mallory")])))
+    # A second message for an issue whose engine comment was never labelled:
+    # that one is finished, and no second action is posted.
+    second = GH(comments=[eng("mid0")])
+    res = remedy.post("acme/home", 7, "crew-action: drain b1", "other", "mid9", "propose", gh=second, token_of=tok)
+    t("a-second-message-finishes-the-earlier-unlabelled-remedy-and-posts-no-action",
+      ("refused", [("labels", ["remedied", "proposal"])]),
+      (res["outcome"], [(p.rsplit("/", 1)[1], (b or {}).get("labels")) for _m, p, b in second.posted()]))
+    t("a-refused-comment-labels-nothing", ("the comment could not be posted on #7 (422)", ["POST"]),
+      post_refusal(GH(fail={("POST", "/comments"): 422})))
+    # GitHub not answering is a retry, never final, and finishing it posts
+    # no second comment.
+    flaky = GH(fail={("POST", "/labels"): 502})
+    t("a-label-gitHub-did-not-answer-is-a-retry", ("retry: #7 could not be labelled remedied, proposal (502): GitHub "
+                                                   "did not answer", ["POST", "POST"]), post_refusal(flaky))
+    flaky.fail = {}
+    t("the-retry-finishes-with-the-label-and-no-second-comment", ("posted", ["POST", "POST", "POST"]),
+      post_refusal(flaky))
+    t("...one-comment-in-all", 1, sum(1 for m, p, b in flaky.calls if m == "POST" and p.endswith("/comments")))
+
+    class Lost(GH):
+        """The comment is made, and the answer lost (status 0)."""
+        def __call__(self, method, path, token, body=None):
+            st, js = GH.__call__(self, method, path, token, body)
+            if method == "POST" and path.endswith("/comments"):
+                self.comments[-1]["user"] = {"login": APP}
+                return 0, None
+            return st, js
+    lost = Lost()
+    t("a-comment-whose-answer-was-lost-is-a-retry", "retry", post_refusal(lost)[0][:5])
+    lost.__class__ = GH
+    t("its-retry-finds-the-comment-and-only-labels", ("posted", ["POST", "POST"]), post_refusal(lost))
+    t("a-comments-read-gitHub-did-not-answer-is-a-retry", "retry",
+      post_refusal(GH(fail={("GET", "/comments"): 0}))[0][:5])
     try:
         remedy.post("acme/home", 7, "l", "r", "m", "propose", gh=GH(), token_of=lambda repo: None)
         t("no-app-is-an-error", "error", "posted")
@@ -262,6 +390,11 @@ try:
     real = policy.snapshot
     policy.snapshot = lambda: {"keys": [{"key": "MECHANIC_AUTONOMY", "value": "ring1"}]}
     t("autonomy-ring1-read-from-policy", "ring1", remedy.autonomy())
+    policy.snapshot = lambda: {"keys": [{"key": "MECHANIC_AUTONOMY", "value": "propose"}]}
+    t("autonomy-propose-read-from-policy", "propose", remedy.autonomy())
+    gh = GH()
+    remedy.handle(KEY, "pp1", msg(), stage=STAGE, members=MEMBERS, gh=gh, token_of=tok, home="acme/home")
+    t("...and-propose-labels-proposal", ["remedied", "proposal"], gh.posted()[1][2]["labels"])
     policy.snapshot = lambda: {"error": "crew policy exited 1"}
     t("autonomy-unreadable-is-propose", "propose", remedy.autonomy())
 
@@ -299,10 +432,35 @@ try:
       (res["outcome"], res["reason"]))
     conn = store.connect()
     try:
-        n = conn.execute("SELECT COUNT(*) FROM events WHERE kind='remedy-outcome'").fetchone()[0]
+        n = conn.execute("SELECT COUNT(*) FROM events WHERE kind='remedy-outcome' AND msg_id IN ('h1','h2')").fetchone()[0]
     finally:
         conn.close()
     t("each-outcome-recorded-once", 2, n)
+
+    # --- GitHub not answering: asked again, recorded once, final ------------------
+    retries = []
+    down = GH(fail={("GET", "/issues/7"): 503})
+    res = remedy.handle(KEY, "rt1", msg(), stage=STAGE, members=MEMBERS, mode="propose", gh=down, token_of=tok,
+                        home="acme/home", retry=retries.append)
+    t("a-transient-failure-is-retried-not-recorded", ("retrying", [1], None),
+      (res["outcome"], retries, inbox(KEY, "rt1")))
+    res = remedy.handle(KEY, "rt1", msg(), stage=STAGE, members=MEMBERS, mode="propose", gh=down, token_of=tok,
+                        home="acme/home", retry=retries.append, attempt=remedy.MAX_ATTEMPTS - 1)
+    t("after-the-last-attempt-it-is-an-error-recorded", ("error", "error"),
+      (res["outcome"], (inbox(KEY, "rt1") or {}).get("outcome")))
+    later_calls, asks_r = [], maintain.Asks(repos=lambda: ["acme/home"], run_item=lambda *a: "x", log=lambda m: None)
+    attempts = []
+
+    def flaky_handler(box, mid, m, attempt=0, retry=None):
+        attempts.append(attempt)
+        if attempt < 2:
+            retry(attempt + 1)
+            return {"outcome": "retrying"}
+        return {"outcome": "posted"}
+    remedy.on_message(KEY, "remedy", msg(), "rt2", asks=asks_r, handler=flaky_handler,
+                      later=lambda delay, fn: later_calls.append(delay) or fn())
+    asks_r.drain()
+    t("the-hook-asks-again-with-backoff", ([0, 1, 2], [remedy.RETRY_S, remedy.RETRY_S * 2]), (attempts, later_calls))
 
     # --- the accept hook, and a restart --------------------------------------------
     logs = []
@@ -310,7 +468,7 @@ try:
     seen = []
     t("hook-ignores-other-types", False, remedy.on_message(KEY, "rerun", msg(), "x1", asks=asks))
     t("hook-queues-a-remedy", True, remedy.on_message(KEY, "remedy", msg(), "x2", asks=asks,
-                                                        handler=lambda *a: seen.append(a[:2]) or {"outcome": "posted"}))
+                                                        handler=lambda *a, **kw: seen.append(a[:2]) or {"outcome": "posted"}))
     asks.drain()
     t("hook-ran-it-on-the-worker", [(KEY, "x2")], seen)
     bus.collect(KEY, "r1", json.dumps(msg()).encode(), roles=["mechanic"], via="service")
@@ -318,7 +476,7 @@ try:
     bus.collect(KEY, "r0", json.dumps(msg()).encode(), roles=["mechanic"], via="service", now=old)
     later = []
     asks2 = maintain.Asks(repos=lambda: ["acme/home"], run_item=lambda *a: "x", log=logs.append)
-    q = remedy.recover(asks=asks2, handler=lambda box, mid, m: later.append(mid) or {"outcome": "posted"})
+    q = remedy.recover(asks=asks2, handler=lambda box, mid, m, **kw: later.append(mid) or {"outcome": "posted"})
     asks2.drain()
     t("restart-requeues-the-unanswered", (1, ["r1"]), (q, later))
     t("restart-answers-a-stale-one-error", "error", (inbox(KEY, "r0") or {}).get("outcome"))

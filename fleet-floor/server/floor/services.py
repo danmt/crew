@@ -30,7 +30,10 @@ mechanic box works as before. `crew mechanic init --service` sets it (#994
 part 2, PR B).
 
 The watcher runs from a root-owned crew tree in the box (SERVICE_TREE), never
-from anything the role can write; it needs box 0.11.0 or later (`box exec
+from anything the role can write: before every stream the host reads, as
+root over the same door, that every folder on the watcher's path and the
+watcher itself are root's, not group- or other-writable, and no link
+(check_tree), and starts nothing otherwise; it needs box 0.11.0 or later (`box exec
 --user`), and in the older stamp mode no service is collected.
 
 Stdlib only, like the rest of the floor.
@@ -134,13 +137,64 @@ def roles_for(key):
     return [parsed[1]]
 
 
-def watch_command(key):
+def tree_paths():
+    """Every path the watcher runs from, folder by folder: each must be
+    root's and writable by nobody else. The watcher imports nothing from its
+    own folder (`python3 -I` leaves it off sys.path), only the stdlib."""
+    parts = ("%s/%s" % (SERVICE_TREE, WATCHER)).strip("/").split("/")
+    return ["/"] + ["/" + "/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+
+
+class Untrusted(Exception):
+    pass
+
+
+def check_tree(box, run=None):
+    """Refuse (Untrusted) unless every path of the watcher in BOX is root's
+    (uid 0), not group- or other-writable, and a real folder or, last, a
+    regular file: no link anywhere. Read as root over the same door, with
+    the box's own stat, before every service stream starts."""
+    if run is None:
+        from floor.ping import run
+    paths = tree_paths()
+    rc, out, err = run(["box", "exec", box, "--", "/usr/bin/stat", "-c", "%u %a %F|%n"] + paths, 15)
+    if rc != 0:
+        raise Untrusted("%s: the crew tree could not be read (%s)" % (box, (err or out or "rc %s" % rc).strip()[:200]))
+    seen = {}
+    for ln in (out or "").splitlines():
+        head, sep, name = ln.partition("|")
+        bits = head.split(" ", 2)
+        if sep and len(bits) == 3:
+            seen[name] = bits
+    for i, p in enumerate(paths):
+        if p not in seen:
+            raise Untrusted("%s: %s was not read" % (box, p))
+        uid, mode, kind = seen[p]
+        want = "regular file" if i == len(paths) - 1 else "directory"
+        if kind != want:
+            raise Untrusted("%s: %s is a %s, not a %s" % (box, p, kind, want))
+        if uid != "0":
+            raise Untrusted("%s: %s is not root's (uid %s)" % (box, p, uid))
+        try:
+            m = int(mode, 8)
+        except ValueError:
+            raise Untrusted("%s: %s has no readable mode" % (box, p))
+        # The sticky /tmp-style folder is never on this path; any group or
+        # other write bit is a tree the role (or anyone) could change.
+        if m & 0o022:
+            raise Untrusted("%s: %s is writable by its group or others (mode %s)" % (box, p, mode))
+
+
+def watch_command(key, run=None):
     """The argv that runs the service watcher in its box, as the role's user,
-    from a clean environment and the box's root-owned crew tree."""
+    from a clean environment and the box's root-owned crew tree. The tree is
+    checked first (check_tree): a stream never starts from one the role, or
+    anyone but root, could have changed."""
     parsed = parse_key(key)
     if parsed is None:
         raise ValueError("not a service stream: %r" % (key,))
     box, role, fleet = parsed
+    check_tree(box, run)
     return ["box", "exec", "--user", user_of(role, fleet), box, "--",
             "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/usr/bin/python3", "-I",
             "%s/%s" % (SERVICE_TREE, WATCHER), "--dir", dir_of(role, fleet)]

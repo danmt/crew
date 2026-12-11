@@ -646,20 +646,47 @@ remedy_fleet_of() { # BOX — the project fleet's dir that lists it, or nothing
   done < <(sched_fleets)
   return 1
 }
+# remedy_authors MDIR — the logins whose `crew-action:` line the host runs, one
+# a line: the engine's App (its bot login, the mechanic service's remedies,
+# floor/remedy.py) and each mechanic box's own login as the store holds it
+# (the engine's word for a box's login, as the tick reads it). Nobody else's:
+# anyone who can comment could otherwise name the action.
+remedy_authors() {
+  local slug box login
+  slug="$(engine_py status 2>/dev/null | jq -r 'select(.configured == true) | .slug // empty' 2>/dev/null)"
+  [ -z "$slug" ] || printf '%s[bot]\n' "$slug"
+  while read -r box _; do
+    login="$(CONFIG_DIR="$1" store_py state --box "$box" --name .identity 2>/dev/null | head -1 | tr -d '\r')"
+    [ -z "$login" ] || printf '%s\n' "$login"
+  done < <(grep -vE '^[[:space:]]*(#|$)' "$1/fleet.roster" 2>/dev/null)
+}
+# remedy_line HOME N AUTHORS — the last `crew-action:` line of the thread, read
+# from every page and only from AUTHORS' comments (logins, one a line; GitHub
+# logins are case-blind).
+remedy_line() {
+  local who b64
+  remedy_gh api --paginate "repos/$1/issues/$2/comments" --jq '.[] | "\(.user.login)\t\(.body | @base64)"' 2>/dev/null \
+    | while IFS=$'\t' read -r who b64; do
+        grep -qixF -- "$who" <<<"$3" || continue
+        printf '%s' "$b64" | base64 -d 2>/dev/null; echo
+      done | tr -d '\r' | grep -E '^crew-action: ' | tail -1
+}
 remedy_pass() { # DRY
-  local mdir home auto rows n labels line act box lane when epoch dir out rc
+  local mdir home auto rows n labels line act box lane when epoch dir out rc authors
   mdir="$(fleets_dir)/mechanic"
   [ -f "$mdir/repos.txt" ] || return 0
   home="$(registry_entries "$mdir/repos.txt" | head -1)"
   [ -n "$home" ] || return 0
   auto="$(policy_value MECHANIC_AUTONOMY)"
   engine_prime "$home" >/dev/null 2>&1 || true
+  authors="$(remedy_authors "$mdir")"
   rows="$(remedy_gh issue list -R "$home" --state open --label remedied --limit 20 --json number,labels \
     --jq '.[] | select([.labels[].name] | index("done") | not) | "\(.number) \([.labels[].name] | join(","))"' 2>/dev/null)" || return 0
   while read -r n labels; do
     [ -n "$n" ] || continue
     case ",$labels," in *",approved,"*) ;; *) [ "$auto" = ring1 ] || { echo "  mechanic: #$n waits for approval ($home)"; continue; } ;; esac
-    line="$(remedy_gh api "repos/$home/issues/$n/comments" --jq '.[].body' 2>/dev/null | grep -E '^crew-action: ' | tail -1)"
+    [ -n "$authors" ] || { echo "  mechanic: #$n — the host knows no author whose crew-action it runs (no App, no mechanic login) — left for a person"; continue; }
+    line="$(remedy_line "$home" "$n" "$authors")"
     read -r _ act box lane _until when <<<"$line"
     case "$act" in
       none|"") echo "  mechanic: #$n names no action — left for a person"; continue ;;

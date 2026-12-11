@@ -302,17 +302,43 @@ how each is met:
   - the target is a box the host staged and, read now, a project fleet's
     member;
   - a hold's lane and time are well formed;
-  - the reason is plain text.
+  - the reason has no control character and no `crew-action:` line. This is
+    the MCP server's own rule, and a test holds the two in agreement, so
+    what the server says is queued is never refused later.
   The `crew-action:` line is rebuilt from those fields; the message's own
   `line` is never posted.
-- **The engine posts as the App, exactly as the mechanic box does today.**
-  The reason is commented ending in that line, marked with the message id so
-  a restart never posts twice. The issue is labelled `remedied`, plus
-  `proposal` unless `MECHANIC_AUTONOMY` is `ring1` (an unreadable policy
-  counts as propose). Only then does an issue that was open, `needs-action`
-  and not `remedied` count as answered. `remedy_pass` runs it unchanged. The
-  outcome (`posted`, `refused`, `error`) is recorded once with its reply, and
-  a floor restart re-queues what was accepted and not yet answered.
+- **The engine posts as the App, and the approver sees the action the host
+  will run.** The issue must be open, `needs-action` and not `remedied`. The
+  comment starts with the rebuilt action in a fixed visible form,
+  `**Action:** `drain b1``. The reason comes after it, as a fenced code block
+  longer than any run of backticks in the reason, so nothing in it renders:
+  no markdown, HTML, mention or image. It cannot open a construct (an
+  unclosed `<details>`) that hides what follows, and a lookalike
+  `crew‐action:` line is plainly part of the quoted reason. The marker with
+  the message id and the machine `crew-action:` line come last, outside
+  anything the reason could open. The issue is then labelled `remedied`,
+  plus `proposal` unless `MECHANIC_AUTONOMY` is `ring1` (an unreadable
+  policy counts as propose).
+- **Exactly one action per issue.** The engine knows its own comments by
+  author (the App) and by tail (marker, then line). A restart that finds its
+  own comment only labels. A second message for an issue that already
+  carries an engine comment never labelled finishes that one; it never posts
+  a second action. GitHub not answering (no status, a 5xx, a timeout) is
+  retried on the worker with backoff, up to five attempts. Only then is it
+  an `error`. Every outcome (`posted`, `refused`, `error`) is recorded once
+  with its reply, and a floor restart re-queues what was accepted and not
+  yet answered.
+- **`remedy_pass` runs only a trusted line.** It reads every page of the
+  thread (`gh api --paginate`) and takes the last `crew-action:` line by the
+  engine's App (its bot login) or by a mechanic box's own login (the store's
+  `.identity`, as the tick reads it). A line anyone else writes is never the
+  action. Today's mechanic box keeps working: its login is one of these.
+- **The crew tree in the box is checked before every stream.** Over the
+  same door, as root, with the box's own `stat`, the floor checks every
+  folder from `/` down to the watcher, and the watcher itself. Each must be
+  root's, not group- or other-writable, and no link. Otherwise no stream
+  starts. The watcher imports only the standard library (`python3 -I`
+  leaves its own folder off `sys.path`).
 
 **It is off until a host opts in.** The service streams run only in the floor
 of the fleet whose `fleet.conf` sets `MECHANIC_SERVICE_BOX=<box>` (the
