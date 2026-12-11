@@ -74,6 +74,9 @@ source "$CREW_ROOT/shared/lib/host/size.sh"
 source "$CREW_ROOT/shared/lib/host/policy.sh"
 # shellcheck source=shared/lib/host/sched.sh
 source "$CREW_ROOT/shared/lib/host/sched.sh"
+# The mechanic as a service (#994): its switch, its staging and its wake.
+# shellcheck source=shared/lib/host/mechsvc.sh
+source "$CREW_ROOT/shared/lib/host/mechsvc.sh"
 # The floor's operator logins, one per person (#923).
 # shellcheck source=shared/lib/host/operators.sh
 source "$CREW_ROOT/shared/lib/host/operators.sh"
@@ -757,7 +760,7 @@ CMDS=(
   "operator^list | add <name> [--generate] | rm <name>^The floor's logins, one per person: the password on stdin, stored hashed, never read back^cmd_operator"
   "planner^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--login <gh-login>]]^The host's planner of fleets: make its reserved fleet and member, or say where it stands^cmd_planner"
   "sentinel^[--json] | init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl]^The sentinel: its instruments' open findings, or make the chair that diagnoses them; it never acts^cmd_sentinel"
-  "mechanic^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl]]^The mechanic: make the chair that turns a diagnosis into one named remedy, run by the host once approved^cmd_mechanic"
+  "mechanic^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--service [--box <b>]] | service [off] | retire]^The mechanic: make the chair that turns a diagnosis into one named remedy, run by the host once approved; or run it as a service in a host box (#994)^cmd_mechanic"
   "policy^[--json] | set <KEY=VALUE>...^The host's policy: the memory budget and reserve, CPU ratio, shares per fleet, the planner's autonomy^cmd_policy"
   "pressure^[--json] [--hours <n>]^How much the host's limits slow the work: waits by cause, time to wake, memory against the budget, each login's headroom^cmd_pressure"
   "flow^[--json] [--refresh]^Work through the fleets' repositories in 7 days: merged PRs, lead time from ready, review rounds, CI wait, cost per merged PR^cmd_flow"
@@ -4166,7 +4169,7 @@ cmd_planner() { chair_cmd planner "$@"; }
 # argument it says where the chair stands. Every member mechanism then works
 # for it as for any member: up, hire, credentials and the pool, its Cell.
 chair_cmd() {
-  local chair="$1" sub="${2:-}" repo="heavy-duty/log" agent=claude name="$1" size=s login="" dir
+  local chair="$1" sub="${2:-}" repo="heavy-duty/log" agent=claude name="$1" size=s login="" dir service=0 svcbox=crew-host
   shift
   dir="$(fleets_dir)/$chair"
   case "$sub" in
@@ -4182,10 +4185,25 @@ chair_cmd() {
           [ ! -f "$dir/fleet.roster" ] || echo "  reads beside it: $(CONFIG_DIR="$dir" planner_watch_repos | paste -sd' ' -)"
           echo "  autonomy: $(policy_value PLANNER_AUTONOMY) · daily plan at $(policy_value PLANNER_PLAN_HOUR):00 · trusted minters: $(policy_value TRUSTED_MINTERS)" ;;
         sentinel) sentinel_py list --state "$HOST_STATE_DIR" ;;
-        mechanic) echo "  autonomy: $(policy_value MECHANIC_AUTONOMY)" ;;
+        mechanic) echo "  autonomy: $(policy_value MECHANIC_AUTONOMY)"; [ ! -f "$dir/fleet.roster" ] || mechsvc_status "$dir" | sed 's/^/  /' ;;
       esac
       return 0 ;;
     init) shift ;;
+    service|retire)
+      [ "$chair" = mechanic ] || usage_error "unknown argument '$sub' (usage: $(synopsis_of "$chair"))"
+      [ -f "$dir/fleet.roster" ] || die "the mechanic: none on this host — crew mechanic init makes it"
+      case "$sub:${2:-}:${3:-}" in
+        service::) mechsvc_status "$dir" ;;
+        service:off:) mechsvc_off "$dir" ;;
+        retire::)
+          # Drained as the mechanic fleet's own member: its store, its door.
+          if [ "$(cd "$CONFIG_DIR" 2>/dev/null && pwd -P)" != "$(cd "$dir" && pwd -P)" ]; then
+            CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$dir" exec "$CREW_ROOT/cli/crew" mechanic retire
+          fi
+          mechsvc_retire "$dir" ;;
+        *) usage_error "usage: $(synopsis_of "$chair")" ;;
+      esac
+      return ;;
     *) usage_error "unknown argument '$sub' (usage: $(synopsis_of "$chair"))" ;;
   esac
   while [ "$#" -gt 0 ]; do
@@ -4195,11 +4213,16 @@ chair_cmd() {
       --name) need_value "$@"; name="$2"; shift 2 ;;
       --size) need_value "$@"; size="$2"; shift 2 ;;
       --login) need_value "$@"; login="$2"; shift 2 ;;
+      --service) [ "$chair" = mechanic ] || usage_error "--service is the mechanic's (usage: $(synopsis_of "$chair"))"; service=1; shift ;;
+      --box) [ "$chair" = mechanic ] || usage_error "--box is the mechanic's (usage: $(synopsis_of "$chair"))"; need_value "$@"; svcbox="$2"; shift 2 ;;
       *) usage_error "unknown argument '$1' (usage: $(synopsis_of "$chair"))" ;;
     esac
   done
   [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$ ]] || usage_error "--repo is owner/repo, not '$repo'"
   case "$size" in s|m|l|xl) ;; *) usage_error "--size is s, m, l or xl" ;; esac
+  # The mechanic as a service (#994) on a chair that exists: its member and
+  # home stay as they are; only the service is set up.
+  if [ "$service" -eq 1 ] && [ -f "$dir/fleet.roster" ]; then mechsvc_init "$dir" "$svcbox"; return; fi
   validate_profiles "$agent" "$chair"
   if [ ! -f "$dir/fleet.roster" ]; then
     CREW_FLEET_WALK=1 "$CREW_ROOT/cli/crew" init --fleet "$chair" || die "could not make the $chair's fleet"
@@ -4222,11 +4245,17 @@ chair_cmd() {
       echo "planner: once its GitHub login is known, crew planner init --login <it> (or Host → Policy, TRUSTED_MINTERS) so every triage treats its issues as its own"
     fi
   fi
+  if [ "$service" -eq 1 ]; then
+    # The mechanic as a service (#994): its box is never brought up; the
+    # member's line keeps its agent and its pool login for the service.
+    mechsvc_init "$dir" "$svcbox"
+    return
+  fi
   echo "next: crew --fleet $chair up $name, then its credentials (crew --fleet $chair creds assign $name …); its login needs issue write on $repo$([ "$chair" = planner ] && echo " and every project repository"), nothing more"
 }
 
 # The walk's host section: the host pass, then the sentinel over what it left.
-sched_then_sentinel() { sched_host_pass "$@"; sentinel_pass "${2:-0}"; remedy_pass "${2:-0}"; }
+sched_then_sentinel() { sched_host_pass "$@"; sentinel_pass "${2:-0}"; mechsvc_pass "${2:-0}"; remedy_pass "${2:-0}"; }
 
 # crew sentinel — the sentinel chair (#941): its open findings, or init.
 cmd_sentinel() { command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew sentinel'"; chair_cmd sentinel "$@"; }
@@ -5987,8 +6016,11 @@ tick_run() { # DRY_RUN
   # host's memory is one pool however many fleets share it (#814).
   local run="${CREW_SCHED_RUN:-}" own_run=0 order=0 candidates=0 fleet_id fidx cls prio ccpu cmem legacy
   fleet_id="$(sched_fleet_id)"; fidx="$(sched_fleet_index "$fleet_id")"
-  local planner_home=""
+  local planner_home="" svc_box=""
   [ "$fleet_id" != "$SCHED_PLANNER_FLEET" ] || planner_home="$(production_registry | head -1)"
+  # The mechanic as a service (#994): while its switch names a box, the
+  # mechanic box is never woken nor a candidate — the service answers.
+  [ "$fleet_id" != mechanic ] || svc_box="$(mechsvc_box "$CONFIG_DIR")"
   if [ -z "$run" ]; then
     run="$(sched_run_new)" || die "cannot create the host scheduler's run under $(sched_dir)"
     own_run=1
@@ -5998,6 +6030,13 @@ tick_run() { # DRY_RUN
   # 3. Each member, against the boards that moved since it last looked.
   while read -r name _agent roles _rest; do
     [ -n "$name" ] || continue
+    if [ -n "$svc_box" ]; then
+      case "$(box_state "$name")" in
+        running|frozen) echo "  $name: the mechanic runs as a service in $svc_box — its box is not woken, but it is still up (crew mechanic retire drains and stops it)" ;;
+        *) echo "  $name: the mechanic runs as a service in $svc_box — its box is not woken" ;;
+      esac
+      continue
+    fi
     roles="${roles//,/ }"
     intent="$(intent_of "$name")"
     if [ "$intent" != on-duty ]; then
@@ -6235,6 +6274,7 @@ tick_run() { # DRY_RUN
     rm -rf -- "$run"
     started=$SCHED_STARTED; held=$((held + SCHED_HELD)); running=$((running + SCHED_STARTED))
     sentinel_pass "$dry"
+    mechsvc_pass "$dry"
     remedy_pass "$dry"
   fi
   echo "tick: started $started, woke $woke, held $held, stopped $stopped, vetoed $vetoed, nothing-for $quiet; running $running of $FLEET_MAX_RUNNING"

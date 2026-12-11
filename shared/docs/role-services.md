@@ -358,9 +358,103 @@ how each is met:
 **It is off until a host opts in.** The service streams run only in the floor
 of the fleet whose `fleet.conf` sets `MECHANIC_SERVICE_BOX=<box>` (the
 mechanic's chair fleet). Unset, nothing in this section runs, and the
-mechanic box answers diagnoses as before. Waking the service from the host
-tick, staging into it, installing `/opt/crew` in the box, and setting the
-switch (`crew mechanic init --service`) are part 2's PR B.
+mechanic box answers diagnoses as before.
+
+## Running the mechanic as a service (part 2, PR B)
+
+The host's half lives in `shared/lib/host/mechsvc.sh`, and the operator's
+steps are three `crew mechanic` verbs. It stays opt-in per host. The default
+flips only once the drill's numbers are recorded on #994.
+
+**`crew mechanic init --service [--box <b>]`** (default box `crew-host`)
+sets the service up on a host whose mechanic chair exists. A chair that does
+not exist yet is made first, with the same options as a plain `init`. In
+order:
+
+1. **It refuses before anything runs in a box** when any of these holds:
+   - the member's agent has no verified restricted call (only claude has
+     one today);
+   - box is older than 0.11.0 (`box exec --user`);
+   - `--box` names the mechanic's own box.
+2. **It mints the box when it is absent.** The box gets the agent's tenant,
+   2 CPU, 4 GiB of memory and 20 GiB of disk (`box_mint_fresh`, as the drill
+   does). A stopped box is started.
+3. **It installs crew's files at `/opt/crew` through the root door**
+   (`box root`, the script on stdin).
+   - Every folder above the tree (`/`, `/usr`, `/usr/local`,
+     `/usr/local/bin`) must be root's and not group- or other-writable;
+     otherwise nothing is installed.
+   - The files ship as a tar: the wake, the role's server, the floor's
+     watcher, the root helper, `services.sh`, the agent profiles, the
+     prompt and `VERSION`. Nothing else of crew's is copied.
+   - The tar is extracted into `/opt/crew.new` with no owner or mode of its
+     own, then made `root:root` and `go-w`, then renamed over `/opt/crew`.
+4. **It puts the agent's CLI on the system PATH.** The tenant's
+   `~/.local/bin/claude` is copied to `/usr/local/bin/claude`, root's,
+   mode 0755.
+5. **It provisions the service user and folder and stages the agent's
+   name.** It uses `shared/bin/crew-service-root.sh`, root's helper in the
+   box, which does only `provision` and `stage` (both from `services.sh`).
+6. **It sends the login.** The mechanic member's own `agent:` pool entry,
+   if one is assigned, goes over stdin into the folder's `credential`. Its
+   kind must be the one the wake exports: claude's `oauth-token`.
+7. **Only then does it set the switch,** `MECHANIC_SERVICE_BOX=<box>` in the
+   mechanic fleet's `fleet.conf`. An install that fails leaves the switch as
+   it was.
+
+**Restart the floor afterwards** (`systemctl restart crew-floor.service`).
+The mechanic fleet's floor reads the switch when it starts, and only then
+collects the service's outbox.
+
+**Each tick, while the switch is set:**
+
+- **The mechanic box is never woken and never a candidate.** A mechanic box
+  that is still up is named on every tick until it is retired.
+- **The host pass (`mechsvc_pass`, after the sentinel's pass and before
+  `remedy_pass`) does the rest:**
+  - It reads the home's open diagnoses: labelled `needs-action`, not
+    `remedied`.
+  - It writes the host's own copy (`<mechanic fleet>/service/mechanic-staged.json`,
+    0600) first, then stages the same JSON into the folder through the root
+    helper. The JSON holds the home, the project boxes (never the chairs)
+    and each diagnosis's number, title and body.
+  - It sends the login again only when the box does not hold its current
+    value. The digest is kept per box and forgotten at each install.
+  - It wakes the mechanic in the background, run directly, as root in the
+    box, into the role's user, from a clean environment:
+
+    ```
+    box exec <box> -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+      /usr/sbin/runuser -u crew-svc-mechanic-host -- \
+      /opt/crew/shared/bin/crew-service-wake.sh mechanic host --autonomy <propose|ring1>
+    ```
+
+    The background wake closes every descriptor the tick holds (the host
+    maintenance lock among them) before it starts.
+- **It wakes once per set of diagnoses** (their numbers and `updatedAt`),
+  never while a wake runs, and never on a home it could not read.
+- **The service's box is started when it is down,** like any member.
+- **The remedies come back through PR A:** the floor posts them as the App,
+  and `remedy_pass` runs them once approved.
+
+**`crew mechanic retire`** drains each mechanic box to the store and stops
+it. It is refused unless the switch is set, so the host never ends up with
+no mechanic. Nothing is removed: the roster line, the store and the box
+stay.
+
+**The way back is `crew mechanic service off`.** It unsets the switch.
+From the next tick the mechanic box is a chair candidate again, started on
+the next diagnosis, a retired box included. Restart the floor so the
+mechanic fleet stops collecting the service. The service's box, tree and
+user stay, and `crew mechanic init --service` turns the service back on.
+`crew mechanic service` says where it stands.
+
+**Upgrades are manual** while upgrade convergence is off (crew#1001). After
+crew is upgraded on the host, re-run `crew mechanic init --service`. It
+installs the tree again, whole and in one rename, refreshes the system CLI
+from the tenant's copy, and sends the login again. The service runs from
+`/opt/crew`, never from the host's crew, so until that re-run it runs the
+version it was installed with.
 
 ## Measured: before and after
 
