@@ -21,6 +21,17 @@ field in the message that names a sender (`sender`, `from`, `box`, …) is
 ignored: it is kept in the stored payload, as everything the box sent is, and
 never read.
 
+TWO KINDS OF STREAM (#994). A BOX stream is the one above: a member's agent,
+its roles off the roster line. A SERVICE stream is a role run as a service
+(shared/docs/role-services.md): the host enters the box as that role's own
+unix user and reads that user's own outbox (floor/services.py), so its
+sender is "<box>/<user>" and its one role is the one the host configured,
+never the box's. A type says which stream it is taken from (`via`): a box
+type from a box stream only, a service type (`remedy`) from a service stream
+only. So no member of a box — an injected sentinel sharing the host box, the
+mechanic box's own agent — can post a `remedy`: only the mechanic user's own
+outbox carries one.
+
 JUDGING. The engine defines every message type: TYPES maps a type to the
 roles that may send it and the fields it requires. A message is rejected when
 it is not a JSON object, has no type, names a type TYPES does not hold, or
@@ -110,13 +121,18 @@ WATCH_SCRIPT = "exec ${DUTY_DIR:-$HOME/duty}/bin/crew-outbox-watch.sh"
 SENDER_FIELDS = ("sender", "from", "box", "member", "agent", "role", "roles")
 
 # The message type registry: type -> {"roles": set of roles that may send it,
-# "required": tuple of fields it must carry}. Engine-defined; empty in phase 1.
+# "required": tuple of fields it must carry, "via": the stream it is taken
+# from, "box" or "service"}. Engine-defined; empty in phase 1.
 TYPES = {}
+VIAS = ("box", "service")
 
 
-def register_type(name, roles, required=()):
-    """Add a type to the registry (phase 2's acting types; tests' fixtures)."""
-    TYPES[name] = {"roles": set(roles), "required": tuple(required)}
+def register_type(name, roles, required=(), via="box"):
+    """Add a type to the registry (phase 2's acting types; tests' fixtures).
+    VIA "service": taken only from a role service's own outbox (#994)."""
+    if via not in VIAS:
+        raise ValueError("via must be one of %s" % ", ".join(VIAS))
+    TYPES[name] = {"roles": set(roles), "required": tuple(required), "via": via}
 
 
 def _log(msg):
@@ -140,9 +156,10 @@ def roles_of(box):
 # judging
 # --------------------------------------------------------------------------
 
-def judge(raw, roles, big_size=None):
+def judge(raw, roles, big_size=None, via="box"):
     """(type, verdict, reason) for one message's bytes from a member with
-    `roles`. The sender is not an input: it is never read from the message.
+    `roles`, read from a VIA stream ("box" or "service"). The sender is not
+    an input: it is never read from the message.
     `big_size` is set when the watcher sent only a file's size (`BIG`): that
     is oversize whatever the number, since the box's word is that it would
     not fit. Never raises on what the message holds: a body this cannot read
@@ -172,6 +189,10 @@ def judge(raw, roles, big_size=None):
     spec = TYPES.get(mtype)
     if spec is None:
         return mtype, "rejected", "unknown type %a" % mtype
+    if spec.get("via", "box") != via:
+        if via == "box":
+            return mtype, "rejected", "%a is taken only from a role service's own outbox, never from a box" % mtype
+        return mtype, "rejected", "a role service may not send %a" % mtype
     if not set(roles) & spec["roles"]:
         return mtype, "rejected", "role %s may not send %a (allowed: %s)" % (
             ",".join(roles) or "(none)", mtype, ",".join(sorted(spec["roles"])) or "nobody")
@@ -239,7 +260,7 @@ def _storable(*values):
     return True
 
 
-def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None, big_size=None):
+def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None, big_size=None, via="box"):
     """Judge one message and append it to the event log, with the reply it
     owes, in one transaction. Returns (verdict, reason, new) — `new` False
     when (box, msg_id) was already stored, which is a duplicate to ack, not
@@ -250,7 +271,7 @@ def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None, big_si
         raise ValueError("bad message id %r" % (msg_id,))
     roles = roles_of(box) if roles is None else list(roles)
     try:
-        mtype, verdict, reason = judge(raw, roles, big_size)
+        mtype, verdict, reason = judge(raw, roles, big_size, via)
     except Exception as e:                              # noqa: BLE001
         # Whatever a message's content does to the judge is that message's
         # rejection, stored and acked — never a stream that dies on it and
@@ -380,7 +401,7 @@ def _accepted(box, raw, hooks, msg_id=None):
             _log("%s: an accept hook failed: %s: %s" % (box, type(e).__name__, e))
 
 
-def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None, on_accept=None):
+def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None, on_accept=None, via="box"):
     """Read one watcher's stream until it ends. Returns the number of
     messages stored. Every line is answered before the next is read, and the
     owed replies are offered after each, so a reply waits at most one TICK.
@@ -471,7 +492,7 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None, on_accep
                 offer()
                 continue
             roles = roles_for(box) if roles_for else None
-            verdict, reason, new = collect(box, msg_id, raw, roles=roles, conn=conn, big_size=big)
+            verdict, reason, new = collect(box, msg_id, raw, roles=roles, conn=conn, big_size=big, via=via)
             if new:
                 stored += 1
                 _log("%s: %s %s%s" % (box, msg_id, verdict, (" — " + reason) if reason else ""))
@@ -493,8 +514,9 @@ def serve_stream(box, proc, roles_for=None, path=None, deadline_s=None, on_accep
 class Bus:
     """One watcher per member, each restarted whenever it exits."""
 
-    def __init__(self, members=None, command=None, roles_for=None, path=None, on_accept=None):
+    def __init__(self, members=None, command=None, roles_for=None, path=None, on_accept=None, via="box"):
         self._members = members      # callable -> list of box names; default the roster
+        self._via = via              # "service": every stream is a role service's (floor/services.py)
         self._on_accept = list(on_accept or ())
         self._command = command or watch_command
         self._roles_for = roles_for
@@ -524,7 +546,7 @@ class Bus:
                                         start_new_session=True)
                 with self._lock:
                     self._procs[box] = proc
-                serve_stream(box, proc, self._roles_for, self._path, on_accept=self._on_accept)
+                serve_stream(box, proc, self._roles_for, self._path, on_accept=self._on_accept, via=self._via)
             except (Exception, SystemExit) as e:            # noqa: BLE001
                 # Anything — a locked or full store, a store newer than this
                 # crew (connect's SystemExit), a roster that would not read —

@@ -22,7 +22,7 @@ POST="$SHARED/bin/crew-post.sh"
 WATCH="$SHARED/bin/crew-outbox-watch.sh"
 SERVER="$ROOT/fleet-floor/server"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 # Ambient operator configuration stays out of fixture resolution.
 unset CREW_CONFIG_DIR CREW_EXPECT_OPERATOR_CONFIG
 export XDG_CONFIG_HOME="$TMP/xdg-empty"
@@ -567,7 +567,7 @@ t message-after-the-surrogate-is-collected 1 "$(q "SELECT COUNT(*) FROM events W
 t unstorable-row-is-a-rejection-not-a-dead-stream "rejected|not storable: a field is not valid Unicode|1" "$(python3 -c '
 import os, sqlite3
 from floor import bus
-bus.judge = lambda raw, roles, big_size=None: ("x", "rejected", "bad \ud800 reason")
+bus.judge = lambda raw, roles, big_size=None, via="box": ("x", "rejected", "bad \ud800 reason")
 bus.collect("b1", "unstorable.1", b"{}", roles=["builder"])
 c = sqlite3.connect(os.environ["CREW_FLOOR_STORE"])
 v, r = c.execute("SELECT verdict, reason FROM events WHERE msg_id=\"unstorable.1\"").fetchone()
@@ -609,5 +609,95 @@ sleep 3 | PATH="$TMP/inostub:$PATH" CREW_BUS_POLL_S=0.5 DUTY_DIR="$TMP/duty-ino"
   timeout 5 bash "$WATCH" >/dev/null 2>&1
 calls="$(n <"$TMP/ino.calls")"
 t failing-inotifywait-falls-back-to-polling yes "$([ "$calls" -ge 2 ] && [ "$calls" -le 10 ] && echo yes || echo "no ($calls calls in 3s)")"
+
+# --- role services (#994 part 2): the service stream ------------------------------
+# The REAL shared/bin/crew-service-outbox-watch.py over a scratch service
+# folder, and the REAL collector as floor/services.py configures it (its
+# command swapped for a local run of the watcher, as above). This user stands
+# in for both root (--owner-uid) and the role.
+SWATCH="$SHARED/bin/crew-service-outbox-watch.py"
+SD="$TMP/svc/host/mechanic"
+mkdir -p "$SD/outbox/tmp" "$SD/outbox/new" "$SD/outbox/cur" "$SD/run"
+chmod 0700 "$SD/outbox/tmp" "$SD/outbox/new" "$SD/outbox/cur" "$SD/run"
+chmod 0550 "$SD/outbox" "$SD"
+SKEY="hostbox/crew-svc-mechanic-host"
+cat >"$TMP/svc-harness.py" <<'PY'
+import os, sys, time
+from floor import bus, services, remedy
+secs = float(sys.argv[1]); keys = sys.argv[2].split(","); watch = sys.argv[3]; sd = sys.argv[4]
+remedy.register()
+b = bus.Bus(members=lambda: keys, roles_for=services.roles_for, via="service",
+            command=lambda key: ["python3", "-I", watch, "--dir", sd, "--owner-uid", str(os.getuid())]).start()
+until = os.environ.get("BUS_UNTIL", "")
+deadline = time.time() + secs
+while time.time() < deadline:
+    if until and os.path.exists(until):
+        time.sleep(1)
+        break
+    time.sleep(0.1)
+b.stop()
+PY
+svc_bus() { # UNTIL-PATH KEY — the service collector until PATH exists (or 20 s)
+  BUS_UNTIL="$1" python3 "$TMP/svc-harness.py" 20 "$2" "$SWATCH" "$SD" >/dev/null
+}
+svc_msg() { # ID JSON — a message as the MCP server writes it (tmp, then new)
+  printf '%s\n' "$2" >"$SD/outbox/tmp/$1"; mv "$SD/outbox/tmp/$1" "$SD/outbox/new/$1"
+}
+REM='{"type":"remedy","repo":"acme/home","ref":"issue/7","action":"restart","target":"b1","line":"crew-action: restart b1","body":"wedged"}'
+svc_msg svc.ok "$REM"
+printf 'the host must never read this\n' >"$TMP/secret"
+ln -s "$TMP/secret" "$SD/outbox/new/svc.link"
+printf '{"type":"remedy"}\n' >"$TMP/svc-own"; ln "$TMP/svc-own" "$SD/outbox/new/svc.hard"
+mkfifo "$SD/outbox/new/svc.fifo"
+svc_msg svc.zz '{"type":"nope"}'
+svc_bus "$SD/run/replies/svc.zz.reply" "$SKEY"
+t service-remedy-from-the-mechanic-user-is-accepted "accepted|$SKEY|mechanic" \
+  "$(q "SELECT verdict, box, roles FROM events WHERE kind='bus-message' AND msg_id='svc.ok'")"
+t service-accepted-message-is-acked-into-cur yes "$([ -f "$SD/outbox/cur/svc.ok" ] && echo yes || echo no)"
+t service-symlink-in-new-is-never-read 0 "$(q "SELECT COUNT(*) FROM events WHERE msg_id='svc.link' OR payload LIKE '%never read this%'")"
+t service-hard-link-and-fifo-are-never-read 0 "$(q "SELECT COUNT(*) FROM events WHERE msg_id IN ('svc.hard','svc.fifo')")"
+t service-what-it-refused-stays-in-new 3 "$(find "$SD/outbox/new" -mindepth 1 | n)"
+t service-reply-lands-in-run-replies "svc.zz rejected" \
+  "$(jq -r '"\(.re) \(.outcome)"' "$SD/run/replies/svc.zz.reply" 2>/dev/null)"
+t service-reply-is-marked-delivered 1 "$(q "SELECT COUNT(*) FROM bus_replies WHERE box='$SKEY' AND name='svc.zz.reply' AND delivered_at IS NOT NULL")"
+# Another role's stream (an injected sentinel's user, in the same box) is no
+# mechanic, whatever it writes.
+svc_msg svc.sent "$REM"
+svc_bus "$SD/run/replies/svc.sent.reply" "hostbox/crew-svc-sentinel-host"
+t service-remedy-from-another-role-user-is-rejected "rejected|hostbox/crew-svc-sentinel-host" \
+  "$(q "SELECT verdict, box FROM events WHERE kind='bus-message' AND msg_id='svc.sent'")"
+# A box's own stream never carries a remedy, even a box whose roster role is
+# mechanic (today's mechanic box).
+printf 'm1 claude mechanic\n' >>"$CONF/fleet.roster"
+rid="$(post_as m1 remedy --repo acme/home --ref issue/7 --set action=restart --set target=b1 --body wedged)"
+wait_bus m1 "$(duty_of m1)/inbox/new/$rid.reply" "from floor import remedy; remedy.register()"
+t box-remedy-is-rejected-even-from-a-mechanic-box "rejected|'remedy' is taken only from a role service's own outbox, never from a box" \
+  "$(q "SELECT verdict, reason FROM events WHERE msg_id='$rid'")"
+# A file that is not the role's own is never sent: the watcher, loaded here
+# with another uid as "the role", skips this user's message.
+svc_msg svc.own '{"type":"nope"}'
+t service-a-file-of-another-uid-is-never-read "None MSG" "$(python3 -I -c '
+import importlib.util, io, os, sys
+spec = importlib.util.spec_from_file_location("w", sys.argv[1]); w = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(w)
+x = w.Watch(sys.argv[2], os.getuid(), out=io.StringIO())
+mine = x.read_message("svc.own")
+x.me = os.getuid() + 1
+print(x.read_message("svc.own"), "MSG" if mine and mine[0] else "-")' "$SWATCH" "$SD")"
+rm -f "$SD/outbox/new/svc.own"
+# The watcher refuses a folder the role could change, and refuses to run as root.
+chmod 0750 "$SD"
+t service-watcher-refuses-a-folder-the-role-can-write 1 \
+  "$(python3 -I "$SWATCH" --dir "$SD" --owner-uid "$(id -u)" </dev/null >/dev/null 2>&1; echo $?)"
+chmod 0550 "$SD"
+t service-watcher-refuses-a-folder-of-another-owner 1 \
+  "$(python3 -I "$SWATCH" --dir "$SD" --owner-uid 0 </dev/null >/dev/null 2>&1; echo $?)"
+if unshare -r true 2>/dev/null; then
+  t service-watcher-refuses-to-run-as-root "1 1" \
+    "$(unshare -r python3 -I "$SWATCH" --dir "$SD" --owner-uid 0 </dev/null 2>"$TMP/root.err" >/dev/null; echo "$? $(grep -c 'never as root' "$TMP/root.err")")"
+else
+  echo "SKIP service-watcher-refuses-to-run-as-root — no user namespace here"
+fi
+chmod -R u+w "$TMP/svc"
 
 suite_finish

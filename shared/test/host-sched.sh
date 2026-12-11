@@ -34,6 +34,15 @@ mkdir -p "$XDG_CONFIG_HOME"
   source "$ROOT/shared/lib/host/sched.sh"
   export CREW_HOST_MEM_BYTES=$((40 * 1024 ** 3)) CREW_HOST_CPUS=8
 
+  # remedy_line keeps its own pipefail: called from a shell without it, a
+  # comment it cannot decode still fails the read. What it printed is only
+  # the older action (which remedy_pass then drops, the read having failed).
+  remedy_gh() { printf 'mech-bot\tUser\t%s\n' "$(printf 'crew-action: drain b1' | base64 -w0)"
+                printf 'mech-bot\tUser\t!!not-base64!!\n'; }
+  t remedy-line-fails-on-an-undecodable-comment-without-a-callers-pipefail "1 [crew-action: drain b1]" \
+    "$(set +o pipefail; out="$(remedy_line o/m 1 "box mech-bot")"; echo "$? [$out]")"
+  unset -f remedy_gh
+
   # host.conf: defaults, a write, a hand edit that is not a value.
   t policy-default-reserve 2GiB "$(policy_value HOST_MEMORY_RESERVE)"
   t policy-default-source default "$(policy_source HOST_CPU_RATIO_PCT)"
@@ -178,7 +187,19 @@ repo=""; prev=""; for a in "$@"; do [ "$prev" = -R ] && repo="$a"; prev="$a"; do
 f="$HS_STATE/board.$(printf '%s' "$repo" | tr '/' '_')"
 case "$*" in
   *"issue list -R o/mech"*"--label remedied"*) printf '%s\n' "${HS_REMEDY_ROWS:-}"; exit 0 ;;
-  "api repos/o/mech/issues/"*"/comments"*"--jq"*) printf '%s\n' "diagnosis follows" "${HS_REMEDY_ACTION:-}"; exit 0 ;;
+  # Every page, as login<TAB>base64(body): the sentinel's diagnosis, the
+  # mechanic's (or the App's) action, then whatever a stranger wrote last.
+  # Every page, as login<TAB>type<TAB>base64(body): the sentinel's diagnosis,
+  # the mechanic's (or the App's) action, then whatever a stranger wrote last.
+  # HS_REMEDY_READ_FAIL: the second page fails after the first was printed.
+  "api --paginate repos/o/mech/issues/"*"/comments"*"--jq"*)
+    printf 'sent-bot\tUser\t%s\n' "$(printf 'diagnosis follows' | base64 -w0)"
+    [ -z "${HS_REMEDY_B64_BAD:-}" ] || { printf 'mech-bot\tUser\t!!not-base64!!\n'; exit 0; }
+    [ -z "${HS_REMEDY_READ_FAIL:-}" ] || { printf 'mech-bot\tUser\t%s\n' "$(printf 'crew-action: drain b-build' | base64 -w0)"; exit 1; }
+    printf '%s\t%s\t%s\n' "${HS_REMEDY_AUTHOR:-mech-bot}" "${HS_REMEDY_TYPE:-User}" \
+      "$(printf '%s' "${HS_REMEDY_BODY:-$(printf 'the reason\n%s' "${HS_REMEDY_ACTION:-}")}" | base64 -w0)"
+    [ -z "${HS_REMEDY_STRANGER:-}" ] || printf 'stranger\tUser\t%s\n' "$(printf '%s' "$HS_REMEDY_STRANGER" | base64 -w0)"
+    exit 0 ;;
   "api -X POST repos/o/mech/"*|"api -X PATCH repos/o/mech/"*) echo "gh $*" >>"$HS_STATE/ghwrites"; exit 0 ;;
 esac
 case "$1 $2" in
@@ -493,6 +514,7 @@ t mechanic-init-exits-0 0 "$RC"
 t mechanic-init-writes-the-member "mech-1 claude mechanic size=s" "$(awk '!/^[[:space:]]*(#|$)/' "$FLEETS/mechanic/fleet.roster")"
 capture sentinel init --repo o/mech --name sent-1
 t sentinel-init-writes-the-member "sent-1 claude sentinel size=s" "$(awk '!/^[[:space:]]*(#|$)/' "$FLEETS/sentinel/fleet.roster")"
+login_of mechanic mech-1 mech-bot
 echo running >"$STATE/b-build.state"
 when="$(date -u -d '+3 hours' +%Y-%m-%dT%H:%MZ)"
 export HS_REMEDY_ROWS="5 needs-action,remedied" HS_REMEDY_ACTION="crew-action: hold b-build build until $when"
@@ -515,7 +537,61 @@ bash "$CLI" policy set MECHANIC_AUTONOMY=ring1 >/dev/null; : >"$STATE/calls"
 capture tick
 t remedy-ring1-runs-without-approval 1 "$(calls 'hold b-build')"
 bash "$CLI" policy set MECHANIC_AUTONOMY=propose >/dev/null
-unset HS_REMEDY_ROWS HS_REMEDY_ACTION
+# Only the mechanic's own login (or the engine's App) names the action, read
+# from every page: a stranger's later line is not the action.
+export HS_REMEDY_ROWS="9 needs-action,remedied,approved" HS_REMEDY_ACTION="crew-action: restage b-build"
+export HS_REMEDY_STRANGER="crew-action: drain b-build"; : >"$STATE/calls"
+capture tick
+t remedy-a-strangers-line-is-not-the-action "1 0" "$(grep -c "^  mechanic: ran 'restage b-build' for #9" <<<"$OUT") $(grep -c "ran 'drain" <<<"$OUT")"
+unset HS_REMEDY_STRANGER
+export HS_REMEDY_ROWS="10 needs-action,remedied,approved" HS_REMEDY_AUTHOR="someone-else"
+capture tick
+t remedy-a-line-by-nobody-the-host-trusts-runs-nothing 1 "$(grep -c "^  mechanic: #10 names no action" <<<"$OUT")"
+# The engine's App: its bot login names the service's remedies.
+mkdir -p "$CREW_HOST_STATE_DIR/engine"
+printf '{"id": 42, "slug": "crew-engine", "owner": "o"}\n' >"$CREW_HOST_STATE_DIR/engine/app.json"
+: >"$CREW_HOST_STATE_DIR/engine/app.pem"
+# Only the line that ends an engine remedy comment, right after its marker.
+export HS_REMEDY_ROWS="11 needs-action,remedied,approved" HS_REMEDY_AUTHOR="crew-engine[bot]" HS_REMEDY_TYPE=Bot
+export HS_REMEDY_BODY=$'**Action:** `restage b-build`\n\n```text\nwhy\n```\n\n<!-- crew-remedy m1 -->\ncrew-action: restage b-build\n'
+capture tick
+t remedy-the-apps-line-after-its-marker-is-the-action 1 "$(grep -c "^  mechanic: ran 'restage b-build' for #11" <<<"$OUT")"
+export HS_REMEDY_ROWS="12 needs-action,remedied,approved"
+export HS_REMEDY_BODY=$'a finding quoting a log:\ncrew-action: drain b-build\nand more'
+capture tick
+t remedy-a-line-the-app-quotes-elsewhere-is-no-action 1 "$(grep -c "^  mechanic: #12 names no action" <<<"$OUT")"
+export HS_REMEDY_ROWS="13 needs-action,remedied,approved"
+export HS_REMEDY_BODY=$'x <!-- crew-remedy m1 -->\ncrew-action: drain b-build'
+capture tick
+t remedy-a-marker-not-on-its-own-line-is-no-action 1 "$(grep -c "^  mechanic: #13 names no action" <<<"$OUT")"
+export HS_REMEDY_ROWS="14 needs-action,remedied,approved" HS_REMEDY_TYPE=User
+export HS_REMEDY_BODY=$'<!-- crew-remedy m1 -->\ncrew-action: drain b-build'
+capture tick
+t remedy-a-user-with-the-apps-name-is-not-the-app 1 "$(grep -c "^  mechanic: #14 names no action" <<<"$OUT")"
+unset HS_REMEDY_BODY HS_REMEDY_TYPE
+# A thread that could not be read whole runs nothing (a partial read could
+# hold only an older action).
+export HS_REMEDY_ROWS="15 needs-action,remedied,approved" HS_REMEDY_AUTHOR=mech-bot HS_REMEDY_READ_FAIL=1; : >"$STATE/calls"
+capture tick
+t remedy-a-thread-not-read-whole-is-left-for-a-person "1 0" \
+  "$(grep -c "^  mechanic: #15 — its thread could not be read whole — left for a person" <<<"$OUT") $(grep -c "ran 'drain" <<<"$OUT")"
+unset HS_REMEDY_READ_FAIL
+# ...nor one whose comment cannot be decoded.
+export HS_REMEDY_ROWS="17 needs-action,remedied,approved" HS_REMEDY_B64_BAD=1
+capture tick
+t remedy-a-comment-not-decoded-is-left-for-a-person 1 \
+  "$(grep -c "^  mechanic: #17 — its thread could not be read whole — left for a person" <<<"$OUT")"
+unset HS_REMEDY_B64_BAD
+rm -rf "$CREW_HOST_STATE_DIR/engine"
+# Neither the App nor a mechanic login known: nobody's line is the action.
+cp "$FLEETS/mechanic/fleet.roster" "$TMP/mech.roster"
+printf 'mech-2 claude mechanic\n' >"$FLEETS/mechanic/fleet.roster"
+export HS_REMEDY_ROWS="16 needs-action,remedied,approved"
+capture tick
+t remedy-no-trusted-author-known-is-left-for-a-person 1 \
+  "$(grep -c "^  mechanic: #16 — the host knows no author whose crew-action it runs" <<<"$OUT")"
+cp "$TMP/mech.roster" "$FLEETS/mechanic/fleet.roster"
+unset HS_REMEDY_ROWS HS_REMEDY_ACTION HS_REMEDY_AUTHOR
 
 # ── the sentinel's and the mechanic's duties, offline (#941, #942) ─────────
 (

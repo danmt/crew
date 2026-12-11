@@ -29,6 +29,11 @@ if out="$(python3 "$ROOT/fleet-floor/test/rerun.py" 2>&1)"; then r=ok; else r=FA
 t rerun-suite ok "$r"
 t rerun-suite-ran-its-assertions 1 "$(grep -c '^rerun: passed [1-9][0-9]*, failed 0$' <<<"$out")"
 
+# --- the bus type remedy, and role-service streams (floor/remedy.py, services.py) -
+if out="$(python3 "$ROOT/fleet-floor/test/remedy.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
+t remedy-suite ok "$r"
+t remedy-suite-ran-its-assertions 1 "$(grep -c '^remedy: passed [1-9][0-9]*, failed 0$' <<<"$out")"
+
 # --- the bus type merge-approved (fleet-floor/server/floor/merge.py) ---------------
 if out="$(python3 "$ROOT/fleet-floor/test/merge.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
 t merge-suite ok "$r"

@@ -100,6 +100,19 @@ def box_exec(box, *cmd):
     return ["box", "exec", box, "--"] + list(cmd)
 
 
+def box_exec_as(box, user, *cmd):
+    """The argv that enters `box` as USER, a role service's own unix user
+    (never the agent, never root): an empty USER is an argv box refuses."""
+    return ["box", "exec", "--user", user or "(no user named for %s)" % box, box, "--"] + list(cmd)
+
+
+def box_exec_root(box, *cmd):
+    """The argv that runs `cmd` in `box` as root. Only for reading what
+    root owns there (the role-service tree check, floor/services.py),
+    never for running anything an agent or a role could have written."""
+    return ["box", "exec", box, "--"] + list(cmd)
+
+
 def shell_hint(box, agent=None):
     """The `box shell` line an operator can paste."""
     if entry_mode() == "user":
