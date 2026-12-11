@@ -91,27 +91,49 @@ def refusal(m, stage=STAGE, members=MEMBERS):
 class GH:
     """A stub GitHub: one issue, its comments, and what was posted."""
 
-    def __init__(self, state="open", labels=("needs-action",), comments=(), fail=None):
+    def __init__(self, state="open", labels=("needs-action",), comments=(), fail=None, lost=()):
         self.issue = {"number": 7, "state": state, "labels": [{"name": x} for x in labels]}
         self.comments = list(comments)
+        self.events = []
         self.calls = []
         self.fail = fail or {}
+        self.lost = set(lost)   # (method, fragment): done, but the answer is lost (status 0)
+        self.clock = 0
+
+    def now(self):
+        self.clock += 1
+        return "2026-12-11T10:00:%02dZ" % self.clock
+
+    def unlabel(self, *names):
+        """A person takes labels off."""
+        for x in names:
+            self.issue["labels"] = [lb for lb in self.issue["labels"] if lb["name"] != x]
+            self.events.append({"event": "unlabeled", "label": {"name": x}, "created_at": self.now()})
 
     def __call__(self, method, path, token, body=None):
         self.calls.append((method, path.split("?")[0], body))
         for (m, frag), st in self.fail.items():
             if m == method and frag in path:
                 return st if isinstance(st, tuple) else (st, None)
+        lost = any(m == method and frag in path for m, frag in self.lost)
+        if lost:
+            self.lost = {k for k in self.lost if not (k[0] == method and k[1] in path)}
+            self.__call__(method, path, token, body)
+            self.calls.pop()
+            return 0, None
         if method == "GET" and path.endswith("/issues/7"):
             return 200, self.issue
-        if method == "GET" and "/comments" in path:
+        if method == "GET" and ("/comments" in path or "/events" in path):
             page = int(path.split("page=")[-1]) if "&page=" in path else 1
-            return 200, list(self.comments[(page - 1) * 100:page * 100])
+            rows = self.comments if "/comments" in path else self.events
+            return 200, list(rows[(page - 1) * 100:page * 100])
         if method == "POST" and path.endswith("/comments"):
-            self.comments.append({"body": body["body"], "user": {"login": "crew-engine[bot]", "type": "Bot"}})
+            self.comments.append({"body": body["body"], "user": {"login": "crew-engine[bot]", "type": "Bot"},
+                                  "created_at": self.now()})
             return 201, {}
         if method == "POST" and path.endswith("/labels"):
             self.issue["labels"] += [{"name": x} for x in body["labels"]]
+            self.events += [{"event": "labeled", "label": {"name": x}, "created_at": self.now()} for x in body["labels"]]
             return 200, []
         return 404, None
 
@@ -382,6 +404,86 @@ try:
       post_refusal(GH(fail={("POST", "/labels"): (403, {"message": "You have exceeded a secondary rate limit."})}))[0][:5])
     t("a-forbidden-label-is-an-error-not-a-retry", "the comment is on #7, but remedied, proposal could not be labelled (403)",
       post_refusal(GH(fail={("POST", "/labels"): (403, {"message": "Resource not accessible by integration"})}))[0])
+    # A label that landed, its answer lost: a person then takes it off to stop
+    # the action. The message's own retry never puts it back.
+    def relabel_after(*removed, mode="ring1", lost=(("POST", "/labels"),), **kw):
+        g = GH(lost=lost, **kw)
+        try:
+            remedy.post("acme/home", 7, "crew-action: drain b1", "wedged", "mL", mode, gh=g, token_of=tok)
+            first = "posted"
+        except remedy.Retry:
+            first = "retry"
+        g.unlabel(*removed)
+        before = len(g.posted())
+        try:
+            remedy.post("acme/home", 7, "crew-action: drain b1", "wedged", "mL", mode, gh=g, token_of=tok)
+            got = "posted"
+        except remedy.Retry as e:
+            got = "retry: " + str(e)
+        except remedy.Refused as e:
+            got = str(e)
+        return first, got, g.posted()[before:], sorted(x["name"] for x in g.issue["labels"])
+    t("a-retry-never-puts-back-a-remedied-a-person-took-off",
+      ("retry", "#7 was labelled remedied after the engine's remedy mL and the label is gone: a person took it off, "
+                "so it is not labelled again; left for a person", [], ["needs-action"]),
+      relabel_after("remedied"))
+    t("a-retry-never-labels-once-needs-action-is-gone-too",
+      ("retry", "#7 carries the engine's remedy mL but is no longer labelled needs-action: a person took it off, so "
+                "it is not labelled again; left for a person", [], []),
+      relabel_after("remedied", "needs-action"))
+    # A comment whose answer was lost is still labelled on the retry: nothing
+    # was ever labelled after it.
+    t("a-lost-comment-answer-is-still-labelled-on-the-retry",
+      ("retry", "posted", ["labels"], ["needs-action", "remedied"]),
+      (lambda r: (r[0], r[1], [p.rsplit("/", 1)[1] for _m, p, _b in r[2]], r[3]))(
+          relabel_after(lost=(("POST", "/comments"),))))
+    # Nor does a second message, while the first is still waiting for its retry.
+    g = GH(lost=(("POST", "/labels"),))
+    try:
+        remedy.post("acme/home", 7, "crew-action: drain b1", "wedged", "mA", "ring1", gh=g, token_of=tok)
+    except remedy.Retry:
+        pass
+    g.unlabel("remedied")
+    before = len(g.posted())
+    try:
+        remedy.post("acme/home", 7, "crew-action: none", "B", "mB", "ring1", gh=g, token_of=tok, pending=lambda m: True)
+        got = "labelled"
+    except remedy.Refused as e:
+        got = str(e)
+    t("a-second-message-never-puts-back-a-remedied-a-person-took-off",
+      ("#7 was labelled remedied after the engine's remedy mA and the label is gone: a person took it off, so it is "
+       "not labelled again; left for a person", []), (got, g.posted()[before:]))
+    # A remedied from an earlier round, before this comment, does not count.
+    older = GH(comments=[dict(eng("mO"), created_at="2026-12-11T09:00:00Z")])
+    older.events = [{"event": "labeled", "label": {"name": "remedied"}, "created_at": "2026-12-11T08:00:00Z"},
+                    {"event": "unlabeled", "label": {"name": "remedied"}, "created_at": "2026-12-11T08:30:00Z"}]
+    try:
+        got = remedy.post("acme/home", 7, "crew-action: restart b1", "wedged", "mO", "ring1", gh=older,
+                          token_of=tok)["outcome"]
+    except (remedy.Refused, remedy.Retry) as e:
+        got = str(e)
+    t("a-remedied-from-before-the-comment-does-not-count", "posted", got)
+    # The events not read whole are a retry, never "safe to label".
+    for code in (502, 404):
+        g = GH(comments=[eng("mE")], fail={("GET", "/events"): (code, [])})
+        try:
+            remedy.post("acme/home", 7, "crew-action: restart b1", "wedged", "mE", "ring1", gh=g, token_of=tok)
+            got = "posted"
+        except remedy.Retry as e:
+            got = str(e)
+        except remedy.Refused as e:
+            got = "refused: " + str(e)
+        t("unread-label-events-are-a-retry-%d" % code, ("#7's label events could not be read (%d)" % code, []),
+          (got, g.posted()))
+    paged = GH(comments=[eng("mP")])
+    paged.events = [{"event": "milestoned", "created_at": "2026-12-11T10:00:00Z"}] * 100 + [
+        {"event": "labeled", "label": {"name": "remedied"}, "created_at": "2026-12-11T11:00:00Z"}]
+    try:
+        remedy.post("acme/home", 7, "crew-action: restart b1", "wedged", "mP", "ring1", gh=paged, token_of=tok)
+        got = "posted"
+    except remedy.Refused as e:
+        got = "refused"
+    t("label-events-are-read-from-every-page", "refused", got)
     t("a-refused-comment-labels-nothing", ("the comment could not be posted on #7 (422)", ["POST"]),
       post_refusal(GH(fail={("POST", "/comments"): 422})))
     # GitHub not answering is a retry, never final, and finishing it posts
@@ -525,6 +627,23 @@ try:
     asks2.drain()
     t("restart-requeues-the-unanswered", (1, ["r1"]), (q, later))
     t("restart-answers-a-stale-one-error", "error", (inbox(KEY, "r0") or {}).get("outcome"))
+    # The floor labelled and fell over before recording the outcome; a person
+    # then took remedied off. recover() asks again: refused, recorded, the
+    # label not put back.
+    bus.collect(KEY, "cr1", json.dumps(msg()).encode(), roles=["mechanic"], via="service")
+    crash = GH()
+    n, line, reason, _ask = remedy.parse(msg(), "acme/home", STAGE, MEMBERS, time.time())
+    remedy.post("acme/home", n, line, reason, "cr1", "ring1", gh=crash, token_of=tok)
+    crash.unlabel("remedied")
+    before = len(crash.posted())
+    asks3 = maintain.Asks(repos=lambda: ["acme/home"], run_item=lambda *a: "x", log=logs.append)
+    remedy.recover(asks=asks3, handler=lambda box, mid, m, **kw: remedy.handle(
+        box, mid, m, stage=STAGE, members=MEMBERS, mode="ring1", gh=crash, token_of=tok, home="acme/home", **kw)
+        if mid == "cr1" else {"outcome": "posted"})
+    asks3.drain()
+    t("recover-never-puts-back-a-remedied-a-person-took-off", ("refused", [], ["needs-action"]),
+      ((inbox(KEY, "cr1") or {}).get("outcome"), crash.posted()[before:], [x["name"] for x in crash.issue["labels"]]))
+    t("and-that-outcome-is-final", False, remedy.unanswered("cr1"))
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

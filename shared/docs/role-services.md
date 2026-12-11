@@ -327,7 +327,13 @@ how each is met:
   while that comment's own message is still unanswered. Once that message
   has been answered, the comment either lost its labels to a person's "no"
   or failed for good. It is never re-armed: the new message is refused and
-  the thread is left for a person. GitHub not answering (no status, a 5xx,
+  the thread is left for a person. The engine's own comment is never
+  labelled again once a person has had a hand in it. That is the case when
+  needs-action is gone, or when the issue's label events (every page) show
+  `remedied` put on or taken off after the comment. A label whose answer
+  was lost, or a floor that fell over before recording the outcome, can
+  leave exactly that. Label events not read whole are retried, never taken
+  as "safe to label". GitHub not answering (no status, a 5xx,
   a timeout, a rate limit) is retried on the worker with backoff, up to five
   attempts. Only then is it an `error`. Every outcome (`posted`, `refused`, `error`) is recorded once
   with its reply, and a floor restart re-queues what was accepted and not

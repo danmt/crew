@@ -47,7 +47,12 @@ WHAT THE ENGINE DOES, on the floor's one worker (maintain.Asks):
      message is itself unanswered (in flight, a retry owed). One already
      answered was rejected by a person (who took its labels off) or failed
      for good: it is never re-armed, and the new message is refused with
-     the thread left for a person.
+     the thread left for a person. Nor is a comment of the engine's own
+     labelled again once a person has had a hand in it: needs-action gone,
+     or `remedied` put on or taken off after the comment (its label events,
+     every page; not read whole is a Retry). A lost answer or a crash
+     before the outcome was recorded can leave a label that landed and was
+     then taken off to stop the action.
   5. GitHub not answering (no status, 5xx, a rate limit) is a Retry: asked again on the
      worker after RETRY_S, doubling, up to MAX_ATTEMPTS, with nothing
      recorded meanwhile. Every other outcome is recorded once
@@ -313,6 +318,38 @@ def comments(gh, repo, n, token):
     raise Refused("#%d has more than %d comments" % (n, MAX_PAGES * 100))
 
 
+def label_events(gh, repo, n, token):
+    """Every label event of REPO#N, oldest first, 100 a page. Not read whole
+    is a Retry, never "nothing happened": it is what keeps a label a person
+    took off from being put back."""
+    out = []
+    for page in range(1, MAX_PAGES + 1):
+        st, js = gh("GET", "/repos/%s/issues/%d/events?per_page=100&page=%d" % (repo, n, page), token)
+        if st != 200 or not isinstance(js, list):
+            raise Retry("#%d's label events could not be read (%s)" % (n, st))
+        out.extend(e for e in js if isinstance(e, dict) and e.get("event") in ("labeled", "unlabeled"))
+        if len(js) < 100:
+            return out
+    raise Retry("#%d has more than %d events" % (n, MAX_PAGES * 100))
+
+
+def _may_relabel(gh, repo, n, token, mid, since, labels):
+    """Refused unless the engine's own comment MID (written at SINCE) may
+    still be labelled: its diagnosis still asks for an action, and
+    `remedied` was never put on or taken off the issue after it. Either
+    means the label
+    landed once (a lost answer, a crash before the outcome was recorded)
+    and a person took it off, with needs-action, to stop it: putting it back
+    would re-arm what they stopped."""
+    if LABEL_NEEDS not in labels:
+        raise Refused("#%d carries the engine's remedy %s but is no longer labelled %s: a person took it off, so it "
+                      "is not labelled again; left for a person" % (n, mid, LABEL_NEEDS))
+    for e in label_events(gh, repo, n, token):
+        if (e.get("label") or {}).get("name") == LABEL_DONE and (not since or (e.get("created_at") or "") >= since):
+            raise Refused("#%d was labelled %s after the engine's remedy %s and the label is gone: a person took it "
+                          "off, so it is not labelled again; left for a person" % (n, LABEL_DONE, mid))
+
+
 def post(repo, n, line, reason, msg_id, mode, gh=None, token_of=None, pending=None):
     """Comment and label REPO#N as the App. Returns the outcome dict. Raises
     Retry when GitHub did not answer: asked again, it finishes what it
@@ -340,7 +377,12 @@ def post(repo, n, line, reason, msg_id, mode, gh=None, token_of=None, pending=No
     if issue.get("state") != "open":
         raise Refused("#%d is closed" % n)
     labels = [(lb or {}).get("name") for lb in issue.get("labels") or [] if isinstance(lb, dict)]
-    posted = [m for m in (engine_remedy(c, app) for c in comments(gh, repo, n, token)) if m]
+    written = {}
+    for c in comments(gh, repo, n, token):
+        m = engine_remedy(c, app)
+        if m:
+            written.setdefault(m, c.get("created_at") or "")
+    posted = list(written)
     want = [LABEL_DONE] + ([] if mode == "ring1" else [LABEL_PROPOSAL])
     if LABEL_DONE in labels:
         if msg_id in posted:
@@ -352,13 +394,16 @@ def post(repo, n, line, reason, msg_id, mode, gh=None, token_of=None, pending=No
     if earlier and msg_id not in posted:
         last = earlier[-1]
         if pending is not None and pending(last):
+            _may_relabel(gh, repo, n, token, last, written[last], labels)
             _label(gh, repo, n, token, want)
             return _res("refused", "#%d already carries the engine's remedy %s, still unanswered and never labelled: "
                                    "labelled that one, and this one is not posted" % (n, last), labels=want)
         raise Refused("#%d already carries the engine's remedy %s without its labels: it was answered (a person "
                       "took the labels off, or it failed for good), so it is not re-armed and this one is not "
                       "posted; left for a person" % (n, last))
-    if msg_id not in posted:
+    if msg_id in posted:
+        _may_relabel(gh, repo, n, token, msg_id, written[msg_id], labels)
+    else:
         st, js = gh("POST", "/repos/%s/issues/%d/comments" % (repo, n), token, {"body": render(line, reason, msg_id)})
         _check(st, "the comment could not be posted on #%d" % n, (201,), js)
     _label(gh, repo, n, token, want)
