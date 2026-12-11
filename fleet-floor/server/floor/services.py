@@ -29,7 +29,7 @@ Unset (the default), no service is collected and nothing here runs: the
 mechanic box works as before. `crew mechanic init --service` sets it (#994
 part 2, PR B).
 
-The watcher runs from a root-owned crew tree in the box (SERVICE_TREE), never
+The watcher runs from a root-owned tree of crew's files in the box (SERVICE_TREE), never
 from anything the role can write: before every stream the host reads, as
 root over the same door, that every folder on the watcher's path and the
 watcher itself are root's, not group- or other-writable, and no link
@@ -42,6 +42,7 @@ Stdlib only, like the rest of the floor.
 import os
 import re
 
+from floor import boxentry
 from floor.roster import CONFIG_DIR
 
 # The roles that run as a service, each with the fleet its user is named for.
@@ -49,7 +50,7 @@ from floor.roster import CONFIG_DIR
 ROLES = {"mechanic": "host"}
 SWITCH = {"mechanic": "MECHANIC_SERVICE_BOX"}
 SERVICES_DIR = "/var/lib/crew-services"
-# The crew tree in a service's box: root's, never the role's to change.
+# The tree of crew's files in a service's box: root's, never the role's to change.
 SERVICE_TREE = "/opt/crew"
 WATCHER = "shared/bin/crew-service-outbox-watch.py"
 BOX_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,62}\Z")
@@ -157,9 +158,9 @@ def check_tree(box, run=None):
     if run is None:
         from floor.ping import run
     paths = tree_paths()
-    rc, out, err = run(["box", "exec", box, "--", "/usr/bin/stat", "-c", "%u %a %F|%n"] + paths, 15)
+    rc, out, err = run(boxentry.box_exec_root(box, "/usr/bin/stat", "-c", "%u %a %F|%n", *paths), 15)
     if rc != 0:
-        raise Untrusted("%s: the crew tree could not be read (%s)" % (box, (err or out or "rc %s" % rc).strip()[:200]))
+        raise Untrusted("%s: the tree of crew's files could not be read (%s)" % (box, (err or out or "rc %s" % rc).strip()[:200]))
     seen = {}
     for ln in (out or "").splitlines():
         head, sep, name = ln.partition("|")
@@ -187,17 +188,17 @@ def check_tree(box, run=None):
 
 def watch_command(key, run=None):
     """The argv that runs the service watcher in its box, as the role's user,
-    from a clean environment and the box's root-owned crew tree. The tree is
-    checked first (check_tree): a stream never starts from one the role, or
-    anyone but root, could have changed."""
+    from a clean environment and the box's root-owned tree of crew's files.
+    The tree is checked first (check_tree): a stream never starts from one
+    the role, or anyone but root, could have changed."""
     parsed = parse_key(key)
     if parsed is None:
         raise ValueError("not a service stream: %r" % (key,))
     box, role, fleet = parsed
     check_tree(box, run)
-    return ["box", "exec", "--user", user_of(role, fleet), box, "--",
-            "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/usr/bin/python3", "-I",
-            "%s/%s" % (SERVICE_TREE, WATCHER), "--dir", dir_of(role, fleet)]
+    return boxentry.box_exec_as(box, user_of(role, fleet),
+                                "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/usr/bin/python3", "-I",
+                                "%s/%s" % (SERVICE_TREE, WATCHER), "--dir", dir_of(role, fleet))
 
 
 def staged_path(role="mechanic", config_dir=None):

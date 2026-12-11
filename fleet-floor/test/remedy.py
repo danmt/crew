@@ -220,7 +220,7 @@ try:
     t("a-link-on-the-path-is-refused", "hostbox: /opt/crew is a symbolic link, not a directory",
       untrusted(tree(**{"/opt/crew": "0 777 symbolic link"})))
     t("an-unread-path-is-refused", "hostbox: /opt was not read", untrusted(tree(**{"/opt": "missing"})))
-    t("a-tree-that-cannot-be-read-is-refused", "hostbox: the crew tree could not be read (stat: cannot statx)",
+    t("a-tree-that-cannot-be-read-is-refused", "hostbox: the tree of crew's files could not be read (stat: cannot statx)",
       untrusted(tree(rc=1)))
     try:
         services.watch_command(KEY, run=tree(**{"/opt/crew": "1001 755 directory"}))
