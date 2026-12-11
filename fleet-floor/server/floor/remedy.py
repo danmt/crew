@@ -40,10 +40,15 @@ WHAT THE ENGINE DOES, on the floor's one worker (maintain.Asks):
      the last line by the App or the mechanic box's own login, read from
      every page. An unreadable policy is read as propose.
   4. EXACTLY ONE ACTION. The engine's comments are told by their author (the
-     App) and their tail (marker, then line). Its own comment there is a post
-     half done: it is labelled, never posted twice. Another message's comment
-     there, never labelled, is labelled instead of posting a second action.
-  5. GitHub not answering (no status, 5xx) is a Retry: asked again on the
+     App: its exact `<slug>[bot]` login, and a Bot) and their tail (marker,
+     then line). Its own comment there is a post half done: it is labelled,
+     never posted twice. Another message's comment there, never labelled, is
+     labelled instead of posting a second action, but only while that
+     message is itself unanswered (in flight, a retry owed). One already
+     answered was rejected by a person (who took its labels off) or failed
+     for good: it is never re-armed, and the new message is refused with
+     the thread left for a person.
+  5. GitHub not answering (no status, 5xx, a rate limit) is a Retry: asked again on the
      worker after RETRY_S, doubling, up to MAX_ATTEMPTS, with nothing
      recorded meanwhile. Every other outcome is recorded once
      (`remedy-outcome`) with the reply it owes: `posted`, `refused` or
@@ -247,16 +252,20 @@ def _gh(method, path, token, body=None):
         return 0, None
 
 
-def _transient(st):
-    """GitHub did not answer, or answered 5xx: worth asking again."""
-    return st == 0 or st >= 500
+def _transient(st, js=None):
+    """GitHub did not answer, answered 5xx, or said a rate limit (a 403 or
+    429 whose message names one: the secondary limit): worth asking again."""
+    if st == 0 or st >= 500:
+        return True
+    msg = (js or {}).get("message") if isinstance(js, dict) else ""
+    return st in (403, 429) and "rate limit" in (msg or "").lower()
 
 
-def _check(st, what, ok):
+def _check(st, what, ok, js=None):
     """Retry on a transient status, Refused on any other that is not OK."""
     if st in ok:
         return
-    if _transient(st):
+    if _transient(st, js):
         raise Retry("%s (%s): GitHub did not answer" % (what, st))
     raise Refused("%s (%s)" % (what, st))
 
@@ -275,18 +284,15 @@ def render(line, reason, msg_id):
             "%stext\n%s\n%s\n\n%s\n%s" % (action, fence, reason, fence, MARKER % msg_id, line))
 
 
-def _same_login(a, b):
-    def norm(x):
-        x = (x or "").lower()
-        return x[:-5] if x.endswith("[bot]") else x
-    return bool(norm(a)) and norm(a) == norm(b)
-
-
 def engine_remedy(comment, app_login):
-    """The message id of an engine remedy comment (the App's, ending in the
-    marker and the machine line), or None. A marker inside a reason is not
-    at the end: the reason is fenced above it."""
-    if not _same_login(((comment or {}).get("user") or {}).get("login"), app_login):
+    """The message id of an engine remedy comment, or None: written by the
+    App itself (its exact `<slug>[bot]` login, and a Bot: an account named
+    after the slug is neither) and ending in the marker and the machine
+    line. A marker inside a reason is not at the end: the reason is fenced
+    above it."""
+    user = (comment or {}).get("user") or {}
+    login = (user.get("login") or "").lower()
+    if not app_login or login != app_login.lower() or user.get("type") != "Bot":
         return None
     body = ((comment or {}).get("body") or "").replace("\r\n", "\n").rstrip("\n")
     m = TAIL_RE.search(body)
@@ -298,7 +304,7 @@ def comments(gh, repo, n, token):
     out = []
     for page in range(1, MAX_PAGES + 1):
         st, js = gh("GET", "/repos/%s/issues/%d/comments?per_page=100&page=%d" % (repo, n, page), token)
-        _check(st, "#%d's comments could not be read" % n, (200,))
+        _check(st, "#%d's comments could not be read" % n, (200,), js)
         if not isinstance(js, list):
             raise Retry("#%d's comments did not read as a list" % n)
         out.extend(js)
@@ -307,12 +313,16 @@ def comments(gh, repo, n, token):
     raise Refused("#%d has more than %d comments" % (n, MAX_PAGES * 100))
 
 
-def post(repo, n, line, reason, msg_id, mode, gh=None, token_of=None):
+def post(repo, n, line, reason, msg_id, mode, gh=None, token_of=None, pending=None):
     """Comment and label REPO#N as the App. Returns the outcome dict. Raises
     Retry when GitHub did not answer: asked again, it finishes what it
     started (the marker says its comment is there) and never posts twice.
     An engine comment already there for another message id, never labelled,
-    is finished instead of posting a second action."""
+    is finished instead of posting a second action, but only while that
+    message is itself still unanswered (PENDING(id)): one answered already
+    (posted, refused, or an error at its last attempt) whose labels are not
+    there was rejected by a person or failed for good, and is never
+    re-armed. The thread is then left for a person."""
     gh = gh or _gh
     try:
         tok = (token_of or engine.repo_token)(repo)
@@ -322,7 +332,7 @@ def post(repo, n, line, reason, msg_id, mode, gh=None, token_of=None):
         raise Refused("the engine has no GitHub App, so it cannot post the remedy", "error")
     token, app = tok["token"], tok.get("actor") or ""
     st, issue = gh("GET", "/repos/%s/issues/%d" % (repo, n), token)
-    _check(st, "#%d could not be read" % n, (200,))
+    _check(st, "#%d could not be read" % n, (200,), issue)
     if not isinstance(issue, dict):
         raise Retry("#%d did not read as an issue" % n)
     if issue.get("pull_request"):
@@ -340,20 +350,25 @@ def post(repo, n, line, reason, msg_id, mode, gh=None, token_of=None):
         raise Refused("#%d is not labelled %s" % (n, LABEL_NEEDS))
     earlier = [m for m in posted if m != msg_id]
     if earlier and msg_id not in posted:
-        _label(gh, repo, n, token, want)
-        return _res("refused", "#%d already carries the engine's remedy %s, never labelled: labelled that one, and "
-                               "this one is not posted" % (n, earlier[-1]), labels=want)
+        last = earlier[-1]
+        if pending is not None and pending(last):
+            _label(gh, repo, n, token, want)
+            return _res("refused", "#%d already carries the engine's remedy %s, still unanswered and never labelled: "
+                                   "labelled that one, and this one is not posted" % (n, last), labels=want)
+        raise Refused("#%d already carries the engine's remedy %s without its labels: it was answered (a person "
+                      "took the labels off, or it failed for good), so it is not re-armed and this one is not "
+                      "posted; left for a person" % (n, last))
     if msg_id not in posted:
-        st, _js = gh("POST", "/repos/%s/issues/%d/comments" % (repo, n), token, {"body": render(line, reason, msg_id)})
-        _check(st, "the comment could not be posted on #%d" % n, (201,))
+        st, js = gh("POST", "/repos/%s/issues/%d/comments" % (repo, n), token, {"body": render(line, reason, msg_id)})
+        _check(st, "the comment could not be posted on #%d" % n, (201,), js)
     _label(gh, repo, n, token, want)
     return _res("posted", "commented `%s` on #%d and labelled it %s" % (line, n, ", ".join(want)), labels=want)
 
 
 def _label(gh, repo, n, token, want):
-    st, _js = gh("POST", "/repos/%s/issues/%d/labels" % (repo, n), token, {"labels": want})
+    st, js = gh("POST", "/repos/%s/issues/%d/labels" % (repo, n), token, {"labels": want})
     if st != 200:
-        if _transient(st):
+        if _transient(st, js):
             raise Retry("#%d could not be labelled %s (%s): GitHub did not answer" % (n, ", ".join(want), st))
         raise Refused("the comment is on #%d, but %s could not be labelled (%s)" % (n, ", ".join(want), st), "error")
 
@@ -379,7 +394,7 @@ def handle(box, msg_id, msg, path=None, now=None, home=None, stage=None, members
                                      staged() if stage is None else stage,
                                      project_members() if members is None else members, now)
         res = post(ask["repo"], n, line, reason, msg_id, autonomy() if mode is None else mode, gh=gh,
-                   token_of=token_of)
+                   token_of=token_of, pending=lambda mid: unanswered(mid, path))
     except Retry as e:
         if retry is not None and attempt + 1 < MAX_ATTEMPTS:
             retry(attempt + 1)
@@ -391,6 +406,20 @@ def handle(box, msg_id, msg, path=None, now=None, home=None, stage=None, members
         res = _res("error", "%s: %s" % (type(e).__name__, e))
     rerun.record(box, msg_id, res, ask, path=path, kind=OUTCOME, mtype=TYPE, fields=(), keep=())
     return res
+
+
+def unanswered(msg_id, path=None):
+    """True while an accepted remedy with this id has no recorded outcome:
+    still in flight (queued, or waiting for a retry)."""
+    from floor import store as fleet_store
+    conn = fleet_store.connect(path)
+    try:
+        return conn.execute(
+            "SELECT 1 FROM events e WHERE e.kind='bus-message' AND e.type=? AND e.verdict='accepted' AND e.msg_id=?"
+            " AND NOT EXISTS (SELECT 1 FROM events o WHERE o.kind=? AND o.msg_id=e.msg_id)",
+            (TYPE, msg_id, OUTCOME)).fetchone() is not None
+    finally:
+        conn.close()
 
 
 def _job(box, msg_id, msg, handler, asks, attempt=0, later=None):

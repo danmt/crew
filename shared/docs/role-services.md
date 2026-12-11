@@ -320,19 +320,28 @@ how each is met:
   plus `proposal` unless `MECHANIC_AUTONOMY` is `ring1` (an unreadable
   policy counts as propose).
 - **Exactly one action per issue.** The engine knows its own comments by
-  author (the App) and by tail (marker, then line). A restart that finds its
+  author (the App's exact bot login, and a Bot; an account named after the
+  App is neither) and by tail (marker, then line). A restart that finds its
   own comment only labels. A second message for an issue that already
-  carries an engine comment never labelled finishes that one; it never posts
-  a second action. GitHub not answering (no status, a 5xx, a timeout) is
-  retried on the worker with backoff, up to five attempts. Only then is it
-  an `error`. Every outcome (`posted`, `refused`, `error`) is recorded once
+  carries an engine comment never labelled finishes that one, but only
+  while that comment's own message is still unanswered. Once that message
+  has been answered, the comment either lost its labels to a person's "no"
+  or failed for good. It is never re-armed: the new message is refused and
+  the thread is left for a person. GitHub not answering (no status, a 5xx,
+  a timeout, a rate limit) is retried on the worker with backoff, up to five
+  attempts. Only then is it an `error`. Every outcome (`posted`, `refused`, `error`) is recorded once
   with its reply, and a floor restart re-queues what was accepted and not
   yet answered.
 - **`remedy_pass` runs only a trusted line.** It reads every page of the
-  thread (`gh api --paginate`) and takes the last `crew-action:` line by the
-  engine's App (its bot login) or by a mechanic box's own login (the store's
-  `.identity`, as the tick reads it). A line anyone else writes is never the
-  action. Today's mechanic box keeps working: its login is one of these.
+  thread (`gh api --paginate`). A thread it cannot read whole is left for a
+  person, because a partial read could hold only an older action. From the
+  engine's App (a Bot with its exact login) it takes only the line that ends
+  an engine remedy comment, right after the `<!-- crew-remedy … -->` marker.
+  A line the App quotes anywhere else (a log in a finding, later) is never
+  an action. From a mechanic box's own login (the store's `.identity`, as
+  the tick reads it) it takes any `crew-action:` line, as today. A line
+  anyone else writes is never the action. With neither login known, the
+  issue is left for a person.
 - **The crew tree in the box is checked before every stream.** Over the
   same door, as root, with the box's own `stat`, the floor checks every
   folder from `/` down to the watcher, and the watcher itself. Each must be

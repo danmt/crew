@@ -646,31 +646,43 @@ remedy_fleet_of() { # BOX — the project fleet's dir that lists it, or nothing
   done < <(sched_fleets)
   return 1
 }
-# remedy_authors MDIR — the logins whose `crew-action:` line the host runs, one
-# a line: the engine's App (its bot login, the mechanic service's remedies,
-# floor/remedy.py) and each mechanic box's own login as the store holds it
-# (the engine's word for a box's login, as the tick reads it). Nobody else's:
-# anyone who can comment could otherwise name the action.
+# remedy_authors MDIR — whose `crew-action:` line the host runs, one a line, as
+# `app <login>` or `box <login>`: the engine's App (its bot login: the mechanic
+# service's remedies, floor/remedy.py) and each mechanic box's own login as the
+# store holds it (the engine's word for a box's login, as the tick reads it).
+# Nobody else's: anyone who can comment could otherwise name the action.
 remedy_authors() {
   local slug box login
   slug="$(engine_py status 2>/dev/null | jq -r 'select(.configured == true) | .slug // empty' 2>/dev/null)"
-  [ -z "$slug" ] || printf '%s[bot]\n' "$slug"
+  [ -z "$slug" ] || printf 'app %s[bot]\n' "$slug"
   while read -r box _; do
     login="$(CONFIG_DIR="$1" store_py state --box "$box" --name .identity 2>/dev/null | head -1 | tr -d '\r')"
-    [ -z "$login" ] || printf '%s\n' "$login"
+    [ -z "$login" ] || printf 'box %s\n' "$login"
   done < <(grep -vE '^[[:space:]]*(#|$)' "$1/fleet.roster" 2>/dev/null)
 }
 # remedy_line HOME N AUTHORS — the last `crew-action:` line of the thread, read
-# from every page and only from AUTHORS' comments (logins, one a line; GitHub
-# logins are case-blind).
-remedy_line() {
-  local who b64
-  remedy_gh api --paginate "repos/$1/issues/$2/comments" --jq '.[] | "\(.user.login)\t\(.body | @base64)"' 2>/dev/null \
-    | while IFS=$'\t' read -r who b64; do
-        grep -qixF -- "$who" <<<"$3" || continue
-        printf '%s' "$b64" | base64 -d 2>/dev/null; echo
-      done | tr -d '\r' | grep -E '^crew-action: ' | tail -1
-}
+# from every page. From the App (a Bot with its exact login), only the line
+# that ends an engine remedy comment, right after its `<!-- crew-remedy … -->`
+# marker (floor/remedy.py's TAIL_RE): a line the App quotes anywhere else (a
+# log in a finding) is never an action. From a mechanic box's own login, any
+# such line, as before. Fails (1) when the thread could not be read whole: a
+# partial read could hold only an older action.
+remedy_line() (
+  set -o pipefail
+  local pages who type b64 body
+  pages="$(remedy_gh api --paginate "repos/$1/issues/$2/comments" \
+    --jq '.[] | "\(.user.login)\t\(.user.type)\t\(.body | @base64)"' 2>/dev/null)" || exit 1
+  while IFS=$'\t' read -r who type b64; do
+    [ -n "$who" ] || continue
+    body="$(printf '%s' "$b64" | base64 -d 2>/dev/null | tr -d '\r')" || exit 1
+    if [ "$type" = Bot ] && grep -qixF -- "app $who" <<<"$3"; then
+      printf '%s\n' "$body" | awk '{ a[NR] = $0 } END { n = NR; while (n > 0 && a[n] == "") n--
+        if (n >= 2 && a[n-1] ~ /^<!-- crew-remedy [A-Za-z0-9][A-Za-z0-9._-]* -->$/ && a[n] ~ /^crew-action: /) print a[n] }'
+    elif grep -qixF -- "box $who" <<<"$3"; then
+      printf '%s\n' "$body" | grep -E '^crew-action: ' || true
+    fi
+  done <<<"$pages" | tail -1
+)
 remedy_pass() { # DRY
   local mdir home auto rows n labels line act box lane when epoch dir out rc authors
   mdir="$(fleets_dir)/mechanic"
@@ -686,7 +698,9 @@ remedy_pass() { # DRY
     [ -n "$n" ] || continue
     case ",$labels," in *",approved,"*) ;; *) [ "$auto" = ring1 ] || { echo "  mechanic: #$n waits for approval ($home)"; continue; } ;; esac
     [ -n "$authors" ] || { echo "  mechanic: #$n — the host knows no author whose crew-action it runs (no App, no mechanic login) — left for a person"; continue; }
-    line="$(remedy_line "$home" "$n" "$authors")"
+    if ! line="$(remedy_line "$home" "$n" "$authors")"; then
+      echo "  mechanic: #$n — its thread could not be read whole — left for a person"; continue
+    fi
     read -r _ act box lane _until when <<<"$line"
     case "$act" in
       none|"") echo "  mechanic: #$n names no action — left for a person"; continue ;;

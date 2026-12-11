@@ -101,14 +101,14 @@ class GH:
         self.calls.append((method, path.split("?")[0], body))
         for (m, frag), st in self.fail.items():
             if m == method and frag in path:
-                return st, None
+                return st if isinstance(st, tuple) else (st, None)
         if method == "GET" and path.endswith("/issues/7"):
             return 200, self.issue
         if method == "GET" and "/comments" in path:
             page = int(path.split("page=")[-1]) if "&page=" in path else 1
             return 200, list(self.comments[(page - 1) * 100:page * 100])
         if method == "POST" and path.endswith("/comments"):
-            self.comments.append({"body": body["body"], "user": {"login": "crew-engine[bot]"}})
+            self.comments.append({"body": body["body"], "user": {"login": "crew-engine[bot]", "type": "Bot"}})
             return 201, {}
         if method == "POST" and path.endswith("/labels"):
             self.issue["labels"] += [{"name": x} for x in body["labels"]]
@@ -290,8 +290,8 @@ try:
     # --- the post, as the App ---------------------------------------------------
     APP = "crew-engine[bot]"
 
-    def eng(mid, line="crew-action: restart b1", reason="wedged", login=APP):
-        return {"user": {"login": login}, "body": remedy.render(line, reason, mid)}
+    def eng(mid, line="crew-action: restart b1", reason="wedged", login=APP, kind="Bot"):
+        return {"user": {"login": login, "type": kind}, "body": remedy.render(line, reason, mid)}
 
     gh = GH()
     res = remedy.post("acme/home", 7, "crew-action: restart b1", "wedged", "mid1", "propose", gh=gh, token_of=tok)
@@ -318,10 +318,19 @@ try:
       lines[-2:])
     t("render-the-reason-is-inside-the-fence-whole", trick,
       body.split("`````text\n", 1)[1].rsplit("\n`````", 1)[0])
+    BOT = {"login": APP, "type": "Bot"}
     t("an-engine-comment-is-the-apps-ending-in-marker-and-line", ["midT", None, None],
-      [remedy.engine_remedy({"user": {"login": APP}, "body": body}, APP),
-       remedy.engine_remedy({"user": {"login": "someone"}, "body": body}, APP),
-       remedy.engine_remedy({"user": {"login": APP}, "body": "x <!-- crew-remedy midT -->\nmore"}, APP)])
+      [remedy.engine_remedy({"user": BOT, "body": body}, APP),
+       remedy.engine_remedy({"user": {"login": "someone", "type": "Bot"}, "body": body}, APP),
+       remedy.engine_remedy({"user": BOT, "body": "x <!-- crew-remedy midT -->\nmore"}, APP)])
+    t("an-account-named-after-the-slug-is-not-the-app", [None, None, None],
+      [remedy.engine_remedy({"user": {"login": "crew-engine", "type": "User"}, "body": body}, APP),
+       remedy.engine_remedy({"user": {"login": "crew-engine", "type": "Bot"}, "body": body}, APP),
+       remedy.engine_remedy({"user": {"login": APP, "type": "User"}, "body": body}, APP)])
+    t("the-marker-and-line-must-end-the-comment", None,
+      remedy.engine_remedy({"user": BOT, "body": body + "\nmore after it"}, APP))
+    t("the-marker-must-start-its-line", None,
+      remedy.engine_remedy({"user": BOT, "body": "x<!-- crew-remedy midT -->\ncrew-action: drain b1"}, APP))
 
     def post_refusal(gh, mid="mid3"):
         try:
@@ -347,12 +356,32 @@ try:
     t("a-marker-from-someone-else-is-not-the-engines", ("#7 is already remedied", []),
       post_refusal(GH(labels=("needs-action", "remedied"), comments=[eng("mid3", login="mallory")])))
     # A second message for an issue whose engine comment was never labelled:
-    # that one is finished, and no second action is posted.
+    # that one is finished while its own message is still unanswered, and no
+    # second action is posted.
     second = GH(comments=[eng("mid0")])
-    res = remedy.post("acme/home", 7, "crew-action: drain b1", "other", "mid9", "propose", gh=second, token_of=tok)
+    res = remedy.post("acme/home", 7, "crew-action: drain b1", "other", "mid9", "propose", gh=second, token_of=tok,
+                      pending=lambda m: m == "mid0")
     t("a-second-message-finishes-the-earlier-unlabelled-remedy-and-posts-no-action",
       ("refused", [("labels", ["remedied", "proposal"])]),
       (res["outcome"], [(p.rsplit("/", 1)[1], (b or {}).get("labels")) for _m, p, b in second.posted()]))
+    # ...but one already answered (a person took its labels off, or it failed
+    # for good) is never re-armed: the review's repro, under ring1.
+    rejected = GH(comments=[eng("mA", line="crew-action: drain b1"), {"user": {"login": "operator", "type": "User"},
+                                                                      "body": "no, don't drain b1"}])
+    try:
+        remedy.post("acme/home", 7, "crew-action: none", "B", "mB", "ring1", gh=rejected, token_of=tok,
+                    pending=lambda m: False)
+        got = "posted"
+    except remedy.Refused as e:
+        got = str(e)
+    t("an-answered-earlier-remedy-is-not-re-armed-and-the-thread-left-for-a-person",
+      ("#7 already carries the engine's remedy mA without its labels: it was answered (a person took the labels off, "
+       "or it failed for good), so it is not re-armed and this one is not posted; left for a person", [], ["needs-action"]),
+      (got, rejected.posted(), [x["name"] for x in rejected.issue["labels"]]))
+    t("a-rate-limited-label-is-a-retry", "retry",
+      post_refusal(GH(fail={("POST", "/labels"): (403, {"message": "You have exceeded a secondary rate limit."})}))[0][:5])
+    t("a-forbidden-label-is-an-error-not-a-retry", "the comment is on #7, but remedied, proposal could not be labelled (403)",
+      post_refusal(GH(fail={("POST", "/labels"): (403, {"message": "Resource not accessible by integration"})}))[0])
     t("a-refused-comment-labels-nothing", ("the comment could not be posted on #7 (422)", ["POST"]),
       post_refusal(GH(fail={("POST", "/comments"): 422})))
     # GitHub not answering is a retry, never final, and finishing it posts
@@ -370,7 +399,7 @@ try:
         def __call__(self, method, path, token, body=None):
             st, js = GH.__call__(self, method, path, token, body)
             if method == "POST" and path.endswith("/comments"):
-                self.comments[-1]["user"] = {"login": APP}
+                self.comments[-1]["user"] = {"login": APP, "type": "Bot"}
                 return 0, None
             return st, js
     lost = Lost()
@@ -436,6 +465,22 @@ try:
     finally:
         conn.close()
     t("each-outcome-recorded-once", 2, n)
+
+    # --- an earlier remedy is finished only while it is itself unanswered -------
+    bus.collect(KEY, "ea1", json.dumps(msg()).encode(), roles=["mechanic"], via="service")
+    t("an-accepted-remedy-without-an-outcome-is-unanswered", True, remedy.unanswered("ea1"))
+    rearm = GH(comments=[eng("ea1")])
+    remedy.handle(KEY, "eb1", msg(action="none", target=None), stage=STAGE, members=MEMBERS, mode="ring1", gh=rearm,
+                  token_of=tok, home="acme/home")
+    t("handle-finishes-an-unanswered-earlier-remedy", ["remedied"], [x["name"] for x in rearm.issue["labels"]][1:])
+    remedy.handle(KEY, "ea1", msg(), stage=STAGE, members=MEMBERS, mode="ring1", gh=GH(state="closed"), token_of=tok,
+                  home="acme/home")
+    t("once-answered-it-is-not", False, remedy.unanswered("ea1"))
+    stale = GH(comments=[eng("ea1")])
+    res = remedy.handle(KEY, "eb2", msg(action="none", target=None), stage=STAGE, members=MEMBERS, mode="ring1",
+                        gh=stale, token_of=tok, home="acme/home")
+    t("handle-refuses-to-re-arm-an-answered-remedy", ("refused", ["needs-action"]),
+      (res["outcome"], [x["name"] for x in stale.issue["labels"]]))
 
     # --- GitHub not answering: asked again, recorded once, final ------------------
     retries = []
