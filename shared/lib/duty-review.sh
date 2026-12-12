@@ -707,6 +707,8 @@ _review_pickup_state() {
     --json number,isDraft,reviewRequests,updatedAt,headRefOid,statusCheckRollup 2>/dev/null)" || return 0
   REVIEW_PICKUP_SNAPSHOT="$snap"
   if jq -e '.isDraft == true' >/dev/null 2>&1 <<<"$snap"; then
+    # A draft is no ready head: its CI hold, clock and alert end now (#981).
+    _ready_ci_forget "$repo" "$num"
     REVIEW_PICKUP_STATE=draft; return 0
   fi
   if [ "$(jq -r '.headRefOid // ""' 2>/dev/null <<<"$snap")" != "$head" ]; then

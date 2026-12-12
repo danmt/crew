@@ -323,13 +323,10 @@ def _open_prs(wake_dir, repo):
 
 
 def _fleet_registry(fdir):
-    """The repositories this fleet's work registry (repos.txt) names, lower
-    case; None when it cannot be read (no filter then)."""
-    try:
-        with open(os.path.join(fdir, "repos.txt"), encoding="utf-8") as f:
-            return {ln.split()[0].lower() for ln in f if ln.strip() and not ln.lstrip().startswith("#")}
-    except OSError:
-        return None
+    """The repositories this fleet's registry names, lower case
+    (maintain.fleet_repos_of); None when it cannot be read (no filter)."""
+    repos = maintain.fleet_repos_of(fdir)
+    return None if repos is None else {r.lower() for r in repos}
 
 
 def ci_alerts(conn, now, wake_dir=None, registry=None):

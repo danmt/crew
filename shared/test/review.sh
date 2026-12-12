@@ -687,6 +687,11 @@ d981_gh() { # the gate's reads; the duty_review fixture adds its own first
         case "$st" in
           ''|"ERR -") echo "HTTP 502: Bad Gateway" >&2; return 1 ;;
           "GONE -") echo "GraphQL: Could not resolve to a PullRequest with the number of $3. (repository.pullRequest)" >&2; return 1 ;;
+          "GONEREPO -") echo "GraphQL: Could not resolve to a Repository with the name '$5'. (repository)" >&2; return 1 ;;
+          "404 -") echo "HTTP 404: Not Found (https://api.github.com/graphql)" >&2; return 1 ;;
+          "NOGH -") echo "bash: gh: command not found" >&2; return 127 ;;
+          "NOEXEC -") echo "exec: \"gh\": executable file not found in \$PATH" >&2; return 1 ;;
+          "GONE127 -") echo "GraphQL: Could not resolve to a PullRequest with the number of $3. (repository.pullRequest)" >&2; return 124 ;;
           DRAFT\ *) jq -cn --arg h "${st#* }" '{state:"OPEN", headRefOid:$h, isDraft:true}' ;;
           *) jq -cn --arg s "${st% *}" --arg h "${st#* }" '{state:$s, headRefOid:$h, isDraft:false}' ;;
         esac
@@ -711,7 +716,7 @@ d981_pickup() ( # snapshot|ERR ci-payload|ERR [workflows-payload|ERR] [now-offse
   _review_pickup_state fx/repo "${6:-9}" "${5:-$D981_HEAD}"
   printf '%s' "$REVIEW_PICKUP_STATE"
 )
-d981_fresh() { rm -f "$READY_CI_STATE_DIR/.ready-ci-seen" "$READY_CI_STATE_DIR/.tick-held-ci" "$READY_CI_STATE_DIR/.ci-alerts"; : >"$TMP/review-981-log"; }
+d981_fresh() { rm -f "$READY_CI_STATE_DIR"/.[!.]* "$READY_CI_STATE_DIR"/*; : >"$TMP/review-981-log"; }   # every state file, leftovers included
 d981_busy() { [ -e "$READY_CI_STATE_DIR/.tick-held-ci" ] && echo busy || echo idle; }
 d981_alerts() { grep -c "^$1" "$READY_CI_STATE_DIR/.ci-alerts" 2>/dev/null; }
 D981_SN="$(d981_snap false "$D981_HEAD")"
@@ -860,17 +865,24 @@ d981_prune_case() { # PR-state-line -> what is left of a long-held hold, then it
   printf 'stuck held/repo#3 %s pending 1 %s\n' "$D981_OLD" "$((D981_T0 - 9 * 86400))" >"$READY_CI_STATE_DIR/.ci-alerts"
   printf 'held/repo#3 %s 1 pending 1 %s\n' "$D981_OLD" "$((D981_T0 - 9 * 86400))" >"$READY_CI_STATE_DIR/.ready-ci-seen"
   D981_PRSTATE="$1" d981_pickup "$D981_SN" "$D981_CI_GREEN" >/dev/null
-  printf '%s %s %s' "$(grep -c '^stuck held/repo#3 ' "$READY_CI_STATE_DIR/.ci-alerts")" \
+  printf '%s %s %s%s' "$(grep -c '^stuck held/repo#3 ' "$READY_CI_STATE_DIR/.ci-alerts")" \
     "$(grep -c '^held/repo#3 ' "$READY_CI_STATE_DIR/.ready-ci-seen")" \
-    "$(awk '$2 == "held/repo#3" { print ($6 >= '"$D981_T0"') ? "renewed" : "old" }' "$READY_CI_STATE_DIR/.ci-alerts")"
+    "$(awk '$2 == "held/repo#3" { print ($6 >= '"$D981_T0"') ? "renewed" : "old" }' "$READY_CI_STATE_DIR/.ci-alerts")" \
+    "$(awk '$1 == "held/repo#3" { print ($6 >= '"$D981_T0"') ? "/renewed" : "/old" }' "$READY_CI_STATE_DIR/.ready-ci-seen")"
 }
-t review-981-a-held-pr-keeps-its-lines "1 1 renewed" "$(d981_prune_case "held/repo#3 OPEN $D981_OLD")"
+t review-981-a-held-pr-keeps-its-lines "1 1 renewed/renewed" "$(d981_prune_case "held/repo#3 OPEN $D981_OLD")"
 t review-981-a-moved-head-drops-them "0 0 " "$(d981_prune_case "held/repo#3 OPEN $D981_HEAD")"
 t review-981-a-closed-pr-drops-them "0 0 " "$(d981_prune_case "held/repo#3 CLOSED $D981_OLD")"
-t review-981-an-unread-pr-keeps-them "1 1 renewed" "$(d981_prune_case "held/repo#3 ERR -")"
+t review-981-an-unread-pr-keeps-them "1 1 renewed/renewed" "$(d981_prune_case "held/repo#3 ERR -")"
 # Round 7: a PR GitHub cannot resolve (gone, or no longer readable) is gone;
 # a draft again is no ready head, so its hold and alert go too.
 t review-981-a-gone-pr-drops-them "0 0 " "$(d981_prune_case "held/repo#3 GONE -")"
+t review-981-a-gone-repository-drops-them "0 0 " "$(d981_prune_case "held/repo#3 GONEREPO -")"
+t review-981-a-404-drops-them "0 0 " "$(d981_prune_case "held/repo#3 404 -")"
+# Round 8 M3: only GitHub's own word is gone — a missing gh, or a failure
+# that is not gh's rc 1, keeps (and renews) the lines.
+t review-981-a-missing-gh-keeps-them "1 1 renewed/renewed 1 1 renewed/renewed 1 1 renewed/renewed" \
+  "$(d981_prune_case "held/repo#3 NOGH -") $(d981_prune_case "held/repo#3 NOEXEC -") $(d981_prune_case "held/repo#3 GONE127 -")"
 t review-981-a-draft-again-drops-them "0 0 " "$(d981_prune_case "held/repo#3 DRAFT $D981_OLD")"
 # A renewed line is not read again on the next signal: one read a day (or a
 # week), not one per signal — for the first-seen line as for the alert.
@@ -885,24 +897,80 @@ t review-981-a-renewed-first-seen-line-is-read-once "1 1" \
 d981_flap() ( # offset word -> busy/stuck-lines/stuck-word
   READY_CI_NOW=$((D981_T0 + $1)); READY_CI_WORD=$2
   log() { printf 'LOG %s\n' "$*" >>"$TMP/review-981-log"; }
-  ready_ci_note_hold fx/repo 5 "$D981_HEAD"
+  ready_ci_note_hold fx/repo 5 "${D981_FLAP_HEAD:-$D981_HEAD}"
   [ -e "$READY_CI_STATE_DIR/.ci-alerts" ] || : >"$READY_CI_STATE_DIR/.ci-alerts"
   printf '%s/%s/%s' "$(d981_busy)" "$(d981_alerts 'stuck fx/repo#5 ')" "$(awk '$1 == "stuck" && $2 == "fx/repo#5" { print $4 }' "$READY_CI_STATE_DIR/.ci-alerts")"
   rm -f "$READY_CI_STATE_DIR/.tick-held-ci"
 )
+# Round 8: ONE hold clock per head. It starts at the head's first hold word
+# (pending, missing, notrun, none, unknown); moving between them — a failed
+# read included — never restarts it; at the cap one stuck line names the
+# word held on now, rewritten as it changes and never dropped while held.
 d981_fresh
-t review-981-one-failed-read-keeps-the-alert "busy/0/ idle/1/missing idle/1/missing idle/1/missing" \
+t review-981-one-failed-read-keeps-the-alert "busy/0/ idle/1/missing idle/1/unknown idle/1/missing" \
   "$(d981_flap 0 missing) $(d981_flap 14500 missing) $(d981_flap 14600 unknown) $(d981_flap 14700 missing)"
-t review-981-and-its-clock "1 missing" \
-  "$(grep -c 'has been missing for 4h' "$TMP/review-981-log") $(awk '$1 == "fx/repo#5" { print $4 }' "$READY_CI_STATE_DIR/.ready-ci-seen")"
+t review-981-and-its-clock "1 missing $D981_T0" \
+  "$(grep -c 'has been missing for 4h' "$TMP/review-981-log") $(awk '$1 == "fx/repo#5" { print $4, $5 }' "$READY_CI_STATE_DIR/.ready-ci-seen")"
 d981_fresh
-t review-981-a-failed-read-under-the-cap-is-busy-on-the-words-clock "busy/0/ busy/0/ idle/1/missing" \
+t review-981-a-failed-read-under-the-cap-is-busy-on-the-same-clock "busy/0/ busy/0/ idle/1/missing" \
   "$(d981_flap 0 missing) $(d981_flap 7200 unknown) $(d981_flap 14400 missing)"
-# With no word yet, unknown runs its own clock; a real word then replaces it.
+# p1 A: unknown first, then missing — one clock, the alert renamed.
 d981_fresh
-t review-981-unknown-alone-runs-its-own-clock "busy/0/ idle/1/unknown busy/0/" \
-  "$(d981_flap 0 unknown) $(d981_flap 14400 unknown) $(d981_flap 14500 pending)"
-t review-981-a-real-word-ends-the-unknown-clock 0 "$(grep -c '^fx/repo#5 ' "$READY_CI_STATE_DIR/.ready-ci-unknown")"
+t review-981-unknown-starts-the-heads-one-clock "busy/0/ busy/0/ idle/1/unknown idle/1/missing idle/1/missing" \
+  "$(d981_flap 0 unknown) $(d981_flap 10000 unknown) $(d981_flap 14400 unknown) $(d981_flap 15000 missing) $(d981_flap 29500 missing)"
+t review-981-the-renamed-alert-keeps-its-start "$D981_T0" "$(awk '$1 == "stuck" && $2 == "fx/repo#5" { print $5 }' "$READY_CI_STATE_DIR/.ci-alerts")"
+t review-981-raised-once 1 "$(grep -c 'fx/repo#5: CI at' "$TMP/review-981-log")"
+# p1 E: pending 3h, then unknown — raised at 4h from the first hold word.
+d981_fresh
+t review-981-pending-then-unknown-is-one-hold "busy/0/ busy/0/ idle/1/unknown idle/1/unknown" \
+  "$(d981_flap 0 pending) $(d981_flap 10800 unknown) $(d981_flap 14500 unknown) $(d981_flap 18000 unknown)"
+# p1 C / p4 C': a hold raised as unknown, then green — the hold ends, its
+# line goes; p1 D / M1: unknown after red (or green) starts a fresh clock,
+# and a persistent one is raised (H1).
+d981_fresh
+t review-981-green-ends-the-hold "busy/0/ idle/1/unknown idle/0/" \
+  "$(d981_flap 0 unknown) $(d981_flap 14400 unknown) $(d981_flap 15000 green)"
+d981_fresh
+t review-981-unknown-after-red-is-a-fresh-hold "idle/0/ busy/0/ busy/0/ idle/1/unknown idle/1/unknown" \
+  "$(d981_flap 0 red) $(d981_flap 100 unknown) $(d981_flap 14400 unknown) $(d981_flap 14500 unknown) $(d981_flap 86000 unknown)"
+d981_fresh
+t review-981-unknown-after-green-is-a-fresh-hold "idle/0/ busy/0/ idle/1/unknown" \
+  "$(d981_flap 0 green) $(d981_flap 100 unknown) $(d981_flap 14500 unknown)"
+d981_fresh
+t review-981-red-ends-a-raised-hold "idle/1/missing idle/0/" \
+  "$(d981_flap 0 missing >/dev/null; d981_flap 14500 missing) $(d981_flap 14600 red)"
+# p1 B / F: a new head is a new hold — the old head's alert goes, a new clock
+# runs (here at another head, through note_hold's own head).
+d981_headflap() { D981_FLAP_HEAD="$1" d981_flap "$2" "$3"; }
+d981_fresh
+t review-981-a-new-head-is-a-new-hold "busy/0/ idle/1/missing busy/0/ busy/0/ idle/1/unknown" \
+  "$(d981_flap 0 missing) $(d981_flap 14500 missing) $(d981_headflap "$D981_OLD" 15000 unknown) $(d981_headflap "$D981_OLD" 20000 unknown) $(d981_headflap "$D981_OLD" 29500 unknown)"
+t review-981-the-old-heads-alert-is-gone 0 "$(grep -c "^stuck fx/repo#5 $D981_HEAD " "$READY_CI_STATE_DIR/.ci-alerts")"
+# A no-CI head that expires is requested: its hold, and an alert raised while
+# its workflows could not be read, end there.
+d981_fresh
+d981_pickup "$D981_SN" "$D981_CI_NONE" ERR 0 >/dev/null; d981_pickup "$D981_SN" "$D981_CI_NONE" ERR 14400 >/dev/null
+d981_ex="$(d981_alerts 'stuck fx/repo#9 ')"
+t review-981-an-expired-head-is-no-longer-held "1 none 0" \
+  "$d981_ex $(d981_pickup "$D981_SN" "$D981_CI_NONE" "$D981_WFP_NOCI" 15400) $(d981_alerts 'stuck fx/repo#9 ')"
+# M2 / p4 G: a draft and back within a day. The reviewer's pickup forgets a
+# draft at once; and a ready moment newer than the first sight re-arms the
+# record even with no draft seen in between (the builder's case).
+d981_fresh
+d981_pickup "$D981_SN" "$D981_CI_JUST" '' 0 >/dev/null; d981_pickup "$D981_SN" "$D981_CI_JUST" '' 14500 >/dev/null
+d981_m2a="$(d981_alerts 'stuck fx/repo#9 ')"
+d981_pickup "$(d981_snap true "$D981_HEAD")" "$D981_CI_JUST" '' 16000 >/dev/null
+t review-981-a-draft-pickup-ends-the-hold "1 0 0" \
+  "$d981_m2a $(d981_alerts 'stuck fx/repo#9 ') $(grep -c '^fx/repo#9 ' "$READY_CI_STATE_DIR/.ready-ci-seen")"
+d981_fresh
+D981_REARM='["2026-12-01T10:00:00Z","2026-12-01T15:00:00Z"]'
+d981_pickup "$D981_SN" "$D981_CI_JUST" '' 0 >/dev/null; d981_pickup "$D981_SN" "$D981_CI_JUST" '' 14500 >/dev/null
+d981_m2b="$(d981_alerts 'stuck fx/repo#9 ')"
+d981_pickup "$D981_SN" "$(d981_ci "[$D981_DRAFT_CI,$D981_GUARDS,$D981_HK]" null "$D981_HEAD" false '' "$D981_REARM")" '' 18100 >/dev/null
+t review-981-a-newer-ready-moment-re-arms "1 0 busy $((D981_T0 + 18100))" \
+  "$d981_m2b $(d981_alerts 'stuck fx/repo#9 ') $(d981_busy) $(awk '$1 == "fx/repo#9" { print $3 }' "$READY_CI_STATE_DIR/.ready-ci-seen")"
+d981_pickup "$D981_SN" "$(d981_ci "[$D981_DRAFT_CI,$D981_GUARDS,$D981_HK]" null "$D981_HEAD" false '' "$D981_REARM")" '' 18200 >/dev/null
+t review-981-and-once-only $((D981_T0 + 18100)) "$(awk '$1 == "fx/repo#9" { print $3 }' "$READY_CI_STATE_DIR/.ready-ci-seen")"
 # The state cannot be written: said once, and kept in memory for the tick,
 # so the grace still runs within it.
 # shellcheck disable=SC2317  # the stubs are reached only through the library
