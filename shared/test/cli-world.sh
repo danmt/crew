@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shared/test/cli-world.sh — the CLI half of Fleet World (#932), offline:
 # `crew box rm` (discharge), `crew fleet rm` (demolish), `crew queue` and
-# `crew queue reject`, `crew init --fleet <id> --repo`, and the two rules the
+# `crew queue reject` and `crew queue answer`, `crew init --fleet <id> --repo`, and the two rules the
 # world rests on — one repository per fleet, one role per member — refused
 # for new lines and reported for legacy ones.
 #
@@ -153,6 +153,32 @@ capture queue reject planner 12
 t queue-reject-with-no-planner-is-1 "1 1" "$RC $(grep -c 'no planner on this host' <<<"$OUT")"
 capture queue reject sentinel silent:nobody --reason 'not now'
 t queue-reject-a-finding-that-is-not-open-is-1 1 "$RC"
+# crew queue answer (#1016), through cli/crew's own wrapper: an ask stored in
+# the other fleet's store by its triage member.
+mkdir -p "$FLEETS/other/store"
+CREW_FLOOR_STORE="$FLEETS/other/store/fleet.sqlite" PYTHONPATH="$ROOT/fleet-floor/server" python3 -c '
+import json
+from floor import ask, bus
+ask.register()
+m = {"type": "ask", "context": "c", "question": "Which?", "recommended": "a", "why": "w",
+     "options": [{"id": "a", "label": "A", "consequence": "x"}, {"id": "b", "label": "B", "consequence": "y"}]}
+bus.collect("cw-other", "q1016", json.dumps(m).encode(), roles=["triage"])
+ask.admit("cw-other", "q1016")' >/dev/null
+capture queue
+t queue-lists-an-ask-with-its-options 1 "$(grep -c 'options: a (recommended), b' <<<"$OUT")"
+capture queue answer cw-other:q1016
+t queue-answer-wants-option-or-text 2 "$RC"
+mkdir -p "$FLEETS/side"; cp "$ROOT"/examples/{fleet.conf,repos.txt} "$FLEETS/side/"; printf '# empty\n' >"$FLEETS/side/fleet.roster"
+capture --fleet side queue answer cw-other:q1016 --option b
+t queue-answer-with-another-fleet-finds-no-ask "1 1" "$RC $(grep -c 'no ask cw-other:q1016' <<<"$OUT")"
+capture --fleet other queue answer cw-other:q1016 --option b
+t queue-answer-answers-through-the-cli "0 1" "$RC $(grep -c '^answered: cw-other:q1016$' <<<"$OUT")"
+t queue-answer-is-by-the-cli-user "cli:${USER:-?}" \
+  "$(python3 -c 'import json,sqlite3,sys; print(json.loads(sqlite3.connect(sys.argv[1]).execute("SELECT payload FROM events WHERE kind=\"ask-answer\"").fetchone()[0])["by"])' "$FLEETS/other/store/fleet.sqlite")"
+capture queue answer cw-other:q1016 --option a
+t queue-answer-twice-is-1 "1 1" "$RC $(grep -c 'already answered' <<<"$OUT")"
+capture help queue
+t queue-help-names-answer 1 "$(grep -c 'answer <box>:<id> (--option <id> | --text <words>)' <<<"$OUT")"
 capture queue bogus
 t queue-unknown-subcommand-is-2 2 "$RC"
 

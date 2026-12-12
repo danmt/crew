@@ -436,6 +436,31 @@ t "reject: a proposal is a number" 400 "$(wdstatus POST /api/queue/reject '{"sou
 t "reject: a remedy goes through the engine's App, and with none nothing moves" 400 "$(wdstatus POST /api/queue/reject '{"source":"mechanic","ref":7}')"
 t "reject: ...journalled with the actor" 1 "$(grep -c "actor=$USER action=mechanic-reject ok=no 7" "$WD_STATE/engine/journal.log")"
 
+# --- Needs you: an ask, and its answer (#1016) ----------------------------------------------
+mkdir -p "$WD_IDX/alpha/store"
+CREW_FLOOR_STORE="$WD_IDX/alpha/store/fleet.sqlite" PYTHONPATH="$FLOOR/server" python3 -c '
+import json
+from floor import ask, bus
+ask.register()
+m = {"type": "ask", "context": "Two slices claim it.", "question": "Which keeps it?", "recommended": "a",
+     "why": "half built", "options": [{"id": "a", "label": "Slice 3", "consequence": "5 waits"},
+                                      {"id": "b", "label": "Slice 5", "consequence": "3 redrafted"}]}
+print(bus.collect("alpha-tri", "q1016", json.dumps(m).encode(), roles=["triage"])[0])
+ask.admit("alpha-tri", "q1016")' >/dev/null
+t "ask: Needs you lists it, to answer" "alpha-tri:q1016 answer Which keeps it? True" \
+  "$(wdbody GET /api/queue | jqf "' '.join([(i['ref'] + ' ' + i['actions'][0] + ' ' + i['title'] + ' ' + str(i['untrusted'])) for i in d['items'] if i['source'] == 'ask'])")"
+t "ask: the answer needs the floor's header" 403 \
+  "$(curl -s -o /dev/null -w '%{http_code}' -u "$USER:$PASSWD" -X POST -H 'Content-Type: application/json' -d '{"ref":"alpha-tri:q1016","option":"a"}' "http://127.0.0.1:$WD_PORT/api/queue/answer")"
+t "ask: Dismiss (today's page draws it) is a clear 400, never a 404" "400 1" \
+  "$(wdapi POST /api/queue/dismiss '{"ref":"alpha-tri:q1016"}' | { read -r body; read -r st; printf '%s %s' "$st" "$(grep -c 'crew queue answer alpha-tri:q1016' <<<"$body")"; })"
+t "ask: the answer names its fleet's store" 404 "$(wdstatus POST /api/queue/answer '{"ref":"alpha-tri:q1016","option":"a","fleet":"legacy"}')"
+t "ask: an option it does not offer is refused" 400 "$(wdstatus POST /api/queue/answer '{"ref":"alpha-tri:q1016","option":"z"}')"
+t "ask: an unknown ask is 404" 404 "$(wdstatus POST /api/queue/answer '{"ref":"alpha-tri:nope","option":"a"}')"
+t "ask: answered by the login" "200 $USER b" \
+  "$(wdapi POST /api/queue/answer '{"ref":"alpha-tri:q1016","option":"b"}' | { read -r body; read -r st; printf '%s %s' "$st" "$(jqf "d['answer']['by'] + ' ' + d['answer']['option']" <<<"$body")"; })"
+t "ask: answered once" 409 "$(wdstatus POST /api/queue/answer '{"ref":"alpha-tri:q1016","text":"again"}')"
+t "ask: an answered ask leaves Needs you" 0 "$(wdbody GET /api/queue | jqf "len([i for i in d['items'] if i['source'] == 'ask'])")"
+
 # --- activity -----------------------------------------------------------------------------
 WD_A="$(wdbody GET /api/world/activity)"
 t "activity: newest first, with a cursor" yes \

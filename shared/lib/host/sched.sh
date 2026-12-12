@@ -617,6 +617,23 @@ sentinel_pass() { # DRY
   done <<<"$out"
 }
 
+# ask_pass DRY — the bus's open asks past their `expires` (#1016): one that
+# names a `default` is answered with it; one with none stays open. Every
+# fleet's store, through floor/ask.py, which answers each at most once.
+ask_pass() {
+  local -a stores=(); local id dir out
+  command -v python3 >/dev/null 2>&1 || return 0
+  while IFS=$'\t' read -r id dir; do
+    [ -n "$dir" ] && [ -f "$dir/store/fleet.sqlite" ] && stores+=(--store "$id=$dir/store/fleet.sqlite")
+  done < <(sched_fleets)
+  [ "${#stores[@]}" -gt 0 ] || return 0
+  [ "${1:-0}" -eq 0 ] || stores+=(--dry)
+  out="$(python3 "$CREW_ROOT/fleet-floor/server/floor/ask.py" expire "${stores[@]}" 2>&1)" \
+    || { echo "ask: the expiry pass failed — $(tail -1 <<<"$out")"; return 0; }
+  local line
+  while IFS= read -r line; do [ -z "$line" ] || printf '  %s\n' "$line"; done <<<"$out"
+}
+
 # sched_fleet_tokens_24h — "fleet<TAB>tokens" for every fleet's last 24 h, the
 # same reading `crew usage --json` gives (#944).
 sched_fleet_tokens_24h() {

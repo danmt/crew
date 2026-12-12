@@ -15,7 +15,7 @@ in-process by `fleet-floor/test/world-rules.py`.
   every `/api/world…` route with `404` and the host job verbs with `400`; the
   page asks the front (`/api/world…`, never `/f/<id>/api/world…`).
 - **Mutations.** `PUT /api/world`, every `POST` and `DELETE` under
-  `/api/world/`, and `POST /api/queue/reject` require:
+  `/api/world/`, `POST /api/queue/reject` and `POST /api/queue/answer` require:
   - `Content-Type: application/json` (anything else: `403`);
   - `X-Crew-Floor: 1` (missing: `403`), which no form can send and which forces a
     CORS preflight the floor never grants;
@@ -283,13 +283,39 @@ reject <source> <ref> [--reason <text>]` is the same from the CLI. Planner and
 mechanic items in `GET /api/queue` now offer `actions: ["approve", "reject"]`;
 training items (`source: "world"`) offer `["retry", "remove"]`.
 
+## Needs you: asks, `POST /api/queue/answer`
+
+A judgment role's open question (#1016, floor/ask.py) is an item of
+`GET /api/queue` with `source: "ask"`, `ref: "<box>:<message id>"`,
+`actions: ["answer"]`, `title` (the question), `from`, `fleet`, `roles`,
+`expired` (past its `expires` with no default, so still open) and `ask`:
+`{context, question, options: [{id, label, consequence}], recommended, why,
+ref?, repo?, expires?, default?}`. Everything under `ask`, and `title`, is the
+member's text: `untrusted: true` says so, `untrusted_fields` names them, and
+whatever draws them escapes them (`markdown` is the same ask already fenced
+for a comment or a thread). A member holds at most 5 open asks; one more is
+refused with a reply and never listed; an ask is listed only once admitted
+(its member told `open`). `POST /api/queue/dismiss` on an ask's ref is `400`
+(it is answered, not dismissed; or it was already answered).
+
+`{"ref", "fleet"?, "option": "<id>"}` or `{"ref", "fleet"?, "text": "<the
+operator's words, at most 1000 characters, and the whole answer at most 2048
+bytes of UTF-8>"}` → `200 {"ok": true, "answer": {option, text, by, at,
+how}}`; `fleet` is the item's, naming the store the ask is in; the answer is appended to the event log and delivered to the member's
+`inbox/new/<id>.answer`. `503` when the ask's store cannot be opened (newer than this crew), `409`
+when it was answered first (by a person, or by
+its default at expiry: `answer` says which), `404` for no such ask, `400` for
+an option it does not offer, both or neither of option and text, or text too
+long. `crew queue answer <box>:<id> (--option <id> | --text <words>)` is the
+same from the CLI.
+
 ## The CLI
 
 | verb | does |
 | --- | --- |
 | `crew box rm <box> [--logout] [--yes]` | discharges a member, on whichever fleet's roster names it; asks first on a terminal, refuses (exit 2) without one unless `--yes` |
 | `crew fleet rm <id> [--chair] [--yes]` | deletes an empty fleet; refused while its roster names a member or a job holds it; a chair needs `--chair`, last built first |
-| `crew queue [--json]`, `crew queue reject …` | Needs you, and its reject |
+| `crew queue [--json]`, `crew queue reject …`, `crew queue answer …` | Needs you, its reject, and an ask's answer |
 | `crew init --fleet <id> --repo <owner/repo>` | a fleet that works that one repository |
 
 ## Fixture changes needed

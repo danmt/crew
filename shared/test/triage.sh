@@ -1095,12 +1095,14 @@ t operator-configured-prompt-renders-clause rendered "$r1"
 # A doctrine-gap duty exists only when the configured upstream is inside the
 # operator's repos.txt containment boundary. Empty preserves today's prompt
 # byte-for-byte; an unlisted value renders only the local refusal and warns.
-DOCTRINE463_BASE="$(DOCTRINE_REPO='' PROMPTS_DIR="$SHARED/prompts" render_prompt triage.txt \
+DOCTRINE463_BASE="$(DUTY_DIR=/d1016 BIN_DIR=/d1016/bin DOCTRINE_REPO='' PROMPTS_DIR="$SHARED/prompts" render_prompt triage.txt \
   ME=me-bot REPO=o/r SIGNAL_BLOCK='signals')"
 ESC937="$(sed 's/{{LABEL_CROSS_REPO}}/cross-repo/g' "$SHARED/prompts/fragment-escalate.txt")"
 DOCTRINE463_TODAY="$(sed 's/{{ME}}/me-bot/g; s|{{REPO}}|o/r|g; s/{{SIGNAL_BLOCK}}/signals/g; s/{{DOCTRINE_OUTCOME}}//g; s/{{DOCTRINE_ENTRYPOINT}}/AGENTS.md/g; s/{{DOCTRINE_TRIAGE}}/TRIAGE.md/g; s/{{TRUSTED_MINTERS_CLAUSE}}//g' \
   "$SHARED/prompts/triage.txt")"
 DOCTRINE463_TODAY="${DOCTRINE463_TODAY//"{{ESCALATE_CLAUSE}}"/"$ESC937"}"
+ASK1016="$(PROMPTS_DIR="$SHARED/prompts" render_prompt fragment-ask.txt BIN=/d1016/bin INBOX=/d1016/inbox/new)"
+DOCTRINE463_TODAY="${DOCTRINE463_TODAY//"{{ASK_RULES}}"/"$ASK1016"}"
 t doctrine-upstream-empty-is-byte-identical "$DOCTRINE463_TODAY" "$DOCTRINE463_BASE"
 # #937: the escalation to the planner, and the trusted minters, both rendered.
 # shellcheck disable=SC2016  # the backticks are the prompt's literal prose
@@ -1110,6 +1112,16 @@ t escalate-clause-takes-the-label-name 1 "$(LABEL_CROSS_REPO=chief PROMPTS_DIR="
 t minters-clause-absent-when-none 0 "$(grep -c 'trusted minter' <<<"$DOCTRINE463_BASE")"
 t minters-clause-names-them 1 "$(TRUSTED_MINTERS=lead-bot,ops-bot PROMPTS_DIR="$SHARED/prompts" render_prompt triage.txt ME=m REPO=o/r SIGNAL_BLOCK=s | grep -Fc 'anything not minted by you or by a trusted minter (lead-bot, ops-bot), whose issues count as yours')"
 t lead-slots-are-filled 0 "$(grep -c '{{ESCALATE_CLAUSE}}\|{{TRUSTED_MINTERS_CLAUSE}}' <<<"$DOCTRINE463_BASE")"
+# #1016: the judgment roles' ask rule, in their prompts and in no builder's.
+# shellcheck disable=SC2016  # the backticks are the prompt's literal prose
+for p1016 in triage planner sentinel mechanic; do
+  t "ask-rule-in-the-$p1016-prompt" "1 0" \
+    "$(out1016="$(PROMPTS_DIR="$SHARED/prompts" render_prompt "$p1016.txt" ME=m REPO=o/r HOME=o/h)"
+       printf '%s %s' "$(grep -Fc 'crew-post.sh ask --ref' <<<"$out1016")" "$(grep -c '{{ASK_RULES}}\|{{BIN}}\|{{INBOX}}' <<<"$out1016")")"
+done
+t ask-rule-always-asks-for-a-recommendation 1 "$(grep -Fc 'Always recommend one option and say why' <<<"$ASK1016")"
+t ask-rule-names-the-answer-file 1 "$(grep -Fc "/d1016/inbox/new/<id>.answer" <<<"$ASK1016")"
+t ask-rule-not-in-the-builder-prompt 0 "$(PROMPTS_DIR="$SHARED/prompts" render_prompt build.txt | grep -Fc 'crew-post.sh ask')"
 if grep -Eq 'DOCTRINE_REPO|owner/repo|upstream duty|consumer guide' <<<"$DOCTRINE463_BASE"; then
   r1=LEAKED
 else

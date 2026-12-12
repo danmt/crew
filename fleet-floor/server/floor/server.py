@@ -116,7 +116,7 @@ class Handler(BaseHTTPRequestHandler):
         """The host's policy and the scheduler's queue (#935): host-wide,
         like the engine — one host.conf whatever fleet the page is on."""
         path = urlparse(self.path).path
-        if path in ("/api/queue", "/api/queue/approve", "/api/queue/dismiss", "/api/queue/reject",
+        if path in ("/api/queue", "/api/queue/approve", "/api/queue/dismiss", "/api/queue/reject", "/api/queue/answer",
                     "/api/spend", "/api/sentinel",
                     "/api/pressure", "/api/flow"):
             # Needs you, spend, the sentinel and pressure (#941, #943-#948): host-wide.
@@ -144,6 +144,16 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     status, result = host_queue.reject(str(req.get("source", "")), req.get("ref"), self.actor(),
                                                        str(req.get("reason", "") or ""))
+            elif path == "/api/queue/answer":
+                # An open ask (#1016): {ref, option} or {ref, text}, by the
+                # login this request authenticated as.
+                why = world.csrf_refusal(self)
+                if why:
+                    status, result = 403, {"ok": False, "error": why}
+                else:
+                    status, result = host_queue.answer(str(req.get("ref", "")), self.actor(),
+                                                       option=req.get("option"), text=req.get("text"),
+                                                       fleet=str(req.get("fleet") or ""))
             else:
                 status, result = 405, {"ok": False, "error": "method not allowed"}
             self.send_json(status, result)
@@ -770,13 +780,21 @@ def serve(bind, port, user, password, interval):
         # maintainer's `merge-approved` asks ceremony's merge gate and presses
         # merge on its word (floor/merge.py).
         if bus.enabled():
-            from floor import maintain, merge, rerun
+            from floor import ask, maintain, merge, rerun
             rerun.register()
             merge.register()
+            ask.register()
             fleet.on_box_up.append(bus.Bus(on_accept=[maintain.asks().from_message,
                                                       rerun.on_message,
-                                                      merge.on_message]).start().poke)
-            # Asks accepted before a restart and not yet answered.
+                                                      merge.on_message,
+                                                      ask.on_message]).start().poke)
+            # Asks accepted before a restart and not yet answered; and
+            # bus asks (#1016) stored but never admitted (no `open` reply).
+            try:
+                from floor import store as fleet_store
+                ask.recover([("", fleet_store.store_path())])
+            except (Exception, SystemExit) as e:            # noqa: BLE001
+                print("floor: asks could not be admitted: %s: %s" % (type(e).__name__, e), file=sys.stderr)
             for kind in (rerun, merge):
                 try:
                     kind.recover()
@@ -792,7 +810,7 @@ def serve(bind, port, user, password, interval):
             from floor import remedy, services
             remedy.register()
             if services.configured():
-                fleet.on_box_up.append(services.poker(services.bus([remedy.on_message]).start()))
+                fleet.on_box_up.append(services.poker(services.bus([remedy.on_message, ask.on_message]).start()))
                 try:
                     remedy.recover()
                 except Exception as e:                      # noqa: BLE001

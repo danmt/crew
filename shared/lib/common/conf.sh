@@ -153,10 +153,19 @@ render_prompt() {
     escalate_clause="$(render_prompt fragment-escalate.txt LABEL_CROSS_REPO="${LABEL_CROSS_REPO:-cross-repo}")"
     [ -z "${TRUSTED_MINTERS:-}" ] || minters_clause=" or by a trusted minter (${TRUSTED_MINTERS//,/, }), whose issues count as yours: bring those to the issue contract"
   fi
+  # The judgment roles' rule for the bus's `ask` (#1016): when to ask
+  # rather than guess, always with a recommendation.
+  local ask_rules=""
+  case "$file" in
+    planner.txt|sentinel.txt|mechanic.txt|triage.txt)
+      ask_rules="$(render_prompt fragment-ask.txt BIN="${BIN_DIR:-${DUTY_DIR:-$HOME/duty}/bin}" \
+        INBOX="${DUTY_DIR:-$HOME/duty}/inbox/new")" ;;
+  esac
   for pair in \
     "$@" \
     "ESCALATE_CLAUSE=$escalate_clause" \
     "TRUSTED_MINTERS_CLAUSE=$minters_clause" \
+    "ASK_RULES=$ask_rules" \
     "DOCTRINE_REPO=" \
     "DOCTRINE_OUTCOME=$doctrine_outcome" \
     "DOCTRINE_ENTRYPOINT=${DOCTRINE_ENTRYPOINT:-AGENTS.md}" \

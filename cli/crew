@@ -791,7 +791,7 @@ CMDS=(
   "init^[config-dir] | --fleet <id> [--repo <owner/repo>]^Scaffold a new operator fleet definition, or a new empty fleet in the index^cmd_init"
   "box^rm <box> [--logout] [--yes]^Discharge a member: unhire it, stop it, delete its box and everything belonging to it but its history^cmd_box"
   "fleet^rm <id> [--chair] [--yes]^Delete an empty fleet: its roster, registries, store and journals; a host chair needs --chair, last built first^cmd_fleet"
-  "queue^[--json] | reject <planner|mechanic|sentinel> <ref> [--reason <text>]^Needs you: what waits on the operator, and the operator's no to a proposal, a remedy or a finding^cmd_queue"
+  "queue^[--json] | reject <planner|mechanic|sentinel> <ref> [--reason <text>] | answer <box>:<id> (--option <id> | --text <words>)^Needs you: what waits on the operator, the operator's no to a proposal, a remedy or a finding, and the answer to an ask^cmd_queue"
   "profiles^^List the role and agent profiles this crew resolves^cmd_profiles"
   "help^[<command>]^This help, or 'crew help <command>' for one command^cmd_help"
 )
@@ -924,6 +924,8 @@ SEVERAL FLEETS ON ONE HOST (#814)
       crew queue reject <source> <ref> [--reason <text>]
                                       say no to a planner proposal, a mechanic
                                       remedy or a sentinel finding (Needs you)
+      crew queue answer <box>:<id> (--option <id> | --text <words>)
+                                      answer a judgment role's ask (Needs you)
   --fleet may sit anywhere on the line; with one fleet it may be left off.
   A project fleet works ONE repository (its repos.txt names one work entry)
   and each member has ONE role (#932): both are refused otherwise, and an
@@ -4271,7 +4273,7 @@ mechsvc_init_as() {
 }
 
 # The walk's host section: the host pass, then the sentinel over what it left.
-sched_then_sentinel() { sched_host_pass "$@"; sentinel_pass "${2:-0}"; mechsvc_pass "${2:-0}"; remedy_pass "${2:-0}"; }
+sched_then_sentinel() { sched_host_pass "$@"; sentinel_pass "${2:-0}"; mechsvc_pass "${2:-0}"; remedy_pass "${2:-0}"; ask_pass "${2:-0}"; }
 
 # crew sentinel — the sentinel chair (#941): its open findings, or init.
 cmd_sentinel() { command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew sentinel'"; chair_cmd sentinel "$@"; }
@@ -6319,6 +6321,7 @@ tick_run() { # DRY_RUN
     sentinel_pass "$dry"
     mechsvc_pass "$dry"
     remedy_pass "$dry"
+    ask_pass "$dry"
   fi
   echo "tick: started $started, woke $woke, held $held, stopped $stopped, vetoed $vetoed, nothing-for $quiet; running $running of $FLEET_MAX_RUNNING"
   return 0
@@ -8871,14 +8874,16 @@ fleet_rm_run() { # ID DIR
   echo "fleet $1: deleted ($2) — its building comes down from the world's layout"
 }
 
-# crew queue [--json] | crew queue reject <source> <ref> [--reason <text>] —
-# Needs you from the command line (#932): the list the floor serves, and the
+# crew queue [--json] | crew queue reject <source> <ref> [--reason <text>] |
+# crew queue answer <box>:<id> (--option <id> | --text <words>) —
+# Needs you from the command line (#932): the list the floor serves, the
 # operator's "no" for a planner proposal, a mechanic remedy or a sentinel
-# finding, through the same functions as the floor's button.
+# finding, and the answer to a judgment role's ask (#1016), through the same
+# functions as the floor's buttons.
 cmd_queue() {
   command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew queue'"
-  case "${1:-}" in ''|--json|reject) ;; *) usage_error "usage: crew $(synopsis_of queue)" ;; esac
-  CREW_CONFIG_DIR="$CONFIG_DIR" CREW_ACTOR="cli:${USER:-?}" python3 -c '
+  case "${1:-}" in ''|--json|reject|answer) ;; *) usage_error "usage: crew $(synopsis_of queue)" ;; esac
+  CREW_CONFIG_DIR="$CONFIG_DIR" CREW_ACTOR="cli:${USER:-?}" CREW_QUEUE_FLEET="$FLEET_ID" python3 -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 from floor import queue

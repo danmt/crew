@@ -20,7 +20,10 @@ Reject (#932, Q7) is the real "no" for every source: a planner proposal is
 labelled `rejected`, commented and closed; a mechanic remedy is labelled
 `rejected` and `done` (remedy_pass skips `done`), commented and closed; a
 sentinel finding is acknowledged as Dismiss does. A fourth source, `world`,
-is a stopped training queue (floor/world.py): Retry or Remove.
+is a stopped training queue (floor/world.py): Retry or Remove. A fifth, `ask`
+(#1016, floor/ask.py), is a judgment role's open question with its options:
+Answer, with an option or the operator's own words (`answer`). Asks sit
+beside the approve/reject items; none of those becomes one.
 Every read and write goes through the CLI or the engine's App, as the rest of
 the floor does; nothing here decides anything.
 """
@@ -155,6 +158,12 @@ def snapshot():
                       "title": f.get("what", f["id"]), "url": "", "at": f.get("since", ""),
                       "actions": ["dismiss"]})
     try:
+        from floor import ask
+        items.extend(ask.needs_items())
+    except (Exception, SystemExit) as e:                    # noqa: BLE001
+        # SystemExit: a fleet's store newer than this crew (store.connect).
+        errors.append("ask: %s: %s" % (type(e).__name__, e))
+    try:
         from floor import world
         items.extend(world.needs_items())
     except Exception as e:                                  # noqa: BLE001
@@ -177,6 +186,12 @@ def approve(source, ref, actor):
 def dismiss(ref, actor):
     if ref == "service-gave-up":
         return retry_service(actor)
+    st = _ask_state(ref)
+    if st == "answered":
+        return 400, {"ok": False, "error": "%s is an ask that was already answered" % ref}
+    if st is not None:
+        return 400, {"ok": False, "error": "%s is an ask: it is answered, not dismissed — answer it in crew-world, "
+                                           "or with: crew queue answer %s --option <id> | --text <words>" % (ref, ref)}
     state = _state_dir()
     if not state:
         return 500, {"ok": False, "error": "the host's state directory is unreadable"}
@@ -276,6 +291,28 @@ def _journal_reject(actor, source, ref, ok, reason):
         pass
 
 
+def answer(ref, actor, option=None, text=None, fleet=None):
+    """(status, body): the operator's answer to an open ask (floor/ask.py).
+    A store newer than this release (one it cannot open) is 503, never a dead
+    request."""
+    from floor import ask
+    try:
+        return ask.answer(ref, actor, option=option, text=text, fleet=fleet or None)
+    except SystemExit as e:
+        return 503, {"ok": False, "error": "the ask's store cannot be opened: %s" % e}
+
+
+def _ask_state(ref):
+    """What REF names among the asks (floor/ask.py state), or None. An ask's
+    item has no Dismiss, but today's page draws one for any action it does
+    not know."""
+    from floor import ask
+    try:
+        return ask.state(ref)
+    except (Exception, SystemExit):                         # noqa: BLE001
+        return None
+
+
 def pressure(hours=24):
     """The Host tab's Pressure panel (#945-#947): `crew pressure --json`."""
     return _cli_json(["pressure", "--json", "--hours", str(hours)]) or {"error": "crew pressure --json gave no answer"}
@@ -289,6 +326,22 @@ def flow():
 def main(argv):
     """`crew queue [--json]` and `crew queue reject <source> <ref> [--reason
     <text>]` (#932): the CLI's face of the same functions the floor serves."""
+    if argv[:1] == ["answer"]:
+        args = argv[1:]
+        usage = "usage: crew queue answer <box>:<id> (--option <id> | --text <words>)\n"
+        if len(args) != 3 or args[1] not in ("--option", "--text"):
+            sys.stderr.write(usage)
+            return 2
+        actor = os.environ.get("CREW_ACTOR") or os.environ.get("SUDO_USER") or os.environ.get("USER") or "cli"
+        kw = {"option": args[2]} if args[1] == "--option" else {"text": args[2]}
+        # `crew --fleet X queue answer`: that fleet's store only.
+        kw["fleet"] = os.environ.get("CREW_QUEUE_FLEET") or None
+        status, body = answer(args[0], actor, **kw)
+        if status == 200:
+            print("answered: %s" % args[0])
+            return 0
+        sys.stderr.write("crew queue answer: %s\n" % body.get("error", "refused"))
+        return 2 if status == 400 else 1
     if argv[:1] == ["reject"]:
         args, reason = argv[1:], ""
         if "--reason" in args:
@@ -309,7 +362,8 @@ def main(argv):
         sys.stderr.write("crew queue reject: %s\n" % body.get("error", "refused"))
         return 2 if status == 400 and "is " in body.get("error", "") and "source" in body.get("error", "") else 1
     if argv not in ([], ["--json"]):
-        sys.stderr.write("usage: crew queue [--json] | crew queue reject <source> <ref> [--reason <text>]\n")
+        sys.stderr.write("usage: crew queue [--json] | crew queue reject <source> <ref> [--reason <text>]"
+                         " | crew queue answer <box>:<id> (--option <id> | --text <words>)\n")
         return 2
     snap = snapshot()
     if argv == ["--json"]:
@@ -321,6 +375,11 @@ def main(argv):
         print("Needs you: %d" % len(snap["items"]))
         for it in snap["items"]:
             print("  %-9s %-10s %-24s %s" % (it["source"], it.get("kind", ""), it.get("ref", ""), it.get("title", "")[:100]))
+            if it.get("source") == "ask":
+                q = it.get("ask") or {}
+                ids = [o.get("id") for o in q.get("options") or [] if isinstance(o, dict)]
+                print("            options: %s" % ", ".join(
+                    "%s%s" % (i, " (recommended)" if i == q.get("recommended") else "") for i in ids))
             if it.get("url"):
                 print("            %s" % it["url"])
     for e in snap["errors"]:

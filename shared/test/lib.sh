@@ -238,6 +238,8 @@ render_site_missing_slots() {  # render_site_missing_slots PROMPTS SOURCE...
           DOCTRINE_ENTRYPOINT|DOCTRINE_TRIAGE|DOCTRINE_BUILDER|DOCTRINE_REVIEWER|DOCTRINE_OUTCOME) continue ;;
           # render_prompt's own for triage.txt (#937): the planner's two clauses.
           ESCALATE_CLAUSE|TRUSTED_MINTERS_CLAUSE) continue ;;
+          # render_prompt's own for the judgment roles (#1016): the ask rule.
+          ASK_RULES) continue ;;
         esac
         if ! grep -qx "$slot" <<<"$supplied"; then
           printf '%s:%s: %s missing %s\n' "$source" "$site" "$prompt" "$slot"

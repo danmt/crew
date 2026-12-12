@@ -2,7 +2,7 @@
 # crew-post.sh — `crew post`: an agent's one way to ask the host (#984).
 #
 #   crew-post.sh <type> [--repo OWNER/REPO] [--ref REF] [--body TEXT | --body-file FILE|-]
-#                       [--set KEY=VALUE]...
+#                       [--set KEY=VALUE]... [--json KEY=JSON]...
 #
 # Writes ONE JSON object to `$DUTY_DIR/outbox/tmp/<id>`, then renames it into
 # `$DUTY_DIR/outbox/new/<id>`. The rename is the delivery: the host's
@@ -11,7 +11,8 @@
 # whole message or none of it.
 #
 # The message carries `id`, `type`, `posted_at`, and whichever of `repo`,
-# `ref`, `body` and `--set` fields were given. It never carries who sent it:
+# `ref`, `body`, `--set` (a string) and `--json` (any JSON value: `ask`'s
+# options list, #1016) fields were given. It never carries who sent it:
 # the host takes the sender from the box it read the message from, and
 # ignores any sender-like field a message brings.
 #
@@ -22,9 +23,11 @@ DUTY_DIR="${DUTY_DIR:-$HOME/duty}"
 # The bus's cap, fixed: the host (floor/bus.py MAX_BYTES) judges by the same
 # number, so it is not a knob a box could set apart from it.
 BUS_MAX_BYTES=65536
+# One --json value's most bytes, checked before jq parses it.
+JSON_MAX_BYTES=16384
 
 usage() {
-  echo "usage: crew-post.sh <type> [--repo OWNER/REPO] [--ref REF] [--body TEXT | --body-file FILE|-] [--set KEY=VALUE]..." >&2
+  echo "usage: crew-post.sh <type> [--repo OWNER/REPO] [--ref REF] [--body TEXT | --body-file FILE|-] [--set KEY=VALUE]... [--json KEY=JSON]..." >&2
   exit 2
 }
 
@@ -48,15 +51,33 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || usage
       if [ "$2" = - ]; then body="$(cat)"; else body="$(cat -- "$2")" || exit 1; fi
       msg="$(jq --arg v "$body" '.body = $v' <<<"$msg")"; shift 2 ;;
-    --set)
+    --set|--json)
       [ $# -ge 2 ] || usage
       key="${2%%=*}"
-      case "$2" in *=*) ;; *) echo "crew-post.sh: --set wants KEY=VALUE ('$2')" >&2; exit 2 ;; esac
+      case "$2" in *=*) ;; *) echo "crew-post.sh: $1 wants KEY=VALUE ('$2')" >&2; exit 2 ;; esac
       case "$key" in
         ''|*[!a-z0-9_]*) echo "crew-post.sh: a field name is lowercase letters, digits and '_' ('$key')" >&2; exit 2 ;;
         id|type|posted_at) echo "crew-post.sh: '$key' is set by crew post itself" >&2; exit 2 ;;
       esac
-      msg="$(jq --arg k "$key" --arg v "${2#*=}" '.[$k] = $v' <<<"$msg")"; shift 2 ;;
+      if [ "$1" = --set ]; then
+        msg="$(jq --arg k "$key" --arg v "${2#*=}" '.[$k] = $v' <<<"$msg")"
+      else
+        val="${2#*=}"
+        vbytes="$(printf '%s' "$val" | wc -c)"
+        if [ "$vbytes" -gt "$JSON_MAX_BYTES" ]; then
+          echo "crew-post.sh: --json $key is $vbytes bytes; at most $JSON_MAX_BYTES" >&2; exit 2
+        fi
+        # One JSON value, whole (jq reads a stream, so `1 2` is two), and no
+        # number JSON cannot carry: jq reads `nan` and `Infinity`, the host
+        # (Python's json) must never be handed one.
+        if ! jq -e -n --arg v "$val" '[$v | fromjson] as $a | ($a | length) == 1
+             and ([$a[] | .. | numbers | select(isnan or isinfinite or . > 1.7e308 or . < -1.7e308)] | length) == 0' \
+             >/dev/null 2>&1; then
+          echo "crew-post.sh: --json $key is not one JSON value ('$val')" >&2; exit 2
+        fi
+        msg="$(jq --arg k "$key" --arg v "$val" '.[$k] = ($v | fromjson)' <<<"$msg")" || exit 2
+      fi
+      shift 2 ;;
     *) usage ;;
   esac
 done

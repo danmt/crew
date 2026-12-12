@@ -127,12 +127,24 @@ TYPES = {}
 VIAS = ("box", "service")
 
 
-def register_type(name, roles, required=(), via="box"):
+def register_type(name, roles, required=(), via="box", check=None):
     """Add a type to the registry (phase 2's acting types; tests' fixtures).
-    VIA "service": taken only from a role service's own outbox (#994)."""
-    if via not in VIAS:
+    VIA "service": taken only from a role service's own outbox (#994); a
+    tuple of both ("box", "service"): from either stream (#1016, `ask`).
+    CHECK(msg): the type's own validation, run after the required fields:
+    None or True passes the message; anything else rejects it (a str is the
+    reason), and an exception it raises is a rejection too, never a judge
+    that crashes."""
+    vias = (via,) if isinstance(via, str) else tuple(via)
+    if not vias or any(v not in VIAS for v in vias):
         raise ValueError("via must be one of %s" % ", ".join(VIAS))
-    TYPES[name] = {"roles": set(roles), "required": tuple(required), "via": via}
+    TYPES[name] = {"roles": set(roles), "required": tuple(required), "via": via, "check": check}
+
+
+def vias_of(spec):
+    """The streams a registered type is taken from, as a tuple."""
+    via = spec.get("via", "box")
+    return (via,) if isinstance(via, str) else tuple(via)
 
 
 def _log(msg):
@@ -189,7 +201,7 @@ def judge(raw, roles, big_size=None, via="box"):
     spec = TYPES.get(mtype)
     if spec is None:
         return mtype, "rejected", "unknown type %a" % mtype
-    if spec.get("via", "box") != via:
+    if via not in vias_of(spec):
         if via == "box":
             return mtype, "rejected", "%a is taken only from a role service's own outbox, never from a box" % mtype
         return mtype, "rejected", "a role service may not send %a" % mtype
@@ -199,6 +211,14 @@ def judge(raw, roles, big_size=None, via="box"):
     missing = [f for f in spec["required"] if f not in msg]
     if missing:
         return mtype, "rejected", "%a requires %s" % (mtype, ", ".join(missing))
+    check = spec.get("check")
+    if check is not None:
+        try:
+            why = check(msg)
+        except Exception as e:                          # noqa: BLE001
+            why = "%a could not be checked: %s" % (mtype, type(e).__name__)
+        if why is not None and why is not True:
+            return mtype, "rejected", why if isinstance(why, str) and why else "%a failed its check" % mtype
     return mtype, "accepted", ""
 
 
