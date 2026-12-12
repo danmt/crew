@@ -1455,7 +1455,7 @@ def fleet_repos():
 
 
 # Bus types whose own hook services them: never also a pass for their item.
-OWN_SERVICE = ("rerun", "merge-approved", "remedy", "ask", "gh-read")
+OWN_SERVICE = ("rerun", "merge-approved", "remedy", "ask", "gh-read", "diagnosis")
 
 # The bus types that ask for a pass (`from_message`): an allowlist, so a type
 # added to the bus later is never a pass by default. A gh-read (#1024) is a
