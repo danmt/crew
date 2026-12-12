@@ -111,7 +111,11 @@
 #                                   SVC_ONE (one of SVC_IN), SVC_LIST_JQ
 #                                   (status: the staged items, by jq), and
 #                                   optionally SVC_LEDGER=1 (keep the ledger
-#                                   above) and SVC_MAX (items a wake, 0: all)
+#                                   above), SVC_MAX (items a wake, 0: all) and
+#                                   SVC_HISTORY (the host keeps that many
+#                                   wakes' copies, service/staged.d/<wake>.json:
+#                                   a message names its wake, and is checked
+#                                   against what that wake was handed)
 #   <role>svc_prime HOME (optional) run first, in the tick's own shell
 #   <role>svc_items HOME SD         the items waiting, as a JSON array of
 #                                   {key, label, …}; 1 when unreadable. With a
@@ -119,7 +123,9 @@
 #                                   the layer prunes and filters
 #   <role>svc_unreadable HOME       said when they could not be read
 #   <role>svc_none HOME             said when nothing waits
-#   <role>svc_staged HOME BOXES     stdin the items: the staged JSON
+#   <role>svc_staged HOME BOXES     stdin the items: the staged JSON (SVC_WAKE_ID
+#                                   names this wake, for a role that keeps
+#                                   a history)
 #   <role>svc_wake_extra            sets SVC_WAKE_EXTRA (the wake's own args)
 #                                   and SVC_WAKE_NOTE (said in parentheses)
 
@@ -153,7 +159,7 @@ svc_is_role() {
 svc_role() {
   svc_is_role "$1" || return 1
   SVC_UPPER="${1^^}"; SVC_USER="crew-svc-$1-$SVC_FLEET"; SVC_KEY="${SVC_UPPER}_SERVICE_BOX"
-  SVC_LEDGER=0; SVC_MAX=0
+  SVC_LEDGER=0; SVC_MAX=0; SVC_HISTORY=0
   "svc_role_$1"
 }
 
@@ -575,10 +581,21 @@ svc_pass() {
   [ "$state" = running ] || { echo "  $role service: $box is $state — not woken"; return 0; }
   why="$(svc_credential "$role" "$dir" "$box")" || { echo "  $role service: $why — not woken"; return 0; }
   boxes="$(svc_boxes)"
+  SVC_WAKE_ID="$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM$RANDOM"
   staged="$("${role}svc_staged" "$home" "${boxes:-[]}" <<<"$items")"
   # The host's own copy first: a message from this wake is checked against it.
   ( umask 077; printf '%s\n' "$staged" >"$sd/$role-staged.json.tmp" && mv -f "$sd/$role-staged.json.tmp" "$sd/$role-staged.json" ) \
     || { echo "  $role service: cannot write the host's copy of the staging — not woken"; return 0; }
+  if [ "${SVC_HISTORY:-0}" -gt 0 ]; then
+    # This wake's copy, kept beside the last SVC_HISTORY: a message that lands
+    # (or is retried, or recovered at a floor restart) after the next wake
+    # is still checked against what its own wake was handed.
+    if ! ( umask 077; mkdir -p "$sd/staged.d" && printf '%s\n' "$staged" | svc_write_lines "$sd/staged.d/$SVC_WAKE_ID.json" ); then
+      echo "  $role service: cannot keep this wake's copy of the staging — not woken"; return 0
+    fi
+    find "$sd/staged.d" -maxdepth 1 -name '*.json' -printf '%f\n' | sort | head -n "-$SVC_HISTORY" \
+      | while read -r f; do rm -f "$sd/staged.d/$f"; done
+  fi
   if ! printf '%s\n' "$staged" | svc_root "$box" stage "$role" "$SVC_FLEET" "$SVC_STAGE" >/dev/null 2>&1; then
     echo "  $role service: staging into $box failed (crew $role init --service installs its tree) — not woken"; return 0
   fi

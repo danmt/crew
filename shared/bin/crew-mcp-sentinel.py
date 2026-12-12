@@ -67,6 +67,7 @@ VERDICTS = ("no-action", "needs-action", "needs-human")
 REMEDIES = ("hold", "restart", "restage", "drain")
 BOX_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,62}\Z")
 REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+\Z")
+WAKE_RE = re.compile(r"\A[0-9]{8}T[0-9]{6}Z-[0-9]{1,12}\Z")
 FINDING_RE = re.compile(r"\A[a-z][a-z-]{0,31}:[A-Za-z0-9][A-Za-z0-9._@/+:-]{0,159}\Z")
 ACTION_LINE_RE = re.compile(r"^\s*crew-action\s*:", re.I | re.M)
 MARKER_RE = re.compile(r"<!--\s*crew-", re.I)
@@ -152,6 +153,7 @@ class Sentinel:
         self.home = staged["home"]
         self.findings = staged["findings"]
         self.boxes = staged["boxes"]
+        self.wake = staged["wake"]
 
     def _staged(self):
         path = os.path.join(self.dir, "findings.json")
@@ -172,7 +174,8 @@ class Sentinel:
         lst = js.get("boxes")
         if isinstance(lst, list) and all(isinstance(b, str) and BOX_RE.match(b) for b in lst):
             boxes = set(lst)
-        return {"home": home, "findings": findings, "boxes": boxes}
+        wake = js.get("wake") if isinstance(js.get("wake"), str) and WAKE_RE.match(js.get("wake")) else None
+        return {"home": home, "findings": findings, "boxes": boxes, "wake": wake}
 
     def _load_state(self):
         try:
@@ -206,7 +209,7 @@ class Sentinel:
         fid = args.get("finding")
         if not isinstance(fid, str):
             raise Refused("finding must be the finding's id")
-        if self.home is None:
+        if self.home is None or self.wake is None:
             raise Refused("no findings were staged for this wake")
         if fid not in self.findings:
             raise Refused("'%s' is not one of this wake's findings (%s)" % (
@@ -249,7 +252,7 @@ class Sentinel:
         now = self.now()
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now))
         mid = "%s.%06d.%d.%s" % (stamp, int((now % 1) * 1e6), os.getpid(), os.urandom(4).hex())
-        msg = {"type": "diagnosis", "repo": self.home, "body": analysis}
+        msg = {"type": "diagnosis", "repo": self.home, "wake": self.wake, "body": analysis}
         msg.update(fields)
         msg.update({"id": mid, "posted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))})
         data = json.dumps(msg, ensure_ascii=True, separators=(",", ":")) + "\n"

@@ -20,23 +20,32 @@ WHAT THE ENGINE DOES, on the floor's one worker (maintain.Asks):
 
   1. Reads the message again, trusting none of the server's checks: the repo
      is the sentinel's home (the first entry of this chair fleet's
-     repos.txt); the finding is one the host staged for the wake (its own
-     copy, services.staged_path("sentinel"), never the box's); the verdict
+     repos.txt); the finding is one the host staged for the wake the
+     message names (the host's own copy of THAT wake, service/staged.d/,
+     never the box's: a retry or a floor restart after the next wake still
+     checks against what its own wake was handed); the message id is one
+     the server writes, not in the future; the verdict
      and remedy are in the vocabulary, a remedy only with needs-action; a
      target only with a remedy, one the host staged AND, read now, a member
      of a project fleet's roster (never a chair); the summary (one line) and
      the analysis are bounded plain text with no control character, no
      `crew-action:` line and no `<!-- crew-` marker (the MCP server's own
      rule, text_problem, so the two never disagree).
-  2. Finds the open diagnosis for that finding that THE APP ITSELF opened:
-     its exact `<slug>[bot]` login, a Bot, the exact title `diagnosis:
-     <finding>`, labelled `diagnosis`. An issue anyone else opened under
-     that title is never updated, labelled or commented: the mechanic reads
-     a diagnosis's body, so a stranger's body must never become one by the
-     App's hand.
+  2. Marks the finding's opening handed (services.mark_handed: the host's
+     ledger, rolesvc.sh), then finds the open diagnosis for that finding
+     that THE APP ITSELF opened — its exact `<slug>[bot]` login, a Bot — or
+     a sentinel box opened as its own login (the store's .identity of a
+     box on this fleet's roster, a User: switching the service on takes the
+     box's issue over, never leaves a second beside it), with the exact
+     title `diagnosis: <finding>`, labelled `diagnosis`, and not finished
+     (`remedied` and `done`: a later diagnosis is a new issue). An issue
+     anyone else opened under that title is never updated, labelled or
+     commented: the mechanic reads a diagnosis's body, so a stranger's body
+     must never become one by the App's hand.
   3. None: opens `diagnosis: <finding>` labelled `diagnosis` and the verdict.
      One: rewrites its body (the mechanic reads the body) and swaps the
-     verdict label — unless it already carries `remedied` (a remedy waits on
+     verdict label — unless its marker names a newer message (an older
+     retry never overwrites a newer diagnosis) — unless it already carries `remedied` (a remedy waits on
      the host or a person, approved on what the diagnosis said): then the
      update is a comment, and its labels are left as they are.
   4. The text renders as a fenced block longer than any run of backticks in
@@ -56,6 +65,7 @@ again at start (`recover`); one older than RECOVER_S is answered `error`.
 """
 
 import json
+import os
 import re
 import time
 
@@ -68,11 +78,18 @@ from floor import services
 
 TYPE = "diagnosis"
 ROLES = ("sentinel",)
-REQUIRED = ("repo", "finding", "verdict", "summary", "body")
+REQUIRED = ("repo", "finding", "verdict", "summary", "body", "wake")
 OUTCOME = "diagnosis-outcome"
 VERDICTS = ("no-action", "needs-action", "needs-human")
 REMEDIES = ("hold", "restart", "restage", "drain")
 BOX_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,62}\Z")
+WAKE_RE = re.compile(r"\A[0-9]{8}T[0-9]{6}Z-[0-9]{1,12}\Z")
+# The server's message id: its time to the microsecond first, so ids order as
+# the diagnoses were written (crew-mcp-sentinel.py _post).
+ORDER_RE = re.compile(r"\A([0-9]{8}T[0-9]{6}\.[0-9]{6})\.")
+MARKER_TAIL_RE = re.compile(r"<!-- crew-diagnosis (\S+) -->\Z")
+FUTURE_S = 600
+LABEL_DONE = "done"
 FINDING_RE = re.compile(r"\A[a-z][a-z-]{0,31}:[A-Za-z0-9][A-Za-z0-9._@/+:-]{0,159}\Z")
 ACTION_LINE_RE = re.compile(r"^\s*crew-action\s*:", re.I | re.M)
 MARKER_RE = re.compile(r"<!--\s*crew-", re.I)
@@ -107,22 +124,29 @@ def home_repo():
     return repos[0] if repos else None
 
 
-def staged(path=None):
-    """The host's copy of the last staging: {"home", "findings": set,
-    "boxes": set}, or Refused."""
-    path = path or services.staged_path("sentinel")
+def staged(wake=None, path=None):
+    """The host's copy of what it staged for the wake WAKE (the message
+    names it; the host keeps the last SVC_HISTORY wakes' copies in
+    service/staged.d/, so a retry or a floor restart after the next wake
+    still checks against what THIS wake was handed): {"home", "findings":
+    {id: since}, "boxes": set}, or Refused."""
+    if path is None:
+        if not isinstance(wake, str) or not WAKE_RE.match(wake):
+            raise Refused("the diagnosis names no wake the host staged", "invalid")
+        path = os.path.join(os.path.dirname(services.staged_path("sentinel")), "staged.d", wake + ".json")
     try:
         with open(path, encoding="utf-8") as f:
             js = json.load(f)
     except (OSError, ValueError):
-        raise Refused("the host has no record of what it staged for the sentinel (%s)" % path)
+        raise Refused("the host has no record of what it staged for that wake (%s): never staged, or past the "
+                      "wakes it keeps" % path, "invalid")
     if not isinstance(js, dict):
         raise Refused("the host's record of the staging is not an object")
-    findings = set()
+    findings = {}
     for d in js.get("findings") or []:
         fid = d.get("id") if isinstance(d, dict) else None
         if isinstance(fid, str) and FINDING_RE.match(fid):
-            findings.add(fid)
+            findings[fid] = d.get("since") if isinstance(d.get("since"), str) else ""
     boxes = js.get("boxes")
     boxes = set(b for b in boxes if isinstance(b, str) and BOX_RE.match(b)) if isinstance(boxes, list) else set()
     return {"home": js.get("home") if isinstance(js.get("home"), str) else None, "findings": findings,
@@ -228,15 +252,51 @@ def is_app(item, app_login):
     return bool(app_login) and (user.get("login") or "").lower() == app_login.lower() and user.get("type") == "Bot"
 
 
+def box_logins():
+    """The sentinel boxes' own logins, as the store holds them (each box's
+    .identity, as remedy_authors reads the mechanic's): the box sentinel
+    opened its diagnoses as these. Switching the service on must not leave
+    the box's issue beside a second, the App's: the App takes it over."""
+    try:
+        from floor import store
+        from floor.fleets import roster_names
+        from floor.roster import CONFIG_DIR
+        conn = store.connect(readonly=True)
+        try:
+            out = set()
+            for b in roster_names(CONFIG_DIR):
+                row = conn.execute("SELECT content FROM state_files WHERE box=? AND name=?",
+                                   (b, ".identity")).fetchone()
+                v = ((row[0] if row else "") or "").strip().splitlines()
+                if v and re.match(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z", v[0].strip()):
+                    out.add(v[0].strip().lower())
+            return out
+        finally:
+            conn.close()
+    except (Exception, SystemExit):                         # noqa: BLE001 — no store yet exits
+        return set()
+
+
+def is_ours(item, app_login, boxes):
+    """The App's own (is_app), or the sentinel box's own login's, a User."""
+    if is_app(item, app_login):
+        return True
+    user = (item or {}).get("user") or {}
+    return user.get("type") == "User" and (user.get("login") or "").lower() in boxes
+
+
 def carries(item, msg_id):
     """ITEM's body ends with this message's marker."""
     body = ((item or {}).get("body") or "").replace("\r\n", "\n").rstrip("\n")
     return body.endswith(MARKER % msg_id)
 
 
-def app_diagnoses(gh, repo, fid, token, app):
-    """The open issues the App opened as `diagnosis: <fid>`, labelled
-    `diagnosis`, oldest first. Not read whole is a Retry."""
+def app_diagnoses(gh, repo, fid, token, app, boxes=frozenset()):
+    """The open issues the App, or a sentinel box (BOXES, its logins), opened
+    as `diagnosis: <fid>`, labelled `diagnosis`, oldest first — never one
+    that is finished: `remedied` and `done` (the host ran, or refused, its
+    remedy; a later diagnosis is a new issue the mechanic sees). Not read
+    whole is a Retry."""
     out = []
     for page in range(1, MAX_PAGES + 1):
         st, js = gh("GET", "/repos/%s/issues?labels=%s&state=open&sort=created&direction=asc&per_page=100&page=%d"
@@ -246,7 +306,7 @@ def app_diagnoses(gh, repo, fid, token, app):
             raise Retry("%s's diagnoses did not read as a list" % repo)
         for i in js:
             if isinstance(i, dict) and not i.get("pull_request") and i.get("title") == title_of(fid) \
-                    and is_app(i, app):
+                    and is_ours(i, app, boxes) and not {LABEL_REMEDIED, LABEL_DONE} <= set(_labels(i)):
                 out.append(i)
         if len(js) < 100:
             return out
@@ -266,7 +326,14 @@ def _set_verdict(gh, repo, n, token, verdict, have):
             _check(st, "#%d's %s label could not be taken off" % (n, other), (200, 404), js)
 
 
-def post(ask, msg_id, gh=None, token_of=None):
+def order_of(msg_id):
+    """The time a message id was written, comparable; None when it is not one
+    of the server's ids."""
+    m = ORDER_RE.match(msg_id or "")
+    return m.group(1) if m else None
+
+
+def post(ask, msg_id, gh=None, token_of=None, boxes=None):
     """Open or update the diagnosis as the App. Returns the outcome dict.
     Raises Retry when GitHub did not answer: asked again, it finds its own
     marker and only finishes what it started."""
@@ -279,7 +346,7 @@ def post(ask, msg_id, gh=None, token_of=None):
     if not tok:
         raise Refused("the engine has no GitHub App, so it cannot post the diagnosis", "error")
     token, app = tok["token"], tok.get("actor") or ""
-    found = app_diagnoses(gh, repo, fid, token, app)
+    found = app_diagnoses(gh, repo, fid, token, app, box_logins() if boxes is None else boxes)
     if not found:
         st, js = gh("POST", "/repos/%s/issues" % repo, token,
                     {"title": title_of(fid), "body": render(ask, msg_id), "labels": [LABEL, verdict]})
@@ -306,6 +373,12 @@ def post(ask, msg_id, gh=None, token_of=None):
         _check(st, "the diagnosis could not be commented on #%d" % n, (201,), js)
         return _res("posted", "#%d carries a remedy: the new diagnosis is a comment, its labels left as they are" % n,
                     issue=n, how="commented")
+    # An older message (a retry that waited) never overwrites a newer one.
+    tail = MARKER_TAIL_RE.search(((issue.get("body") or "").replace("\r\n", "\n")).rstrip("\n"))
+    have_order = order_of(tail.group(1)) if tail else None
+    if have_order and order_of(msg_id) and have_order > order_of(msg_id):
+        return _res("posted", "#%d already carries a newer diagnosis (%s); this older one is not written over it"
+                    % (n, tail.group(1)), issue=n, how="superseded")
     if not carries(issue, msg_id):
         st, js = gh("PATCH", "/repos/%s/issues/%d" % (repo, n), token, {"body": render(ask, msg_id)})
         _check(st, "#%d could not be updated" % n, (200,), js)
@@ -319,7 +392,7 @@ def post(ask, msg_id, gh=None, token_of=None):
 # --------------------------------------------------------------------------
 
 def handle(box, msg_id, msg, path=None, home=None, stage=None, members=None, gh=None, token_of=None,
-           attempt=0, retry=None):
+           attempt=0, retry=None, boxes=None, mark=None):
     """One diagnosis, end to end. Returns the outcome dict (recorded and
     replied), or None when it was already answered. Never raises for what
     the message or GitHub did."""
@@ -327,11 +400,20 @@ def handle(box, msg_id, msg, path=None, home=None, stage=None, members=None, gh=
         return None
     ask = {}
     try:
-        ask = parse(msg if isinstance(msg, dict) else {},
-                    home_repo() if home is None else home,
-                    staged() if stage is None else stage,
+        m = msg if isinstance(msg, dict) else {}
+        o = order_of(msg_id)
+        if o is None:
+            raise Refused("the message id is not one the sentinel's server writes", "invalid")
+        if time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() + FUTURE_S)) < o[:15]:
+            raise Refused("the message says it was written in the future (%s)" % msg_id, "invalid")
+        stage = staged(m.get("wake")) if stage is None else stage
+        ask = parse(m, home_repo() if home is None else home, stage,
                     remedy.project_members() if members is None else members)
-        res = post(ask, msg_id, gh=gh, token_of=token_of)
+        # Accepted: the host stages this finding's opening no more (the
+        # ledger, rolesvc.sh). Before the post: an answer GitHub keeps
+        # refusing is the engine's to retry, not the sentinel's to repeat.
+        (mark or services.mark_handed)("sentinel", "%s %s" % (ask["finding"], stage["findings"][ask["finding"]]))
+        res = post(ask, msg_id, gh=gh, token_of=token_of, boxes=boxes)
     except Retry as e:
         if retry is not None and attempt + 1 < MAX_ATTEMPTS:
             retry(attempt + 1)

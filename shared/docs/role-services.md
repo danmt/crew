@@ -607,15 +607,21 @@ tree, the login, the KillMode fallback, the backoff and give-up, `retire` and
   tree at `/opt/crew` holds every service role's files, so installing for
   one role never removes another's.
 - **What it is handed:** the instruments' open findings
-  (`sentinel_pass`, run just before in the same host section) that no wake
-  has been handed yet. This is the box's `.seen-sentinel` rule: once per
-  opening, `<id> <since>`, recorded in `service/handed` only when a wake
-  ends 0. At most 8 findings go to one wake, and the rest wait for the next.
+  (`sentinel_pass`, run just before in the same host section) whose opening
+  (`<id> <since>`, the box's `.seen-sentinel` rule) no diagnosis has been
+  accepted for. The layer's ledger records an opening in `service/handed`
+  when the floor accepts its diagnosis, never from a wake's exit code. A
+  finding a wake left unanswered is staged again, and that wake counts as
+  failed for the backoff. At most 8 findings go to one wake, and the rest
+  wait for the next. A finding whose id the service could never name (not
+  `kind:subject`) is left out and said in the tick; it never stops the
+  service.
   Each finding's evidence is bounded: the last 40 duty-log lines, each cut
   to 300 characters, at most 8 sessions, and the instrument's own evidence
   to 2000 characters. It is staged as `findings.json`
-  (`{home, boxes, findings}`), and the host keeps its own copy as
-  `<sentinel fleet>/service/sentinel-staged.json`.
+  (`{home, wake, boxes, findings}`). The host keeps its own copy as
+  `<sentinel fleet>/service/sentinel-staged.json`, and a copy for each of
+  the last 24 wakes in `service/staged.d/<wake>.json`.
 - **The wake** takes no `--autonomy` (the sentinel never acts), and the wake
   refuses one. The evidence goes into the prompt on stdin. The server has no
   read tool.
@@ -636,22 +642,31 @@ tree, the login, the KillMode fallback, the backoff and give-up, `retire` and
       character;
     - more calls than findings staged.
 - **The message** is
-  `{"type": "diagnosis", "repo", "finding", "verdict", "remedy"?, "target"?, "summary", "body"}`.
+  `{"type": "diagnosis", "repo", "wake", "finding", "verdict", "remedy"?, "target"?, "summary", "body"}`.
   The bus takes it only from the sentinel's service stream. A stream's role
   is the one *this floor* switched on for that box and user
   (`services.roles_for`): the mechanic fleet's floor gives a sentinel stream
   no role, and the reverse.
 - **The engine** (`fleet-floor/server/floor/diagnosis.py`) checks each
-  message again against the host's copy and the rosters read now, then acts
-  as its App:
+  message again against the host's copy **of the wake the message names**
+  (so a retry, or a floor restart, after the next wake loses nothing) and
+  the rosters read now. It marks the finding's opening handed, then acts as
+  its App:
   - It opens `diagnosis: <finding>`, labelled `diagnosis` and the verdict.
   - Or it updates the open one **the App itself opened** (its exact bot
-    login, a Bot): the body is rewritten, because the mechanic reads the
-    body, and the verdict label is swapped. An issue anyone else opened
-    under that title is never touched, and the App opens its own.
-  - A diagnosis already labelled `remedied` gets the new diagnosis as a
-    comment, with its body and labels kept. A remedy approved on what it
-    said is not changed under it.
+    login, a Bot) **or a sentinel box opened** as its own login (the
+    store's `.identity` of a box on the sentinel fleet's roster). So
+    switching the service on takes over the box's issue and never leaves a
+    second beside it: the mechanic sees one issue per finding. The body is
+    rewritten, because the mechanic reads the body, and the verdict label
+    is swapped. An issue anyone else opened under that title is never
+    touched, and the App opens its own.
+  - An older message never overwrites a newer one: the marker names the
+    message, and message ids carry the time they were written.
+  - A diagnosis labelled `remedied` gets the new diagnosis as a comment,
+    with its body and labels kept. A remedy approved on what it said is not
+    changed under it. One that is `remedied` and `done` (the host ran or
+    refused its remedy) is finished: the next diagnosis is a new issue.
   - The sentinel's words are fenced. The post ends with
     `<!-- crew-diagnosis <id> -->`, never `crew-remedy`, so `remedy_pass`
     never reads an action out of a diagnosis.

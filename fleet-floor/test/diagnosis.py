@@ -72,14 +72,22 @@ def t(name, want, got):
 
 APP = "crew-engine[bot]"
 FID = "silent:b1"
-STAGE = {"home": "acme/home", "findings": {FID, "limited:b2"}, "boxes": {"b1", "b2", "s1", "gone"}}
+STAGE = {"home": "acme/home", "findings": {FID: "2026-12-11T09:00:00Z", "limited:b2": "2026-12-11T09:30:00Z"},
+         "boxes": {"b1", "b2", "s1", "gone"}}
+WAKE = "20261211T090000Z-42"
+
+
+def mid(n, hh="10"):
+    """A message id as the server writes it: its time first."""
+    return "20261211T%s00%02d.000001.1.ab" % (hh, n)
 MEMBERS = {"b1": "site", "b2": "site"}
 KEY = "hostbox/crew-svc-sentinel-host"
 
 
 def msg(**kw):
     m = {"type": "diagnosis", "repo": "acme/home", "finding": FID, "verdict": "needs-action", "remedy": "restart",
-         "target": "b1", "summary": "b1 has not ticked for 40 minutes", "body": "its duty log stops at 09:20; ruled out a limit"}
+         "target": "b1", "summary": "b1 has not ticked for 40 minutes", "body": "its duty log stops at 09:20; ruled out a limit",
+         "wake": WAKE}
     m.update(kw)
     return {k: v for k, v in m.items() if v is not None}
 
@@ -305,27 +313,104 @@ try:
         got = e.kind
     t("no-app-is-an-error", "error", got)
 
+    # The App takes over the sentinel box's own diagnosis (its login, a User):
+    # switching the service on never leaves two issues for one finding.
+    gh = GH([issue(7, "diagnosis: silent:b1", login="sent-bot", typ="User")])
+    res = diagnosis.post(ask, "m7", gh=gh, token_of=token, boxes={"sent-bot"})
+    t("updates-the-sentinel-box-s-own", ("updated", 7, 1), (res["how"], res["issue"], len(gh.issues)))
+    t("...its-body-the-app-s-now", True, gh.get(7)["body"].endswith("<!-- crew-diagnosis m7 -->"))
+    gh = GH([issue(7, "diagnosis: silent:b1", login="sent-bot", typ="User")])
+    t("...but-not-when-it-is-not-a-sentinel-box-s", "opened",
+      diagnosis.post(ask, "m7", gh=gh, token_of=token, boxes={"other-bot"})["how"])
+    conn = store.connect(os.environ["CREW_FLOOR_STORE"])
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO state_files (box, name, content) VALUES (?,?,?)", ("s1", ".identity", "Sent-Bot\n"))
+        conn.execute("INSERT OR REPLACE INTO state_files (box, name, content) VALUES (?,?,?)", ("b1", ".identity", "builder-bot\n"))
+    conn.close()
+    t("the-sentinel-boxes-logins-from-the-store", {"sent-bot"}, diagnosis.box_logins())
+
+    # A remedy that ran or was refused (remedied and done) is finished: the
+    # next diagnosis is a new issue the mechanic sees, never a comment on it.
+    gh = GH([issue(8, "diagnosis: silent:b1", labels=("diagnosis", "needs-action", "remedied", "done"))])
+    res = diagnosis.post(ask, "m8", gh=gh, token_of=token, boxes=set())
+    t("a-finished-one-gets-a-new-issue", ("opened", 2, "old"), (res["how"], len(gh.issues), gh.get(8)["body"]))
+
+    # An older message (a retry that waited) never overwrites a newer one.
+    gh = GH([issue(9, "diagnosis: silent:b1", body="new\n\n<!-- crew-diagnosis %s -->" % mid(30, "11"))])
+    res = diagnosis.post(na, mid(1), gh=gh, token_of=token, boxes=set())
+    t("an-older-message-is-not-written-over-a-newer", ("superseded", True, 0),
+      (res["how"], gh.get(9)["body"].startswith("new"), len(gh.writes())))
+    res = diagnosis.post(na, mid(31, "11"), gh=gh, token_of=token, boxes=set())
+    t("...a-newer-one-is", ("updated", True), (res["how"], gh.get(9)["body"].endswith(mid(31, "11") + " -->")))
+
+    # The listing is read past its first page.
+    many = [issue(200 + i, "diagnosis: other:x%d" % i) for i in range(150)] + [issue(5, "diagnosis: silent:b1")]
+    gh = GH(many)
+    res = diagnosis.post(na, "m9", gh=gh, token_of=token, boxes=set())
+    t("the-listing-is-read-past-page-one", ("updated", 5, 151), (res["how"], res["issue"], len(gh.issues)))
+    t("...two-pages-read", 2, len([c for c in gh.calls if c[0] == "GET" and c[1] == "/repos/acme/home/issues"]))
+
+    # The marker counts only at the end of the body.
+    t("carries-only-at-the-end", (True, False, True),
+      (diagnosis.carries({"body": "x\n<!-- crew-diagnosis m1 -->"}, "m1"),
+       diagnosis.carries({"body": "<!-- crew-diagnosis m1 -->\nmore"}, "m1"),
+       diagnosis.carries({"body": "x\r\n<!-- crew-diagnosis m1 -->\r\n"}, "m1")))
+
     # --- the service: handle, the outcome once, the hook, recover -----------------
     path = os.environ["CREW_FLOOR_STORE"]
     gh = GH()
-    res = diagnosis.handle("hostbox/crew-svc-sentinel-host", "h1", msg(), path=path, home="acme/home", stage=STAGE,
+    res = diagnosis.handle("hostbox/crew-svc-sentinel-host", mid(1), msg(), path=path, home="acme/home", stage=STAGE,
                            members=MEMBERS, gh=gh, token_of=token)
     t("handle-posts", "posted", res["outcome"])
-    t("handle-answers-once", None, diagnosis.handle("hostbox/crew-svc-sentinel-host", "h1", msg(), path=path,
+    t("handle-answers-once", None, diagnosis.handle("hostbox/crew-svc-sentinel-host", mid(1), msg(), path=path,
                                                     home="acme/home", stage=STAGE, members=MEMBERS, gh=gh,
                                                     token_of=token))
-    res = diagnosis.handle(KEY, "h2", msg(finding="held-long:b1"), path=path, home="acme/home", stage=STAGE,
+    res = diagnosis.handle(KEY, mid(2), msg(finding="held-long:b1"), path=path, home="acme/home", stage=STAGE,
                            members=MEMBERS, gh=GH(), token_of=token)
     t("handle-refuses-an-unstaged-finding", "refused", res["outcome"])
     t("handle-with-no-staging-on-the-host-refuses", "refused",
-      diagnosis.handle(KEY, "h3", msg(), path=path, home="acme/home", members=MEMBERS, gh=GH(),
+      diagnosis.handle(KEY, mid(3), msg(), path=path, home="acme/home", members=MEMBERS, gh=GH(),
                        token_of=token)["outcome"])
     later = []
-    res = diagnosis.handle(KEY, "h4", msg(), path=path, home="acme/home", stage=STAGE, members=MEMBERS,
+    res = diagnosis.handle(KEY, mid(4), msg(), path=path, home="acme/home", stage=STAGE, members=MEMBERS,
                            gh=GH(fail={("GET", "/repos/acme/home/issues"): 502}), token_of=token,
                            retry=lambda a: later.append(a))
     t("a-5xx-is-asked-again", ("retrying", [1]), (res["outcome"], later))
-    t("...and-nothing-recorded-meanwhile", False, diagnosis.rerun.answered(KEY, "h4", path, kind=diagnosis.OUTCOME))
+    # Accepted is handed (the ledger): marked before the post, never when refused.
+    marks = []
+    diagnosis.handle(KEY, mid(7), msg(), path=path, home="acme/home", stage=STAGE, members=MEMBERS, gh=GH(),
+                     token_of=token, mark=lambda r, k: marks.append((r, k)))
+    diagnosis.handle(KEY, mid(8), msg(finding="held-long:b1"), path=path, home="acme/home", stage=STAGE,
+                     members=MEMBERS, gh=GH(), token_of=token, mark=lambda r, k: marks.append((r, k)))
+    t("an-accepted-diagnosis-marks-its-opening-handed", [("sentinel", "silent:b1 2026-12-11T09:00:00Z")], marks)
+    t("...the-real-ledger", True, services.mark_handed("sentinel", "silent:b1 2026-12-11T09:00:00Z")
+      if os.makedirs(os.path.join(SENT, "service"), exist_ok=True) is None else False)
+    t("a-message-id-the-server-never-writes-is-refused", "refused",
+      diagnosis.handle(KEY, "h9", msg(), path=path, home="acme/home", stage=STAGE, members=MEMBERS, gh=GH(),
+                       token_of=token)["outcome"])
+    t("a-message-from-the-future-is-refused", "refused",
+      diagnosis.handle(KEY, "29991231T000000.000001.1.ab", msg(), path=path, home="acme/home", stage=STAGE,
+                       members=MEMBERS, gh=GH(), token_of=token)["outcome"])
+    # Checked against ITS wake's staging, kept by the host: a later wake
+    # restaged (sentinel-staged.json without the finding) loses nothing.
+    sd = os.path.join(SENT, "service", "staged.d")
+    os.makedirs(sd, exist_ok=True)
+    with open(os.path.join(sd, WAKE + ".json"), "w") as f:
+        json.dump({"home": "acme/home", "wake": WAKE, "boxes": ["b1", "b2"],
+                   "findings": [{"id": FID, "since": "2026-12-11T09:00:00Z"}]}, f)
+    with open(os.path.join(SENT, "service", "sentinel-staged.json"), "w") as f:
+        json.dump({"home": "acme/home", "wake": "20261211T100000Z-7", "boxes": [], "findings": []}, f)
+    t("staged-by-its-wake", {FID: "2026-12-11T09:00:00Z"}, diagnosis.staged(WAKE)["findings"])
+    res = diagnosis.handle(KEY, mid(9), msg(), path=path, home="acme/home", members=MEMBERS, gh=GH(),
+                           token_of=token, mark=lambda r, k: None)
+    t("a-diagnosis-after-the-next-wake-is-checked-against-its-own", "posted", res["outcome"])
+    t("a-wake-the-host-never-kept-is-refused", "refused",
+      diagnosis.handle(KEY, mid(10), msg(wake="20261211T080000Z-1"), path=path, home="acme/home", members=MEMBERS,
+                       gh=GH(), token_of=token)["outcome"])
+    t("a-wake-that-is-no-id-is-refused", "refused",
+      diagnosis.handle(KEY, mid(11), msg(wake="../../x"), path=path, home="acme/home", members=MEMBERS,
+                       gh=GH(), token_of=token)["outcome"])
+    t("...and-nothing-recorded-meanwhile", False, diagnosis.rerun.answered(KEY, mid(4), path, kind=diagnosis.OUTCOME))
 
     class Asks:
         def __init__(self):
@@ -336,8 +421,8 @@ try:
             return True
 
     a = Asks()
-    t("the-hook-takes-a-diagnosis", True, diagnosis.on_message(KEY, "diagnosis", msg(), "h5", asks=a))
-    t("the-hook-leaves-a-remedy", False, diagnosis.on_message(KEY, "remedy", msg(), "h6", asks=a))
+    t("the-hook-takes-a-diagnosis", True, diagnosis.on_message(KEY, "diagnosis", msg(), mid(5), asks=a))
+    t("the-hook-leaves-a-remedy", False, diagnosis.on_message(KEY, "remedy", msg(), mid(6), asks=a))
     t("the-hook-queued-one", 1, len(a.jobs))
 
     # recover: an accepted diagnosis with no outcome is queued again.
@@ -345,13 +430,13 @@ try:
     with conn:
         conn.execute("INSERT INTO events (at, kind, box, type, verdict, msg_id, payload) VALUES (?,?,?,?,?,?,?)",
                      (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "bus-message", KEY, "diagnosis",
-                      "accepted", "r1", json.dumps(msg())))
+                      "accepted", mid(21), json.dumps(msg())))
         conn.execute("INSERT INTO events (at, kind, box, type, verdict, msg_id, payload) VALUES (?,?,?,?,?,?,?)",
-                     ("2020-01-01T00:00:00Z", "bus-message", KEY, "diagnosis", "accepted", "r2", json.dumps(msg())))
+                     ("2020-01-01T00:00:00Z", "bus-message", KEY, "diagnosis", "accepted", mid(22), json.dumps(msg())))
     conn.close()
     a = Asks()
     t("recover-queues-the-unanswered", 1, diagnosis.recover(asks=a, path=path))
-    t("recover-answers-a-stale-one-error", True, diagnosis.rerun.answered(KEY, "r2", path, kind=diagnosis.OUTCOME))
+    t("recover-answers-a-stale-one-error", True, diagnosis.rerun.answered(KEY, mid(22), path, kind=diagnosis.OUTCOME))
 
     # --- Needs you: the sentinel service's give-up, and Dismiss retrying it -------
     from floor import queue
