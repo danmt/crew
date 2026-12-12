@@ -798,7 +798,7 @@ CMDS=(
   "init^[config-dir] | --fleet <id> [--repo <owner/repo>]^Scaffold a new operator fleet definition, or a new empty fleet in the index^cmd_init"
   "box^rm <box> [--logout] [--yes]^Discharge a member: unhire it, stop it, delete its box and everything belonging to it but its history^cmd_box"
   "fleet^rm <id> [--chair] [--yes]^Delete an empty fleet: its roster, registries, store and journals; a host chair needs --chair, last built first^cmd_fleet"
-  "mirror^[status] | sync | feed <box>^The host copy of the fleet's repository (HOST_MIRROR=1): where it is and how fresh, fetch it now, or feed a member's replica now^cmd_mirror"
+  "mirror^[status] | sync | feed [--force] <box>^The host copy of the fleet's repository (HOST_MIRROR=1): where it is and how fresh, fetch it now, or feed a member's replica now (--force: past its seed cap and its wait)^cmd_mirror"
   "queue^[--json] | reject <planner|mechanic|sentinel> <ref> [--reason <text>] | answer <box>:<id> (--option <id> | --text <words>)^Needs you: what waits on the operator, the operator's no to a proposal, a remedy or a finding, and the answer to an ask^cmd_queue"
   "profiles^^List the role and agent profiles this crew resolves^cmd_profiles"
   "help^[<command>]^This help, or 'crew help <command>' for one command^cmd_help"
@@ -3075,6 +3075,8 @@ hire_box() {
     fi
   fi
   echo "hiring $name  (role=$role agent=$agent crew@$want)"
+  # The host copy's counts for it (#1024): a box hired again starts over.
+  mirror_box_reset "$name"
   # D5's mark, BEFORE the install that invalidates the checkpoint (#589). Here
   # and not only in cmd_upgrade: this is the route `crew up` takes for every
   # roster box, and an engine that moves by it is no less past the checkpoint
@@ -8907,6 +8909,7 @@ box_rm_forget() {
     rm -f -- "$f"
   done
   rm -f -- "$CONFIG_DIR/store/logout/$b".*
+  mirror_box_reset "$b"
   intent_clear "$b"
   echo "  $b: its overrides, pool records, intent and staging cleared — its sessions and spend stay in the store"
 }
@@ -8994,12 +8997,14 @@ cmd_mirror() {
       done < <(mirror_repos)
       return "$rc" ;;
     feed)
+      local force=0
+      [ "${1:-}" != --force ] || { force=1; shift; }
       [ "$#" -eq 1 ] || usage_error "usage: $(synopsis_of mirror)"
       grep -qxF -- "$1" <<<"$(roster_names)" || die "mirror feed: $1 is not on this fleet's roster"
       need_box
       while IFS= read -r repo; do
         [ -n "$repo" ] || continue
-        mirror_feed "$1" "$repo" || rc=1
+        MIRROR_FORCE="$force" mirror_feed "$1" "$repo" || rc=1
       done < <(mirror_repos)
       return "$rc" ;;
     *) usage_error "usage: $(synopsis_of mirror)" ;;

@@ -111,7 +111,7 @@ ensure_checkout() {
     replica="$(checkout_replica "$repo")"
     if ! git -C "$replica" rev-parse -q --verify HEAD >/dev/null 2>&1; then
       _checkout_report "$state" "mirror-unfed:$repo" \
-        "checkout: $repo is read through the host's copy (HOST_MIRROR=1) and this box has no replica of it yet — waiting for the host's first feed"
+        "checkout: $repo is read through the host's copy (HOST_MIRROR=1) and this box has no replica of it yet — waiting for the host's first feed (never GitHub; a box the host cannot feed is the sentinel's mirror-unfed, in Needs you)"
       return 1
     fi
   fi

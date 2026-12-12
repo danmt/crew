@@ -27,7 +27,8 @@ source "$(dirname "$0")/lib.sh"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-unset CREW_CONFIG_DIR CREW_EXPECT_OPERATOR_CONFIG GH_TOKEN GITHUB_TOKEN
+unset CREW_CONFIG_DIR CREW_EXPECT_OPERATOR_CONFIG
+unset GH_TOKEN GITHUB_TOKEN
 export XDG_CONFIG_HOME="$TMP/xdg-empty"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$TMP/gitconfig"
@@ -276,9 +277,14 @@ t checkout-unfed-no-clone none "$(co unfed-dir)"
 t checkout-unfed-no-github 0 "$(co unfed-gh)"
 t checkout-unfed-said yes "$(grep -q 'waiting for the host' "$TMP/checkout.log" && echo yes || echo no)"
 
-# 9b. Upkeep: the copy repacked by its sync, the replica by its feed.
+# 9b. Upkeep: the copy repacked by its own step (round 3: never by a sync
+# or in a feed's path), the replica by its feed.
 MIRROR_GC_S=0
+rm -f "$COPY.gc"
 within 120 mirror_sync acme/app 2>/dev/null
+t r3-sync-does-not-repack absent "$([ -e "$COPY.gc" ] && echo present || echo absent)"
+within 120 mirror_gc acme/app 2>/dev/null
+t r3-gc-own-step present "$([ -e "$COPY.gc" ] && echo present || echo absent)"
 t gc-copy-packed "count: 0 packs: 1" "$(git -C "$COPY" count-objects -v | awk '$1 == "count:" || $1 == "packs:"' | paste -sd' ' -)"
 MIRROR_GC_S=86400
 t gc-replica-packs-before yes "$(n="$(find "$(replica b1 acme/app)/objects/pack" -name '*.pack' | wc -l)"; [ "$n" -gt 1 ] && echo yes || echo "no: $n")"
@@ -392,7 +398,7 @@ cat >"\$HOME/got.\$(date +%s%N)"
 exit 3
 H3
 chmod +x "$STUB_BOXES"/h?.recv
-MIRROR_EXEC_S=2
+MIRROR_EXEC_S=2 MIRROR_TIPS_S=2
 start="$(date +%s)"
 out="$(within 120 mirror_feed h1 acme/app 2>&1)"; rc=$?
 t hostile-hang-fails 1 "$rc"
@@ -422,8 +428,146 @@ printf '1 %s\n' "$wait" >"$COPY.backoff/h3"
 within 120 mirror_feed h3 acme/app >/dev/null 2>&1
 read -r _ wait <"$COPY.backoff/h3"
 t hostile-backoff-doubles "$((MIRROR_BACKOFF_S * 2))" "$wait"
-MIRROR_EXEC_S=300
+MIRROR_EXEC_S=300 MIRROR_TIPS_S=30
 rm -f "$STUB_BOXES"/h?.recv
+
+
+# --- Round 3 (#1027 review at 1913ce4) -----------------------------------------
+# A seed as the copy stands, so a seeded box needs no delta after it.
+MIRROR_SEED_MAX_S=0 mirror_seed acme/app "$COPY"
+# F7: no login shell for the mirror's execs either.
+: >"$STUB_BOXES/exec.log"
+within 60 mirror_feed b1 acme/app >/dev/null 2>&1
+t r3-exec-no-login-shell 0 "$(grep -c -- ' -lc ' "$STUB_BOXES/exec.log")"
+t r3-exec-noprofile-norc yes "$(grep -q -- 'bash --noprofile --norc -c' "$STUB_BOXES/exec.log" && echo yes || echo no)"
+
+# F3: a box that names a tip the copy never held (a made-up replica) is a
+# seed request — the cached seed, counted, capped — never a whole-repository
+# delta every tick.
+seed_size() { stat -c %s "$(readlink -f "$COPY.seed")/bundle"; }
+fake_recv() { # BOX TIP — a box that claims TIP and takes every feed (rc 0)
+  cat >"$STUB_BOXES/$1.recv" <<R
+#!/usr/bin/env bash
+if [ "\$1" = --tips ]; then echo "$2 refs/heads/old"; exit 0; fi
+n=\$(wc -c); echo "\$n" >>"$STUB_BOXES/$1.bytes"; exit 0
+R
+  chmod +x "$STUB_BOXES/$1.recv"
+}
+fake_recv f1 0123456789abcdef0123456789abcdef01234567
+for i in 1 2 3 4; do within 60 mirror_feed f1 acme/app >"$TMP/f1.$i" 2>&1; rm -f "$COPY.backoff/f1"; done
+t r3-f3-fake-tip-seeds-counted 2 "$(wc -l <"$COPY.seeds-sent/f1" 2>/dev/null || echo 0)"
+t r3-f3-fake-tip-capped yes "$(grep -q 'WARNING f1: asked for a whole seed' "$TMP/f1.3" && echo yes || echo "no: $(cat "$TMP/f1.3")")"
+t r3-f3-fake-tip-said-why yes "$(grep -q 'the copy knows none of its tips' "$TMP/f1.3" && echo yes || echo no)"
+t r3-f3-fake-tip-two-sends 2 "$(wc -l <"$STUB_BOXES/f1.bytes")"
+t r3-f3-fake-tip-at-most-seed-sized yes "$(awk -v max="$(( $(seed_size) + 4096 ))" '$1 > max {bad=1} END {print bad ? "no" : "yes"}' "$STUB_BOXES/f1.bytes")"
+# A stale replica (it names the root commit, which the copy holds) whose
+# delta is nearly the whole repository: the cached seed instead, counted.
+root="$(git -C "$COPY" rev-list --max-parents=0 main | head -1)"
+fake_recv f2 "$root"
+for i in 1 2 3 4; do MIRROR_DELTA_SEED_MIN=0 within 60 mirror_feed f2 acme/app >"$TMP/f2.$i" 2>&1; rm -f "$COPY.backoff/f2"; done
+t r3-f3-stale-seeds-counted 2 "$(wc -l <"$COPY.seeds-sent/f2" 2>/dev/null || echo 0)"
+t r3-f3-stale-capped yes "$(grep -q 'WARNING f2: asked for a whole seed' "$TMP/f2.3" && echo yes || echo "no: $(cat "$TMP/f2.3")")"
+t r3-f3-stale-at-most-seed-sized yes "$(awk -v max="$(( $(seed_size) + 4096 ))" '$1 > max {bad=1} END {print bad ? "no" : "yes"}' "$STUB_BOXES/f2.bytes")"
+# ...while a small delta past a known tip stays a delta.
+fake_recv f3 "$(git -C "$COPY" rev-parse main~1)"
+within 60 mirror_feed f3 acme/app >/dev/null 2>&1
+t r3-f3-known-tip-is-a-delta absent "$([ -e "$COPY.seeds-sent/f3" ] && echo present || echo absent)"
+
+# F4: a seed counts once the box took it: a box not ready twice is fed on
+# the third try, not locked out.
+cat >"$STUB_BOXES/l1.recv" <<R
+#!/usr/bin/env bash
+if [ "\$1" != --tips ]; then
+  n=\$(cat "$STUB_BOXES/l1.fails" 2>/dev/null || echo 0)
+  if [ "\$n" -lt 2 ]; then echo \$((n+1)) >"$STUB_BOXES/l1.fails"; cat >/dev/null; echo "disk not ready" >&2; exit 1; fi
+fi
+exec "$SHARED/bin/crew-mirror-recv.sh" "\$@"
+R
+chmod +x "$STUB_BOXES/l1.recv"
+for i in 1 2 3; do within 60 mirror_feed l1 acme/app >"$TMP/l1.$i" 2>&1; echo "rc=$?" >>"$TMP/l1.$i"; rm -f "$COPY.backoff/l1"; done
+t r3-f4-not-ready-not-counted 1 "$(wc -l <"$COPY.seeds-sent/l1" 2>/dev/null || echo 0)"
+t r3-f4-third-try-fed "$(refs_of "$COPY")" "$(refs_of "$(replica l1 acme/app)")"
+t r3-f4-unfed-counted-then-cleared absent "$([ -e "$COPY.unfed/l1" ] && echo present || echo absent)"
+# --force: past the cap and the wait.
+_mirror_backoff_set "$COPY" f1
+t r3-f4-capped-box-refused 1 "$(within 60 mirror_feed f1 acme/app >/dev/null 2>&1; echo $?)"
+# The unfed count: failed feeds in a row; a feed that lands clears it.
+n=0; read -r n _ <"$COPY.unfed/f1"
+t r3-f4-unfed-counts-failures yes "$([ "$n" -ge 1 ] && echo yes || echo "no: $n")"
+before="$(wc -l <"$STUB_BOXES/f1.bytes")"
+MIRROR_FORCE=1 within 60 mirror_feed f1 acme/app >"$TMP/f1.force" 2>&1
+t r3-f4-force-sends-the-seed 1 "$(( $(wc -l <"$STUB_BOXES/f1.bytes") - before ))"
+t r3-f4-fed-clears-unfed absent "$([ -e "$COPY.unfed/f1" ] && echo present || echo absent)"
+# ...and the sentinel's finding from it.
+printf '6 %s\n' "$(date +%s)" >"$COPY.unfed/f1"
+find_out="$(cd "$ROOT/fleet-floor/server" && python3 -c '
+import json, sys
+from floor import sentinel
+f = sentinel.detect({"fleet-a": sys.argv[2]}, sys.argv[1], {})
+print(json.dumps([v for v in f.values() if v["kind"] == "mirror-unfed"]))' "$HOST_STATE_DIR" "$CONFIG_DIR")"
+t r3-f4-unfed-is-needs-you yes "$(jq -e '.[0].subject == "f1/acme/app" and .[0].needs_human and .[0].fleet == "fleet-a"' <<<"$find_out" >/dev/null && echo yes || echo "no: $find_out")"
+printf '5 %s\n' "$(date +%s)" >"$COPY.unfed/f1"
+find_out="$(cd "$ROOT/fleet-floor/server" && python3 -c '
+import json, sys
+from floor import mirror
+print(len(mirror.findings(sys.argv[1], {"fleet-a": "x"})))' "$HOST_STATE_DIR")"
+t r3-f4-unfed-below-tries-quiet 0 "$find_out"
+# box rm / hire: the box's counts start over.
+mirror_box_reset f1
+t r3-f4-reset-clears absent "$([ -e "$COPY.seeds-sent/f1" ] || [ -e "$COPY.backoff/f1" ] || [ -e "$COPY.unfed/f1" ] && echo present || echo absent)"
+t r3-f4-reset-keeps-others present "$([ -e "$COPY.seeds-sent/f2" ] && echo present || echo absent)"
+# A seed's send has a deadline of its own, past a delta's.
+cat >"$STUB_BOXES/d1.recv" <<R
+#!/usr/bin/env bash
+[ "\$1" = --tips ] && exit 0
+sleep 3; exec "$SHARED/bin/crew-mirror-recv.sh" "\$@"
+R
+chmod +x "$STUB_BOXES/d1.recv"
+out="$(MIRROR_EXEC_S=2 MIRROR_SEED_EXEC_S=20 within 60 mirror_feed d1 acme/app 2>&1)"
+t r3-f4-seed-deadline-own "$(refs_of "$COPY")" "$(refs_of "$(replica d1 acme/app)")"
+rm -f "$STUB_BOXES"/[fld]?.recv
+
+# F5: the tips call has a short deadline; a slow answer is a soft failure;
+# a box's tick has a budget.
+cat >"$STUB_BOXES/w1.recv" <<R
+#!/usr/bin/env bash
+[ "\$1" != --tips ] || sleep "\$(cat "$STUB_BOXES/w1.sleep")"
+exec "$SHARED/bin/crew-mirror-recv.sh" "\$@"
+R
+chmod +x "$STUB_BOXES/w1.recv"
+echo 30 >"$STUB_BOXES/w1.sleep"
+start="$(date +%s)"
+out="$(MIRROR_TIPS_S=2 within 60 mirror_feed w1 acme/app 2>&1)"; rc=$?
+t r3-f5-tips-deadline-fails 1 "$rc"
+t r3-f5-tips-deadline-bounded yes "$([ $(( $(date +%s) - start )) -lt 15 ] && echo yes || echo "no: $(( $(date +%s) - start ))s")"
+t r3-f5-tips-deadline-said yes "$(grep -q 'did not answer within 2s' <<<"$out" && echo yes || echo "no: $out")"
+rm -f "$COPY.backoff/w1"
+echo 3 >"$STUB_BOXES/w1.sleep"
+out="$(MIRROR_TIPS_S=5 within 60 mirror_feed w1 acme/app 2>&1)"; rc=$?
+t r3-f5-slow-still-fed 0 "$rc"
+t r3-f5-slow-said yes "$(grep -q 'answered slowly' <<<"$out" && echo yes || echo "no: $out")"
+t r3-f5-slow-waits yes "$([ "$(mirror_backoff_left "$COPY" w1)" -gt 0 ] && echo yes || echo no)"
+rm -f "$COPY.backoff/w1"
+echo 5 >"$STUB_BOXES/w1.sleep"
+start="$(date +%s)"
+out="$(MIRROR_BOX_BUDGET_S=1 within 60 mirror_feed_member w1 2>&1)"; rc=$?
+t r3-f5-budget-fails 1 "$rc"
+t r3-f5-budget-bounded yes "$([ $(( $(date +%s) - start )) -lt 4 ] && echo yes || echo "no: $(( $(date +%s) - start ))s")"
+rm -f "$STUB_BOXES/w1.recv" "$COPY.backoff/w1"
+
+# F7: the fetch has a deadline.
+mkdir -p "$TMP/slowgit"
+cat >"$TMP/slowgit/git" <<GW
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" != fetch ] || exec sleep 30; done
+exec "$(command -v git)" "\$@"
+GW
+chmod +x "$TMP/slowgit/git"
+start="$(date +%s)"
+# shellcheck disable=SC2031 # this PATH is meant for the one sync
+out="$(PATH="$TMP/slowgit:$PATH" MIRROR_FETCH_S=2 within 60 mirror_sync acme/app 2>&1)"; rc=$?
+t r3-f7-fetch-deadline-fails 1 "$rc"
+t r3-f7-fetch-deadline-bounded yes "$([ $(( $(date +%s) - start )) -lt 15 ] && echo yes || echo "no: $(( $(date +%s) - start ))s")"
 
 # The fleet is named, never guessed: no `default` copy.
 t fleet-default-refused 2 "$(FLEET_ID=default; mirror_path acme/app >/dev/null 2>&1; echo $?)"
@@ -440,6 +584,7 @@ MIRROR_FED=()
 : >"$STUB_BOXES/exec.log"
 mirror_pass 0 >"$TMP/pass.out" 2>&1
 t pass-feeds-running 1 "$(execs b1)"
+t r3-pass-keeps-fed-mark 1 "${MIRROR_FED[b1]:-unset}"
 t pass-skips-stopped 0 "$(execs b2)"
 rm -f "$STUB_BOXES/b2.down"
 mirror_feed_member b2 >/dev/null 2>&1
@@ -447,6 +592,55 @@ t wake-feeds-member "$(refs_of "$COPY")" "$(refs_of "$(replica b2 acme/app)")"
 before="$(execs b2)"
 mirror_feed_member b2 >/dev/null 2>&1
 t wake-feeds-once 0 "$(( $(execs b2) - before ))"
+
+# Round 3 F5/F6: the pass's budget, and round robin. b1 answers slowly; with
+# a 1 s budget the pass feeds b1 and leaves b2 first in line for the next.
+PASS_NEXT="$HOST_STATE_DIR/mirrors/fleet-a/pass.next"
+cat >"$STUB_BOXES/b1.recv" <<R
+#!/usr/bin/env bash
+[ "\$1" != --tips ] || sleep 2
+exec "$SHARED/bin/crew-mirror-recv.sh" "\$@"
+R
+chmod +x "$STUB_BOXES/b1.recv"
+MIRROR_FED=()
+: >"$STUB_BOXES/exec.log"
+start="$(date +%s)"
+MIRROR_PASS_BUDGET_S=1 within 60 mirror_pass 0 >"$TMP/pass.out" 2>&1
+t r3-f5-pass-budget-stops 0 "$(execs b2)"
+t r3-f5-pass-budget-said yes "$(grep -q 'for feeds are spent; b2 and 0 more are first in line' "$TMP/pass.out" && echo yes || echo "no: $(cat "$TMP/pass.out")")"
+t r3-f5-pass-budget-bounded yes "$([ $(( $(date +%s) - start )) -lt 15 ] && echo yes || echo "no: $(( $(date +%s) - start ))s")"
+t r3-f6-pass-next-kept b2 "$(cat "$PASS_NEXT" 2>/dev/null)"
+MIRROR_FED=()
+: >"$STUB_BOXES/exec.log"
+MIRROR_PASS_BUDGET_S=1 within 60 mirror_pass 0 >"$TMP/pass.out" 2>&1
+t r3-f6-pass-starts-where-it-stopped b2 "$(awk 'NR == 1 {print $1}' "$STUB_BOXES/exec.log")"
+rm -f "$STUB_BOXES/b1.recv"
+MIRROR_FED=()
+within 60 mirror_pass 0 >"$TMP/pass.out" 2>&1
+t r3-f6-pass-whole-clears-next absent "$([ -e "$PASS_NEXT" ] && echo present || echo absent)"
+# Fetches have the budget too.
+MIRROR_FED=()
+MIRROR_PASS_BUDGET_S=0 within 60 mirror_pass 0 >"$TMP/pass.out" 2>&1
+t r3-f5-fetch-budget-said yes "$(grep -q 'for fetches are spent; acme/app and the rest are fetched first' "$TMP/pass.out" && echo yes || echo "no: $(cat "$TMP/pass.out")")"
+rm -f "$PASS_NEXT"
+# One seed a pass: the second new box is put off — no wait, no unfed count —
+# and is first in line, and fed, the next tick.
+cp "$CONFIG_DIR/fleet.roster" "$TMP/roster.saved"
+printf 's1 claude builder\ns2 claude builder\n' >"$CONFIG_DIR/fleet.roster"
+MIRROR_FED=()
+within 120 mirror_pass 0 >"$TMP/pass.out" 2>&1
+t r3-f5-one-seed-a-pass-first-fed "$(refs_of "$COPY")" "$(refs_of "$(replica s1 acme/app)")"
+t r3-f5-one-seed-a-pass-second-put-off none "$(git -C "$(replica s2 acme/app)" rev-parse -q --verify HEAD 2>/dev/null || echo none)"
+t r3-f5-put-off-said yes "$(grep -q 's2: its seed of acme/app waits for the next tick' "$TMP/pass.out" && echo yes || echo "no: $(cat "$TMP/pass.out")")"
+t r3-f5-put-off-no-wait absent "$([ -e "$COPY.backoff/s2" ] && echo present || echo absent)"
+t r3-f5-put-off-not-unfed absent "$([ -e "$COPY.unfed/s2" ] && echo present || echo absent)"
+t r3-f6-put-off-first-next s2 "$(cat "$PASS_NEXT" 2>/dev/null)"
+MIRROR_FED=()
+: >"$STUB_BOXES/exec.log"
+within 120 mirror_pass 0 >"$TMP/pass.out" 2>&1
+t r3-f6-put-off-runs-first s2 "$(awk 'NR == 1 {print $1}' "$STUB_BOXES/exec.log")"
+t r3-f5-put-off-fed-next "$(refs_of "$COPY")" "$(refs_of "$(replica s2 acme/app)")"
+mv "$TMP/roster.saved" "$CONFIG_DIR/fleet.roster"
 sed -i '/^HOST_MIRROR=/d' "$CONFIG_DIR/fleet.conf"
 MIRROR_FED=()
 : >"$STUB_BOXES/exec.log"
@@ -464,6 +658,9 @@ t cli-tick-passes 1 "$(body_of tick_run | grep -c '^  mirror_pass "$dry"$')"
 t cli-fleet-rm-forgets 1 "$(body_of fleet_rm_run | grep -c '^  mirror_forget "$1"$')"
 t cli-verb-row 1 "$(grep -c '^  "mirror^.*^cmd_mirror"$' "$CLI")"
 out="$(CREW_CONFIG_DIR="$CONFIG_DIR" bash "$CLI" help mirror 2>&1)"
-t cli-help-mirror yes "$(grep -q 'crew mirror \[status\] | sync | feed <box>' <<<"$out" && echo yes || echo "no: $out")"
+t cli-help-mirror yes "$(grep -q 'crew mirror \[status\] | sync | feed \[--force\] <box>' <<<"$out" && echo yes || echo "no: $out")"
+t r3-cli-feed-force 1 "$(body_of cmd_mirror | grep -c 'MIRROR_FORCE="$force" mirror_feed "$1" "$repo"')"
+t r3-cli-box-rm-resets 1 "$(body_of box_rm_forget | grep -c '^  mirror_box_reset "$b"$')"
+t r3-cli-hire-resets 1 "$(body_of hire_box | grep -c '^  mirror_box_reset "$name"$')"
 
 suite_finish

@@ -50,6 +50,8 @@ Detectors, each from an incident the operator had to dig out by hand:
                         READY_CI_HOLD_HOURS (#981; .ci-alerts)
     ci-state-unwritable a box whose CI gate could not record its state, so its
                         grace and hold cap restart every tick (#981)
+    mirror-unfed        a box the host failed to feed its fleet's repository
+                        6 times in a row, HOST_MIRROR=1 (#1024; floor/mirror.py)
 """
 
 import json
@@ -64,7 +66,7 @@ SERVER = os.path.dirname(HERE)
 if SERVER not in sys.path:
     sys.path.insert(0, SERVER)
 
-from floor import backup, disk, maintain, store  # noqa: E402
+from floor import backup, disk, maintain, mirror, store  # noqa: E402
 
 DYING_MIN = 5
 SILENT_S = 15 * 60
@@ -289,6 +291,8 @@ def detect(fleets, state_dir, policy, now=None, was=None):
     for d in disk.sleep_findings(state_dir, now):
         flag(d["kind"], d["subject"], d["severity"], d["what"], d["evidence"], human=d.get("human", False))
     for m in maintain.findings(state_dir, fleets, now, was):
+        flag(m["kind"], m["subject"], m["severity"], m["what"], m["evidence"], m["fleet"], human=m["human"])
+    for m in mirror.findings(state_dir, fleets, now):
         flag(m["kind"], m["subject"], m["severity"], m["what"], m["evidence"], m["fleet"], human=m["human"])
     return found
 
