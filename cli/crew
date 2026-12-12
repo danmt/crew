@@ -364,7 +364,11 @@ fleet_repo_valid() { # VALUE
 # floor/fleetrepo.py value() is the same parser, line for line.
 fleet_repo_value() { # RHS
   local LC_ALL=C rhs="$1" out="" i=0 j n c c2 rest seg closed
-  while [[ "$rhs" == *[$' \t\r'] ]]; do rhs="${rhs%?}"; done
+  # Trailing blanks off, then one CR (a CRLF line); a blank left before that
+  # CR is a second word to the shell (`o/r \r`), so it is said.
+  while [[ "$rhs" == *[$' \t'] ]]; do rhs="${rhs%?}"; done
+  [[ "$rhs" != *$'\r' ]] || rhs="${rhs%?}"
+  if [[ "$rhs" == *[$' \t'] ]]; then printf '%s\n' "$rhs"; return 0; fi
   [ -n "$rhs" ] || return 0
   case "${rhs:0:1}" in ' '|$'\t') printf '%s\n' "$rhs"; return 0 ;; esac
   n=${#rhs}
@@ -405,14 +409,16 @@ fleet_repo_value() { # RHS
 }
 # fleet_repo_raw CONF — the last FLEET_REPO assignment in one fleet.conf, an
 # `export` one included (the shell sees it), as fleet_repo_value reads it.
-# Nothing when unset or set empty. Lines end at \n alone.
+# Nothing when unset or set empty. Lines end at \n alone; a NUL byte is read
+# as \001 (bash's read would drop it), so a value carrying one is invalid,
+# as it is to the floor.
 fleet_repo_raw() { # CONF
   local LC_ALL=C line last="" re=$'^[ \t]*(export[ \t]+)?FLEET_REPO=(.*)$'
   [ -r "$1" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     [[ "$line" =~ $re ]] || continue
     last="$(fleet_repo_value "${BASH_REMATCH[2]}")"
-  done <"$1"
+  done < <(tr '\000' '\001' <"$1" 2>/dev/null)
   [ -z "$last" ] || printf '%s\n' "$last"
 }
 # fleet_repo_in CONF / fleet_repo_of DIR / fleet_repo — the fleet's repository
@@ -8882,6 +8888,10 @@ fleet_repo_gate() { # VERB ARGS...
     *) return 0 ;;
   esac
   for a in "$@"; do [ "$a" != --dry-run ] || return 0; done
+  # `crew maintain` with no fleet named walks every fleet (the crew-maintain
+  # unit): the walk skips, and names, each fleet not settled; gating it on
+  # whichever fleet resolved first would silence maintenance host-wide.
+  if [ "$verb" = maintain ] && [ -z "$FLEET_ID" ] && [ -z "$CONFIG_DIR_GIVEN" ]; then return 0; fi
   if [ "$verb" = tick ] && [ "${CREW_SCHED_INTERNAL:-}" = 1 ]; then
     case "${1:-}" in --sleep|--evict|--hold) return 0 ;; esac
   fi
@@ -8910,7 +8920,7 @@ fleet_repo_hold_stamp() {
   printf '%s/fleet-repo-held/%s' "$HOST_STATE_DIR" "$(printf '%s' "$CONFIG_DIR" | cksum | cut -d' ' -f1)"
 }
 fleet_repo_hold() { # PROBLEM
-  local name _rest st intent actor id stamp
+  local name _rest st intent actor id stamp pstate
   id="$(this_fleet_id)"
   echo "fleet $id is held: its members are stopped until its repository is settled — $1" >&2
   while read -r name _rest; do
@@ -8924,6 +8934,12 @@ fleet_repo_hold() { # PROBLEM
         # finish it is the one refused, so it is finished here, as its own.
         actor="$(intent_line "$name" | awk '{print $3}')"
         CREW_ACTOR="${actor:-$FLEET_REPO_HOLD_ACTOR}" cmd_stop "$name" >&2 || true ;;
+      off-duty:running)
+        # An unhire under way is protective too: finished once idle, as the
+        # tick it stands in for would.
+        read -r pstate _ <<<"$(drain_probe "$name")"
+        if [ "$pstate" = idle ]; then unhire_finish "$name" >&2 || true
+        else echo "  $name: off duty — finishing the run it is in ($pstate); stopped once it is idle" >&2; fi ;;
       on-duty:*) : ;;
       *) echo "  $name: $intent by the operator — left as it is" >&2 ;;
     esac
@@ -8944,7 +8960,18 @@ fleet_repo_hold_lift() {
     [ -n "$name" ] || continue
     [ "$(intent_of "$name")" = stopped ] || continue
     [ "$(intent_line "$name" | awk '{print $3}')" = "$FLEET_REPO_HOLD_ACTOR" ] || continue
-    intent_clear "$name" && lifted="$lifted $name"
+    intent_clear "$name" || continue
+    lifted="$lifted $name"
+    # A box the hold commented but never stopped (its run had not ended) is
+    # still up: its crontab is made live again, as crew start would.
+    case "$(box_state "$name")" in
+      running)
+        if bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1; then
+          echo "  $name: its crontab is live again"
+        else
+          echo "  $name: on duty again, but its crontab could not be made live — crew start $name"
+        fi ;;
+    esac
   done < <(read_roster 2>/dev/null)
   [ -z "$lifted" ] || echo "  on duty again, the host's hold lifted:$lifted"
   [ -e "$stamp" ] || return 0
@@ -8964,30 +8991,17 @@ registry_scope_leftovers() { # DIR
   [ -z "$out" ] || printf '%s\n' "$out"
 }
 
-# fleet_repo_locked DIR CMD... — CMD under DIR/.config.lock, the lock every
-# writer of a fleet's definition takes (the floor's registry and #1015's
-# `crew config` take the same flock), waiting CREW_CONFIG_LOCK_WAIT_S (10). rc
-# 75, said, when another writer holds it past that. The lock file is created
-# when missing and opened read-only; its descriptor is closed for CMD
-# (`{fd}>&-`): bash keeps its own copy close-on-exec while CMD runs, so the
-# lock is held and no child CMD starts inherits it.
+# fleet_repo_locked DIR CMD... — CMD under the fleet's .config.lock
+# (fleetconf_with_lock: the one lock every writer of a fleet's definition
+# takes, the floor's too), its descriptor closed for CMD: bash keeps its own
+# copy close-on-exec while CMD runs, so the lock is held and no child CMD
+# starts inherits it.
 fleet_repo_locked() { # DIR CMD...
-  local dir="$1" fd rc=0
-  shift
-  { [ -e "$dir/.config.lock" ] || : >>"$dir/.config.lock"; } 2>/dev/null
-  exec {fd}<"$dir/.config.lock" || { echo "crew: cannot open $dir/.config.lock" >&2; return 1; }
-  if ! flock -w "${CREW_CONFIG_LOCK_WAIT_S:-10}" "$fd"; then
-    exec {fd}<&-
-    echo "crew: another change to this fleet's definition holds $dir/.config.lock — nothing written; try again" >&2
-    return 75
-  fi
-  "$@" {fd}<&- || rc=$?
-  exec {fd}<&-
-  return "$rc"
+  fleetconf_with_lock "$1" fleet_repo_unheld "${@:2}"
 }
-# The managed block `crew config` (#1015/#1022) keeps at the end of fleet.conf
-# begins at this line; nothing is written by hand below it.
-FLEET_CONF_MANAGED_MARK='# --- managed by crew config (do not edit below) ---'
+fleet_repo_unheld() { # CMD...
+  "$@" {FLEETCONF_LOCK_FD}<&-
+}
 # fleet_repo_write DIR REPO [NOTE] — set FLEET_REPO in DIR/fleet.conf, under
 # its lock: every FLEET_REPO line (an `export` one too) above the managed
 # block replaced by one, in the place of the first, every other line kept;
@@ -9001,8 +9015,10 @@ fleet_repo_write() { # DIR REPO [NOTE]
 }
 fleet_repo_write_locked() { # DIR REPO [NOTE]
   local conf="$1/fleet.conf" tmp rc=0
-  tmp="$(mktemp "$conf.XXXXXX")" || return 1
-  LC_ALL=C awk -v line="FLEET_REPO=$2" -v note="${3:-}" -v mark="$FLEET_CONF_MANAGED_MARK" '
+  # Beside the file a symlinked fleet.conf points to; installed there with its
+  # mode, owner and group, fsynced (fleetconf_install).
+  tmp="$(fleetconf_temp "$conf")" || return 1
+  LC_ALL=C awk -v line="FLEET_REPO=$2" -v note="${3:-}" -v mark="$FLEETCONF_MARK" '
     function put() { if (note != "") print "# " note " (#1014)."; print line; done = 1 }
     mark != "" && $0 == mark && !below { if (!done) put(); below = 1; print; next }
     /^[ \t]*(export[ \t]+)?FLEET_REPO=/ {
@@ -9016,8 +9032,7 @@ fleet_repo_write_locked() { # DIR REPO [NOTE]
     [ "$rc" -ne 3 ] || echo "crew: FLEET_REPO in $conf is set inside crew config's managed block — change it with crew config, not here; nothing written" >&2
     return 1
   fi
-  chmod --reference="$conf" "$tmp" 2>/dev/null || chmod 644 "$tmp"
-  mv -f "$tmp" "$conf"
+  fleetconf_install "$tmp" "$conf"
 }
 
 # confirm_typed WHAT NAME — a destructive verb's confirmation: --yes, or the
@@ -9195,7 +9210,7 @@ cmd_fleet() {
 # fleet is walked; --keep needs --fleet. Idempotent. The members the host
 # stopped for this fleet (fleet_repo_hold) are on duty again after it.
 fleet_migrate_repo() {
-  local keep="" widen_ok=0 id dir rc=0 legacy n raw kept dropped="" d f sel nsel nfleet widen="" moving=""
+  local keep="" widen_ok=0 id dir rc=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --keep) need_value "$@"; keep="$2"; shift 2 ;;
@@ -9217,6 +9232,20 @@ fleet_migrate_repo() {
     return "$rc"
   fi
   require_operator_config "crew fleet migrate-repo"
+  # Checked before the lock, so a refusal is said at once; checked again
+  # under it (fleet_migrate_apply), so nothing changed in between is written
+  # over.
+  fleet_migrate_plan "$keep" "$widen_ok"
+  fleet_repo_locked "$CONFIG_DIR" fleet_migrate_apply "$keep" "$widen_ok" ||
+    die "the migration of $CONFIG_DIR did not complete — see above"
+  fleet_repo_hold_lift
+  [ -z "$MIG_KEPT" ] || echo "the next staging (the tick's wake, crew upgrade) gives each member a work registry of that one repository"
+}
+# fleet_migrate_plan KEEP WIDEN_OK — every check of a migration, before any
+# write: dies with the refusal, or sets MIG_RAW MIG_KEPT MIG_LEGACY
+# MIG_DROPPED MIG_WIDEN MIG_MOVING for fleet_migrate_apply.
+fleet_migrate_plan() { # KEEP WIDEN_OK
+  local keep="$1" widen_ok="$2" legacy n raw kept dropped="" d f sel nsel nfleet widen="" moving=""
   legacy="$(fleet_legacy_entries "$CONFIG_DIR/repos.txt")"
   n=0; [ -z "$legacy" ] || n="$(wc -l <<<"$legacy" | tr -d ' ')"
   raw="$(fleet_repo_raw "$FLEET_CONF")"
@@ -9257,7 +9286,7 @@ fleet_migrate_repo() {
     [ "$sel" = "$kept" ] || widen="$widen
     $(basename "$f" .txt): worked $(paste -sd' ' - <<<"${sel:-}" | sed 's/^$/nothing/') (repos.d) — would work ${kept:-nothing}"
   done
-  nfleet="$(registry_entries "$NOTIFY_REPOS_SEED" | sort -u)"
+  nfleet="$(fleet_legacy_entries "$NOTIFY_REPOS_SEED" | sort -u)"
   for f in "$CONFIG_DIR"/notify-repos.d/*.txt; do
     [ -f "$f" ] || continue
     nsel="$(fleet_legacy_entries "$f" | sort -u)"
@@ -9275,31 +9304,28 @@ fleet_migrate_repo() {
     [ ! -e "$CONFIG_DIR/$d.pre-1014" ] || die "$CONFIG_DIR/$d.pre-1014 already exists — move $CONFIG_DIR/$d aside by hand; nothing was changed"
     moving="$moving $d"
   done
-  # 4. The writes, under the fleet's lock.
-  fleet_repo_locked "$CONFIG_DIR" fleet_migrate_apply "$raw" "$kept" "$legacy" "$dropped" "$widen" "$moving" ||
-    die "the migration of $CONFIG_DIR did not complete — see above"
-  fleet_repo_hold_lift
-  [ -z "$kept" ] || echo "the next staging (the tick's wake, crew upgrade) gives each member a work registry of that one repository"
+  MIG_RAW="$raw" MIG_KEPT="$kept" MIG_LEGACY="$legacy" MIG_DROPPED="$dropped" MIG_WIDEN="$widen" MIG_MOVING="$moving"
 }
-# fleet_migrate_apply RAW KEPT LEGACY DROPPED WIDEN MOVING — the writes of a
-# checked migration, under the fleet's lock.
-fleet_migrate_apply() { # RAW KEPT LEGACY DROPPED WIDEN MOVING
+# fleet_migrate_apply KEEP WIDEN_OK — a migration's writes, under the fleet's
+# lock, from a plan made again under it.
+fleet_migrate_apply() { # KEEP WIDEN_OK
   local d
-  if [ -n "$1" ]; then
-    echo "FLEET_REPO=$1 already — nothing to move"
-  elif [ -z "$2" ]; then
+  fleet_migrate_plan "$1" "$2"
+  if [ -n "$MIG_RAW" ]; then
+    echo "FLEET_REPO=$MIG_RAW already — nothing to move"
+  elif [ -z "$MIG_KEPT" ]; then
     echo "no repository in repos.txt — this fleet names none (set FLEET_REPO in $FLEET_CONF)"
   else
-    fleet_repo_write_locked "$CONFIG_DIR" "$2" "the fleet's one repository, moved from repos.txt" || return 1
-    if [ -z "$4" ]; then echo "FLEET_REPO=$2 — moved from repos.txt"; else echo "FLEET_REPO=$2 — kept from repos.txt"; fi
+    fleet_repo_write_locked "$CONFIG_DIR" "$MIG_KEPT" "the fleet's one repository, moved from repos.txt" || return 1
+    if [ -z "$MIG_DROPPED" ]; then echo "FLEET_REPO=$MIG_KEPT — moved from repos.txt"; else echo "FLEET_REPO=$MIG_KEPT — kept from repos.txt"; fi
   fi
-  [ -z "$4" ] || echo "not this fleet's any more, each to a fleet of its own (crew init --fleet <id> --repo <owner/name>): $(paste -sd' ' - <<<"$4")"
-  [ -z "$3" ] || [ -z "$2" ] || migrate_repo_journal "$2" "$4"
-  if [ -n "$5" ]; then
-    echo "widened to the fleet's scope (--accept-widen):$5"
-    migrate_repo_widen_journal "$5"
+  [ -z "$MIG_DROPPED" ] || echo "not this fleet's any more, each to a fleet of its own (crew init --fleet <id> --repo <owner/name>): $(paste -sd' ' - <<<"$MIG_DROPPED")"
+  [ -z "$MIG_LEGACY" ] || [ -z "$MIG_KEPT" ] || migrate_repo_journal "$MIG_KEPT" "$MIG_DROPPED"
+  if [ -n "$MIG_WIDEN" ]; then
+    echo "widened to the fleet's scope (--accept-widen):$MIG_WIDEN"
+    migrate_repo_widen_journal "$MIG_WIDEN"
   fi
-  for d in $6; do
+  for d in $MIG_MOVING; do
     mv -- "$CONFIG_DIR/$d" "$CONFIG_DIR/$d.pre-1014" || return 1
     echo "kept $CONFIG_DIR/$d as $d.pre-1014 — it is no longer read"
   done

@@ -22,6 +22,10 @@ from floor.boxentry import box_exec
 from floor import intent as member_intent
 from floor.member import member_row, run_verb
 
+# The actor the host writes on the members it stops while a fleet's
+# repository is not settled (cli/crew FLEET_REPO_HOLD_ACTOR, #1014).
+HOST_HOLD_ACTOR = "host(#1014)"
+
 ACTION_TIMEOUT_S = int(os.environ.get("CREW_FLOOR_ACTION_TIMEOUT", "120"))
 # Fleet-wide controls share the host with evidence and heartbeat fan-outs.
 # Eight is a no-op for today's seven-member roster and a hard ceiling as the
@@ -722,7 +726,11 @@ def _do_command(fleet, body, actor=""):
                                       "out": "off duty — Hire puts it back"},)))
             elif verb == "start" and (st == "stopped" or held["intent"] == "stopped"):
                 tasks.append((member_task, (name,)))
-            elif verb == "down" and held["intent"] == "on-duty" or (verb == "down" and held["stopping"]):
+            elif verb == "down" and (held["intent"] == "on-duty" or held["stopping"]
+                                     or held["actor"] == HOST_HOLD_ACTOR):
+                # A stop the host made while a fleet's repository was not
+                # settled (#1014) is the host's to lift; the operator's Stop
+                # all takes it over, so the stop is theirs and stays.
                 tasks.append((member_task, (name,)))
             else:
                 tasks.append((done, ({"box": name, "ok": True,

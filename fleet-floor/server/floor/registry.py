@@ -50,7 +50,7 @@ import tempfile
 import threading
 import time
 
-from floor import CREW_ROOT, fleetrepo
+from floor import CREW_ROOT, conflock, fleetrepo
 from floor.ping import log, run
 from floor.roster import CONFIG_DIR
 
@@ -491,10 +491,11 @@ def _write_work(clean):
     """Set FLEET_REPO in fleet.conf to the one entry (or empty), as a line
     edit under the fleet's .config.lock — the flock the CLI's writers take —
     and the panel's in-process lock. Returns (added, removed); raises
-    fleetrepo.Busy when another writer holds the fleet's lock."""
+    conflock.Busy when another writer holds the fleet's lock."""
     from floor import panel
     before = fleet_entries("work")
-    with fleetrepo.config_lock(CONFIG_DIR), panel._LOCK:
+    # The panel's lock, then the fleet's: the order set_panel takes them in.
+    with panel._LOCK, conflock.fleet_lock(CONFIG_DIR):
         fleetrepo.write_locked(CONFIG_DIR, clean[0] if clean else "")
     return ([e for e in clean if e not in before],
             [e for e in before if e not in clean])
@@ -540,7 +541,7 @@ def set_fleet(kind, entries, actor=""):
                 added, removed = _rewrite(path, clean, base=None if own else source)
         except OSError as e:
             return None, _rewrite_refusal(path, e)
-        except (fleetrepo.Busy, fleetrepo.Managed) as e:
+        except (conflock.Busy, fleetrepo.Managed, UnicodeDecodeError) as e:
             return None, str(e)
         recorded, jerr = _journal(actor, "set-fleet:%s" % kind, path, None,
                                   clean, added, removed)

@@ -418,6 +418,13 @@ capture tick
 t unmigrated-not-woken 1 "$(grep -cxF '  mechanic service: fleet not migrated (repos.txt) — crew --fleet mechanic fleet migrate-repo — not woken' <<<"$OUT")"
 bash "$CLI" --fleet mechanic fleet migrate-repo >/dev/null 2>&1
 t unmigrated-migrated-again o/mech "$(registry_home)"
+# Its FLEET_REPO set, but a repos.txt naming another: the host holds the
+# fleet, so the service is not woken for it either (#1028 review M-c).
+printf 'o/other\n' >"$FLEETS/mechanic/repos.txt"
+reset
+capture tick
+t disagreeing-not-woken 1 "$(grep -c '^  mechanic service: .* works o/mech (FLEET_REPO), but its repos.txt still names o/other .* — not woken$' <<<"$OUT")"
+rm -f "$FLEETS/mechanic/repos.txt"
 
 # The service's box down: started first, like any member.
 echo stopped >"$STATE/crew-host.state"

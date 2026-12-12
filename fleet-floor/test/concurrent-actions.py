@@ -736,6 +736,30 @@ INFLIGHT.step("box-c", "", "message")
 assert INFLIGHT.snapshot()["boxes"]["box-c"]["step"] == "down", INFLIGHT.snapshot()
 INFLIGHT.release_box("box-c")
 
+# Stop all over a fleet the host holds (#1014): a member the host stopped is
+# stopped again by the operator, so the stop becomes theirs and the host's
+# lift leaves it; one the operator stopped already is left as it is.
+import re as _re
+_crew = open(os.path.join(os.path.dirname(HERE), "..", "cli", "crew"), encoding="utf-8").read()
+assert _re.search(r"^FLEET_REPO_HOLD_ACTOR='%s'$" % _re.escape(floor.HOST_HOLD_ACTOR), _crew, _re.M), \
+    "the floor's host-hold actor is not cli/crew's"
+_held = {
+    "box-a": {"intent": "stopped", "since": "t", "actor": floor.HOST_HOLD_ACTOR, "stopping": False, "logout": False},
+    "box-b": {"intent": "stopped", "since": "t", "actor": "dan", "stopping": False, "logout": False},
+    "box-c": {"intent": "on-duty", "since": "", "actor": "", "stopping": False, "logout": False},
+}
+_real_read = floor.member_intent.read
+floor.member_intent.read = lambda name, config_dir=None: _held[name]
+floor.read_roster = lambda: [{"box": n, "agent": "claude", "room": "builder"} for n in BOXES]
+floor.box_states = lambda: {"box-a": "stopped", "box-b": "stopped", "box-c": "running"}
+_stopped = []
+floor.member_row = lambda _fn, name, _body, _actor, _run: (_stopped.append(name) or {"box": name, "ok": True, "out": "stopped"})
+try:
+    floor.do_command(Fleet(), {"action": "stop-all"})
+finally:
+    floor.member_intent.read = _real_read
+assert sorted(_stopped) == ["box-a", "box-c"], ("Stop all did not take over the host's hold", _stopped)
+
 # Nothing above wrote into the shipped tree (round 11: a real pause marker
 # once landed under examples/store/ and was committed).
 assert not os.path.exists(os.path.join(os.path.dirname(HERE), "..", "examples", "store")), "a suite wrote into examples/"

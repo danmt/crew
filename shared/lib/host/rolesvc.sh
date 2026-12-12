@@ -632,7 +632,11 @@ svc_pass() {
   box="$(svc_box "$role" "$dir")"
   [ -n "$box" ] || return 0
   home="$(fleet_repo_of "$dir")"
-  [ -n "$home" ] || { echo "  $role service: $(fleet_repo_missing "$dir") — not woken"; return 0; }
+  # A chair fleet whose repository is not settled (#1014) is one the host
+  # holds: its service is not woken for it either, or the two would fight.
+  if [ -z "$home" ] || [ -n "$(fleet_repo_problem "$dir" "$dir/fleet.conf")" ]; then
+    echo "  $role service: $(fleet_repo_missing "$dir") — not woken"; return 0
+  fi
   sd="$(svc_state_dir "$dir")" || { echo "  $role service: cannot write $dir/service — not woken"; return 0; }
   local km
   km="$(svc_killmode_why)"

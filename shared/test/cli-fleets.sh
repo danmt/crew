@@ -47,7 +47,15 @@ case "$cmd" in
   info)
     case " $boxes " in *" $1 "*) printf '[{"name":"%s","status":"%s"}]\n' "$1" "$(state_of "$1")" ;; *) exit 1 ;; esac ;;
   start) echo running >"$CF_STATE/$1.state" ;;
-  exec) exit 1 ;;
+  exec)
+    # Unreachable, unless a test answers for the box (CF_EXEC_OK): then each
+    # command run in it is logged, the user read and the drain probe answered.
+    [ -n "${CF_EXEC_OK:-}" ] || exit 1
+    printf '%s\n---\n' "$*" >>"$CF_STATE/exec"
+    case "$*" in
+      */etc/passwd*) echo agent ;;
+      *.duty.lock*) echo "idle 0" ;;
+    esac ;;
   *) exit 0 ;;
 esac
 EOF
@@ -284,6 +292,11 @@ done <<'ROWS'
 FLEET_REPO=o/r\n|o/r
 FLEET_REPO=o/r\r\n|o/r
 FLEET_REPO=o/r \t\n|o/r
+FLEET_REPO=o/r \r\n|
+FLEET_REPO=o/r\t\r\n|
+FLEET_REPO=o/\x00r\n|
+FLEET_REPO=o/r\x00\n|
+FLEET_REPO=o/r\x00 \n|
 FLEET_REPO="o/r"\n|o/r
 FLEET_REPO='o/r'\n|o/r
 FLEET_REPO=""o/r""\n|o/r
@@ -372,6 +385,15 @@ capture --fleet mr tick
 t legacy-tick-again-refused 1 "$RC"
 t legacy-tick-alerts-once 1 "$(grep -c . "$TMP/alerts")"
 t legacy-tick-again-keeps-it-held "stopped host(#1014)" "$(awk '{print $1, $3}' "$FLEETS/mr/store/intent/mr-tri")"
+# An unhire under way is finished by the held tick, as by any (#1028 review
+# L-e): idle, the member is stopped and off duty.
+export CF_EXTRA_BOXES="mr-tri mr-op mr-un"
+printf 'mr-un claude builder\n' >>"$FLEETS/mr/fleet.roster"
+printf 'off-duty 2026-12-01T00:00:00Z dan stopping\n' >"$FLEETS/mr/store/intent/mr-un"
+: >"$STATE/calls"
+CF_EXEC_OK=1 capture --fleet mr tick
+t legacy-tick-finishes-an-unhire "1 off-duty -" "$RC $(awk '{print $1, ($4 == "" ? "-" : $4)}' "$FLEETS/mr/store/intent/mr-un")"
+t legacy-tick-unhire-stops-the-box 1 "$(grep -cx 'down mr-un' "$STATE/calls")"
 # Migrating: refused without --keep, and --keep must be one of them.
 capture --fleet mr fleet migrate-repo
 t migrate-several-refused-without-keep 1 "$RC"
@@ -402,7 +424,8 @@ rmdir "$FLEETS/mr/notify-repos.d.pre-1014"
 OUT="$(flock "$FLEETS/mr/.config.lock" env CREW_CONFIG_LOCK_WAIT_S=0 bash "$CLI" --fleet mr fleet migrate-repo --keep o/b --accept-widen 2>&1)"; RC=$?
 t migrate-waits-for-the-lock "1 1" "$RC $(grep -c "holds $FLEETS/mr/.config.lock — nothing written" <<<"$OUT")"
 t migrate-locked-out-writes-nothing "0 yes" "$(grep -c '^FLEET_REPO=o/' "$FLEETS/mr/fleet.conf") $([ -f "$FLEETS/mr/repos.txt" ] && echo yes || echo no)"
-capture --fleet mr fleet migrate-repo --keep o/b --accept-widen
+echo stopped >"$STATE/mr-un.state"; : >"$STATE/exec"
+CF_EXEC_OK=1 capture --fleet mr fleet migrate-repo --keep o/b --accept-widen
 t migrate-keep-exits-0 0 "$RC"
 t migrate-keep-sets-the-key 1 "$(grep -c '^FLEET_REPO=o/b$' "$FLEETS/mr/fleet.conf")"
 t migrate-keep-names-the-others 1 "$(grep -c 'each to a fleet of its own .*: o/a o/c$' <<<"$OUT")"
@@ -410,6 +433,9 @@ t migrate-keeps-everything-aside "no yes yes yes" "$([ -e "$FLEETS/mr/repos.txt"
 t migrate-is-journalled 1 "$(grep -c 'registry migrate-repo file=fleet.conf .* entries=o/b added=o/b removed=o/a,o/c$' "$FLEETS/mr/.registry-journal.log")"
 t migrate-widening-is-journalled 1 "$(grep -c 'registry migrate-repo:accept-widen file=fleet.conf .* members=mr-op,mr-tri$' "$FLEETS/mr/.registry-journal.log")"
 t migrate-lifts-the-hosts-hold no "$([ -e "$FLEETS/mr/store/intent/mr-tri" ] && echo yes || echo no)"
+# ...and the running box the hold commented has its crontab live again
+# (#1028 review M-a): the resume script run in it, and said.
+t migrate-lift-resumes-the-crontab "1 1" "$(grep -c -- '---RESUME_SH---' "$STATE/exec") $(grep -cx '  mr-tri: its crontab is live again' <<<"$OUT")"
 t migrate-keeps-the-operators-stop "stopped dan" "$(awk '{print $1, $3}' "$FLEETS/mr/store/intent/mr-op")"
 t migrate-clears-the-alert 1 "$(grep -c 'fleet mr: its repository is settled' "$TMP/alerts")"
 capture --fleet mr up --dry-run
@@ -428,7 +454,13 @@ t disagreeing-migrate-refused "1 1" "$RC $(grep -cF 'repos.txt is put aside only
 t disagreeing-migrate-writes-nothing yes "$([ -f "$FLEETS/dg/repos.txt" ] && echo yes || echo no)"
 capture --fleet dg fleet migrate-repo --keep o/x
 t disagreeing-keep-is-fleet-repo "1 1" "$RC $(grep -c 'this fleet already works o/a (FLEET_REPO in' <<<"$OUT")"
+# The fleet's notify list and a member's are read alike, an inline comment
+# and all (#1028 review L-a): a member notified what the fleet is is no
+# widening.
+printf 'o/n  # the main one\n' >"$FLEETS/dg/notify-repos.txt"
+mkdir -p "$FLEETS/dg/notify-repos.d"; printf 'o/n\n' >"$FLEETS/dg/notify-repos.d/dg-m.txt"
 capture --fleet dg fleet migrate-repo --keep o/a
+t disagreeing-notify-alike-is-no-widening 0 "$(grep -c 'notify-repos.d) — would be notified' <<<"$OUT")"
 t disagreeing-keep-puts-it-aside "0 no yes" "$RC $([ -e "$FLEETS/dg/repos.txt" ] && echo yes || echo no) $([ -f "$FLEETS/dg/repos.txt.pre-1014" ] && echo yes || echo no)"
 t disagreeing-keep-journals-the-drop 1 "$(grep -c 'entries=o/a added=o/a removed=o/x,o/y$' "$FLEETS/dg/.registry-journal.log")"
 capture init --fleet ag --repo o/g
@@ -454,6 +486,18 @@ t legacy-one-repo-hire-refused "1 1" "$RC $(grep -cxF "crew: hire refuses: $FLEE
 capture maintain --dry-run
 t maintain-walk-names-a-skipped-fleet 1 "$(grep -cxF "maintain: fleet ml skipped — fleet not migrated (repos.txt) — crew --fleet ml fleet migrate-repo" <<<"$OUT")"
 printf '# legacy\no/x\no/y\n' >"$FLEETS/one/repos.txt"
+# The crew-maintain unit's run (no fleet named) walks every fleet: it is not
+# refused for the index's first fleet being unsettled, and a real run names
+# what it skips as the dry run does (#1028 review H-a).
+mkdir -p "$CREW_HOST_STATE_DIR"
+capture init --fleet aa
+printf 'o/a\no/x\n' >"$FLEETS/aa/repos.txt"
+capture maintain
+t maintain-walk-is-not-gated "0 0" "$RC $(grep -c 'refuses' <<<"$OUT")"
+t maintain-walk-real-run-names-skipped-fleets "1 1 1" "$(grep -c '^maintain: fleet aa skipped — ' <<<"$OUT") $(grep -c '^maintain: fleet one skipped — ' <<<"$OUT") $(grep -c '^maintain: fleet ml skipped — ' <<<"$OUT")"
+rm -rf "$FLEETS/aa"
+capture --fleet one maintain
+t maintain-named-fleet-is-still-gated "1 1" "$RC $(grep -c '^crew: maintain refuses: ' <<<"$OUT")"
 capture fleet migrate-repo
 t migrate-walk-visits-every-fleet 1 "$(grep -c "^== fleet ml ($FLEETS/ml)$" <<<"$OUT")"
 t migrate-walk-moves-the-one-entry 1 "$(grep -c '^FLEET_REPO=o/m$' "$FLEETS/ml/fleet.conf")"
@@ -465,6 +509,27 @@ capture fleet migrate-repo --keep o/b
 t migrate-keep-needs-a-fleet 2 "$RC"
 capture --fleet ml status
 t migrated-one-repo-warns-nothing 0 "$(grep -c 'repos.txt\|repos.d\|names no repository' <<<"$OUT")"
+# The migration's checks are made again under the lock (#1028 review L-b):
+# a repos.txt changed while it waited is what it reads.
+capture init --fleet lb
+printf 'o/l\n' >"$FLEETS/lb/repos.txt"
+exec {cf_lfd}<>"$FLEETS/lb/.config.lock"; flock "$cf_lfd"
+CREW_CONFIG_LOCK_WAIT_S=30 bash "$CLI" --fleet lb fleet migrate-repo >"$TMP/lb.out" 2>&1 {cf_lfd}<&- &
+cf_lpid=$!
+sleep 2
+printf 'o/l\no/m\n' >"$FLEETS/lb/repos.txt"
+flock -u "$cf_lfd"; exec {cf_lfd}<&-
+wait "$cf_lpid"; RC=$?
+t migrate-rechecks-under-the-lock "1 1 0" "$RC $(grep -c 'this fleet works 2 repositories in repos.txt' "$TMP/lb.out") $(grep -c '^FLEET_REPO=o/' "$FLEETS/lb/fleet.conf")"
+# A symlinked fleet.conf is written where it points, the link kept, with
+# its mode (#1028 review L-c).
+printf 'o/l\n' >"$FLEETS/lb/repos.txt"
+mv "$FLEETS/lb/fleet.conf" "$TMP/lb-real.conf"; chmod 600 "$TMP/lb-real.conf"
+ln -s "$TMP/lb-real.conf" "$FLEETS/lb/fleet.conf"
+capture --fleet lb fleet migrate-repo
+t migrate-follows-a-symlinked-conf "0 link 1 600" "$RC $([ -L "$FLEETS/lb/fleet.conf" ] && echo link || echo file) $(grep -c '^FLEET_REPO=o/l$' "$TMP/lb-real.conf") $(stat -c %a "$TMP/lb-real.conf")"
+capture fleet rm lb --yes
+rm -f "$FLEETS/lb/fleet.conf" "$TMP/lb-real.conf"
 # A FLEET_REPO that is not one owner/name is refused and never read; the
 # shell's `export` form is read, and so are its writes.
 sed -i 's|^FLEET_REPO=o/m$|FLEET_REPO="o/m o/n"|' "$FLEETS/ml/fleet.conf"
@@ -476,8 +541,8 @@ t only-dots-fleet-repo-refused "1 1" "$RC $(grep -c 'FLEET_REPO=o/.. in .* is no
 sed -i 's|^FLEET_REPO=.*$|export FLEET_REPO=o/m|' "$FLEETS/ml/fleet.conf"
 capture --fleet ml up --dry-run
 t export-fleet-repo-is-read "0 0" "$RC $(grep -c 'FLEET_REPO\|repos.txt' <<<"$OUT")"
-cf_wfns="$(for cf_f in fleet_repo_valid fleet_repo_locked fleet_repo_write fleet_repo_write_locked; do sed -n "/^$cf_f() {/,/^}/p" "$CLI"; done)
-$(grep '^FLEET_CONF_MANAGED_MARK=' "$CLI")"
+cf_wfns="CREW_ROOT='$ROOT'; source '$ROOT/shared/lib/host/fleetconf.sh'
+$(for cf_f in fleet_repo_valid fleet_repo_locked fleet_repo_unheld fleet_repo_write fleet_repo_write_locked; do sed -n "/^$cf_f() {/,/^}/p" "$CLI"; done)"
 bash -c "die() { echo \"\$*\" >&2; exit 1; }; $cf_re; $cf_wfns"'; fleet_repo_write "$1" o/w' _ "$FLEETS/ml"
 t write-replaces-an-export-line "FLEET_REPO=o/w|0" "$(grep -E '^(export )?FLEET_REPO=' "$FLEETS/ml/fleet.conf" | paste -sd'|' -)|$(grep -c '^export FLEET_REPO' "$FLEETS/ml/fleet.conf")"
 # crew config's managed block (#1015/#1022) ends fleet.conf: a FLEET_REPO is
@@ -495,7 +560,7 @@ t write-refuses-a-managed-fleet-repo "1 1 # mine|$cf_mark|FLEET_REPO=o/managed" 
 # starts holds no descriptor of it.
 t lock-is-not-inherited-by-children 0 \
   "$(bash -c "$cf_wfns"'; fleet_repo_locked "$1" sh -c "ls -l /proc/\$\$/fd | grep -c config.lock"' _ "$FLEETS/ml")"
-rm -rf "$FLEETS/one" "$FLEETS/mr" "$FLEETS/ml" "$FLEETS/dg" "$FLEETS/ag"
+rm -rf "$FLEETS/one" "$FLEETS/mr" "$FLEETS/ml" "$FLEETS/dg" "$FLEETS/ag" "$FLEETS/lb"
 unset CF_EXTRA_BOXES
 
 suite_finish

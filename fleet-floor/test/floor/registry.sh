@@ -277,12 +277,20 @@ except F.Managed:
 printf 'FLEET_REPO=o/new\n' >"$FF_REG_ESC/fleet.conf"
 t "registry: ...under the fleet's lock, refusing while another writer holds it" "Busy|FLEET_REPO=o/new" \
   "$(flock "$FF_REG_ESC/.config.lock" env PYTHONPATH="$FLOOR/server" CREW_CONFIG_DIR="$FF_REG_ESC" CREW_CONFIG_LOCK_WAIT_S=0 python3 -c '
-import floor.fleetrepo as F, floor.registry as r
+import floor.conflock as C, floor.registry as r
 try:
     r._write_work(["o/other"]); print("WROTE")
-except F.Busy:
+except C.Busy:
     print("Busy")
 ')|$(grep '^FLEET_REPO=' "$FF_REG_ESC/fleet.conf")"
+# A symlinked fleet.conf is written where it points, the link kept, with its
+# mode (conflock.replace_file, #1028 review L-c).
+mv "$FF_REG_ESC/fleet.conf" "$TMP/reg-real.conf"; chmod 600 "$TMP/reg-real.conf"
+ln -s "$TMP/reg-real.conf" "$FF_REG_ESC/fleet.conf"
+PYTHONPATH="$FLOOR/server" CREW_CONFIG_DIR="$FF_REG_ESC" python3 -c 'import floor.registry as r; r._write_work(["o/linked"])'
+t "registry: ...through a symlinked fleet.conf, the link and the mode kept" "link|FLEET_REPO=o/linked|600" \
+  "$([ -L "$FF_REG_ESC/fleet.conf" ] && echo link || echo file)|$(grep '^FLEET_REPO=' "$TMP/reg-real.conf")|$(stat -c %a "$TMP/reg-real.conf")"
+rm -f "$FF_REG_ESC/fleet.conf"; mv "$TMP/reg-real.conf" "$FF_REG_ESC/fleet.conf"; chmod 644 "$FF_REG_ESC/fleet.conf"
 
 # THE ONE WINDOW THE PRECONDITION CANNOT CLOSE — the append failing AFTER the
 # registry has been replaced — has a defined outcome rather than a silence, and

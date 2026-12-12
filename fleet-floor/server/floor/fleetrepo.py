@@ -14,12 +14,10 @@ An invalid value names no repository: it is never handed to `gh` or staged.
 definition, so the floor and the CLI refuse one fleet the same way.
 """
 
-import contextlib
-import fcntl
 import os
 import re
-import tempfile
-import time
+
+from floor import conflock
 
 # The CLI's FLEET_REPO_RE; `valid` adds its not-only-dots name.
 RE_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
@@ -38,7 +36,13 @@ def value(rhs):
     """What the shell would assign from `FLEET_REPO=RHS`, as far as a
     repository can be spelled, or RHS itself when the shell would read it
     otherwise (never valid). The CLI's fleet_repo_value."""
-    rhs = rhs.rstrip(" \t\r")
+    # Trailing blanks off, then one CR (a CRLF line); a blank left before
+    # that CR is a second word to the shell (`o/r \r`), so it is said.
+    rhs = rhs.rstrip(" \t")
+    if rhs.endswith("\r"):
+        rhs = rhs[:-1]
+    if rhs[-1:] in (" ", "\t") and rhs:
+        return rhs
     if not rhs:
         return ""
     if rhs[0] in " \t":
@@ -93,9 +97,11 @@ def value(rhs):
 
 
 def _lines(path):
+    """The file's lines, split at \\n alone; a NUL read as \\x01, as the CLI
+    reads it (bash's read would drop it), so a value carrying one is invalid."""
     with open(path, "rb") as f:
         data = f.read()
-    return data.decode("utf-8", errors="replace").split("\n")
+    return data.replace(b"\x00", b"\x01").decode("utf-8", errors="replace").split("\n")
 
 
 def raw(conf):
@@ -201,44 +207,9 @@ def unmigrated(config_dir, flag=None):
     return p
 
 
-class Busy(Exception):
-    """Another writer held the fleet's .config.lock past the wait."""
-
-
-def _wait_s():
-    try:
-        return max(0.0, float(os.environ.get("CREW_CONFIG_LOCK_WAIT_S", "10")))
-    except ValueError:
-        return 10.0
-
-
-@contextlib.contextmanager
-def config_lock(config_dir):
-    """Hold `<config_dir>/.config.lock` — the flock the CLI's writers
-    (fleet_repo_locked) and #1015's config command take — or raise Busy. The
-    descriptor is not inheritable (PEP 446), so no child keeps the lock."""
-    path = os.path.join(config_dir, ".config.lock")
-    fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o644)
-    try:
-        deadline = time.monotonic() + _wait_s()
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise Busy("another change to this fleet's definition holds %s — nothing "
-                               "written; try again" % path)
-                time.sleep(0.05)
-        yield
-    finally:
-        os.close(fd)
-
-
-# The managed block the config command (#1015/#1022) keeps at the end of
-# fleet.conf begins at this line; nothing is written by hand below it.
-# (Spelled in two parts: the floor names no verb its CLI does not have yet.)
-MANAGED_MARK = b"# --- managed by crew " b"config (do not edit below) ---"
+# The managed block crew config keeps at the end of fleet.conf begins at
+# conflock.MARK; nothing is written by hand below it.
+MANAGED_MARK = conflock.MARK
 
 
 class Managed(ValueError):
@@ -246,61 +217,40 @@ class Managed(ValueError):
 
 
 def write_locked(config_dir, repo, note="the fleet's one repository"):
-    """Set FLEET_REPO in config_dir/fleet.conf (the caller holds the lock):
-    every FLEET_REPO line above the managed block, an `export` one too,
-    replaced by one in the place of the first, every other line kept byte for
-    byte; when there is none, inserted under NOTE just above the managed
-    block's mark, or at the end of a file without one. A FLEET_REPO inside
-    the managed block raises Managed: it is the config command's to change. The
-    CLI's fleet_repo_write_locked."""
+    """Set FLEET_REPO in config_dir/fleet.conf (the caller holds
+    conflock.fleet_lock): every FLEET_REPO line above the managed block, an
+    `export` one too, replaced by one in the place of the first, every other
+    line kept; when there is none, inserted under NOTE just above the managed
+    block's mark (conflock.above_mark), or at the end of a file without one. A
+    FLEET_REPO inside the managed block raises Managed: it is crew config's to
+    change. Written by conflock.replace_file. The CLI's
+    fleet_repo_write_locked."""
     if repo and not valid(repo):
         raise ValueError("FLEET_REPO is one owner/name repository, not %r" % repo)
     path = os.path.join(config_dir, "fleet.conf")
     try:
-        with open(path, "rb") as f:
+        with open(path, encoding="utf-8") as f:
             data = f.read()
     except FileNotFoundError:
-        data = b""
-    assign = re.compile(rb"^[ \t]*(?:export[ \t]+)?FLEET_REPO=")
-    line = ("FLEET_REPO=%s" % repo).encode()
-    parts = data.split(b"\n")
-    trailing = parts and parts[-1] == b""
-    if trailing:
+        data = ""
+    assign = re.compile(r"^[ \t]*(?:export[ \t]+)?FLEET_REPO=")
+    line = "FLEET_REPO=%s" % repo
+    parts = data.split("\n")
+    if parts and parts[-1] == "":
         parts = parts[:-1]
     out, done, below = [], False, False
-    put = [("# %s (#1014)." % note).encode(), line]
     for p in parts:
-        if p == MANAGED_MARK and not below:
-            if not done:
-                out.extend(put)
-                done = True
+        if p == MANAGED_MARK:
             below = True
-            out.append(p)
-            continue
-        if assign.match(p):
+        elif assign.match(p):
             if below:
                 raise Managed("FLEET_REPO in %s is set inside the managed block (#1015) — change it "
-                              "there, with the config command, not here; nothing written" % path)
+                              "there, with crew config, not here; nothing written" % path)
             if not done:
                 out.append(line)
             done = True
             continue
         out.append(p)
     if not done:
-        out.extend(put)
-    d = os.path.dirname(path) or "."
-    fd, tmp = tempfile.mkstemp(dir=d, prefix=".fleet.conf.")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(b"\n".join(out) + b"\n")
-        try:
-            os.chmod(tmp, os.stat(path).st_mode & 0o777)
-        except OSError:
-            os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+        out = conflock.above_mark(out, ["# %s (#1014)." % note, line])
+    conflock.replace_file(path, "\n".join(out) + "\n")
