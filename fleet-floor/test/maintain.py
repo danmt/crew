@@ -1026,7 +1026,7 @@ try:
         return "ran"
 
     logs = []
-    a = maintain.Asks(repos=lambda: ["acme/site"], run_item=fake, log=logs.append)
+    a = maintain.Asks(repos=lambda: ["acme/site"], run_item=fake, log=logs.append, types=("test-ask", "x"))
     t("ask-runs-the-named-item", True, a.from_message("b1", "test-ask", {"repo": "acme/site", "ref": "pr/12"}))
     time.sleep(0.2)
     a.from_message("b1", "test-ask", {"repo": "acme/site", "ref": "pr/12"})

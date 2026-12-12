@@ -418,7 +418,7 @@ try:
 
     # --- the accept hook ------------------------------------------------------------------------
     logs, passes = [], []
-    asks = maintain.Asks(repos=lambda: REPOS, run_item=lambda r, k, n: passes.append((r, k, n)) or "a pass",
+    asks = maintain.Asks(repos=lambda: REPOS, types=("note", "merge-approved"), run_item=lambda r, k, n: passes.append((r, k, n)) or "a pass",
                          log=logs.append)
     t("hook-not-ours", False, merge.on_message("k1", "rerun", ask, "x1", asks=asks))
     t("hook-needs-an-id", False, merge.on_message("k1", "merge-approved", ask, None, asks=asks))

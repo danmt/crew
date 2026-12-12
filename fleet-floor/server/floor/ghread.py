@@ -52,11 +52,18 @@ WHAT THE ENGINE DOES:
   2. Runs gh on the HOST as the member's OWN gh entry from the host's
      credential pool (#774, `creds=gh:<name>` on its roster line), never the
      App or the host's login, in an empty directory with an empty config
-     and a minimal environment, under a deadline and a size cap.
+     and a minimal environment, under a deadline and a size cap (MAX_OUT;
+     of its stderr, the first MAX_ERR bytes reach the box).
   3. On deliverers of their own (one per box at once, DELIVER_TIMEOUT_S),
      writes the answer back through the one door into the box
      (boxentry.box_exec, as the agent, no login shell):
-     `crew-gh.sh --deliver <id>`. A refusal is a bus reply instead.
+     `crew-gh.sh --deliver <id>`. A refusal is a bus reply instead, and
+     so is an answer that could not be delivered (the shim stops waiting).
+     The box's stdout and stderr are never read: a box that floods them
+     costs the floor nothing.
+  Turns: the box that used the pool least lately (USAGE_HALF_LIFE_S) runs
+  and is delivered to next. A box that stops (fleet.on_box_down) loses its
+  queued reads and answers.
 
 The bus keeps no payload for this type (bus.register_type payload=False):
 the log records that a member read, not what.
@@ -83,6 +90,10 @@ REQUIRED = ("body",)
 RUN_TIMEOUT_S = float(os.environ.get("CREW_GHREAD_TIMEOUT_S", "") or 60)
 DELIVER_TIMEOUT_S = 15
 MAX_OUT = 16 * 1024 * 1024
+# gh's stderr, as relayed to the box: its first MAX_ERR bytes, the rest read
+# and dropped (round 3, F2: a gh that floods stderr is neither held whole nor
+# killed for it). What the box's door prints on delivery is never read.
+MAX_ERR = 64 * 1024
 # gh runs on WORKERS threads, at most MAX_RUNNING per box; answers go into
 # the box on DELIVERERS threads of their own, at most one per box at once, so
 # a box whose door hangs holds one deliverer for DELIVER_TIMEOUT_S and no
@@ -94,6 +105,10 @@ DELIVER_BACKLOG = 2
 MAX_QUEUED = 16
 RATE_MAX = int(os.environ.get("CREW_GHREAD_RATE_MAX", "") or 300)
 RATE_WINDOW_S = 300.0
+# Turns go to the box that has used the pool least lately (seconds of gh and
+# of delivery, halving every USAGE_HALF_LIFE_S): a box that asks rarely is
+# answered next however many busy boxes keep the pool full (round 3, F6).
+USAGE_HALF_LIFE_S = 120.0
 
 RE_REPO = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 RE_LOGIN = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
@@ -528,6 +543,19 @@ def _read_capped(stream, cap, sink, over, proc):
         sink.append(chunk)
 
 
+def _read_head(stream, cap, sink):
+    """The first CAP bytes of STREAM into SINK; the rest read and dropped, so
+    the writer never blocks on a full pipe."""
+    held = 0
+    while True:
+        chunk = stream.read1(65536)
+        if not chunk:
+            return
+        if held < cap:
+            sink.append(chunk[:cap - held])
+            held += len(sink[-1])
+
+
 def run_gh(argv, token, timeout=None):
     """(rc, stdout bytes, stderr bytes) of gh ARGV, as TOKEN, in an empty
     directory with an empty gh config and nothing else of the host's
@@ -546,7 +574,7 @@ def run_gh(argv, token, timeout=None):
             return 127, b"", ("crew-gh: gh could not run on the host: %s\n" % e).encode()
         out, err, over = [], [], threading.Event()
         readers = [threading.Thread(target=_read_capped, args=(p.stdout, MAX_OUT, out, over, p), daemon=True),
-                   threading.Thread(target=_read_capped, args=(p.stderr, MAX_OUT, err, over, p), daemon=True)]
+                   threading.Thread(target=_read_head, args=(p.stderr, MAX_ERR, err), daemon=True)]
         for r in readers:
             r.start()
         try:
@@ -593,14 +621,15 @@ def deliver(box, msg_id, rc, out, err, command=None):
     """Write the answer into BOX through its door; True when it landed."""
     argv = (command or deliver_command)(box, msg_id)
     try:
+        # Neither stream is read: what the box writes is the box's (round 3,
+        # F2: a door that floods stderr was held in the floor's memory).
         p = subprocess.run(argv, input=frame(rc, out, err), stdout=subprocess.DEVNULL,
-                           stderr=subprocess.PIPE, timeout=DELIVER_TIMEOUT_S, start_new_session=True)
+                           stderr=subprocess.DEVNULL, timeout=DELIVER_TIMEOUT_S, start_new_session=True)
     except (OSError, subprocess.TimeoutExpired) as e:
-        bus._log("%s: the answer to %s could not be delivered: %s" % (box, msg_id, e))
+        bus._log("%s: the answer to %s could not be delivered: %s" % (box, msg_id, type(e).__name__))
         return False
     if p.returncode != 0:
-        bus._log("%s: the answer to %s was refused: %s" % (
-            box, msg_id, p.stderr.decode("utf-8", "replace").strip()[-200:]))
+        bus._log("%s: the answer to %s was refused (rc %d)" % (box, msg_id, p.returncode))
         return False
     return True
 
@@ -690,6 +719,7 @@ class Reads:
         self._running = collections.Counter()
         self._delivering = collections.Counter()
         self._seen = collections.defaultdict(collections.deque)
+        self._usage = {}                     # box -> (seconds used, as of when)
         self._cv = threading.Condition()
         self._clock = clock
         if start:
@@ -729,9 +759,48 @@ class Reads:
     def _backlog(self, box):
         return len(self._answers.get(box, ())) + self._delivering[box]
 
+    def usage(self, box, now=None):
+        """BOX's recent use of the pool, in seconds, halved every
+        USAGE_HALF_LIFE_S; the caller holds _cv."""
+        used, at = self._usage.get(box, (0.0, None))
+        if at is None:
+            return 0.0
+        now = self._clock() if now is None else now
+        return used * 0.5 ** (max(0.0, now - at) / USAGE_HALF_LIFE_S)
+
+    def charge(self, box, seconds):
+        with self._cv:
+            now = self._clock()
+            self._usage[box] = (self.usage(box, now) + max(0.0, seconds), now)
+            for b in [b for b, (u, at) in self._usage.items()
+                      if now - at > 20 * USAGE_HALF_LIFE_S]:
+                del self._usage[b]
+
+    def _least_used(self, boxes):
+        """BOXES (in turn order) sorted by use: the least used first, ties
+        in turn order."""
+        now = self._clock()
+        return sorted(boxes, key=lambda b: self.usage(b, now))
+
+    def forget(self, box):
+        """BOX stopped or was removed: its waiting reads and undelivered
+        answers are dropped, each refused (a run or a delivery already under
+        way ends on its own deadline)."""
+        with self._cv:
+            ids = [mid for mid, _ in self._queues.pop(box, ())] + [mid for mid, _ in self._answers.pop(box, ())]
+            self._cv.notify_all()
+        if ids:
+            bus._log("%s: stopped; %d gh-read(s) dropped" % (box, len(ids)))
+        # Each is refused (a bus reply, owed until the box reads its stream):
+        # a box that was only missed for a round stops waiting at once.
+        for mid in ids:
+            self._refuse_safely(box, mid, "this box stopped answering the floor; ask again")
+        return len(ids)
+
     def take(self):
-        """The next (box, id, msg) to run, in turn, or None; the caller holds _cv."""
-        for box in list(self._queues):
+        """The next (box, id, msg) to run, the least used box first, or None;
+        the caller holds _cv."""
+        for box in self._least_used(list(self._queues)):
             q = self._queues[box]
             if q and self._running[box] < MAX_RUNNING and self._backlog(box) < DELIVER_BACKLOG:
                 mid, msg = q.popleft()
@@ -744,8 +813,9 @@ class Reads:
         return None
 
     def take_answer(self):
-        """The next (box, id, answer) to deliver, one per box, in turn; the caller holds _cv."""
-        for box in list(self._answers):
+        """The next (box, id, answer) to deliver, one per box, the least
+        used first; the caller holds _cv."""
+        for box in self._least_used(list(self._answers)):
             q = self._answers[box]
             if q and not self._delivering[box]:
                 mid, ans = q.popleft()
@@ -784,11 +854,13 @@ class Reads:
                     job = self.take()
             box, mid, msg = job
             result = None
+            t0 = self._clock()
             try:
                 result = self._run(box, mid, msg)
             except Exception as e:                          # noqa: BLE001
                 result = ("refuse", "the host could not answer: %s" % type(e).__name__)
             finally:
+                self.charge(box, self._clock() - t0)
                 self.done(box, mid, result)
 
     def _deliverer(self):
@@ -799,12 +871,18 @@ class Reads:
                     self._cv.wait()
                     job = self.take_answer()
             box, mid, (rc, out, err) = job
+            ok = False
+            t0 = self._clock()
             try:
-                self._deliver(box, mid, rc, out, err)
+                ok = self._deliver(box, mid, rc, out, err) is not False
             except Exception as e:                          # noqa: BLE001
                 bus._log("%s: gh-read %s delivery failed: %s: %s" % (box, mid, type(e).__name__, e))
             finally:
+                self.charge(box, self._clock() - t0)
                 self.delivered(box)
+            if not ok:
+                # The shim stops waiting at once, not at its own deadline.
+                self._refuse_safely(box, mid, "the host's answer could not be written into this box")
 
 
 _reads = None
@@ -817,15 +895,25 @@ def register():
     bus.register_type(TYPE, ROLES, REQUIRED, check=check, payload=False)
 
 
+def pool():
+    """The floor process's one pool."""
+    global _reads
+    with _reads_lock:
+        if _reads is None:
+            _reads = Reads()
+    return _reads
+
+
+def on_box_down(box):
+    """fleet.on_box_down: a stopped or removed box's reads are dropped. The
+    pool is not started for it."""
+    if _reads is not None:
+        _reads.forget(box)
+
+
 def on_message(box, mtype, msg, msg_id=None, reads=None):
     """The bus's accept hook: answered on the pool, never on the stream's
     thread (a read can take seconds; the stream keeps acking)."""
-    global _reads
     if mtype != TYPE or not msg_id:
         return
-    if reads is None:
-        with _reads_lock:
-            if _reads is None:
-                _reads = Reads()
-        reads = _reads
-    reads.submit(box, msg_id, msg)
+    (reads or pool()).submit(box, msg_id, msg)

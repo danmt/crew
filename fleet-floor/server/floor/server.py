@@ -828,6 +828,8 @@ def serve(bind, port, user, password, interval):
                                                       merge.on_message,
                                                       ghread.on_message,
                                                       ask.on_message]).start().poke)
+            # A box that stops loses the reads it had waiting (#1024).
+            fleet.on_box_down.append(ghread.on_box_down)
             # Asks accepted before a restart and not yet answered; and
             # bus asks (#1016) stored but never admitted (no `open` reply).
             try:

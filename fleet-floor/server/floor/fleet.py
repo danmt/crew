@@ -90,6 +90,9 @@ class Fleet:
         # the round before did not (it was stopped, asleep or wedged): the
         # outbox bus drains a woken box first (#984).
         self.on_box_up = []
+        # ...and with a box's name when it answered the round before and does
+        # not now, or is gone (stopped, removed): #1024's reads drop its asks.
+        self.on_box_down = []
         self._last_ok = {}
 
     def agent_conf(self, agent):
@@ -369,6 +372,12 @@ class Fleet:
                         hook(name)
                     except Exception as e:                  # noqa: BLE001
                         log("ping: a box-up hook failed for %s: %s" % (name, e))
+        for name in sorted(n for n, ok in self._last_ok.items() if ok and not res.get(n, {}).get("ok")):
+            for hook in self.on_box_down:
+                try:
+                    hook(name)
+                except Exception as e:                      # noqa: BLE001
+                    log("ping: a box-down hook failed for %s: %s" % (name, e))
         self._last_ok = {n: bool(p["ok"]) for n, p in res.items()}
 
     def get(self):

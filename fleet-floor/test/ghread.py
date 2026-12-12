@@ -95,6 +95,12 @@ rec = {"argv": sys.argv[1:], "cwd": os.getcwd(), "cwd_entries": sorted(os.listdi
 with open(%r, "a") as f:
     f.write(json.dumps(rec) + "\\n")
 ctl = %r
+if os.path.exists(ctl + ".errflood"):
+    sys.stdout.write('{"ok": 1}\\n')
+    sys.stdout.flush()
+    sys.stderr.write("e" * int(open(ctl + ".errflood").read()))
+    sys.stderr.flush()
+    sys.exit(0)
 if os.path.exists(ctl + ".big"):
     sys.stdout.write("x" * int(open(ctl + ".big").read()))
     sys.stdout.flush()
@@ -354,6 +360,14 @@ try:
     ghread.MAX_OUT = old_max
     os.unlink(os.path.join(TMP, "gh.big"))
 
+    # Round 3 F2: gh's stderr reaches the box capped at MAX_ERR, the rest
+    # drained (gh is not blocked on a full pipe, nor killed for it).
+    open(os.path.join(TMP, "gh.errflood"), "w").write(str(4 * 1024 * 1024))
+    rc_, out_, err_ = ghread.run_gh(["api", "user"], "tok")
+    os.unlink(os.path.join(TMP, "gh.errflood"))
+    t("r3-f2-gh-stderr-capped", ghread.MAX_ERR, len(err_))
+    t("r3-f2-gh-stderr-flood-answer-kept", (0, b'{"ok": 1}\n'), (rc_, out_))
+
     with open(os.path.join(CONF, "fleet.conf"), "w") as f:
         f.write("HOST_MIRROR=0\n")
     n_before = sum(1 for _ in open(GHLOG))
@@ -489,6 +503,98 @@ try:
         _time.sleep(0.05)
     t("pool-worker-runs", True, ("b1", "live1") in ran)
 
+    # Round 3 F6: eight boxes keeping the pool full (gh 60 s, door hangs 15 s)
+    # do not hold a ninth's rare read past the shim's 120 s (scaled time).
+    def starve(nhostile, gh_s, dl_s, rounds=4, S=0.005):
+        t0 = _time.time()
+        done_at, lat = {}, []
+        hostile = ["H%d" % i for i in range(nhostile)]
+
+        def run(box, mid, m):
+            _time.sleep((gh_s if box in hostile else 1) * S)
+            return ("answer", 0, b"", b"")
+
+        def dl(box, mid, rc, out, err):
+            _time.sleep((dl_s if box in hostile else 0.5) * S)
+            done_at[mid] = (_time.time() - t0) / S
+        r = ghread.Reads(run=run, deliver_fn=dl, refuse=lambda *a: None)
+        stop = _th.Event()
+
+        def feeder(box):
+            i = 0
+            while not stop.is_set():
+                r.submit(box, "%s-%d" % (box, i), {})
+                i += 1
+                _time.sleep(0.5 * S)
+        for h in hostile:
+            _th.Thread(target=feeder, args=(h,), daemon=True).start()
+        _time.sleep(20 * S)
+        for k in range(rounds):
+            _time.sleep(37 * S)
+            mid = "C-%d" % k
+            sub = (_time.time() - t0) / S
+            r.submit("C", mid, {})
+            deadline = _time.time() + 600 * S
+            while mid not in done_at and _time.time() < deadline:
+                _time.sleep(S / 2)
+            lat.append(done_at.get(mid, 10 ** 6) - sub)
+        stop.set()
+        return max(lat)
+    worst = starve(8, 60, 15)
+    t("r3-f6-eight-slow-boxes-ninth-under-shim-timeout", True, worst < 120)
+
+    # Round 3 F7: an answer that could not be written into the box is a bus
+    # refusal at once (the shim stops waiting), not 120 s of silence.
+    failed = []
+    fail_pool = ghread.Reads(run=ok, deliver_fn=lambda *a: False,
+                             refuse=lambda box, mid, why: failed.append((box, mid, why)), workers=1, deliverers=1)
+    fail_pool.submit("b1", "dl1", msg)
+    for _ in range(100):
+        if failed:
+            break
+        _time.sleep(0.05)
+    t("r3-f7-undelivered-answer-is-refused", True, any(f[1] == "dl1" and "could not be written" in f[2] for f in failed))
+
+    # Round 3 F7: a box that stops loses its queued reads and answers.
+    gone_said = []
+    gone = ghread.Reads(run=ok, refuse=lambda box, mid, why: gone_said.append(mid), clock=lambda: now[0], start=False)
+    for i in range(3):
+        gone.submit("b9", "gq%d" % i, msg)
+    with gone._cv:
+        j = gone.take()
+    gone.done(j[0], j[1], ("answer", 0, b"", b""))
+    t("r3-f7-forget-drops-queued-and-answers", 3, gone.forget("b9"))
+    t("r3-f7-forget-refuses-each", ["gq1", "gq2", "gq0"], gone_said)
+    with gone._cv:
+        t("r3-f7-forgotten-box-runs-nothing", (None, None), (gone.take(), gone.take_answer()))
+    saved_pool = ghread._reads
+    ghread._reads = gone
+    gone.submit("b9", "gq9", msg)
+    try:
+        import types as _types
+        from floor import fleet as _fleet
+        fl = _types.SimpleNamespace(on_box_up=[], on_box_down=[ghread.on_box_down], _last_ok={})
+        _fleet.Fleet.notify_up(fl, {"b9": {"ok": True}})
+        t("r3-f7-box-up-keeps-reads", 1, len(gone._queues.get("b9", ())))
+        _fleet.Fleet.notify_up(fl, {})              # removed from the roster
+        t("r3-f7-box-down-drops-reads", 0, len(gone._queues.get("b9", ())))
+    finally:
+        ghread._reads = saved_pool
+
+    # Round 3 F2: a door that floods stderr costs the floor no memory.
+    import resource
+    saved_dl = ghread.DELIVER_TIMEOUT_S
+    ghread.DELIVER_TIMEOUT_S = 2
+    try:
+        flood_cmd = lambda box, mid: ["bash", "-c", "cat >/dev/null; exec yes " + "x" * 60 + " >&2"]  # noqa: E731
+        r0 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        okd = ghread.deliver("b", "m1", 0, b"x", b"", command=flood_cmd)
+        grew = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - r0) >> 10
+    finally:
+        ghread.DELIVER_TIMEOUT_S = saved_dl
+    t("r3-f2-stderr-flood-not-delivered", False, okd)
+    t("r3-f2-stderr-flood-memory-bounded", True, grew < 16)
+
     # The log keeps no gh-read payload (finding 5); other types keep theirs.
     store = os.path.join(TMP, "bus.sqlite")
     raw = json.dumps({"type": "gh-read", "body": json.dumps({"op": "user"})}).encode()
@@ -499,6 +605,15 @@ try:
     rows = dict(sqlite3.connect(store).execute("SELECT msg_id, payload FROM events WHERE kind='bus-message'").fetchall())
     t("finding5-gh-read-no-payload", None, rows.get("p1"))
     t("bus-other-types-keep-payload", True, bool(rows.get("p2")))
+    # Round 3 F7: a REJECTED gh-read keeps no payload either.
+    bad = json.dumps({"type": "gh-read", "body": json.dumps({"op": "rm -rf"})}).encode()
+    bus.collect("b1", "p3", bad, roles=["builder"], path=store)
+    rows = dict(sqlite3.connect(store).execute(
+        "SELECT msg_id, payload FROM events WHERE kind='bus-message'").fetchall())
+    verdicts = dict(sqlite3.connect(store).execute(
+        "SELECT msg_id, verdict FROM events WHERE kind='bus-message'").fetchall())
+    t("r3-rejected-gh-read-is-rejected", "rejected", verdicts.get("p3"))
+    t("r3-rejected-gh-read-no-payload", None, rows.get("p3"))
 
     # --- the hook -------------------------------------------------------------
     class Rec:
@@ -512,6 +627,28 @@ try:
     t("hook-ignores-other-types", [], r.got)
     ghread.on_message("b1", "gh-read", msg, "x2", reads=r)
     t("hook-queues-off-thread", ["x2"], r.got)
+
+    # Round 3 F1: an accepted gh-read is never an engine pass, even when the
+    # read pool refuses it (rate limit): the bus hands it to every hook.
+    from floor import maintain
+    passes = []
+
+    class Refusing:
+        def submit(self, *a):
+            return False
+    graw = json.dumps({"id": "m1", "type": "gh-read", "repo": "acme/app", "ref": "pr/12",
+                       "body": json.dumps({"op": "user"})}).encode()
+    t("r3-gh-read-with-repo-ref-is-accepted", "accepted", bus.judge(graw, ["builder"])[1])
+    a = maintain.Asks(repos=lambda: ["acme/app"], run_item=lambda r_, k, n: passes.append((r_, k, n)) or "ok",
+                      log=lambda m: None)
+    bus._accepted("b1", graw, [a.from_message,
+                               lambda b, ty, m, i: ghread.on_message(b, ty, m, i, reads=Refusing())], "m1")
+    a.drain(5)
+    t("r3-gh-read-runs-no-pass", [], passes)
+    t("r3-pass-types-is-an-allowlist", False, a.from_message("b1", "some-new-type", {"repo": "acme/app", "ref": "pr/1"}))
+    t("r3-gh-read-is-own-service", True, "gh-read" in maintain.OWN_SERVICE)
+    a2 = maintain.Asks(repos=lambda: ["acme/app"], run_item=lambda *x: "ok", log=lambda m: None, types=("gh-read",))
+    t("r3-gh-read-never-a-pass-even-listed", False, a2.from_message("b1", "gh-read", json.loads(graw), "m1"))
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 
