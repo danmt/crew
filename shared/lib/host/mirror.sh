@@ -30,9 +30,9 @@
 # THE CHANNEL (a git daemon on the host bridge cannot be reached: box's host
 # stack drops instance → host traffic). Two execs per feed, both host-run:
 #   1. `crew-mirror-recv.sh --tips <repo>` — the replica's refs;
-#   2. when they differ from the copy's: a manifest of every ref and a bundle
+#   2. when they differ from the copy's: a list of every ref and a bundle
 #      of only the objects the replica lacks, into `crew-mirror-recv.sh
-#      <repo>`, which verifies, unbundles and sets the refs to the manifest.
+#      <repo>`, which verifies, unbundles and sets the refs to that list.
 # A box that has nothing yet is sent the copy's SEED first (a whole bundle,
 # cached beside the copy and rebuilt daily), then the delta since the seed.
 # Nothing flows back: the box's stdout is the only thing the host reads, and
@@ -245,7 +245,7 @@ mirror_manifest() { # COPY — every ref the copy holds, `<sha> <ref>`, then `HE
   printf 'HEAD %s\n' "$(git -C "$1" symbolic-ref -q HEAD || echo -)"
 }
 
-# mirror_send BOX REPO MANIFEST BUNDLE — one feed into BOX's replica. BUNDLE
+# mirror_send BOX REPO REFLIST BUNDLE — one feed into BOX's replica. BUNDLE
 # may be empty (refs moved onto objects the replica holds, or only deleted).
 # rc 3 is the receiver's "objects missing".
 # mirror_box_in BOX ARGS… — box_in under MIRROR_EXEC_S, its stdout cut at
@@ -279,9 +279,9 @@ mirror_box_in() {
 }
 
 mirror_send() {
-  local box="$1" repo="$2" manifest="$3" bundle="$4" refs head bytes=0
-  refs="$(awk 'NF == 2 && $1 != "HEAD"' <<<"$manifest")"
-  head="$(awk '$1 == "HEAD" {print $2}' <<<"$manifest")"
+  local box="$1" repo="$2" reflist="$3" bundle="$4" refs head bytes=0
+  refs="$(awk 'NF == 2 && $1 != "HEAD"' <<<"$reflist")"
+  head="$(awk '$1 == "HEAD" {print $2}' <<<"$reflist")"
   [ -z "$bundle" ] || bytes="$(stat -c %s "$bundle")"
   {
     printf 'CREW-MIRROR 1 %s %s %s\n' "$(grep -c . <<<"$refs" || true)" "$bytes" "${head:--}"
