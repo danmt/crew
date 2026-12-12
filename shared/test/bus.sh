@@ -99,6 +99,20 @@ t post-refuses-an-oversized-message 2 "$(post_as b1 test-ping --body "$big" >/de
 t post-oversized-reaches-nothing "$before" "$(files_in "$D/outbox/new")"
 rm -f "$D/outbox/new/"*
 
+# --json (#1016): one JSON value, checked and bounded before anything is filed.
+jid="$(post_as b1 test-ping --json options='[{"id":"a"},{"id":"b"}]' --json n=3)"
+t post-json-carries-the-value-as-json 'array 2 number' \
+  "$(jq -r '"\(.options | type) \(.options | length) \(.n | type)"' "$D/outbox/new/$jid")"
+before="$(files_in "$D/outbox/new")"
+t post-json-refuses-what-is-not-json 2 "$(post_as b1 test-ping --json options='[1,' >/dev/null 2>&1; echo $?)"
+t post-json-refuses-two-values 2 "$(post_as b1 test-ping --json options='1 2' >/dev/null 2>&1; echo $?)"
+t post-json-refuses-an-empty-value 2 "$(post_as b1 test-ping --json options= >/dev/null 2>&1; echo $?)"
+t post-json-refuses-a-value-past-its-bound 2 \
+  "$(post_as b1 test-ping --json options="\"$(head -c 16400 /dev/zero | tr '\0' a)\"" >/dev/null 2>&1; echo $?)"
+t post-json-refuses-to-set-its-own-type 2 "$(post_as b1 test-ping --json type='"x"' >/dev/null 2>&1; echo $?)"
+t post-json-refusals-reach-nothing "$before" "$(files_in "$D/outbox/new")"
+rm -f "$D/outbox/new/"*
+
 # Atomic as observed: a reader racing 40 posts of a 50 KB body only ever finds
 # whole messages in new/.
 body="$(head -c 50000 /dev/zero | tr '\0' b)"
@@ -182,6 +196,39 @@ t authorised-role-is-accepted "accepted|r1|reviewer" "$(q "SELECT verdict, box, 
 t accepted-message-owes-no-reply 0 "$(q "SELECT COUNT(*) FROM bus_replies WHERE name='$ok_r.reply'")"
 t schema-required-field-is-enforced "rejected|'test-ping' requires ref" "$(q "SELECT verdict, reason FROM events WHERE msg_id='$miss'")"
 t registry-is-empty-at-launch 0 "$(python3 -c 'from floor import bus; print(len(bus.TYPES))')"
+
+# --- an ask (#1016): posted, open, answered while the box sleeps, read on wake --
+printf 'b1 claude builder\nr1 claude reviewer\nm1 claude maintainer\n' >"$CONF/fleet.roster"
+M="$(duty_of m1)"
+qa="$(post_as m1 ask --ref issue/12 --set context='Two slices claim it.' --set question='Which keeps it?' \
+  --json options='[{"id":"a","label":"Slice 3","consequence":"5 waits"},{"id":"b","label":"Slice 5","consequence":"3 redrafted"}]' \
+  --set recommended=a --set why='3 is half built.')"
+qb="$(post_as b1 ask --ref issue/12 --set context='c' --set question='q' \
+  --json options='[{"id":"a","label":"l","consequence":"c"},{"id":"b","label":"l","consequence":"c"}]' \
+  --set recommended=a --set why='w')"
+cat >"$TMP/askhook.py" <<'PY'
+from floor import ask
+ask.register()
+_init = bus.Bus.__init__
+def _with_hook(self, *a, **kw):
+    kw["on_accept"] = [ask.on_message]
+    _init(self, *a, **kw)
+bus.Bus.__init__ = _with_hook
+PY
+wait_bus m1,b1 "$M/inbox/new/$qa.reply" "$(cat "$TMP/askhook.py")"
+t ask-from-a-maintainer-is-accepted "accepted|m1|maintainer" "$(q "SELECT verdict, box, roles FROM events WHERE msg_id='$qa'")"
+t ask-the-member-is-told-it-is-open open "$(jq -r .outcome "$M/inbox/new/$qa.reply" 2>/dev/null)"
+t ask-from-a-builder-is-refused-with-a-reply rejected "$(jq -r .outcome "$D/inbox/new/$qb.reply" 2>/dev/null)"
+# The box is asleep (no watcher runs): the operator answers; it lands on wake.
+CREW_ACTOR=dan python3 -c 'import sys; from floor import queue; sys.exit(queue.main(["answer", "m1:" + sys.argv[1], "--text", "Neither; fold into 6."]))' "$qa" >/dev/null
+t ask-answered-while-asleep-is-owed-not-delivered "1|" \
+  "$(q "SELECT COUNT(*), COALESCE(MAX(delivered_at), '') FROM bus_replies WHERE box='m1' AND name='$qa.answer'")"
+wait_bus m1 "$M/inbox/new/$qa.answer"
+t ask-answer-lands-in-the-inbox-on-wake "$qa ask-answer dan Neither; fold into 6." \
+  "$(jq -r '"\(.re) \(.type) \(.by) \(.text)"' "$M/inbox/new/$qa.answer" 2>/dev/null)"
+t ask-answer-is-in-the-event-log "answered|dan" \
+  "$(q "SELECT verdict, json_extract(payload, '$.by') FROM events WHERE kind='ask-answer' AND msg_id='$qa'")"
+printf 'b1 claude builder\nr1 claude reviewer\n' >"$CONF/fleet.roster"
 
 # --- malformed bodies are rejected, not dropped ------------------------------
 printf 'not json\n' >"$D/outbox/new/manual.1"

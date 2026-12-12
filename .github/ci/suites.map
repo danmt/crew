@@ -58,6 +58,7 @@ shared/prompts/mechanic.txt	host-sched
 shared/prompts/mechanic-service.txt	services,builder,mechanic-service
 shared/prompts/plan.txt	host-sched
 shared/prompts/fragment-escalate.txt	triage,host-sched
+shared/prompts/fragment-ask.txt	triage,host-sched
 shared/prompts/*	builder,review,triage,hygiene,release
 shared/conf/fleet.defaults.conf	conf,model-prices,common/conf,boot-gate,vitals,credentials,host-tick,cli-fleets,reaper,review
 shared/conf/agents/*	conf,model-prices,common/conf,boot-gate,vitals,credentials,services,mechanic-service
@@ -106,6 +107,8 @@ fleet-floor/test/merge.py	maintain
 fleet-floor/server/floor/remedy.py	maintain,floor-no-browser,box-entry,cli-host
 fleet-floor/server/floor/services.py	maintain,bus,floor-no-browser,box-entry,cli-host
 fleet-floor/test/remedy.py	maintain
+fleet-floor/server/floor/ask.py	maintain,bus,floor-no-browser
+fleet-floor/test/ask.py	maintain
 shared/bin/crew-service-outbox-watch.py	bus
 fleet-floor/server/floor/releaseguard.py	maintain,floor-no-browser
 fleet-floor/test/releaseguard.py	maintain

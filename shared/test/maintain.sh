@@ -34,6 +34,11 @@ if out="$(python3 "$ROOT/fleet-floor/test/remedy.py" 2>&1)"; then r=ok; else r=F
 t remedy-suite ok "$r"
 t remedy-suite-ran-its-assertions 1 "$(grep -c '^remedy: passed [1-9][0-9]*, failed 0$' <<<"$out")"
 
+# --- the bus type ask (fleet-floor/server/floor/ask.py) ----------------------------
+if out="$(python3 "$ROOT/fleet-floor/test/ask.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
+t ask-suite ok "$r"
+t ask-suite-ran-its-assertions 1 "$(grep -c '^ask: passed [1-9][0-9]*, failed 0$' <<<"$out")"
+
 # --- the bus type merge-approved (fleet-floor/server/floor/merge.py) ---------------
 if out="$(python3 "$ROOT/fleet-floor/test/merge.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
 t merge-suite ok "$r"
@@ -116,10 +121,30 @@ t walk-registries-marks-each-fleet 1 "$(grep -c 'echo "@fleet \$id"' <<<"$walk_r
 t crew-sources-the-door 1 "$(grep -c '^source "\$CREW_ROOT/shared/lib/host/maintain.sh"$' "$ROOT/cli/crew")"
 t floor-hands-accepted-messages-to-the-runner 1 "$(grep -c 'bus.Bus(on_accept=\[maintain.asks().from_message,$' "$ROOT/fleet-floor/server/floor/server.py")"
 t floor-hands-rerun-asks-to-their-hook 1 "$(grep -c '^ *rerun.on_message,$' "$ROOT/fleet-floor/server/floor/server.py")"
-t floor-hands-merge-approvals-to-their-hook 1 "$(grep -c '^ *merge.on_message\]).start().poke)$' "$ROOT/fleet-floor/server/floor/server.py")"
+t floor-hands-merge-approvals-to-their-hook 1 "$(grep -c '^ *merge.on_message,$' "$ROOT/fleet-floor/server/floor/server.py")"
 t floor-registers-the-rerun-type 1 "$(grep -c '^ *rerun.register()$' "$ROOT/fleet-floor/server/floor/server.py")"
 t floor-registers-the-merge-approved-type 1 "$(grep -c '^ *merge.register()$' "$ROOT/fleet-floor/server/floor/server.py")"
 t floor-recovers-both-kinds-of-ask 1 "$(grep -c '^ *for kind in (rerun, merge):$' "$ROOT/fleet-floor/server/floor/server.py")"
+
+# --- an ask's expiry on the host tick (#1016, ask_pass) ---------------------------------
+eval "$(awk '/^ask_pass\(\) \{/,/^}/' "$ROOT/shared/lib/host/sched.sh")"
+AF="$TMP/askfleet"; mkdir -p "$AF/store"
+sched_fleets() { printf 'site\t%s\n' "$AF"; }
+# An ask stored when its expiry was still ahead, read now that it has passed.
+CREW_FLOOR_STORE="$AF/store/fleet.sqlite" PYTHONPATH="$ROOT/fleet-floor/server" python3 -c '
+import json
+from floor import bus
+m = {"type": "ask", "context": "c", "question": "q", "recommended": "a", "why": "w", "expires": "2020-01-01T00:00Z",
+     "default": "b", "options": [{"id": "a", "label": "A", "consequence": "x"}, {"id": "b", "label": "B", "consequence": "y"}]}
+bus.TYPES["ask"] = {"roles": {"maintainer"}, "required": (), "via": "box", "check": None}
+bus.collect("m1", "old1", json.dumps(m).encode(), roles=["maintainer"])'
+t ask-pass-dry-changes-nothing "  ask m1:old1: would default to b" "$(ask_pass 1)"
+t ask-pass-applies-the-default "  ask m1:old1: defaulted to b" "$(ask_pass 0)"
+t ask-pass-applies-it-once "" "$(ask_pass 0)"
+t ask-pass-with-no-store-is-silent "" "$(AF="$TMP/none" ask_pass 0)"
+t ask-pass-runs-on-the-walk-and-the-fleet-tick 2 "$(grep -cF -e 'remedy_pass "${2:-0}"; ask_pass "${2:-0}"; }' -e '    ask_pass "$dry"' "$ROOT/cli/crew")"
+t floor-registers-the-ask-type-and-its-hook "2 1" \
+  "$(grep -c '^ *ask.register()$\|^ *ask.on_message\]).start().poke)$' "$ROOT/fleet-floor/server/floor/server.py") $(grep -c 'services.bus(\[remedy.on_message, ask.on_message\])' "$ROOT/fleet-floor/server/floor/server.py")"
 
 t floor-starts-the-release-guard-watch 1 "$(grep -c '^ *releaseguard.Watch().start()$' "$ROOT/fleet-floor/server/floor/server.py")"
 

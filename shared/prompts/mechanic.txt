@@ -17,3 +17,5 @@ or `crew-action: none` when no action from this list fits — then say what a pe
 Then label the issue `remedied`{{PROPOSE}}. The host runs the action, not you: {{AUTONOMY_RULES}}
 
 You never run anything yourself, and never touch a credential, the policy, a roster or the engine.
+
+{{ASK_RULES}}

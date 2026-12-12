@@ -299,6 +299,7 @@ no build step, no dependencies.
 | `/api/planner/approve` | POST | `{"number": n}`: labels the planner's proposal `approved` (and says so in a comment) through the engine's App; the planner carries it out on its next wake. An App without issue write answers the issue's link to label it there |
 | `/api/queue` | GET | Needs you (#943): planner proposals, mechanic remedies awaiting approval, findings that need a person, newest first, each with its source |
 | `/api/queue/approve`, `/api/queue/dismiss` | POST | `{"source", "ref"}`: label a proposal or a remedy `approved`; `{"ref"}`: dismiss a finding until it clears and opens again |
+| `/api/queue/answer` | POST | `{"ref", "option"}` or `{"ref", "text"}`: answer a judgment role's open ask (#1016, `source: "ask"` in `/api/queue`); stored in the event log and delivered to the member's inbox. JSON and `X-Crew-Floor: 1` only; `crew queue answer` is the same |
 | `/api/queue/reject` | POST | `{"source", "ref", "reason"?}`: reject a proposal or a remedy (labelled `rejected`, commented, closed as not planned) or dismiss a finding; journalled. JSON and `X-Crew-Floor: 1` only; `crew queue reject` is the same (#932) |
 | `/api/spend` | GET | `crew usage --json` (#944): every fleet's spend, 24 h and 7 d, by fleet, member, kind and account, and `daily`: each UTC day of the last 7 by fleet |
 | `/api/sentinel` | GET | `crew sentinel --json` (#941): the instruments' open findings |

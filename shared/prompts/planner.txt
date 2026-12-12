@@ -14,3 +14,5 @@ For each item:
 - An escalation (an issue labelled `{{LABEL_CROSS_REPO}}` in a fleet's repository) is work that belongs elsewhere. Decide which repository owns it, file it there (or link the issue that already covers it), declare `Blocked by owner/repo#N` where one waits on the other, comment back on the escalation with the link, and remove `{{LABEL_CROSS_REPO}}` — unless your autonomy says to propose first, in which case propose, comment that you did, and leave the label.
 - An item in {{HOME}}: a request from the operator, a proposal they labelled `approved` (carry it out exactly as it was written, link what you made, close it), or a plan to keep current.
 Answer only these items; the daily pass reads the whole picture.
+
+{{ASK_RULES}}

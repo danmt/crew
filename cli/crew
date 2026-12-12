@@ -4271,7 +4271,7 @@ mechsvc_init_as() {
 }
 
 # The walk's host section: the host pass, then the sentinel over what it left.
-sched_then_sentinel() { sched_host_pass "$@"; sentinel_pass "${2:-0}"; mechsvc_pass "${2:-0}"; remedy_pass "${2:-0}"; }
+sched_then_sentinel() { sched_host_pass "$@"; sentinel_pass "${2:-0}"; mechsvc_pass "${2:-0}"; remedy_pass "${2:-0}"; ask_pass "${2:-0}"; }
 
 # crew sentinel — the sentinel chair (#941): its open findings, or init.
 cmd_sentinel() { command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew sentinel'"; chair_cmd sentinel "$@"; }
@@ -6319,6 +6319,7 @@ tick_run() { # DRY_RUN
     sentinel_pass "$dry"
     mechsvc_pass "$dry"
     remedy_pass "$dry"
+    ask_pass "$dry"
   fi
   echo "tick: started $started, woke $woke, held $held, stopped $stopped, vetoed $vetoed, nothing-for $quiet; running $running of $FLEET_MAX_RUNNING"
   return 0
