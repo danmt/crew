@@ -158,8 +158,8 @@ fleet = os.path.join(work, "data", "fleets", "drill")
 os.makedirs(os.path.join(fleet, "store"))
 os.makedirs(os.path.join(work, "data", "state", "sched"))
 os.makedirs(os.path.join(work, "etc"))
-for f in ("fleet.conf", "repos.txt"):
-    shutil.copy(os.path.join(examples, f), fleet)
+# One fleet, one repository (#1014): fleet.conf names it; there is no repos.txt.
+shutil.copy(os.path.join(examples, "fleet.conf"), fleet)
 db = sqlite3.connect(os.path.join(fleet, "store", "fleet.sqlite"))
 db.execute("PRAGMA journal_mode=WAL")
 db.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, body TEXT)")
