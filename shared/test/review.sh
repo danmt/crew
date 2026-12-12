@@ -626,6 +626,13 @@ t ready-ci-a-quoted-hash-is-not-a-comment no/false "$(d981_cover $'on:\n  push:\
 # An unknown workflow holds the head however green the rest is.
 t ready-ci-an-unknown-on-holds-the-head pending \
   "$(d981_rci "$(d981_ci "[$D981_GUARDS,$D981_READY_OK]")" "$(d981_wf_payload "checks.yml:$D981_REAL/checks.yml" "ci.yml:$D981_REAL/ci.yml" "$(d981_wf_text $'on: *t\n' 31)" | _ready_ci_files)")"
+# ...but only one that could be covered (ceremony e447a43): an unparseable
+# housekeeping, release, build or deploy workflow never holds; a ci one does.
+d981_unknown_in() { # category n -> the head's word beside one unknown workflow of that category
+  d981_rci "$(d981_ci "[$D981_GUARDS,$D981_READY_OK]")" "$(d981_wf_payload "checks.yml:$D981_REAL/checks.yml" "ci.yml:$D981_REAL/ci.yml" "$(d981_wf_text "# category: $1"$'\non: *t\n' "$2")" | _ready_ci_files)"
+}
+t ready-ci-an-unknown-non-ci-workflow-does-not-hold "green green green green pending" \
+  "$(d981_unknown_in housekeeping 61) $(d981_unknown_in release 62) $(d981_unknown_in build 63) $(d981_unknown_in deploy 64) $(d981_unknown_in ci 65)"
 # The directory's entries: .yml and .yaml files are workflows; anything else
 # is not read at all (a README naming pull_request covers nothing); a file
 # whose text did not come back is unknown.

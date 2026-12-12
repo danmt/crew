@@ -8,7 +8,8 @@
 # environment — runs the pre-push checks below before git sends anything.
 # The first is the builder's secrets gate (_wt_push_gate_hits in
 # duty-builder.sh): it reads everything the push would publish and, on a hit,
-# refuses the push. Nothing leaves the box, the tree and the commits stay
+# refuses the push. The last stops a push to a READY pull request (#981,
+# ready-push-check.sh). Nothing leaves the box, the tree and the commits stay
 # exactly as they were, the session is told what to fix (never the secret),
 # and a `PUSH REFUSED` line lands in duty.log, which the store ingests and the
 # sentinel raises as a `push-refused` finding until an operator dismisses it.
@@ -290,7 +291,28 @@ check_secrets() {
   return 1
 }
 
-PRE_PUSH_CHECKS=(check_own_refs check_secrets)
+# check_ready_pr — never push to a READY pull request (#981): a builder
+# returns its PR to draft first, with the command the refusal names. The rule is
+# ready-push-check.sh's; any non-zero exit of it blocks the push, its REFUSED
+# line the reason and the rest its advice. It fails open (a lookup it cannot
+# make, a remote that is not GitHub) and says so: those warnings reach the
+# session on a push that goes. Last, as it asks GitHub and sleeps before it
+# refuses: a secret is refused without either.
+check_ready_pr() {
+  local err rc
+  err="$(bash "$(dirname "$SELF")/ready-push-check.sh" "$@" 2>&1 >/dev/null)"; rc=$?
+  if [ "$rc" -eq 0 ]; then
+    [ -z "$err" ] || printf '%s\n' "$err" >&2
+    return 0
+  fi
+  err="$(sed -e 's/^ready-push-check: //' -e '/^nothing was pushed/d' <<<"$err")"
+  grep '^REFUSED: ' <<<"$err" | head -1 | sed 's/^REFUSED: //'
+  grep -v '^REFUSED: ' <<<"$err"
+  grep '^REFUSED: ' <<<"$err" | tail -n +2
+  return "$rc"
+}
+
+PRE_PUSH_CHECKS=(check_own_refs check_secrets check_ready_pr)
 
 for check in "${PRE_PUSH_CHECKS[@]}"; do
   out="$( ("$check" "$@") <"$IN" )"; rc=$?

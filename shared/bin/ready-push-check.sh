@@ -18,9 +18,8 @@
 # FAILS OPEN ON PURPOSE. This is workflow hygiene, not a security gate: a gh
 # outage or an unparseable remote must not stop a builder pushing to its own
 # draft, so a failed lookup says so on stderr and allows the push. (The
-# secrets gate, crew#1006, is the one that fails closed.) It is not wired
-# into a hook yet: whichever of #981 and #1006 merges second adds its call to
-# push-gate.sh's pre-push. Until then the rule lives in the builder prompts.
+# secrets gate, crew#1006, is the one that fails closed.) push-gate.sh's
+# pre-push runs it last (check_ready_pr): a non-zero exit blocks the push.
 #
 # Usage: ready-push-check.sh <remote-name> <remote-url> < pre-push-lines
 set -uo pipefail

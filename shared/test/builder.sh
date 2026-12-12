@@ -592,8 +592,8 @@ t p981-ci-red-undo-before-fix 1 "$(PROMPTS_DIR="$SHARED/prompts" render_prompt c
 # The ci-red lane sees only ready PRs, so a branch for an already-drafted one
 # could never fire: it is gone.
 t p981-ci-red-has-no-drafted-branch 0 "$(grep -c 'ALREADY a draft' "$SHARED/prompts/ci-red.txt")"
-# The pre-push check is not wired yet: the prompt must not say it is (#981).
-t p981-round-rules-push-check-not-claimed-live 1 "$(grep -c 'once it is wired in; until then nothing stops the push but you' <<<"$RR981")"
+# The push gate runs the ready check (#981): the prompt names it, and its fail-open limit.
+t p981-round-rules-push-gate-named-and-its-limit 1 "$(grep -c "Crew's push gate refuses a push to a ready PR and names that command, but it lets the push go when it cannot read GitHub" <<<"$RR981")"
 t p981-rebase-undo-first 1 "$(PROMPTS_DIR="$SHARED/prompts" render_prompt rebase.txt NUM=7 REPO=o/r | grep -c 'gh pr ready 7 -R o/r --undo')"
 t p981-resume-stranded-undo-first 1 "$(grep -c 'a ready PR is never pushed to (#981): FIRST return it to draft' "$SHARED/prompts/resume.txt")"
 # A red draft is work in progress, not a ci-red case, and the resume prompt

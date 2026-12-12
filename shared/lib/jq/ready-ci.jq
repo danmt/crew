@@ -141,7 +141,11 @@ def file_grade:
     # A workflow that runs on PRs but not on ready_for_review gets no run
     # after the ready moment: its suites at this head count whenever created.
     | ($wfs | map(select(.cover == "yes" and (.bounded | not)) | .path)) as $unbounded
-    | ($wfs | any(.cover == "unknown")) as $unknown
+    # Unknown coverage holds only for a file that could be covered: an
+    # unparseable housekeeping, release, build or deploy file never is
+    # (ceremony e447a43).
+    | ($wfs | any(.cover == "unknown"
+        and ((.category as $k | ["housekeeping", "release", "build", "deploy"] | index($k)) == null))) as $unknown
     | (([$pr.ready.nodes[]?.createdAt // empty] | max) // $pr.createdAt // null) as $since_iso
     | (if $since_iso == null then null else ($since_iso | epoch) end) as $since
     | ($c.checkSuites // {}) as $cs

@@ -81,8 +81,8 @@ _ready_ci_now() { printf '%s' "${READY_CI_NOW:-$(date +%s)}"; }
 # trigger's value, in a block `on:` or an inline `on: {...}` alike; an alias, a block scalar or a multi-line or unbalanced
 # flow is unread, and unread types cover. Empty types are the default.
 # Kept verbatim from ceremony (heavy-duty/ceremony#659, lib/ready-ci.sh at
-# d0b9110), so the engine's panel request and ceremony's merge gate read a
-# workflow alike.
+# main e447a43, the merge of #659; unchanged since d0b9110), so the engine's
+# panel request and ceremony's merge gate read a workflow alike.
 ready_ci_workflow_facts() {
   # Bytes, not characters: the byte-order mark is three bytes in any locale
   # (gawk under a UTF-8 locale would read it as one character).
