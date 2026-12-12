@@ -199,6 +199,9 @@ export SS_STATE="$STATE"
 export CREW_DATA_DIR="$TMP/data" CREW_ETC_DIR="$TMP/etc" CREW_HOST_STATE_DIR="$TMP/hoststate"
 export CREW_HOST_CPUS=32 CREW_HOST_MEM_AVAILABLE_BYTES=$((256 * 1024 ** 3)) CREW_HOST_MEM_BYTES=$((64 * 1024 ** 3))
 export CREW_BOX_ENTRY_MODE=user
+# The floor's grace before a wake's unanswered findings count (60s): none
+# here, but where a check sets its own.
+export CREW_SVC_SETTLE_GRACE_S=0
 FLEETS="$CREW_DATA_DIR/fleets"
 SECRET='sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789'
 # box: as mechanic-service.sh's shim, cut to what the sentinel's host pass
@@ -234,7 +237,8 @@ case "$cmd" in
     [ "$(state_of "$name")" = running ] || exit 1
     case "$*" in
       *crew-service-root.sh*)
-        n="$(count exec)"; printf '%s\n' "exec $name -- $*" >>"$SS_STATE/exec.log"; cat >"$SS_STATE/stdin.$n" ;;
+        n="$(count exec)"; printf '%s\n' "exec $name -- $*" >>"$SS_STATE/exec.log"; cat >"$SS_STATE/stdin.$n"
+        case "$*" in *" stage sentinel host findings.json") [ -z "${SS_STAGE_FAIL:-}" ] || exit 1 ;; esac ;;
       *crew-service-wake.sh*)
         printf '%s\n' "exec $name -- $*" >>"$SS_STATE/exec.log"; printf '%s\n' "exec $name -- $*" >"$SS_STATE/wake.argv"
         exit "${SS_WAKE_RC:-0}" ;;
@@ -319,6 +323,9 @@ rm -rf "$CREW_HOST_STATE_DIR/sched" "$FLEETS"/*/store/wake; echo stopped >"$STAT
 # Set: staged, its own copy beside it, woken as its own user.
 echo running >"$STATE/crew-host.state"
 printf 'SENTINEL_SERVICE_BOX=crew-host\n' >>"$FLEETS/sentinel/fleet.conf"
+# crew minted crew-host for the service (a record from before identities:
+# trusted once, it takes the box's).
+( umask 077; mkdir -p "$SVC" ) && echo crew-host >"$SVC/minted"
 printf '%s' "$SECRET" | bash "$CLI" --fleet sentinel creds add agent sentlogin claude >/dev/null 2>&1
 bash "$CLI" --fleet sentinel creds assign sent-1 agent:sentlogin >/dev/null 2>&1
 reset
@@ -424,6 +431,55 @@ capture tick
 wait_asleep
 t "host: it keeps 24 wakes' copies" "24 0" "$(find "$SVC/staged.d" -name '*.json' | wc -l) $([ -e "$SVC/staged.d/20000101T000010Z-1.json" ] && echo 1 || echo 0)"
 accept_staged
+# A wake that never starts keeps no copy, and prunes none: the window holds
+# the wakes that ran.
+F8b="$(finding silent:b-hist2 2026-12-11T13:41:00Z)"; findings "$F8b"
+KEPT="$(find "$SVC/staged.d" -name '*.json' -printf '%f\n' | sort | paste -sd' ' -)"
+reset
+SS_STAGE_FAIL=1 capture tick
+t "host: a staging that failed keeps and prunes no copy" "1 same" \
+  "$(grep -c '^  sentinel service: staging into crew-host failed' <<<"$OUT") $([ "$(find "$SVC/staged.d" -name '*.json' -printf '%f\n' | sort | paste -sd' ' -)" = "$KEPT" ] && echo same)"
+# This wake's copy that cannot be kept: not woken, and its handing comes off
+# the record — the next pass never counts a wake that never ran.
+chmod 0500 "$SVC/staged.d"
+reset
+capture tick
+chmod 0700 "$SVC/staged.d"
+t "host: a copy not kept wakes nothing and leaves no handing" "1 0 absent" \
+  "$(grep -c "^  sentinel service: cannot keep this wake's copy of the staging — not woken$" <<<"$OUT") $(grep -c crew-service-wake "$STATE/exec.log" 2>/dev/null) $([ -e "$SVC/handing" ] && echo left || echo absent)"
+reset
+capture tick
+wait_asleep
+accept_staged
+
+# A wake that ends 0 having answered nothing (#994 round 2): staged again
+# each time the backoff allows — never "already handed" — the failures
+# climbing until it gives up, for Needs you.
+F9="$(finding held-long:b-build 2026-12-11T12:00:00Z)"; findings "$F9"
+GOT=""
+for _ in 1 2 3 4 5; do
+  reset
+  CREW_SENTINEL_WAKE_BACKOFF="0 0 0" capture tick
+  wait_asleep
+  GOT="$GOT $(cat "$STATE/exec.log" 2>/dev/null | grep -c crew-service-wake):$(c="$(cat "$SVC/wake.failures" 2>/dev/null)"; echo "${c:-0}" | cut -d' ' -f1)"
+done
+t "host: an unanswering wake is woken again until it gives up" " 1:0 1:1 1:2 1:3 0:4" "$GOT"
+t "host: ...gave up, for Needs you" "1 4 0" \
+  "$(grep -c '^  sentinel service: GAVE UP after 4 failed wakes in a row' <<<"$OUT") $(cut -d' ' -f1 "$SVC/gave-up" 2>/dev/null) $(grep -c 'already handed' <<<"$OUT")"
+capture sentinel service retry
+# The floor reads a since that is no string as "" (diagnosis.staged): the
+# host's key for that opening is the same, so the floor's mark holds it.
+NUM="$(finding silent:b-num 2026-12-11T13:50:00Z | jq -c '.since = 5')"; findings "$NUM"
+reset
+capture tick
+wait_asleep
+FLOORKEY="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from floor import diagnosis
+print("silent:b-num %s" % diagnosis.staged(path=sys.argv[2])["findings"]["silent:b-num"])' "$ROOT/fleet-floor/server" "$SVC/sentinel-staged.json")"
+accepted "$FLOORKEY"
+reset
+capture tick
+t "host: an opening with no string since is handed by the floor's key" "1 0" \
+  "$(grep -c '^  sentinel service: no finding waits for a diagnosis$' <<<"$OUT") $(grep -c 'counted as a failed wake' <<<"$OUT")"
 
 # Unreadable evidence: nothing staged on a guess. A dry run runs nothing.
 F5="$(finding silent:b-zz 2026-12-11T14:00:00Z)"; findings "$F5"
@@ -475,6 +531,7 @@ t "host: the planner has no service yet" 2 "$RC"
 
 # init --service: a box crew did not mint is refused; one minted for the
 # mechanic is shared; the switch set last, the mechanic's untouched.
+rm -f "$SVC/minted" "$SVC"/minted.*.id
 reset
 capture sentinel init --service
 t "host: init refuses a box crew did not mint" "1 0" "$RC $(grep -c 'SENTINEL_SERVICE_BOX' "$FLEETS/sentinel/fleet.conf")"

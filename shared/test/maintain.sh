@@ -157,7 +157,7 @@ t floor-admits-asks-it-never-admitted-at-start 1 \
   "$(grep -cF 'ask.recover([("", fleet_store.store_path())])' "$ROOT/fleet-floor/server/floor/server.py")"
 t ask-pass-runs-on-the-walk-and-the-fleet-tick 2 "$(grep -cF -e 'remedy_pass "${2:-0}"; ask_pass "${2:-0}"; }' -e '    ask_pass "$dry"' "$ROOT/cli/crew")"
 t floor-registers-the-ask-type-and-its-hook "2 1" \
-  "$(grep -c '^ *ask.register()$\|^ *ask.on_message\]).start().poke)$' "$ROOT/fleet-floor/server/floor/server.py") $(grep -c 'services.bus(\[remedy.on_message, ask.on_message\])' "$ROOT/fleet-floor/server/floor/server.py")"
+  "$(grep -c '^ *ask.register()$\|^ *ask.on_message\]).start().poke)$' "$ROOT/fleet-floor/server/floor/server.py") $(grep -c 'services.bus(\[remedy.on_message, ask.on_message[],]' "$ROOT/fleet-floor/server/floor/server.py")"
 
 t floor-starts-the-release-guard-watch 1 "$(grep -c '^ *releaseguard.Watch().start()$' "$ROOT/fleet-floor/server/floor/server.py")"
 

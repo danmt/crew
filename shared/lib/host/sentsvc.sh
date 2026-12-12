@@ -57,7 +57,7 @@ sentinelsvc_items() {
   jq -c --arg re "$SENTSVC_ID_RE" '
     def cut(n): if type == "string" then .[0:n] else . end;
     [.findings[] | select(.id | type == "string" and test($re))]
-    | map({key: "\(.id) \(.since // "")", label: .id,
+    | map({key: "\(.id) \(.since | if type == "string" then . else "" end)", label: .id,
            evidence: {id, kind, subject, fleet, severity, what, since, last, needs_human,
                       evidence: ((.evidence // {}) | tojson | .[0:2000]),
                       duty_log: ((.duty_log // [])[-40:] | map(cut(300))),

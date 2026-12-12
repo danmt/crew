@@ -31,8 +31,7 @@ WHAT THE ENGINE DOES, on the floor's one worker (maintain.Asks):
      the analysis are bounded plain text with no control character, no
      `crew-action:` line and no `<!-- crew-` marker (the MCP server's own
      rule, text_problem, so the two never disagree).
-  2. Marks the finding's opening handed (services.mark_handed: the host's
-     ledger, rolesvc.sh), then finds the open diagnosis for that finding
+  2. Finds the open diagnosis for that finding
      that THE APP ITSELF opened — its exact `<slug>[bot]` login, a Bot — or
      a sentinel box opened as its own login (the store's .identity of a
      box on this fleet's roster, a User: switching the service on takes the
@@ -45,9 +44,14 @@ WHAT THE ENGINE DOES, on the floor's one worker (maintain.Asks):
   3. None: opens `diagnosis: <finding>` labelled `diagnosis` and the verdict.
      One: rewrites its body (the mechanic reads the body) and swaps the
      verdict label — unless its marker names a newer message (an older
-     retry never overwrites a newer diagnosis) — unless it already carries `remedied` (a remedy waits on
-     the host or a person, approved on what the diagnosis said): then the
-     update is a comment, and its labels are left as they are.
+     retry never overwrites a newer diagnosis) — unless it already carries
+     `remedied` (a remedy waits on the host or a person, approved on what
+     the diagnosis said): then the update is a comment, and its labels are
+     left as they are; an App comment naming a newer message supersedes it
+     there too. Not a new issue: the mechanic would read a second diagnosis
+     of the finding while a remedy approved on the first still waits, and
+     could remedy it twice. The comment is where the person deciding that
+     remedy looks; once it ran (`done`) the next diagnosis is a new issue.
   4. The text renders as a fenced block longer than any run of backticks in
      it, so nothing in it renders (markdown, HTML, a mention, an unclosed
      <details>); the body or comment ends with `<!-- crew-diagnosis <id> -->`
@@ -59,6 +63,11 @@ WHAT THE ENGINE DOES, on the floor's one worker (maintain.Asks):
      answering (no status, 5xx, a rate limit) is retried with backoff, up to
      MAX_ATTEMPTS; every other outcome is recorded once
      (`diagnosis-outcome`) with its reply.
+  6. Only a diagnosis on GitHub (posted, or superseded by a newer one there)
+     marks the finding's opening handed (services.mark_handed: the host's
+     ledger, rolesvc.sh). A refusal, the engine with no App, GitHub not
+     answering past MAX_ATTEMPTS: the opening is never marked, so the host
+     stages it again and the sentinel answers it again.
 
 A floor restart drops nothing: accepted messages with no outcome are queued
 again at start (`recover`); one older than RECOVER_S is answered `error`.
@@ -333,6 +342,13 @@ def order_of(msg_id):
     return m.group(1) if m else None
 
 
+def _tail_of(item):
+    """The message id ITEM's body ends with, when it is one of the server's
+    ids (order_of); else None."""
+    tail = MARKER_TAIL_RE.search(((item or {}).get("body") or "").replace("\r\n", "\n").rstrip("\n"))
+    return tail.group(1) if tail and order_of(tail.group(1)) else None
+
+
 def post(ask, msg_id, gh=None, token_of=None, boxes=None):
     """Open or update the diagnosis as the App. Returns the outcome dict.
     Raises Retry when GitHub did not answer: asked again, it finds its own
@@ -360,6 +376,8 @@ def post(ask, msg_id, gh=None, token_of=None, boxes=None):
     if LABEL_REMEDIED in have:
         # A remedy waits, approved (or to be) on what the diagnosis said:
         # its body and labels stay; the new diagnosis is a comment.
+        # An older message never follows a newer one there either.
+        newest = _tail_of(issue)
         for page in range(1, MAX_PAGES + 1):
             st, js = gh("GET", "/repos/%s/issues/%d/comments?per_page=100&page=%d" % (repo, n, page), token)
             _check(st, "#%d's comments could not be read" % n, (200,), js)
@@ -367,18 +385,25 @@ def post(ask, msg_id, gh=None, token_of=None, boxes=None):
                 raise Retry("#%d's comments did not read as a list" % n)
             if any(is_app(c, app) and carries(c, msg_id) for c in js if isinstance(c, dict)):
                 return _res("posted", "already commented on #%d" % n, issue=n, how="commented")
+            for c in js:
+                if isinstance(c, dict) and is_app(c, app):
+                    t = _tail_of(c)
+                    if t and (newest is None or order_of(t) > order_of(newest)):
+                        newest = t
             if len(js) < 100:
                 break
+        if newest and order_of(msg_id) and order_of(newest) > order_of(msg_id):
+            return _res("posted", "#%d already carries a newer diagnosis (%s); this older one is not commented"
+                        % (n, newest), issue=n, how="superseded")
         st, js = gh("POST", "/repos/%s/issues/%d/comments" % (repo, n), token, {"body": render(ask, msg_id)})
         _check(st, "the diagnosis could not be commented on #%d" % n, (201,), js)
         return _res("posted", "#%d carries a remedy: the new diagnosis is a comment, its labels left as they are" % n,
                     issue=n, how="commented")
     # An older message (a retry that waited) never overwrites a newer one.
-    tail = MARKER_TAIL_RE.search(((issue.get("body") or "").replace("\r\n", "\n")).rstrip("\n"))
-    have_order = order_of(tail.group(1)) if tail else None
-    if have_order and order_of(msg_id) and have_order > order_of(msg_id):
+    tail = _tail_of(issue)
+    if tail and order_of(msg_id) and order_of(tail) > order_of(msg_id):
         return _res("posted", "#%d already carries a newer diagnosis (%s); this older one is not written over it"
-                    % (n, tail.group(1)), issue=n, how="superseded")
+                    % (n, tail), issue=n, how="superseded")
     if not carries(issue, msg_id):
         st, js = gh("PATCH", "/repos/%s/issues/%d" % (repo, n), token, {"body": render(ask, msg_id)})
         _check(st, "#%d could not be updated" % n, (200,), js)
@@ -409,11 +434,17 @@ def handle(box, msg_id, msg, path=None, home=None, stage=None, members=None, gh=
         stage = staged(m.get("wake")) if stage is None else stage
         ask = parse(m, home_repo() if home is None else home, stage,
                     remedy.project_members() if members is None else members)
-        # Accepted: the host stages this finding's opening no more (the
-        # ledger, rolesvc.sh). Before the post: an answer GitHub keeps
-        # refusing is the engine's to retry, not the sentinel's to repeat.
-        (mark or services.mark_handed)("sentinel", "%s %s" % (ask["finding"], stage["findings"][ask["finding"]]))
         res = post(ask, msg_id, gh=gh, token_of=token_of, boxes=boxes)
+        # On GitHub: the host stages this finding's opening no more (the
+        # ledger, rolesvc.sh). Only then — what never reached it is staged
+        # again, and answered again.
+        try:
+            key = "%s %s" % (ask["finding"], stage["findings"][ask["finding"]])
+            if res.get("outcome") == "posted" and not (mark or services.mark_handed)("sentinel", key):
+                res["reason"] += "; its opening could not be marked handed (the host stages it again)"
+        except Exception as e:                              # noqa: BLE001
+            res["reason"] += "; its opening could not be marked handed (%s: %s; the host stages it again)" % (
+                type(e).__name__, e)
     except Retry as e:
         if retry is not None and attempt + 1 < MAX_ATTEMPTS:
             retry(attempt + 1)

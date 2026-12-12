@@ -290,6 +290,14 @@ try:
     t("a-retry-comments-once", 1, len(gh.comments[6]))
     # The comment is never an action remedy_pass would read from the App.
     t("the-comment-is-no-engine-remedy", None, remedy.engine_remedy(gh.comments[6][0], APP))
+    # An older message never follows a newer App comment there either.
+    gh = GH([issue(6, "diagnosis: silent:b1", labels=("diagnosis", "needs-action", "remedied"))])
+    gh.comments[6] = [{"body": "x\n\n<!-- crew-diagnosis %s -->" % mid(30, "11"), "user": {"login": APP, "type": "Bot"}}]
+    res = diagnosis.post(na, mid(1), gh=gh, token_of=token, boxes=set())
+    t("an-older-message-is-not-commented-after-a-newer", ("superseded", 1),
+      (res["how"], len(gh.comments[6])))
+    res = diagnosis.post(na, mid(31, "11"), gh=gh, token_of=token, boxes=set())
+    t("...a-newer-one-is", ("commented", 2), (res["how"], len(gh.comments[6])))
 
     # GitHub not answering: Retry; a plain refusal is final.
     try:
@@ -376,13 +384,45 @@ try:
                            gh=GH(fail={("GET", "/repos/acme/home/issues"): 502}), token_of=token,
                            retry=lambda a: later.append(a))
     t("a-5xx-is-asked-again", ("retrying", [1]), (res["outcome"], later))
-    # Accepted is handed (the ledger): marked before the post, never when refused.
+    # On GitHub is handed (the ledger): marked once posted, never when refused.
     marks = []
     diagnosis.handle(KEY, mid(7), msg(), path=path, home="acme/home", stage=STAGE, members=MEMBERS, gh=GH(),
                      token_of=token, mark=lambda r, k: marks.append((r, k)))
     diagnosis.handle(KEY, mid(8), msg(finding="held-long:b1"), path=path, home="acme/home", stage=STAGE,
                      members=MEMBERS, gh=GH(), token_of=token, mark=lambda r, k: marks.append((r, k)))
     t("an-accepted-diagnosis-marks-its-opening-handed", [("sentinel", "silent:b1 2026-12-11T09:00:00Z")], marks)
+    # What never reached GitHub is never marked: the host stages it again.
+    def engine_down(_repo):
+        raise diagnosis.engine.EngineError("the engine is down")
+    full = [issue(1000 + i, "diagnosis: other:x%d" % i) for i in range(100)]
+    for n, (name, kw) in enumerate((
+            ("the-engine-failing", dict(gh=GH(), token_of=engine_down)),
+            ("no-app", dict(gh=GH(), token_of=lambda r: None)),
+            ("the-open-diagnoses-past-the-cap", dict(gh=GH(fail={("GET", "/repos/acme/home/issues"): (200, full)}),
+                                                     token_of=token)),
+            ("github-not-answering-past-max-attempts", dict(gh=GH(fail={("GET", "/repos/acme/home/issues"): 502}),
+                                                           token_of=token, attempt=diagnosis.MAX_ATTEMPTS - 1,
+                                                           retry=lambda a: None)),
+            ("github-refusing", dict(gh=GH(fail={("POST", "/repos/acme/home/issues"): 403}), token_of=token)),
+            ("a-retry-still-to-come", dict(gh=GH(fail={("GET", "/repos/acme/home/issues"): 502}), token_of=token,
+                                           retry=lambda a: None)))):
+        marks = []
+        res = diagnosis.handle(KEY, mid(40 + n), msg(), path=path, home="acme/home", stage=STAGE, members=MEMBERS,
+                               mark=lambda r, k: marks.append((r, k)) or True, **kw)
+        t("never-marked-for-%s" % name, ([], True), (marks, res["outcome"] != "posted"))
+    # Superseded by a newer diagnosis on GitHub: answered, so marked.
+    marks = []
+    res = diagnosis.handle(KEY, mid(50), msg(), path=path, home="acme/home", stage=STAGE, members=MEMBERS,
+                           gh=GH([issue(9, "diagnosis: silent:b1", body="new\n\n<!-- crew-diagnosis %s -->" % mid(59, "11"))]),
+                           token_of=token, boxes=set(), mark=lambda r, k: marks.append((r, k)) or True)
+    t("superseded-is-marked", ("superseded", 1), (res["how"], len(marks)))
+    # A mark that fails leaves the post posted, and says so.
+    def broken(_r, _k):
+        raise OSError("read-only")
+    res = diagnosis.handle(KEY, mid(51), msg(), path=path, home="acme/home", stage=STAGE, members=MEMBERS, gh=GH(),
+                           token_of=token, boxes=set(), mark=broken)
+    t("a-mark-that-fails-leaves-it-posted", ("posted", True),
+      (res["outcome"], "could not be marked handed (OSError: read-only; the host stages it again)" in res["reason"]))
     t("...the-real-ledger", True, services.mark_handed("sentinel", "silent:b1 2026-12-11T09:00:00Z")
       if os.makedirs(os.path.join(SENT, "service"), exist_ok=True) is None else False)
     t("a-message-id-the-server-never-writes-is-refused", "refused",

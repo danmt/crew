@@ -645,7 +645,9 @@ tree, the login, the KillMode fallback, the backoff and give-up, `retire` and
   (`sentinel_pass`, run just before in the same host section) whose opening
   (`<id> <since>`, the box's `.seen-sentinel` rule) no diagnosis has been
   accepted for. The layer's ledger records an opening in `service/handed`
-  when the floor accepts its diagnosis, never from a wake's exit code. A
+  once the floor's diagnosis of it is on GitHub, never from a wake's exit
+  code. A `since` that is not a string is read as empty on both sides, so
+  the host's key and the floor's mark agree. A
   finding a wake left unanswered is staged again, and that wake counts as
   failed for the backoff. At most 8 findings go to one wake, and the rest
   wait for the next. A finding whose id the service could never name (not
@@ -656,7 +658,8 @@ tree, the login, the KillMode fallback, the backoff and give-up, `retire` and
   to 2000 characters. It is staged as `findings.json`
   (`{home, wake, boxes, findings}`). The host keeps its own copy as
   `<sentinel fleet>/service/sentinel-staged.json`, and a copy for each of
-  the last 24 wakes in `service/staged.d/<wake>.json`.
+  the last 24 wakes in `service/staged.d/<wake>.json`, kept (and the
+  oldest pruned) only once the wake is staged.
 - **The wake** takes no `--autonomy` (the sentinel never acts), and the wake
   refuses one. The evidence goes into the prompt on stdin. The server has no
   read tool.
@@ -685,8 +688,11 @@ tree, the login, the KillMode fallback, the backoff and give-up, `retire` and
 - **The engine** (`fleet-floor/server/floor/diagnosis.py`) checks each
   message again against the host's copy **of the wake the message names**
   (so a retry, or a floor restart, after the next wake loses nothing) and
-  the rosters read now. It marks the finding's opening handed, then acts as
-  its App:
+  the rosters read now, then acts as its App. Only a diagnosis that reached
+  GitHub (posted, or superseded by a newer one there) marks the finding's
+  opening handed. A refusal, an engine with no App, more open diagnoses
+  than it reads, or GitHub not answering after every retry marks nothing:
+  the host stages the finding again.
   - It opens `diagnosis: <finding>`, labelled `diagnosis` and the verdict.
   - Or it updates the open one **the App itself opened** (its exact bot
     login, a Bot) **or a sentinel box opened** as its own login (the
@@ -699,8 +705,12 @@ tree, the login, the KillMode fallback, the backoff and give-up, `retire` and
   - An older message never overwrites a newer one: the marker names the
     message, and message ids carry the time they were written.
   - A diagnosis labelled `remedied` gets the new diagnosis as a comment,
-    with its body and labels kept. A remedy approved on what it said is not
-    changed under it. One that is `remedied` and `done` (the host ran or
+    with its body and labels kept, unless an App comment there names a
+    newer message. A remedy approved on what it said is not changed under
+    it. It is not a new issue: the mechanic would read a second diagnosis
+    of the finding while a remedy approved on the first still waits, and
+    could remedy it twice. The comment is where the person deciding that
+    remedy looks. One that is `remedied` and `done` (the host ran or
     refused its remedy) is finished: the next diagnosis is a new issue.
   - The sentinel's words are fenced. The post ends with
     `<!-- crew-diagnosis <id> -->`, never `crew-remedy`, so `remedy_pass`

@@ -138,9 +138,9 @@
 SVC_FLEET=host
 SVC_TREE=/opt/crew
 SVC_BOX_RE='^[a-z0-9][a-z0-9-]{0,62}$'
-# The roles that run as services from the host, in the order the host
-# section passes them: the sentinel first (its diagnoses are what the
-# mechanic answers). Each one's descriptor and hooks: sentsvc.sh, mechsvc.sh.
+# The roles that run as services from the host; the host section passes the
+# one whose wake started longest ago first (svc_order), ties in this order:
+# the sentinel first (its diagnoses are what the mechanic answers). Each one's descriptor and hooks: sentsvc.sh, mechsvc.sh.
 SVC_ROLES="sentinel mechanic"
 # What the services run from, and nothing else of crew's: the wake, each
 # role's MCP server and prompt, the floor's outbox watcher, the root helper,
@@ -707,16 +707,6 @@ svc_pass() {
   # The host's own copy first: a message from this wake is checked against it.
   ( umask 077; printf '%s\n' "$staged" >"$sd/$role-staged.json.tmp" && mv -f "$sd/$role-staged.json.tmp" "$sd/$role-staged.json" ) \
     || { echo "  $role service: cannot write the host's copy of the staging — not woken"; return 0; }
-  if [ "${SVC_HISTORY:-0}" -gt 0 ]; then
-    # This wake's copy, kept beside the last SVC_HISTORY: a message that lands
-    # (or is retried, or recovered at a floor restart) after the next wake
-    # is still checked against what its own wake was handed.
-    if ! ( umask 077; mkdir -p "$sd/staged.d" && printf '%s\n' "$staged" | svc_write_lines "$sd/staged.d/$SVC_WAKE_ID.json" ); then
-      echo "  $role service: cannot keep this wake's copy of the staging — not woken"; return 0
-    fi
-    find "$sd/staged.d" -maxdepth 1 -name '*.json' -printf '%f\n' | sort | head -n "-$SVC_HISTORY" \
-      | while read -r f; do rm -f "$sd/staged.d/$f"; done
-  fi
   if ! printf '%s\n' "$staged" | svc_root "$box" stage "$role" "$SVC_FLEET" "$SVC_STAGE" >/dev/null 2>&1; then
     echo "  $role service: staging into $box failed (crew $role init --service installs its tree) — not woken"; return 0
   fi
@@ -729,6 +719,21 @@ svc_pass() {
     if ! { rm -f "$sd/last-wake.rc" && printf '%s\n' "$handing" | svc_write_lines "$sd/handing"; }; then
       echo "  $role service: cannot write $sd/handing — not woken"; return 0
     fi
+  fi
+  if [ "${SVC_HISTORY:-0}" -gt 0 ]; then
+    # This wake's copy, kept beside the last SVC_HISTORY: a message that lands
+    # (or is retried, or recovered at a floor restart) after the next wake
+    # is still checked against what its own wake was handed. Kept, and the
+    # oldest pruned, only once the wake is staged and its handing on record:
+    # a pass that wakes nothing never pushes a wake that ran out of the window.
+    if ! ( umask 077; mkdir -p "$sd/staged.d" && printf '%s\n' "$staged" | svc_write_lines "$sd/staged.d/$SVC_WAKE_ID.json" ); then
+      # Not woken: its handing comes off the record, so the next pass never
+      # settles a wake that never ran as a failed one.
+      rm -f "$sd/handing"
+      echo "  $role service: cannot keep this wake's copy of the staging — not woken"; return 0
+    fi
+    find "$sd/staged.d" -maxdepth 1 -name '*.json' -printf '%f\n' | sort | head -n "-$SVC_HISTORY" \
+      | while read -r f; do rm -f "$sd/staged.d/$f"; done
   fi
   svc_wake_max "$role"
   SVC_WAKE_EXTRA=(); SVC_WAKE_NOTE=""
