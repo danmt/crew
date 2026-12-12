@@ -375,12 +375,29 @@ a role that answers items one by one:
   answered: the floor does, when it accepts that item's answer
   (`floor/services.py` `mark_handed`). An item a wake was handed and left
   unanswered stays eligible, and that wake counts as a failed one for the
-  backoff.
+  backoff. So does every such wake in a row, until the host gives up for
+  Needs you; a wake that answered all it was handed clears the count. The
+  floor takes a wake's answers after it ends, so a wake that left items
+  unanswered is settled 60 s after it ended (`CREW_SVC_SETTLE_GRACE_S`),
+  and nothing is staged meanwhile. A role with a ledger keeps no
+  `woken.digest`: an exit 0 that answered nothing is never "already
+  handed".
 - **One wake a box**: roles sharing a box never wake side by side, and
   `init --service` reinstalls `/opt/crew` only while no wake runs from it.
+  The roles pass in turn: the one whose last wake started longest ago goes
+  first, so no role starves another.
+- **The box is checked each time.** Before a pass sends the login or wakes
+  the service, the box's identity must still match the minted record
+  (below); a box made again under the name is not woken.
 
 The switch is written under the fleet definition's `.config.lock`, as
-every `fleet.conf` writer does. The operator's steps are three
+every `fleet.conf` writer does: above `crew config`'s managed block when
+the file has one (`# --- managed by crew config (do not edit below) ---`),
+with the file's mode, owner and group, fsynced, and journalled in
+`.config-journal.log` — by one writer for every role (`svc_switch_write`,
+on `crew config`'s own helpers in `shared/lib/host/fleetconf.sh`). A switch
+line found inside the managed block is refused, never moved: a person puts
+it above the marker. The operator's steps are three
 `crew mechanic` verbs. It stays opt-in per host. The default
 flips only once the drill's numbers are recorded on #994.
 

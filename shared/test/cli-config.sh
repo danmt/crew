@@ -564,7 +564,7 @@ flock "$held"
 OUT="$(CREW_CONFIG_LOCK_WAIT_S=0 crew config set lf TICK_BLIND_TICKS=4 2>&1)"; RC=$?
 t lock-held-config-is-refused 75 "$RC"
 t lock-held-says-so 1 "$(grep -c 'holds .*\.config\.lock' <<<"$OUT")"
-OUT="$(CREW_CONFIG_LOCK_WAIT_S=0 lib 'mechsvc_state_dir() { :; }; source "$CREW_ROOT/shared/lib/host/mechsvc.sh"; mechsvc_switch_write "'"$LF"'" svcbox' 2>&1)"; RC=$?
+OUT="$(CREW_CONFIG_LOCK_WAIT_S=0 lib 'source "$CREW_ROOT/shared/lib/host/rolesvc.sh"; svc_switch_write mechanic "'"$LF"'" svcbox' 2>&1)"; RC=$?
 t lock-held-mechanic-switch-is-refused 75 "$RC"
 OUT="$(CREW_CONFIG_LOCK_WAIT_S=0 python3 - "$ROOT" "$LF" <<'PY' 2>&1
 import os, sys
@@ -624,14 +624,14 @@ t bg-floor-child-does-not-hold-the-lock free "$OUT"
 while read -r pid; do kill "$pid" 2>/dev/null || true; done <"$TMP/bg.pids"
 cat "$TMP/bg.orig" >"$CONF"
 # The mechanic's switch lands above the block, never below it.
-OUT="$(lib 'source "$CREW_ROOT/shared/lib/host/mechsvc.sh"; mechsvc_switch_write "'"$LF"'" svcbox' 2>&1)"; RC=$?
+OUT="$(lib 'source "$CREW_ROOT/shared/lib/host/rolesvc.sh"; svc_switch_write mechanic "'"$LF"'" svcbox' 2>&1)"; RC=$?
 t switch-writes 0 "$RC"
 t switch-lands-above-the-block "MECHANIC_SERVICE_BOX=svcbox
 $MARK
 TICK_BLIND_TICKS=4" "$(tail -3 "$CONF")"
 capture config set lf TICK_BLIND_TICKS=5
 t switch-then-config-still-writes 0 "$RC"
-OUT="$(lib 'source "$CREW_ROOT/shared/lib/host/mechsvc.sh"; mechsvc_switch_write "'"$LF"'"' 2>&1)"
+OUT="$(lib 'source "$CREW_ROOT/shared/lib/host/rolesvc.sh"; svc_switch_write mechanic "'"$LF"'"' 2>&1)"
 t switch-off-keeps-the-block 0 "$(grep -c MECHANIC_SERVICE_BOX "$CONF")"
 # Two writers at once: both changes land, neither lost.
 crew config set lf FLEET_MAX_RUNNING=7 >/dev/null 2>&1 & p1=$!
@@ -710,7 +710,7 @@ capture config set dev FLEET_MAX_RUNNING=3
 t symlink-set-exits-0 0 "$RC"
 t symlink-stays-a-link 1 "$([ -L "$FLEETS/dev/fleet.conf" ] && echo 1 || echo 0)"
 t symlink-target-written 1 "$(grep -c '^FLEET_MAX_RUNNING=3$' "$TMP/dev-fleet.conf")"
-OUT="$(lib 'source "$CREW_ROOT/shared/lib/host/mechsvc.sh"; mechsvc_switch_write "'"$FLEETS/dev"'" svcbox' 2>&1)"
+OUT="$(lib 'source "$CREW_ROOT/shared/lib/host/rolesvc.sh"; svc_switch_write mechanic "'"$FLEETS/dev"'" svcbox' 2>&1)"
 t symlink-the-switch-keeps-the-link "1 1" "$([ -L "$FLEETS/dev/fleet.conf" ] && echo 1 || echo 0) $(grep -c '^MECHANIC_SERVICE_BOX=svcbox$' "$TMP/dev-fleet.conf")"
 t another-fleet-untouched 0 "$(grep -c '^FLEET_MAX_RUNNING=3$' "$CONF")"
 

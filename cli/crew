@@ -4292,8 +4292,9 @@ svc_init_as() {
   svc_init "$1" "$2" "$3"
 }
 
-# svc_passes DRY — every role service's host pass, in SVC_ROLES's order.
-svc_passes() { local r; for r in $SVC_ROLES; do svc_pass "$r" "${1:-0}"; done; }
+# svc_passes DRY — every role service's host pass, the role whose wake
+# started longest ago first (svc_order): roles sharing a box take turns.
+svc_passes() { local r; for r in $(svc_order); do svc_pass "$r" "${1:-0}"; done; }
 
 # The walk's host section: the host pass, then the sentinel over what it left.
 sched_then_sentinel() { sched_host_pass "$@"; sentinel_pass "${2:-0}"; svc_passes "${2:-0}"; remedy_pass "${2:-0}"; ask_pass "${2:-0}"; }
