@@ -268,7 +268,10 @@ mechsvc_credential() (
 mechsvc_awake() {
   local pid
   pid="$(cat "$1/wake.pid" 2>/dev/null)"
-  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q 'crew-service-wake'
+  local cmd
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+  cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" || return 1
+  [[ "$cmd" == *crew-service-wake* ]]
 }
 
 # The watcher the wake runs under (bash -c's program; its $0 names it so
