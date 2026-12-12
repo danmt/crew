@@ -1021,35 +1021,51 @@ remedy is one the mechanic may name.
 Host store backups (#990) against a **real bucket**, on the drill host, as
 root (#991). `shared/test/cli-backup.sh` drills the same verbs against a local
 repository; this leg is the one that reaches Hetzner Object Storage. It stands
-on its own, like `service`: the host it backs up is a scratch one, a fleet
-store and a scheduler history the leg seeds with known rows under a root-owned
-`mktemp -d` in `/var/tmp`, with an empty etc dir, so no real crew service on
-the host is read or written. Only the credentials are the host's
-(`CREW_BACKUP_ENV=/etc/crew/backup.env`).
+on its own: the host it backs up is a scratch one, a fleet store and a
+scheduler history the leg seeds with known rows under a root-owned `mktemp -d`
+in `/var/tmp`, with an empty etc dir, so no real crew service on the host is
+read or written. Only the credentials are the host's
+(`CREW_BACKUP_ENV=/etc/crew/backup.env`). It mints no box and reads nothing a
+role left, so it runs whether or not a role reached a box.
 
-- **Needs** passwordless sudo, restic on root's `PATH`, and
-  `/etc/crew/backup.env` with its password file, both root's and mode 600,
-  whose `RESTIC_REPOSITORY` names a **drill bucket**: its URL must contain
-  `drill`. `prune` forgets by host name, so the leg will not run against a
-  repository that may hold the host's real backups. Without one of them its
-  reading is a skip naming it and the row is INCOMPLETE. It mints no box, so
-  `--fast` keeps it.
+Every crew call runs with `CREW_BACKUP_DRILL=1`: the snapshot is tagged
+`crew-drill` under the host `crew-drill-<hostname>`. The host's real verbs all
+select `--tag crew`, so a real `forget`, `restore` or `snapshots` never picks a
+drill snapshot, and the leg's `prune` forgets only drill snapshots.
+
+- **Needs** passwordless sudo, restic on root's `PATH`, and two files:
+  `/etc/crew/backup.env` with its password file (root's, mode 600), and
+  `/etc/crew/backup.drill`, root's and writable by root alone, whose one line
+  is exactly the `RESTIC_REPOSITORY` crew reads from `backup.env` (by crew's
+  own parser, so `export`, quotes and a later line count as crew counts
+  them). The repository's bucket (s3) or directory (local) must also have
+  `drill` as a word of its name (`crew-drill-backups`; not `nodrill-prod`, not
+  the endpoint host, not a path below the bucket); other backends are not
+  drilled. Without one of them its reading is a skip naming it and the row is
+  INCOMPLETE. `--fast` keeps it.
 - **Reads**, in order: `sudo crew backup run` exits 0 and names a snapshot;
-  `sudo crew backup restore --to "$(sudo mktemp -d /var/tmp/crew-restore.XXXXXX)"`
-  exits 0, prints no `FAIL` line, an `ok` line for every database the leg
-  seeded, each `integrity ok` with the tables and rows it seeded, and the
-  `verified` line; `sudo crew backup prune` applies the retention policy;
-  `sudo crew backup check` reads the bucket clean; and `crew backup status
-  --json` records all four ok with no finding. A run that fails stops the leg
-  there and prints what run said. A failed restore still prunes and checks.
+  `sudo crew backup restore --to "$(sudo mktemp -d /var/tmp/crew-restore.XXXXXX)" --snapshot <it>`
+  exits 0, restores that snapshot, prints no `FAIL` line, an `ok` line for
+  exactly the databases the leg seeded, each `integrity ok` with the tables
+  and rows it seeded, and the `verified` line; `sudo crew backup prune`
+  applies the retention policy; `sudo crew backup check` reads the bucket
+  clean; and `crew backup status --json` on the scratch host records all four
+  ok with no finding. A run that fails stops the leg there and prints what run
+  said. A failed restore still prunes and checks. An interrupt ends the leg
+  and still cleans up.
 - **Produces** the `backup` row: `ok (a snapshot to the drill bucket, restored
   and verified …)`, `FAIL (…)`, `INCOMPLETE (leg skipped a reading: …)`, or
-  `skip (--no-backup-drill)`. The row is the outcome in the drill record.
+  `skip (--no-backup-drill)`. The row is the outcome in the drill record. The
+  repository URL, its host-and-path and its bucket are masked as
+  `<repository>` in every line the leg prints or records.
 - **Teardown:** the scratch host and the restore dir are always removed. The
-  snapshot stays in the drill bucket, and the next rounds' `prune` ages it out.
+  snapshot stays in the drill bucket. Each round's `prune` (`forget --tag
+  crew-drill --group-by host,tags`) keeps 7 daily, 4 weekly and 6 monthly of
+  the drill's own snapshots and drops older ones.
 - **Offline:** `shared/test/drill-backup.sh` drives the leg with the real
   `cli/crew` against a stub `sudo` and a stub restic (and the real restic with
-  a local repository, when there is one).
+  a local repository, when there is one), and grades crafted verification
+  lines through a fake crew.
 
 ### teardown — `drill/teardown.sh`
 

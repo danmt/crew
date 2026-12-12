@@ -58,28 +58,32 @@ case "$sub" in
   init) mkdir -p "$repo/snapshots" && echo stub >"$repo/config" && echo "created restic repository" ;;
   backup)
     [ -f "$repo/config" ] || exit 10
-    host=""
-    while [ "$#" -gt 0 ]; do case "$1" in --host) host="$2"; shift 2 ;; *) shift ;; esac; done
+    host="" tag=""
+    while [ "$#" -gt 0 ]; do case "$1" in --host) host="$2"; shift 2 ;; --tag) tag="$2"; shift 2 ;; *) shift ;; esac; done
     id="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     n="$(find "$repo/snapshots" -mindepth 1 -maxdepth 1 -type d | wc -l)"
     d="$repo/snapshots/$(printf '%04d' "$n")-$id"
-    mkdir -p "$d" && cp -a . "$d/" && printf '%s\n' "$host" >"$d.host"
+    mkdir -p "$d" && cp -a . "$d/" && printf '%s\n' "$host" >"$d.host" && printf '%s\n' "$tag" >"$d.tag"
     printf '{"message_type":"summary","snapshot_id":"%s"}\n' "$id" ;;
   snapshots)
+    want=""
+    while [ "$#" -gt 0 ]; do case "$1" in --tag) want="$2"; shift 2 ;; *) shift ;; esac; done
     printf '['; sep=""
     for d in $(find "$repo/snapshots" -mindepth 1 -maxdepth 1 -type d | sort); do
+      [ -z "$want" ] || [ "$(cat "$d.tag" 2>/dev/null)" = "$want" ] || continue
       id="${d##*-}"
       printf '%s{"id":"%s","short_id":"%s","time":"2026-12-08T03:32:00.0Z","hostname":"%s","tags":["crew"]}' \
         "$sep" "$id" "${id:0:8}" "$(cat "$d.host")"; sep=,
     done
     printf ']\n' ;;
   restore)
-    snap="$1"; shift; target=""; host=""
-    while [ "$#" -gt 0 ]; do case "$1" in --target) target="$2"; shift 2 ;; --host) host="$2"; shift 2 ;; *) shift ;; esac; done
+    snap="$1"; shift; target=""; host=""; want=""
+    while [ "$#" -gt 0 ]; do case "$1" in --target) target="$2"; shift 2 ;; --host) host="$2"; shift 2 ;; --tag) want="$2"; shift 2 ;; *) shift ;; esac; done
     d=""
     if [ "$snap" = latest ]; then
       for c in $(find "$repo/snapshots" -mindepth 1 -maxdepth 1 -type d | sort); do
-        [ -z "$host" ] || [ "$(cat "$c.host")" = "$host" ] && d="$c"
+        { [ -z "$host" ] || [ "$(cat "$c.host")" = "$host" ]; } &&
+          { [ -z "$want" ] || [ "$(cat "$c.tag" 2>/dev/null)" = "$want" ]; } && d="$c"
       done
     else d="$(find "$repo/snapshots" -mindepth 1 -maxdepth 1 -type d -name "*-$snap*" | head -1)"; fi
     [ -n "$d" ] || { echo "Fatal: no snapshot" >&2; exit 1; }
@@ -420,6 +424,40 @@ FAKE_HOST=newhost capture backup restore --to "$TMP/new-2" --host oldhost
 t backup-restore-host-flag-is-0 0 "$RC"
 t backup-restore-host-flag-picks-that-host 1 "$(grep -c "^restore latest --host oldhost --tag crew --target $TMP/new-2$" "$TMP/restic-argv")"
 t backup-restore-host-flag-verifies 1 "$(grep -c '^backup: verified' <<<"$OUT")"
+
+# --- the release drill's snapshots never mix with the host's (#991) -----------------
+# CREW_BACKUP_DRILL=1 tags them crew-drill under the host crew-drill-<hostname>:
+# the real verbs select --tag crew, so a real forget, restore or listing never
+# picks one, and the drill's forget touches only its own. Its own state dir,
+# as the drill leg's scratch host has.
+DSTATE="$TMP/drill-state"
+: >"$TMP/restic-argv"
+CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$DSTATE" capture backup run
+t backup-drill-run-is-0 0 "$RC"
+t backup-drill-run-tags-crew-drill-under-its-own-host 1 \
+  "$(grep -c "^backup --tag crew-drill --host crew-drill-$(hostname) --json \.$" "$TMP/restic-argv")"
+DRILL_SNAP="$(sed -nE 's/^backup: snapshot ([0-9a-f]{8}) — .*/\1/p' <<<"$OUT")"
+capture backup snapshots
+t backup-drill-snapshot-is-not-in-the-real-listing 0 "$(grep -c "crew-drill-" <<<"$OUT" || true)"
+t backup-drill-snapshot-is-not-in-the-real-listing-by-id 0 "$(grep -c "^  $DRILL_SNAP " <<<"$OUT" || true)"
+CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$DSTATE" capture backup snapshots
+t backup-drill-listing-is-the-drills-own 1 "$(grep -cE "^  $DRILL_SNAP  [0-9-]+ [0-9:]+  crew-drill-$(hostname)$" <<<"$OUT")"
+t backup-drill-listing-holds-no-real-snapshot 0 "$(grep -cE "  $(hostname)$" <<<"$OUT" || true)"
+# The host's own default restore, right after a drill run, takes the host's
+# latest real snapshot: never the drill's.
+: >"$TMP/restic-argv"
+capture backup restore --to "$TMP/after-drill"
+t backup-real-restore-after-a-drill-is-0 0 "$RC"
+t backup-real-restore-after-a-drill-selects-crew 1 "$(grep -c "^restore latest --host $(hostname) --tag crew --target $TMP/after-drill$" "$TMP/restic-argv")"
+t backup-real-restore-after-a-drill-is-not-the-drills 0 "$(grep -c "restored snapshot $DRILL_SNAP" <<<"$OUT" || true)"
+: >"$TMP/restic-argv"
+CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$DSTATE" capture backup restore --to "$TMP/drill-restore" --snapshot "$DRILL_SNAP"
+t backup-drill-restore-of-its-snapshot-is-0 0 "$RC"
+t backup-drill-restore-names-crew-drill 1 "$(grep -c "^restore $DRILL_SNAP --tag crew-drill --target $TMP/drill-restore$" "$TMP/restic-argv")"
+: >"$TMP/restic-argv"
+CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$DSTATE" capture backup prune
+t backup-drill-prune-forgets-only-drill-snapshots "forget --tag crew-drill --group-by host,tags --keep-daily 7 --keep-weekly 4 --keep-monthly 6|prune" "$(paste -sd'|' "$TMP/restic-argv")"
+t backup-drill-leaves-the-hosts-status-alone 0 "$(grep -c "$DRILL_SNAP" "$STATE/backup/status.json" || true)"
 # restic's plain-text warnings on stderr ride in the same output as its JSON:
 # a run still records its snapshot, and snapshots still lists (#990 review).
 STUB_NOISE=1 capture backup run

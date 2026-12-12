@@ -1226,8 +1226,11 @@ done
 t drill-preinstall-skips-app-by-role-install 1 \
   "$(grep -cF 'SKIPPED    app  (generated pass blocked by role install: no installed drill box)' \
     <<<"$preinstall_out")"
-t drill-preinstall-invokes-no-independent-section 0 \
-  "$(wc -l <"$SECTION_LOG" | tr -d ' ')"
+# Every independent leg but `backup`, which needs no box (#991 review).
+t drill-preinstall-invokes-no-independent-section-but-backup backup \
+  "$(paste -sd' ' "$SECTION_LOG")"
+t drill-preinstall-backup-is-not-blocked-by-role-install 1 \
+  "$(grep -c '^## leg executed backup  (ok; ' <<<"$preinstall_out")"
 if summary_count_matches_rows "$preinstall_out"; then r1=equal; else r1=MISMATCH; fi
 t drill-preinstall-summary-counts-every-row equal "$r1"
 

@@ -38,6 +38,14 @@ BACKUP_KEEP_DAILY=7
 BACKUP_KEEP_WEEKLY=4
 BACKUP_KEEP_MONTHLY=6
 BACKUP_TAG=crew
+# CREW_BACKUP_DRILL=1 — the release drill's `backup` leg (#991). Its snapshots
+# carry the tag crew-drill and the host crew-drill-<hostname>. Every real
+# verb selects --tag crew, so no real forget, restore or listing ever picks a
+# drill snapshot, and the drill's own forget touches only drill snapshots.
+[ "${CREW_BACKUP_DRILL:-}" != 1 ] || BACKUP_TAG=crew-drill
+backup_host() { # the host name snapshots are taken and restored under
+  if [ "${CREW_BACKUP_DRILL:-}" = 1 ]; then printf 'crew-drill-%s\n' "$(hostname)"; else hostname; fi
+}
 BACKUP_ENV_KEYS="RESTIC_REPOSITORY RESTIC_PASSWORD_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION AWS_SESSION_TOKEN RESTIC_CACHE_DIR RESTIC_COMPRESSION RESTIC_PACK_SIZE"
 # The values a printed line must never carry (filled by backup_load_env).
 declare -a BACKUP_SECRETS=()
@@ -185,7 +193,7 @@ backup_run() {
   # and MANIFEST.json, and its path is the same every night (restic's parent).
   rc=0
   cd "$stage" || backup_fail run "cannot enter $stage"
-  backup_restic backup --tag "$BACKUP_TAG" --host "$(hostname)" --json . || rc=$?
+  backup_restic backup --tag "$BACKUP_TAG" --host "$(backup_host)" --json . || rc=$?
   cd / || true
   rm -rf -- "$stage"
   [ "$rc" -eq 0 ] || backup_fail run "restic backup failed (exit $rc): $(backup_tail)"
@@ -278,7 +286,7 @@ backup_restore() {
   # The latest snapshot is THIS host's by default (run tags it --host
   # "$(hostname)"), so a repository other hosts share never hands the drill
   # theirs; --host names another, the old machine when restoring onto a new one.
-  [ -n "$host" ] || host="$(hostname)"
+  [ -n "$host" ] || host="$(backup_host)"
   local -a pick=(latest --host "$host")
   [ -z "$snap" ] || pick=("$snap")
   if ! backup_restic restore "${pick[@]}" --tag "$BACKUP_TAG" --target "$abs"; then

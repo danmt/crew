@@ -1541,15 +1541,12 @@ fi
 
 # The backup leg (#991): `crew backup run`, `restore --to` a root-owned mktemp
 # dir with its verification lines graded, `prune` and `check`, as root, against
-# the drill bucket in /etc/crew/backup.env. The host it backs up is a scratch
-# one the leg seeds and removes; it mints no box. Without passwordless sudo,
-# restic, or a backup.env naming a drill bucket, its reading is a skip and the
-# row is INCOMPLETE. Like every independent leg, it runs once a role reached a
-# box, or alone under --legs.
-if [ "$BACKUP_DRILL" -eq 1 ] && [ -z "${DRILLED// /}" ] && [ "$LEGS_STANDALONE" -eq 0 ]; then
-  SUMMARY+=("SKIPPED    backup  (blocked by role install: no installed drill box)")
-  [ "$overall" -eq 1 ] || overall=2
-elif [ "$BACKUP_DRILL" -eq 1 ]; then
+# the drill bucket in /etc/crew/backup.env and marked by /etc/crew/backup.drill.
+# The host it backs up is a scratch one the leg seeds and removes; it mints no
+# box and reads nothing a role left, so unlike the legs above it runs whether
+# or not a role reached a box. Without passwordless sudo, restic, or a marked
+# drill bucket, its reading is a skip and the row is INCOMPLETE.
+if [ "$BACKUP_DRILL" -eq 1 ]; then
   echo
   echo "############################################################"
   echo "## backups — run, restore and verify, prune, check against the drill bucket (#991)"

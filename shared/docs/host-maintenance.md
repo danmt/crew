@@ -1353,7 +1353,9 @@ nothing, so read the `FAIL` line. Delete the scratch dir afterwards.
 CI, with a real restic (#991). The release drill's `backup` leg
 (`drill/rehearsal-backup.sh`, `shared/docs/rehearsal.md`) runs `run`, this
 restore, `prune` and `check` against a real drill bucket and records the
-outcome in the drill record.
+outcome in the drill record. Its snapshots are tagged `crew-drill` under the
+host `crew-drill-<hostname>` (`CREW_BACKUP_DRILL=1`), so this host's `prune`,
+`restore` and `snapshots`, which all select `--tag crew`, never touch one.
 
 **Restoring a host for real.** Set up `/etc/crew/backup.env` and the password
 file on the new host as above. Stop the service: `systemctl stop 'crew-*.timer' crew-floor.service`. A replacement
