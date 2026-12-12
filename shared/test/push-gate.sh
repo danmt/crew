@@ -445,7 +445,7 @@ pg_push "$R" fork allow-all
 t allow-list-match-all-ignored 1 "$(grep -c 'blocked: .*: \.env\.development$' <<<"$PG_ERR")"
 t allow-list-match-all-said 1 "$(grep -c 'PUSH_GATE_ALLOW_NAMES in fleet.conf has a glob that matches every path' <<<"$PG_ERR")"
 # However the match-everything glob is spelled (#1006 r6).
-for pg_g in '?*' '*?' '[!x]*' '*[!/]' '+(*)' '@(*|x)'; do
+for pg_g in '?*' '*?' '[!x]*' '*[!/]' '+(*)' '@(*|x)' '**/.*' '*/.*'; do
   printf '%s\n' "PUSH_GATE_ALLOW_NAMES='.env.development, $pg_g'" >"$DUTY_DIR/conf/fleet.conf"
   pg_push "$R" fork allow-all
   t "allow-list-match-all-spelled:$pg_g" "1 1" "$(grep -c 'blocked: .*: \.env\.development$' <<<"$PG_ERR") $(grep -c 'has a glob that matches every path' <<<"$PG_ERR")"
@@ -478,6 +478,15 @@ for pg_n in "npm/_authToken=$pg_uuid" "aws/aws_secret_access_key=$pg_aws"; do
   t "keyed-ref-name-machine-refused:${pg_n%%/*}" "1 no" "$(grep -c 'push REFUSED by check_secrets — token-shaped ref name' <<<"$PG_ERR") $(pg_has "$R.git" "$pg_n")"
 done
 t keyed-ref-name-machine-redacted 0 "$(grep -cF -e "$pg_uuid" -e "$pg_aws" "$DUTY_DIR/duty.log")"
+# Judged a `/` segment at a time, the shape found anywhere in one (#1006 r7):
+# words joined by slashes go; a suffix does not hide a secret.
+pg_n='x/_password=reset/flow/for/users/v2/pages/home1'
+pg_push "$R" fork "HEAD:refs/heads/$pg_n"
+t keyed-ref-name-slashed-words-go "0 yes" "$PG_RC $(pg_has "$R.git" "$pg_n")"
+for pg_n in "s1/_authToken=$pg_uuid/x" "s2/_authToken=$pg_uuid.json" "s3/aws_secret_access_key=$pg_aws-wip"; do
+  pg_push "$R" fork "HEAD:refs/heads/$pg_n"
+  t "keyed-ref-name-suffixed-refused:${pg_n%%/*}" "1 no" "$(grep -c 'push REFUSED by check_secrets — token-shaped ref name' <<<"$PG_ERR") $(pg_has "$R.git" "$pg_n")"
+done
 # A ref name cannot hold `:`; a file name can.
 git -C "$R" checkout -q -B keyed-file main
 mkdir -p "$R/docs"; pg_commit "$R" 'docs/_auth:loginFlowWorks.md' 'how login works' 'add a doc'
@@ -575,6 +584,34 @@ pg_push "$R" fork evil-lfs
 t evil-merge-lfs-blocked 1 "$(grep -c 'lfs: a Git LFS pointer in new.bin' <<<"$PG_ERR")"
 t evil-merge-lfs-only-its-own 0 "$(grep -c 'lfs: a Git LFS pointer in big.bin' <<<"$PG_ERR")"
 
+# --- a commit read that fails part-way fails the push (#1006 r7) -------------------
+R="$(pg_repo batch)"
+git -C "$R" checkout -q -b b1; pg_commit "$R" a.txt a; pg_commit "$R" b.txt b
+pg_head="$(git -C "$R" rev-parse HEAD)"
+pg_fake_batch() { # a cat-file --batch that dies part-way
+  printf '%s commit 400\ntree %s\n' "$pg_head" "$pg_head"; return 1
+}
+git -C "$R" rev-list main..b1 | _wt_tag_commits git -C "$R" >/dev/null; rc=$?
+t batch-whole-reads 0 "$rc"
+printf '%s\n' "$pg_head" | _wt_tag_commits pg_fake_batch >/dev/null; rc=$?
+t batch-dying-part-way-fails 3 "$rc"
+printf '%s\n' "$pg_head" "$(printf '%040d' 7)" | _wt_tag_commits git -C "$R" >/dev/null; rc=$?
+t batch-missing-object-fails 3 "$rc"
+# Through the gate: a git whose --batch dies, as a real one could.
+mkdir -p "$TMP/shim"
+PG_REAL_GIT="$(command -v git)"; export PG_REAL_GIT
+cat >"$TMP/shim/git" <<'SHIM'
+#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = --batch ]; then "$PG_REAL_GIT" "$@" | head -c 60; exit 1; fi
+done
+exec "$PG_REAL_GIT" "$@"
+SHIM
+chmod +x "$TMP/shim/git"
+PG_HITS="$(printf 'refs/heads/b1 %s refs/heads/b1 %040d\n' "$pg_head" 0 | PATH="$TMP/shim:$PATH" _wt_push_gate_hits "$R" "$R.git")"
+t batch-dying-gate-unknown 1 "$(grep -c '^unknown: git could not read every commit this push sends' <<<"$PG_HITS")"
+t batch-dying-scan-unscanned 1 "$(grep -c '^unscanned: git could not read every commit' <<<"$PG_HITS")"
+
 # --- a tag that names a blob or a tree is read too (#1006 r6) ---------------------
 R="$(pg_repo tagobj)"
 pg_tag_has() { git -C "$1" rev-parse -q --verify "refs/tags/$2" >/dev/null && echo yes || echo no; }
@@ -593,12 +630,27 @@ git -C "$R" tag tb-clean "$pg_clean"
 pg_push "$R" fork refs/tags/tb-clean:refs/tags/tb-clean
 t tag-to-clean-blob-goes "0 yes" "$PG_RC $(pg_tag_has "$R.git" tb-clean)"
 # A tree's own names are read: a token-shaped one, a high-risk one.
-pg_tree2="$(printf '100644 blob %s\t%s.txt\n100644 blob %s\t.env\n' "$pg_clean" "$PG_TOKEN" "$pg_clean" | git -C "$R" mktree)"
+pg_new="$(printf 'A=1\n' | git -C "$R" hash-object -w --stdin)"
+pg_tree2="$(printf '100644 blob %s\t%s.txt\n100644 blob %s\t.env\n' "$pg_clean" "$PG_TOKEN" "$pg_new" | git -C "$R" mktree)"
 git -C "$R" tag tt-names "$pg_tree2"
 pg_push "$R" fork refs/tags/tt-names:refs/tags/tt-names
 t tag-to-tree-name-refused 1 "$(grep -c 'token-shaped file name' <<<"$PG_ERR")"
 t tag-to-tree-high-risk-named 1 "$(grep -c 'blocked: [^;]*: \.env\(;\|$\)' <<<"$PG_ERR")"
 t tag-to-tree-name-not-pushed no "$(pg_tag_has "$R.git" tt-names)"
+# What the remote already holds is not read again (#1006 r7): a tag to a
+# blob it has, a tree it has, a new tree reusing its `.env` blob.
+R="$(pg_repo tagpub)"
+git -C "$R" checkout -q -B pub main
+pg_commit "$R" leaked.txt "k=$PG_TOKEN"; pg_commit "$R" .env 'A=1'
+git -C "$R" push -q fork pub 2>/dev/null
+git -C "$R" tag tp-blob "$(git -C "$R" rev-parse pub:leaked.txt)"
+git -C "$R" tag tp-tree "$(git -C "$R" rev-parse 'pub^{tree}')"
+pg_fresh="$(printf 'fresh\n' | git -C "$R" hash-object -w --stdin)"
+git -C "$R" tag tp-newtree "$(printf '100644 blob %s\t.env\n100644 blob %s\tn.txt\n' "$(git -C "$R" rev-parse pub:.env)" "$pg_fresh" | git -C "$R" mktree)"
+for pg_n in tp-blob tp-tree tp-newtree; do
+  pg_push "$R" fork "refs/tags/$pg_n:refs/tags/$pg_n"
+  t "tag-to-public-object-goes:$pg_n" "0 yes" "$PG_RC $(pg_tag_has "$R.git" "$pg_n")"
+done
 
 # --- an evil merge's own file names are read (#1006 r4) ---------------------------
 R="$(pg_repo evilmerge)"
