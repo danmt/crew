@@ -632,7 +632,7 @@ svc_pass() {
   box="$(svc_box "$role" "$dir")"
   [ -n "$box" ] || return 0
   home="$(fleet_repo_of "$dir")"
-  [ -n "$home" ] || { echo "  $role service: no home repository (the $role fleet's FLEET_REPO) — not woken"; return 0; }
+  [ -n "$home" ] || { echo "  $role service: $(fleet_repo_missing "$dir") — not woken"; return 0; }
   sd="$(svc_state_dir "$dir")" || { echo "  $role service: cannot write $dir/service — not woken"; return 0; }
   local km
   km="$(svc_killmode_why)"
