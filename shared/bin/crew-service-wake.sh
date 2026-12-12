@@ -187,6 +187,8 @@ case "$ROLE" in
     # An empty list is a host with no project fleet: no target can be named.
     jq -e '.boxes | type == "array" and all(.[]; type == "string" and test("^[a-z0-9][a-z0-9-]{0,62}$"))' \
       "$STAGED" >/dev/null 2>&1 || die "$STAGED holds no valid list of boxes; no target could be checked"
+    jq -e '.wake | type == "string" and test("^[0-9]{8}T[0-9]{6}Z-[0-9]{1,12}$")' \
+      "$STAGED" >/dev/null 2>&1 || die "$STAGED names no wake; no diagnosis could be checked against it"
     HOME_REPO="$(jq -r .home "$STAGED")"
     ITEMS="$(jq -r '.findings[] | "- \(.id): \(.what // "" | gsub("[\n\r]"; " "))"' "$STAGED")"
     EVIDENCE="$(jq '.findings' "$STAGED")"
