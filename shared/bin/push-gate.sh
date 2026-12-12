@@ -300,7 +300,8 @@ check_secrets() {
 # refuses: a secret is refused without either.
 check_ready_pr() {
   local err rc
-  err="$(bash "$(dirname "$SELF")/ready-push-check.sh" "$@" 2>&1 >/dev/null)"; rc=$?
+  # READY_PUSH_REPO is a test hook: a session cannot aim the check elsewhere.
+  err="$(env -u READY_PUSH_REPO bash "$(dirname "$SELF")/ready-push-check.sh" "$@" 2>&1 >/dev/null)"; rc=$?
   if [ "$rc" -eq 0 ]; then
     [ -z "$err" ] || printf '%s\n' "$err" >&2
     return 0

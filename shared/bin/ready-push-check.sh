@@ -92,9 +92,17 @@ while read -r _local_ref local_sha remote_ref _remote_sha; do
   # GitHub's isDraft can lag a `gh pr ready --undo` by a moment: ask once more
   # before refusing a builder that did exactly the right thing.
   if [ -n "$ready" ]; then
-    sleep "${READY_PUSH_RECHECK_SECONDS:-3}"
-    prs="$(open_prs "$branch")" || prs=""
-    ready="$(ready_of "$prs")"
+    # A recheck is at most 10 s, whatever the environment says.
+    wait_s="${READY_PUSH_RECHECK_SECONDS:-3}"
+    [[ "$wait_s" =~ ^[0-9]+$ ]] && [ "$wait_s" -le 10 ] || wait_s=3
+    sleep "$wait_s"
+    # A recheck that fails keeps the first answer: GitHub was read, and it
+    # said ready. Only a recheck that reads draft lets the push go.
+    if again="$(open_prs "$branch")"; then
+      ready="$(ready_of "$again")"
+    else
+      say "could not re-read $head_repo:$branch in $repo; keeping the first answer (ready)"
+    fi
   fi
   for num in $ready; do
     say "REFUSED: $repo#$num is READY for review; a ready PR is never pushed to (#981)."

@@ -17,7 +17,7 @@ CHECK="$SHARED/bin/ready-push-check.sh"
 mkdir -p "$TMP/bin" "$TMP/repo" "$TMP/fx"
 # The stub: the listing for branch B is $RPC_FX/<B with / as _>; when a file
 # <that>.after exists, every call after the first answers from it instead (a
-# draft whose isDraft lags the --undo).
+# draft whose isDraft lags the --undo); an .after of FAIL fails every later call.
 cat >"$TMP/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$RPC_CALLS"
@@ -27,7 +27,7 @@ head=""; prev=""
 for a in "$@"; do [ "$prev" = --head ] && head="$a"; prev="$a"; done
 f="$RPC_FX/${head//\//_}"
 n="$(grep -c -- "--head $head " "$RPC_CALLS")"
-if [ "$n" -gt 1 ] && [ -e "$f.after" ]; then cat "$f.after"; elif [ -e "$f" ]; then cat "$f"; else echo '[]'; fi
+if [ "$n" -gt 1 ] && [ "$(cat "$f.after" 2>/dev/null)" = FAIL ]; then exit 1; elif [ "$n" -gt 1 ] && [ -e "$f.after" ]; then cat "$f.after"; elif [ -e "$f" ]; then cat "$f"; else echo '[]'; fi
 EOF
 chmod +x "$TMP/bin/gh"
 git -C "$TMP/repo" init -q
@@ -90,6 +90,13 @@ t match-ignores-case 1 "$(rpc "$BRANCH_LINE" https://github.com/Me-Bot/Repo)"
 fx build/7-x "$READY" "$DRAFT"
 t lagging-draft-after-undo-is-allowed 0 "$(rpc "$BRANCH_LINE")"
 t lagging-draft-was-asked-twice 2 "$(grep -c -- '--head build/7-x ' "$RPC_CALLS")"
+# A recheck that fails keeps the first answer: GitHub said ready.
+fx build/7-x "$READY" FAIL
+t failed-recheck-keeps-ready-refused 1 "$(rpc "$BRANCH_LINE")"
+t failed-recheck-says-so 1 "$(grep -c 'keeping the first answer' "$TMP/err")"
+# The recheck wait is clamped: a session cannot make the hook sleep long.
+fx build/7-x "$READY" "$DRAFT"
+t recheck-wait-is-clamped 0 "$(s0=$SECONDS; READY_PUSH_RECHECK_SECONDS=999 rpc "$BRANCH_LINE" >/dev/null; [ $((SECONDS - s0)) -le 5 ] && echo 0 || echo 1)"
 fx build/7-x "$READY"
 # A branch deletion and a tag push publish no PR head: nothing is looked up.
 t deleting-a-branch-is-not-checked 0 "$(rpc "refs/heads/build/7-x $ZERO refs/heads/build/7-x $SHA")"
