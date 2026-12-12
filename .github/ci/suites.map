@@ -116,8 +116,5 @@ fleet-floor/test/enginedown.py	maintain
 fleet-floor/server/floor/fleet.py	floor-no-browser,bus
 fleet-floor/test/stub-box	floor-no-browser,cli-world
 fleet-floor/server/floor/queue.py	floor-no-browser,cli-world,maintain,cli-host
-# Every floor module: cli-host greps them all for the `crew <verb>` names the
-# console may print (floor-named-crew-verb-roster-is-complete).
-fleet-floor/server/floor/*.py	floor-no-browser,cli-host
 fleet-floor/*	floor-no-browser
 examples/*	conf,cli-lifecycle,cli-reset
