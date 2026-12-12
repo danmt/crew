@@ -51,9 +51,9 @@ say() { printf 'ready-push-check: %s\n' "$*" >&2; }
 
 repo="${READY_PUSH_REPO:-}"
 if [ -z "$repo" ]; then
-  repo="$(owner_repo "$(git remote get-url origin 2>/dev/null)")" || repo=""
+  repo="$(owner_repo "$(git remote get-url origin 2>/dev/null)")" || repo="" # Decision-path empty fallback: the next line fails open and says so, as a non-GitHub push must.
 fi
-head_repo="$(owner_repo "$remote_url")" || head_repo=""
+head_repo="$(owner_repo "$remote_url")" || head_repo="" # Decision-path empty fallback: the next line fails open and says so, as a non-GitHub push must.
 if [ -z "$repo" ] || [ -z "$head_repo" ]; then
   say "could not tell which repository or fork this push is for; not checking (fail open)"
   exit 0

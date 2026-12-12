@@ -337,6 +337,7 @@ t duty-a-corrupt-count-restarts-at-one 1 "$(cat "$TMP/idle-out")"
 t duty-981-a-ci-hold-is-not-idle 2 "$(cat "$TMP/idle-out")"
 # duty.sh's own tick-start line, run: a hold from the last tick does not
 # outlive it, so a tick that holds nothing counts idle again.
+# shellcheck disable=SC2016 # the pattern matches a literal $DUTY_DIR
 W981_START="$(grep -E '^rm -f "\$DUTY_DIR/\.tick-acted"' "$W759_DUTY")"
 ( DUTY_DIR="$W759_HOME"; printf '2\n' >"$DUTY_DIR/.idle-ticks"; : >"$DUTY_DIR/.tick-held-ci"; : >"$DUTY_DIR/.tick-acted"
   eval "$W981_START"; idle_ticks_account; cat "$DUTY_DIR/.idle-ticks" ) >"$TMP/idle-out"

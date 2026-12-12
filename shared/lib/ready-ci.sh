@@ -316,7 +316,7 @@ ready_ci_workflows() {
   [ -n "$wfs" ] || return 1
   READY_CI_HAS_PR_CI="$(jq -r 'any(.[]; .covered)' <<<"$wfs")"
   _READY_CI_WF[$repo]="$READY_CI_HAS_PR_CI $wfs"; READY_CI_WFS="$wfs"
-  READY_CI_MAINTAINERS="$(jq -r '.data.repository.conf.text // ""' <<<"$payload" | ready_ci_maintainers)" || READY_CI_MAINTAINERS=""
+  READY_CI_MAINTAINERS="$(jq -r '.data.repository.conf.text // ""' <<<"$payload" | ready_ci_maintainers)" || READY_CI_MAINTAINERS="" # Decision-path empty fallback: no maintainers means no ci:waived is honoured, so a hold stays a hold.
   _READY_CI_MAINT[$repo]="$READY_CI_MAINTAINERS"
 }
 
@@ -336,7 +336,7 @@ _ready_ci_put() {
 ready_ci_note_ready() {
   READY_CI_READY_KEY="$1#$2"
   READY_CI_READY_AT="$(jq -r '[.data.repository.pullRequest.ready.nodes[]?.createdAt // empty] | max // ""
-    | if . == "" then "" else sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 end' 2>/dev/null <<<"$3")" || READY_CI_READY_AT=""
+    | if . == "" then "" else sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 end' 2>/dev/null <<<"$3")" || READY_CI_READY_AT="" # Decision-path empty fallback: an unread ready moment re-arms nothing, so the hold keeps its clock and stays raised.
 }
 
 # _ready_ci_hold_word WORD — is WORD a hold: CI has not passed nor failed at
@@ -508,7 +508,7 @@ ready_ci_signal() {
     } } }' -f owner="${repo%%/*}" -f name="${repo##*/}" -F num="$num" 2>/dev/null </dev/null)" || return 0
   word="$(jq -r --arg head "$head" --argjson wfs "$READY_CI_WFS" --argjson skew "$READY_CI_SKEW_SECONDS" \
     --arg maintainers "$READY_CI_MAINTAINERS" --arg wlabel "$READY_CI_WAIVER_LABEL" \
-    -f "$READY_CI_LIB_DIR/jq/ready-ci.jq" 2>/dev/null <<<"$payload")" || word=""
+    -f "$READY_CI_LIB_DIR/jq/ready-ci.jq" 2>/dev/null <<<"$payload")" || word="" # Decision-path empty fallback: an ungraded payload matches no word, so the signal returns with READY_CI_WORD unknown and the head holds.
   case "$word" in
     draft) READY_CI_WORD=draft; _ready_ci_forget "$repo" "$num"; return 0 ;;
     moved) READY_CI_WORD=moved; return 0 ;;
@@ -527,7 +527,7 @@ ready_ci_signal() {
   anchor="$READY_CI_FIRST"
   if [ "$mode" = review ]; then
     requested="$(jq -r '[.data.repository.pullRequest.requested.nodes[]?.createdAt // empty] | last // ""
-      | if . == "" then "" else sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 end' 2>/dev/null <<<"$payload")" || requested=""
+      | if . == "" then "" else sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 end' 2>/dev/null <<<"$payload")" || requested="" # Decision-path empty fallback: the grace counts from first sight, and only a repo with no PR CI ever expires it.
     [ -z "$requested" ] || [ "$requested" -le "$anchor" ] || anchor="$requested"
   fi
   if [ $((now - anchor)) -ge "$READY_CI_GRACE_SECONDS" ]; then
