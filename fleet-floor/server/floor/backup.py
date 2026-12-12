@@ -271,7 +271,7 @@ def record(state_dir, op, ok, error="", snapshot="", now=None, tag=""):
     # A drill op is kept apart, under "drill": it never stands in for the
     # host's own record, its last success or its findings, so a drill run can
     # never silence a real host's alert (#991 review). A drill-mode REFUSAL is
-    # recorded under the crew tag by backup.sh, so it does alert.
+    # tagged "crew" by backup.sh, so it does alert.
     if tag == DRILL_TAG:
         drill = st.setdefault("drill", {})
         drill[op] = entry
