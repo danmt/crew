@@ -63,7 +63,7 @@ sub="$1"; shift
 case " ${STUB_FAIL:-} " in *" $sub "*)
   hp="${RESTIC_REPOSITORY#s3:https://}"; h="${hp%%/*}"; b="${hp#*/}"; b="${b%%/*}"
   case "$RESTIC_REPOSITORY" in
-    s3:*) echo "Fatal: $sub refused at $RESTIC_REPOSITORY: Head \"https://$hp/config\": 403 Forbidden; via $hp; bucket $b.$h; key ${AWS_SECRET_ACCESS_KEY:-}" >&2 ;;
+    s3:*) echo "Fatal: $sub refused at $RESTIC_REPOSITORY: Head \"https://$hp/config\": 403 Forbidden; via $hp; bucket $b.$h; lookup ${h%%:*}; key ${AWS_SECRET_ACCESS_KEY:-}" >&2 ;;
     *) echo "Fatal: $sub refused at $RESTIC_REPOSITORY for key ${AWS_SECRET_ACCESS_KEY:-}" >&2 ;;
   esac
   exit 1 ;;
@@ -292,11 +292,24 @@ STUB_FAIL=backup leg
 t backup-leg-s3-failed-run-is-red 1 "$(grep -c '^FAIL backup: run snapshots the scratch host to the drill bucket' "$STATUS")"
 # Each way restic names it is masked whole: the URL, an object's https URL, the
 # host-and-path, the bucket and the endpoint host.
-S3_MASKED='Fatal: backup refused at <repository>: Head "<repository>/config": 403 Forbidden; via <repository>; bucket <repository>.<repository>; key ***'
+S3_MASKED='Fatal: backup refused at <repository>: Head "<repository>/config": 403 Forbidden; via <repository>; bucket <repository>.<repository>; lookup <repository>; key ***'
 t backup-leg-s3-failure-printed-masked-in-the-dump-and-the-fail-line 2 "$(grep -cF "$S3_MASKED" <<<"$OUT")"
 t backup-leg-s3-failure-recorded-masked 1 "$(grep -cF "$S3_MASKED" "$STATUS")"
 t backup-leg-s3-no-bucket-host-or-url-printed 0 "$(grep -cE "$S3B|$S3H|https://" <<<"$OUT"; true)"
 t backup-leg-s3-no-bucket-host-or-url-recorded 0 "$(grep -cE "$S3B|$S3H|https://" "$STATUS"; true)"
+# An endpoint with a port: a DNS error prints the host without it (#991 review).
+writeenv "s3:https://minio.lan:9000/crew-drill-backups/crew"
+STUB_FAIL=backup leg
+t backup-leg-s3-port-failure-is-red 1 "$(grep -c '^FAIL backup: run snapshots the scratch host to the drill bucket' "$STATUS")"
+t backup-leg-s3-port-bare-host-masked 1 "$(grep -cF 'lookup <repository>; key ***' "$STATUS")"
+t backup-leg-s3-port-no-host-printed 0 "$(grep -c 'minio' <<<"$OUT"; true)"
+t backup-leg-s3-port-no-host-recorded 0 "$(grep -c 'minio' "$STATUS"; true)"
+# A bucket that is a prefix of the endpoint host: masked longest first, no part of the host shows.
+writeenv "s3:https://crew-drill.s3.example.test/crew-drill/crew"
+STUB_FAIL=backup leg
+t backup-leg-s3-prefix-bucket-masked-whole 1 "$(grep -cF 'bucket <repository>.<repository>; lookup <repository>; key ***' "$STATUS")"
+t backup-leg-s3-prefix-no-host-part-printed 0 "$(grep -cE 'example|crew-drill\.' <<<"$OUT"; true)"
+t backup-leg-s3-prefix-no-host-part-recorded 0 "$(grep -cE 'example|crew-drill\.' "$STATUS"; true)"
 writeenv "local:$BUCKET"
 NO_RESTIC=1 leg
 t backup-leg-no-restic-skips 1 "$(grep -c '^skip backup: the leg ran — needs restic on the drill host' "$STATUS")"
@@ -318,7 +331,7 @@ case "${2:-}" in
     [ -n "${FAKE_NO_VERIFIED:-}" ] || echo "backup: verified — every database passes integrity_check and holds the rows it was backed up with" ;;
   prune) echo "backup: pruned — keeping 7 daily, 4 weekly, 6 monthly" ;;
   check) echo "backup: the repository checks clean" ;;
-  status) echo '{"status":{"run":{"ok":true},"restore":{"ok":true},"prune":{"ok":true},"check":{"ok":true}},"findings":[]}' ;;
+  status) echo '{"status":{"drill":{"run":{"ok":true},"restore":{"ok":true},"prune":{"ok":true},"check":{"ok":true}}},"findings":[]}' ;;
 esac
 EOF
 chmod +x "$FAKE"

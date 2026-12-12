@@ -250,6 +250,14 @@ def load_status(state_dir):
         return None
 
 
+DRILL_TAG = "crew-drill"
+
+
+def _real(st):
+    """Whether the status holds any record of the host's own backups."""
+    return any(st.get(k) for k in OPS) or bool(st.get("last_success"))
+
+
 def record(state_dir, op, ok, error="", snapshot="", now=None, tag=""):
     now = now or time.time()
     st = load_status(state_dir) or {}
@@ -260,12 +268,24 @@ def record(state_dir, op, ok, error="", snapshot="", now=None, tag=""):
     # drill's (#991), so a record says which kind of backup it was.
     if tag:
         entry["tag"] = tag
-    st[op] = entry
-    if op == "run" and ok:
-        st.setdefault("first_success", entry["at"])
-        st["last_success"] = entry["at"]
-        if snapshot:
-            st["last_snapshot"] = snapshot
+    # A drill op is kept apart, under "drill": it never stands in for the
+    # host's own record, its last success or its findings, so a drill run can
+    # never silence a real host's alert (#991 review). A drill-mode REFUSAL is
+    # recorded under the crew tag by backup.sh, so it does alert.
+    if tag == DRILL_TAG:
+        drill = st.setdefault("drill", {})
+        drill[op] = entry
+        if op == "run" and ok:
+            drill["last_success"] = entry["at"]
+            if snapshot:
+                drill["last_snapshot"] = snapshot
+    else:
+        st[op] = entry
+        if op == "run" and ok:
+            st.setdefault("first_success", entry["at"])
+            st["last_success"] = entry["at"]
+            if snapshot:
+                st["last_snapshot"] = snapshot
     d = os.path.dirname(status_path(state_dir))
     os.makedirs(d, exist_ok=True)
     tmp = status_path(state_dir) + ".tmp"
@@ -286,7 +306,8 @@ def findings(state_dir, now=None):
     status.json) has none: the timer is enabled only once backups are set up."""
     now = now or time.time()
     st = load_status(state_dir)
-    if st is None:
+    # Drill records alone (a drill's scratch host) are no host backup at all.
+    if st is None or not _real(st):
         return []
     out = []
     last = st.get("last_success")
@@ -345,6 +366,10 @@ def status_lines(state_dir, now=None):
             continue
         lines.append("  %-8s %-7s %s%s" % (op, "ok" if e.get("ok") else "FAILED", e.get("at"),
                                           "" if e.get("ok") else " — " + (e.get("error") or "")))
+    for op in OPS:
+        e = (st.get("drill") or {}).get(op)
+        if e:
+            lines.append("  drill %-8s %-7s %s (crew-drill; not this host's backups)" % (op, "ok" if e.get("ok") else "FAILED", e.get("at")))
     found = findings(state_dir, now)
     for f in found:
         lines.append("ALERT %s backup:%s — %s" % (f["severity"], f["subject"], f["what"]))

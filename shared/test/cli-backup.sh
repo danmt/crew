@@ -440,13 +440,18 @@ t backup-drill-without-a-marker-is-1 1 "$RC"
 t backup-drill-without-a-marker-says-so 1 "$(grep -c "refused: drill mode (CREW_BACKUP_DRILL=1) needs $ETC/backup.drill naming the drill repository; unset CREW_BACKUP_DRILL for a real backup" <<<"$OUT")"
 t backup-drill-without-a-marker-calls-no-restic 0 "$(grep -c . "$TMP/restic-argv" || true)"
 t backup-drill-without-a-marker-records-the-failure false "$(status_field .run.ok)"
+# ...as the host's own (tag crew), never as a drill record, so it alerts.
+t backup-drill-refusal-keeps-the-crew-tag crew "$(status_field .run.tag)"
+t backup-drill-refusal-is-no-drill-record null "$(status_field .drill)"
+t backup-drill-refusal-opens-the-run-finding 1 "$(python3 "$ROOT/fleet-floor/server/floor/backup.py" status --state "$STATE" --json | jq '[.findings[] | select(.subject == "run")] | length')"
 printf 'local:/elsewhere-drill\n' >"$ETC/backup.drill"; chmod 644 "$ETC/backup.drill"
-CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$DSTATE" capture backup run
+CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$TMP/refused-state" capture backup run
 t backup-drill-marker-for-another-repository-is-refused 1 "$(grep -c "refused: drill mode: $ETC/backup.drill does not name the repository $ETC/backup.env sets" <<<"$OUT")"
 printf '  %s  \n' "$TMP/repo" >"$ETC/backup.drill"; chmod 664 "$ETC/backup.drill"
-CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$DSTATE" capture backup run
+CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$TMP/refused-state" capture backup run
 t backup-drill-marker-others-can-write-is-refused 1 "$(grep -c "refused: drill mode: $ETC/backup.drill is mode 664: only its owner may write it" <<<"$OUT")"
 t backup-drill-refusals-call-no-restic 0 "$(grep -c . "$TMP/restic-argv" || true)"
+t backup-drill-refusals-are-the-hosts-own-records crew "$(jq -r .run.tag "$TMP/refused-state/backup/status.json")"
 chmod 644 "$ETC/backup.drill"
 # The real run after the refusals, so the host's status reads as it did.
 capture backup run
@@ -455,7 +460,11 @@ t backup-run-records-its-tag crew "$(status_field .run.tag)"
 CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$DSTATE" capture backup run
 t backup-drill-run-is-0 0 "$RC"
 t backup-drill-run-says-drill-mode 1 "$(grep -c "^backup: DRILL MODE — snapshots tagged crew-drill under the host crew-drill-$(hostname) ($ETC/backup.drill)$" <<<"$OUT")"
-t backup-drill-run-records-its-tag crew-drill "$(jq -r .run.tag "$DSTATE/backup/status.json")"
+t backup-drill-run-records-its-tag crew-drill "$(jq -r .drill.run.tag "$DSTATE/backup/status.json")"
+t backup-drill-run-is-kept-apart null "$(jq -r .run "$DSTATE/backup/status.json")"
+t backup-drill-run-sets-no-last-success null "$(jq -r .last_success "$DSTATE/backup/status.json")"
+# A host with drill records alone has no finding (it ran no backup of its own).
+t backup-drill-only-state-has-no-finding 0 "$(python3 "$ROOT/fleet-floor/server/floor/backup.py" status --state "$DSTATE" --json | jq '.findings | length')"
 t backup-drill-run-tags-crew-drill-under-its-own-host 1 \
   "$(grep -c "^backup --tag crew-drill --host crew-drill-$(hostname) --json \.$" "$TMP/restic-argv")"
 DRILL_SNAP="$(sed -nE 's/^backup: snapshot ([0-9a-f]{8}) — .*/\1/p' <<<"$OUT")"
@@ -480,6 +489,20 @@ t backup-drill-restore-names-crew-drill 1 "$(grep -c "^restore $DRILL_SNAP --tag
 CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$DSTATE" capture backup prune
 t backup-drill-prune-forgets-only-drill-snapshots "forget --tag crew-drill --group-by host,tags --keep-daily 7 --keep-weekly 4 --keep-monthly 6|prune" "$(paste -sd'|' "$TMP/restic-argv")"
 t backup-drill-leaves-the-hosts-status-alone 0 "$(grep -c "$DRILL_SNAP" "$STATE/backup/status.json" || true)"
+# A drill record can never silence a real host's stale alert (#991 review):
+# a host whose last real success is two days old stays stale after drill
+# records land in its own status, and its last success does not move.
+SSTATE="$TMP/stale-state"; mkdir -p "$SSTATE/backup"
+printf '{"first_success":"2026-12-01T03:32:00Z","last_success":"2026-12-01T03:32:00Z","run":{"at":"2026-12-01T03:32:00Z","ok":true,"error":"","tag":"crew"}}\n' >"$SSTATE/backup/status.json"
+for op in run restore prune check; do
+  python3 "$ROOT/fleet-floor/server/floor/backup.py" record --state "$SSTATE" --op "$op" --ok 1 --snapshot abcdef12 --tag crew-drill
+done
+t backup-drill-records-do-not-silence-stale 1 "$(python3 "$ROOT/fleet-floor/server/floor/backup.py" status --state "$SSTATE" --json | jq '[.findings[] | select(.subject == "stale")] | length')"
+t backup-drill-records-leave-last-success 2026-12-01T03:32:00Z "$(jq -r .last_success "$SSTATE/backup/status.json")"
+t backup-drill-records-leave-the-run-record crew "$(jq -r .run.tag "$SSTATE/backup/status.json")"
+t backup-drill-records-are-kept-under-drill "true true true true" "$(jq -r '.drill | [.run.ok, .restore.ok, .prune.ok, .check.ok] | map(tostring) | join(" ")' "$SSTATE/backup/status.json")"
+OUT="$(python3 "$ROOT/fleet-floor/server/floor/backup.py" status --state "$SSTATE")"
+t backup-drill-records-are-listed-apart 1 "$(grep -c '^  drill run      ok      .* (crew-drill; not this host.s backups)$' <<<"$OUT")"
 # restic's plain-text warnings on stderr ride in the same output as its JSON:
 # a run still records its snapshot, and snapshots still lists (#990 review).
 STUB_NOISE=1 capture backup run

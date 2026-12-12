@@ -129,14 +129,19 @@ if ! REPO="$(sudo -n env CREW_BACKUP_ENV="$ENV_FILE" CREW_BACKUP_DRILL=1 bash -c
   skip "backup: the leg ran" "crew refuses the drill configuration: $(tail -n 1 <<<"$REPO")"; exit 0
 fi
 BUCKET="$(repo_bucket "$REPO")"
-# Longest first, so a URL is masked whole before its parts are.
 MASKS=("$REPO" "${REPO#*:}")
 case "$REPO" in s3:http*://*) MASKS+=("${REPO#*://}") ;; esac
 [ -z "$BUCKET" ] || MASKS+=("$BUCKET")
 case "$REPO" in
   s3:*) endpoint="${REPO#s3:}"; endpoint="${endpoint#https://}"; endpoint="${endpoint#http://}"; endpoint="${endpoint%%/*}"
-        [ "${#endpoint}" -lt 4 ] || MASKS+=("$endpoint") ;;
+        # The endpoint as written (host:port) and its bare host, which a DNS
+        # or TLS error prints alone.
+        for e in "$endpoint" "${endpoint%%:*}"; do [ "${#e}" -lt 4 ] || MASKS+=("$e"); done ;;
 esac
+# Longest first, so a string is masked whole before any part of it is (a
+# bucket that is a prefix of the endpoint host would otherwise leave the
+# rest of the host showing). Duplicates dropped.
+mapfile -t MASKS < <(printf '%s\n' "${MASKS[@]}" | awk 'length($0) { print length($0) "\t" $0 }' | sort -t "$(printf '\t')" -k1,1nr | cut -f2- | awk '!seen[$0]++')
 if ! [[ "$BUCKET" =~ (^|[-_.])drill([-_.]|$) ]]; then
   skip "backup: the leg ran" "the repository's bucket has no 'drill' in its name (an s3 bucket or a local directory, e.g. crew-drill-backups): a real repository is never drilled"; exit 0
 fi
@@ -221,7 +226,7 @@ t "backup: the drill bucket checks clean" 1 "$(grep -cx 'backup: the repository 
 # --- the scratch host's own record of the four --------------------------------------------------------------
 acrew status --json >"$TMP/status.json" 2>/dev/null
 t "backup: status records run, restore, prune and check ok" "true true true true" \
-  "$(jq -r '[.status.run.ok, .status.restore.ok, .status.prune.ok, .status.check.ok] | map(tostring) | join(" ")' "$TMP/status.json" 2>/dev/null)"
+  "$(jq -r '.status.drill | [.run.ok, .restore.ok, .prune.ok, .check.ok] | map(tostring) | join(" ")' "$TMP/status.json" 2>/dev/null)"
 t "backup: ...and the sentinel would open no backup finding" 0 \
   "$(jq -r '.findings | length' "$TMP/status.json" 2>/dev/null)"
 exit 0

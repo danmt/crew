@@ -173,7 +173,10 @@ backup_begin() {
   local why
   backup_lock
   if ! why="$(backup_load_env)"; then
-    [ "$1" = snapshots ] || backup_record "$1" 0 "$why"
+    # A refusal is recorded under the crew tag, drill mode or not: a stale
+    # CREW_BACKUP_DRILL on a real host must alert, never vanish into the
+    # drill's own records (#991 review).
+    [ "$1" = snapshots ] || BACKUP_TAG=crew backup_record "$1" 0 "$why"
     backup_log "$1 FAILED: $why"
     die "backup $1: $why"
   fi

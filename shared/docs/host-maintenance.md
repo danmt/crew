@@ -1359,7 +1359,10 @@ host `crew-drill-<hostname>` (`CREW_BACKUP_DRILL=1`), so this host's `prune`,
 Drill mode is refused unless `backup.drill`, beside `backup.env`, is the
 caller's, writable by its owner alone, and names exactly the repository
 `backup.env` sets. Every drill op prints `DRILL MODE`, and `status.json`
-records each op's tag.
+records each op's tag. Drill records are kept apart, under `drill`: they
+never count as the host's last success and open no finding, so a drill run
+cannot silence a real alert. A refused drill-mode op is recorded as the
+host's own (tag `crew`), so it does alert.
 
 **Restoring a host for real.** Set up `/etc/crew/backup.env` and the password
 file on the new host as above. Stop the service: `systemctl stop 'crew-*.timer' crew-floor.service`. A replacement
