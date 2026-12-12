@@ -79,6 +79,8 @@ source "$CREW_ROOT/shared/lib/host/sched.sh"
 source "$CREW_ROOT/shared/lib/host/rolesvc.sh"
 # shellcheck source=shared/lib/host/mechsvc.sh
 source "$CREW_ROOT/shared/lib/host/mechsvc.sh"
+# shellcheck source=shared/lib/host/sentsvc.sh
+source "$CREW_ROOT/shared/lib/host/sentsvc.sh"
 # The suite's fixture role (shared/test/mechanic-service.sh): a descriptor and
 # hooks the role-agnostic layer is driven with beside the mechanic.
 # shellcheck disable=SC1090
@@ -765,7 +767,7 @@ CMDS=(
   "disk^[--json] | trim <box>... | trim --all | release | gate <box> [<what>]^The storage pool against its warn and critical marks, each box's disk, snapshots and last trim, and the gap no instance accounts for; trim a guest now^cmd_disk"
   "operator^list | add <name> [--generate] | rm <name>^The floor's logins, one per person: the password on stdin, stored hashed, never read back^cmd_operator"
   "planner^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--login <gh-login>]]^The host's planner of fleets: make its reserved fleet and member, or say where it stands^cmd_planner"
-  "sentinel^[--json] | init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl]^The sentinel: its instruments' open findings, or make the chair that diagnoses them; it never acts^cmd_sentinel"
+  "sentinel^[--json] | init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--service [--box <b>]] | service [off|retry] | retire^The sentinel: its instruments' open findings, or make the chair that diagnoses them; it never acts; or run it as a service in a host box (#994)^cmd_sentinel"
   "mechanic^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--service [--box <b>]] | service [off|retry] | retire]^The mechanic: make the chair that turns a diagnosis into one named remedy, run by the host once approved; or run it as a service in a host box (#994)^cmd_mechanic"
   "policy^[--json] | set <KEY=VALUE>...^The host's policy: the memory budget and reserve, CPU ratio, shares per fleet, the planner's autonomy^cmd_policy"
   "pressure^[--json] [--hours <n>]^How much the host's limits slow the work: waits by cause, time to wake, memory against the budget, each login's headroom^cmd_pressure"
@@ -4198,7 +4200,7 @@ chair_cmd() {
         planner)
           [ ! -f "$dir/fleet.roster" ] || echo "  reads beside it: $(CONFIG_DIR="$dir" planner_watch_repos | paste -sd' ' -)"
           echo "  autonomy: $(policy_value PLANNER_AUTONOMY) · daily plan at $(policy_value PLANNER_PLAN_HOUR):00 · trusted minters: $(policy_value TRUSTED_MINTERS)" ;;
-        sentinel) sentinel_py list --state "$HOST_STATE_DIR" ;;
+        sentinel) sentinel_py list --state "$HOST_STATE_DIR"; [ ! -f "$dir/fleet.roster" ] || svc_status sentinel "$dir" | sed 's/^/  /' ;;
         mechanic) echo "  autonomy: $(policy_value MECHANIC_AUTONOMY)"; [ ! -f "$dir/fleet.roster" ] || svc_status mechanic "$dir" | sed 's/^/  /' ;;
       esac
       return 0 ;;

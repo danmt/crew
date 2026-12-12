@@ -126,14 +126,16 @@
 SVC_FLEET=host
 SVC_TREE=/opt/crew
 SVC_BOX_RE='^[a-z0-9][a-z0-9-]{0,62}$'
-# The roles that run as services from the host (each one's descriptor below
-# or beside it).
-SVC_ROLES="mechanic"
+# The roles that run as services from the host, in the order the host
+# section passes them: the sentinel first (its diagnoses are what the
+# mechanic answers). Each one's descriptor and hooks: sentsvc.sh, mechsvc.sh.
+SVC_ROLES="sentinel mechanic"
 # What the services run from, and nothing else of crew's: the wake, each
 # role's MCP server and prompt, the floor's outbox watcher, the root helper,
 # the services library and the agent profiles.
 SVC_FILES="VERSION shared/bin/crew-service-wake.sh shared/bin/crew-service-root.sh shared/bin/crew-mcp-mechanic.py
-shared/bin/crew-service-outbox-watch.py shared/lib/services.sh shared/conf/agents shared/prompts/mechanic-service.txt"
+shared/bin/crew-mcp-sentinel.py shared/bin/crew-service-outbox-watch.py shared/lib/services.sh shared/conf/agents
+shared/prompts/mechanic-service.txt shared/prompts/sentinel-service.txt"
 # The wake's own PATH allow-list (crew-service-wake.sh WAKE_PATH).
 SVC_WAKE_PATH=/usr/local/bin:/usr/bin:/bin
 

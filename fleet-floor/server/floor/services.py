@@ -25,6 +25,9 @@ names the box its service runs in:
 
     MECHANIC_SERVICE_BOX=crew-host
 
+and the sentinel's, SENTINEL_SERVICE_BOX (#994: the sentinel as a service;
+its bus type is `diagnosis`, floor/diagnosis.py).
+
 Unset (the default), no service is collected and nothing here runs: the
 mechanic box works as before. `crew mechanic init --service` sets it (#994
 part 2, PR B).
@@ -46,9 +49,11 @@ from floor import boxentry
 from floor.roster import CONFIG_DIR
 
 # The roles that run as a service, each with the fleet its user is named for.
-# The mechanic is host-wide: its fleet is "host" (crew-svc-mechanic-host).
-ROLES = {"mechanic": "host"}
-SWITCH = {"mechanic": "MECHANIC_SERVICE_BOX"}
+# The host chairs are host-wide: their fleet is "host" (crew-svc-mechanic-host,
+# crew-svc-sentinel-host). Each one's switch lives in its own chair fleet's
+# fleet.conf, so that fleet's floor alone collects it.
+ROLES = {"mechanic": "host", "sentinel": "host"}
+SWITCH = {"mechanic": "MECHANIC_SERVICE_BOX", "sentinel": "SENTINEL_SERVICE_BOX"}
 SERVICES_DIR = "/var/lib/crew-services"
 # The tree of crew's files in a service's box: root's, never the role's to change.
 SERVICE_TREE = "/opt/crew"
@@ -129,11 +134,15 @@ def keys(config_dir=None):
     return [key_of(*w) for w in want]
 
 
-def roles_for(key):
-    """A service stream's one role: the one this module configured for the
-    user the host entered as. Never the box's roster."""
+def roles_for(key, config_dir=None):
+    """A service stream's one role: the one this floor configured for the
+    user the host entered as, in the box its switch names. Never the box's
+    roster, and never a role this floor did not switch on for that box: the
+    mechanic's floor gives a sentinel stream no role, and the reverse."""
     parsed = parse_key(key)
     if parsed is None or ROLES.get(parsed[1]) != parsed[2]:
+        return []
+    if parsed not in configured(config_dir):
         return []
     return [parsed[1]]
 
@@ -252,7 +261,8 @@ def bus(on_accept, path=None, config_dir=None):
     """The floor's service collector: a bus.Bus over the configured service
     streams. Started only when a service is configured."""
     from floor import bus as floor_bus
-    return floor_bus.Bus(members=lambda: keys(config_dir), command=watch_command, roles_for=roles_for,
+    return floor_bus.Bus(members=lambda: keys(config_dir), command=watch_command,
+                         roles_for=lambda key: roles_for(key, config_dir),
                          path=path, on_accept=on_accept, via="service")
 
 
