@@ -119,4 +119,7 @@ git -C "$r" update-ref --stdin <"$tmp/updates" 2>"$tmp/update.err" \
   || die 1 "the refs could not be set: $(tail -n1 "$tmp/update.err")"
 [ "$head" = - ] || git -C "$r" symbolic-ref HEAD "$head" || exit 1
 date -u '+%Y-%m-%dT%H:%M:%SZ' >"$r.fed"
+# Each feed lands as a pack; past CREW_MIRROR_PACKS_MAX (20) they go into one.
+packs="$(find "$r/objects/pack" -maxdepth 1 -name '*.pack' 2>/dev/null | wc -l)"
+[ "$packs" -le "${CREW_MIRROR_PACKS_MAX:-20}" ] || git -C "$r" repack -adq --no-write-bitmap-index 2>/dev/null || true
 echo "crew-mirror-recv: $repo fed: $nlines refs, $nbytes bundle bytes"

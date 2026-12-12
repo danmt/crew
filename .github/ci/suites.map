@@ -95,7 +95,7 @@ fleet-floor/server/floor/disk.py	cli-disk,host-sched,floor-no-browser
 fleet-floor/server/floor/backup.py	cli-backup,host-sched,floor-no-browser
 fleet-floor/server/floor/pressure.py	host-sched,floor-no-browser
 fleet-floor/server/floor/store.py	floor-no-browser,host-tick,host-sched,cli-reset,cli-store,cli-lifecycle,bus,cli-disk
-fleet-floor/server/floor/bus.py	bus,floor-no-browser,maintain
+fleet-floor/server/floor/bus.py	bus,floor-no-browser,maintain,ghread
 fleet-floor/server/floor/maintain.py	maintain
 fleet-floor/server/floor/server.py	floor-no-browser,maintain
 fleet-floor/server/floor/engine.py	maintain,engine,floor-no-browser

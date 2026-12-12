@@ -3,18 +3,16 @@
 how it was run, and the box's door is a command that runs the REAL
 shared/bin/crew-gh.sh --deliver into a scratch duty dir.
 
-Covered: the registry (a box type, every member role, a body); the switch
-(off refuses everything); the allow-list (each read form, and the writes,
-waits, browsers, other hosts, host files and graphql mutations it refuses);
-the scope (a repository named by -R, a URL, an api path or graphql that is not
-the member's — or the member's own fork — is refused; the checkout's
-repository or the only one is filled in; {owner}/{repo}; a pull request read
-off the branch); the credential (the member's own pool entry from the
-roster's creds=, never the App, never the box's word; refused by name when
-there is none); how gh runs (its argv, the token in its environment only, an
-empty working directory and config, no host login); the answer written whole
-into the box, refusals included; the hook (off the stream's thread, other
-types ignored).
+Covered: the registry (a box type, every member role, a body); the typed
+operations (each one's argv; the #1027 round-1 findings: no box value as a
+flag or an @file field, no jq or template on the host, GET only, graphql only
+as the engine's pull request shape, scope by repository, the member's fork
+and nothing else); the credential (the member's own pool entry from the
+roster's creds=, never the App, never the box's word); how gh runs (its
+argv, a minimal environment, an empty working directory and config, a size
+cap that ends gh at once); the answer written whole into the box, refusals
+included; the pool (a per-box queue cap and rate, boxes in turn); the log
+(no gh-read payload); the hook.
 """
 
 import json
@@ -92,12 +90,16 @@ with open(GH, "w") as f:
 import json, os, sys
 keys = ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_CONFIG_DIR", "HOME", "GH_PROMPT_DISABLED")
 rec = {"argv": sys.argv[1:], "cwd": os.getcwd(), "cwd_entries": sorted(os.listdir(os.getcwd())),
-       "env": {k: os.environ.get(k) for k in keys}}
+       "env": {k: os.environ.get(k) for k in keys},
+       "env_keys": sorted(k for k in os.environ if k not in ("PWD", "SHLVL", "_", "LC_CTYPE"))}
 with open(%r, "a") as f:
     f.write(json.dumps(rec) + "\\n")
 ctl = %r
 if os.path.exists(ctl + ".big"):
     sys.stdout.write("x" * int(open(ctl + ".big").read()))
+    sys.stdout.flush()
+    import time
+    time.sleep(30)
     sys.exit(0)
 sys.stdout.write('{"number": 12, "headRefOid": "abc"}\\n')
 sys.stderr.write("a warning\\n")
@@ -126,87 +128,112 @@ try:
     t("bus-refuses-from-service-stream", "rejected",
       bus.judge(json.dumps({"type": "gh-read", "body": body}).encode(), ["builder"], via="service")[1])
 
-    # --- the allow-list -------------------------------------------------------
-    reads = [
-        ["issue", "view", "3", "--json", "labels"], ["issue", "list", "--label", "ready"],
-        ["pr", "view", "12", "--json", "headRefOid"], ["pr", "list", "--author", "@me"],
-        ["pr", "diff", "12"], ["pr", "checks", "12"], ["run", "view", "9", "--log-failed"],
-        ["run", "list", "--limit", "5"], ["repo", "view"], ["release", "list"], ["release", "view", "1.0"],
-        ["label", "list"], ["workflow", "list"], ["workflow", "view", "ci.yml"],
-        ["search", "prs", "--repo", "acme/app", "fix"],
-        ["api", "repos/acme/app/issues/3/comments", "--paginate"],
-        ["api", "/repos/acme/app/pulls?state=open&per_page=100"],
-        ["api", "-X", "GET", "repos/acme/app/issues", "-f", "labels=ready"],
-        ["api", "--method=get", "repos/acme/app/issues"],
-        ["api", "user", "--jq", ".login"],
-        ["api", "graphql", "-f", "query=query($owner:String!){ repository(owner:$owner,name:\"app\"){id} }",
-         "-F", "owner=acme"],
-        ["api", "graphql", "-f", "query={ viewer { login } }"],
-    ]
-    for argv in reads:
-        t("allow-" + "-".join(argv[:2]).replace("/", "_")[:40], "accepted", refused(ghread.check, argv))
-    writes = [
-        (["pr", "create", "--title", "x"], "pr-create"), (["pr", "comment", "1", "-b", "x"], "pr-comment"),
-        (["pr", "merge", "1"], "pr-merge"), (["pr", "ready", "1"], "pr-ready"),
-        (["issue", "edit", "1", "--add-label", "x"], "issue-edit"), (["issue", "comment", "1"], "issue-comment"),
-        (["run", "rerun", "9"], "run-rerun"), (["run", "watch", "9"], "run-watch"),
-        (["auth", "status"], "auth"), (["repo", "clone", "acme/app"], "repo-clone"),
-        (["release", "download", "1.0"], "release-download"),
-        (["pr", "checks", "12", "--watch"], "watch-flag"), (["pr", "view", "12", "--web"], "web-flag"),
-        (["search", "prs", "fix"], "search-unscoped"),
-        (["api", "-X", "POST", "repos/acme/app/issues/1/comments", "-f", "body=x"], "api-post"),
-        (["api", "repos/acme/app/issues/1/comments", "-f", "body=x"], "api-implicit-post"),
-        (["api", "-XDELETE", "repos/acme/app/issues/1/labels/x"], "api-delete-glued"),
-        (["api", "--method", "PATCH", "repos/acme/app/pulls/1"], "api-patch"),
-        (["api", "repos/acme/app/pulls/1", "--input", "body.json"], "api-input"),
-        (["api", "graphql", "-f", "query=mutation { addComment(input:{}) { clientMutationId } }"], "gql-mutation"),
-        (["api", "graphql", "-f", "query=  subscription { x }"], "gql-subscription"),
-        (["api", "graphql", "-F", "query=@/etc/passwd"], "gql-host-file"),
-        (["api", "-X", "GET", "repos/acme/app/issues", "-F", "q=@/etc/shadow"], "field-host-file"),
-        (["api", "https://evil.example/x"], "api-url"),
-        (["api", "--hostname", "evil.example", "user"], "api-hostname"),
-        (["api", "repos/acme/app", "-H", "Authorization: token x"], "api-auth-header"),
-        (["pr", "view", "https://evil.example/acme/app/pull/1"], "foreign-url"),
-    ]
-    for argv, name in writes:
-        t("refuse-" + name, True, is_refused(ghread.check, argv))
+    # --- the operations: typed fields in, the host's argv out -------------------
+    b_ = lambda req, repos=REPOS: ghread.build(req, repos, "bot-one")  # noqa: E731
+    t("op-pr-list", ["pr", "list", "--repo=acme/app", "--state=all", "--limit=30", "--author=@me",
+                     "--label=ready", "--json=number,title"],
+      b_({"op": "pr_list", "repo": "acme/app", "state": "all", "author": "@me", "labels": ["ready"],
+          "fields": ["number", "title"]}))
+    t("op-pr-view-after-dashdash", ["pr", "view", "--repo=acme/app", "--json=headRefOid", "--", "bot-one:feat/12-x"],
+      b_({"op": "pr_view", "pr": "bot-one:feat/12-x", "fields": ["headRefOid"]}))
+    t("op-issue-view", ["issue", "view", "--repo=acme/app", "--comments", "--", "3"],
+      b_({"op": "issue_view", "number": "3", "comments": True}))
+    t("op-pr-diff", ["pr", "diff", "--repo=acme/app", "--color=never", "--name-only", "--", "12"],
+      b_({"op": "pr_diff", "pr": 12, "name_only": True}))
+    t("op-run-view-log", ["run", "view", "--repo=acme/app", "--log-failed", "--", "9"],
+      b_({"op": "run_view", "run": "9", "mode": "log_failed"}))
+    t("op-repo-view", ["repo", "view", "--json=name", "--", "acme/app"], b_({"op": "repo_view", "fields": ["name"]}))
+    t("op-user", ["api", "--method=GET", "--", "user"], b_({"op": "user"}))
+    t("op-api-get-encoded", ["api", "--method=GET", "--paginate", "--", "repos/acme/app/pulls?per_page=100&state=open"],
+      b_({"op": "api_get", "path": "/repos/acme/app/pulls", "query": {"state": "open", "per_page": 100}, "paginate": True}))
+    t("op-api-own-fork", "accepted", refused(b_, {"op": "api_get", "path": "repos/bot-one/app/git/matching-refs/heads/b"}))
+    t("op-api-case", "accepted", refused(b_, {"op": "api_get", "path": "repos/ACME/App/issues/3"}))
+    t("op-unknown", True, is_refused(b_, {"op": "pr_merge", "pr": 1}))
+    t("op-not-object", True, is_refused(b_, ["pr", "view", "1"]))
+    t("op-extra-field-refused", True, is_refused(b_, {"op": "pr_list", "search": "repo:other/secret"}))
+    t("op-several-repos-need-one", True, is_refused(b_, {"op": "pr_list"}, ["acme/app", "acme/web"]))
 
-    # --- the scope --------------------------------------------------------------
-    sc = lambda argv, **k: ghread.scope(argv, REPOS, "bot-one", **k)  # noqa: E731
-    t("scope-fills-R", ["pr", "list", "-R", "acme/app", "--author", "@me"], sc(["pr", "list", "--author", "@me"]))
-    t("scope-keeps-own-R", ["issue", "view", "3", "-R", "acme/app"], sc(["issue", "view", "3", "-R", "acme/app"]))
-    t("scope-refuses-other-R", True, is_refused(sc, ["issue", "view", "3", "-R", "other/secret"]))
-    t("scope-refuses-other-repo-eq", True, is_refused(sc, ["issue", "list", "--repo=other/secret"]))
-    t("scope-refuses-other-R-glued", True, is_refused(sc, ["issue", "list", "-Rother/secret"]))
-    t("scope-refuses-other-url", True, is_refused(sc, ["pr", "view", "https://github.com/other/secret/pull/1"]))
-    t("scope-own-url", "accepted", refused(sc, ["pr", "view", "https://github.com/acme/app/pull/1"]))
-    t("scope-repo-view-filled", ["repo", "view", "acme/app", "--json", "name"], sc(["repo", "view", "--json", "name"]))
-    t("scope-repo-view-other", True, is_refused(sc, ["repo", "view", "other/secret"]))
-    t("scope-api-own", "accepted", refused(sc, ["api", "repos/acme/app/issues/3"]))
-    t("scope-api-own-case", "accepted", refused(sc, ["api", "repos/ACME/App/issues/3"]))
-    t("scope-api-fork", "accepted", refused(sc, ["api", "repos/bot-one/app/git/matching-refs/heads/build/3-"]))
-    t("scope-api-other-fork", True, is_refused(sc, ["api", "repos/someone/app"]))
-    t("scope-api-other", True, is_refused(sc, ["api", "repos/other/secret/contents/x"]))
-    t("scope-api-user", "accepted", refused(sc, ["api", "user"]))
-    t("scope-api-assigned-issues", "accepted", refused(sc, ["api", "/issues?filter=assigned&state=open"]))
-    t("scope-api-orgs-refused", True, is_refused(sc, ["api", "orgs/acme/members"]))
-    t("scope-api-search-refused", True, is_refused(sc, ["api", "search/issues?q=x"]))
-    t("scope-api-placeholders", ["api", "repos/acme/app/pulls"], sc(["api", "repos/{owner}/{repo}/pulls"], cwd_repo="acme/app"))
-    t("scope-gql-vars-own", "accepted", refused(sc, ["api", "graphql", "-f", "query=query{x}", "-F", "owner=acme", "-F", "name=app"]))
-    t("scope-gql-vars-other", True, is_refused(sc, ["api", "graphql", "-f", "query=query{x}", "-F", "owner=other", "-F", "name=secret"]))
-    t("scope-gql-literal-other", True, is_refused(sc, ["api", "graphql", "-f", 'query=query{ repository(owner:"other", name:"secret"){id} }']))
-    t("scope-gql-literal-own", "accepted", refused(sc, ["api", "graphql", "-f", 'query=query{ repository(owner:"acme", name:"app"){id} }']))
-    t("scope-gql-search-refused", True, is_refused(sc, ["api", "graphql", "-f", 'query=query{ search(query:"x", type:ISSUE, first:1){issueCount} }']))
-    t("scope-pr-by-branch", ["pr", "view", "bot-one:feat/12-x", "-R", "acme/app", "--json", "number"],
-      sc(["pr", "view", "--json", "number"], branch="bot-one:feat/12-x"))
-    t("scope-pr-numbered-no-branch", ["pr", "checks", "-R", "acme/app", "12"], sc(["pr", "checks", "12"], branch="bot-one:x"))
-    t("scope-pr-no-branch-refused", True, is_refused(sc, ["pr", "view"]))
-    t("scope-pr-bad-branch-refused", True, is_refused(sc, ["pr", "view"], branch="a b;c"))
-    t("scope-several-repos-needs-R", True, is_refused(ghread.scope, ["pr", "list"], ["acme/app", "acme/web"], "bot-one"))
-    t("scope-several-repos-cwd", ["pr", "list", "-R", "acme/web"],
-      ghread.scope(["pr", "list"], ["acme/app", "acme/web"], "bot-one", cwd_repo="acme/web"))
-    t("scope-cwd-not-mine-ignored", True,
-      is_refused(ghread.scope, ["pr", "list"], ["acme/app", "acme/web"], "bot-one", cwd_repo="other/secret"))
+    # Finding 1 (#1027 review): no box value reaches gh as a field from a host file.
+    secret = os.path.join(CONF, "credentials", "entries", "gh--bot-one", "secret")
+    hostile = [
+        {"op": "api_get", "path": "repos/acme/app/issues/1/comments", "query": {"body": "@" + secret}},
+        {"op": "pr_list", "labels": ["@" + secret]}, {"op": "pr_list", "head": "@" + secret},
+        {"op": "pr_view", "pr": "-Fbody=@" + secret}, {"op": "pr_view", "pr": "@" + secret},
+        {"op": "pr_list", "author": "-Fbody=@" + secret}, {"op": "pr_list", "fields": ["-Fx"]},
+        {"op": "run_list", "workflow": "-Fbody=@" + secret}, {"op": "repo_view", "repo": "-Fbody=@x/y"},
+        {"op": "api_get", "path": "repos/acme/app/issues -Fbody=@" + secret},
+    ]
+    leaks = []
+    for req in hostile:
+        try:
+            argv = b_(req)
+        except ghread.Refused:
+            continue
+        tail = argv[argv.index("--") + 1:] if "--" in argv else []
+        for a in argv[:len(argv) - len(tail) - (1 if tail else 0)]:
+            if a.startswith(("-F", "--field=")) and "=@" in a or (secret in a and not a.startswith("--label=")):
+                leaks.append(a)
+        leaks += [a for a in argv if a.startswith(("-F", "-f", "--input", "--jq", "--template", "-q", "-t"))]
+    t("finding1-no-file-field-from-box", [], leaks)
+    t("finding1-query-value-encoded", ["api", "--method=GET", "--", "repos/acme/app/issues/1/comments?body=%40"
+                                       + secret.replace("/", "%2F")], b_(hostile[0]))
+
+    # Finding 2: no jq or template ever runs on the host.
+    t("finding2-jq-field-refused", True, is_refused(b_, {"op": "user", "jq": "env"}))
+    t("finding2-template-field-refused", True, is_refused(b_, {"op": "pr_list", "template": "{{.}}"}))
+    every = [b_(r) for r in ({"op": "user"}, {"op": "pr_list", "fields": ["number"]}, {"op": "pr_view", "pr": 1},
+                             {"op": "api_get", "path": "repos/acme/app"})]
+    t("finding2-no-jq-flag", [], [a for argv in every for a in argv if a.startswith(("--jq", "-q", "--template", "-t"))])
+
+    # Finding 3: nothing but GET, and no graphql but the engine's query.
+    t("finding3-api-always-get", True, all(argv[:2] == ["api", "--method=GET"] for argv in every if argv[0] == "api"))
+    t("finding3-api-path-traversal", True, is_refused(b_, {"op": "api_get", "path": "repos/acme/app/../../other/secret"}))
+    t("finding3-api-url", True, is_refused(b_, {"op": "api_get", "path": "https://evil.example/repos/acme/app"}))
+    t("finding3-api-query-in-path", True, is_refused(b_, {"op": "api_get", "path": "repos/acme/app/issues?x=1"}))
+    t("finding3-api-not-repos", True, is_refused(b_, {"op": "api_get", "path": "search/issues"}))
+    t("finding3-api-method-field", True, is_refused(b_, {"op": "api_get", "path": "repos/acme/app", "method": "DELETE"}))
+    gq = ("query($owner:String!,$name:String!,$num:Int!){ repository(owner:$owner,name:$name){"
+          " pullRequest(number:$num){ %s } } }")
+    own = {"op": "graphql_pr", "repo": "acme/app", "number": 7}
+    t("gql-engine-query", ["api", "graphql",
+                           "--raw-field=query=" + ghread._gql_norm(gq % "headRefOid latestOpinionatedReviews(first:20){nodes{author{login} state commit{oid}}}"),
+                           "--raw-field=owner=acme", "--raw-field=name=app", "--field=num=7"],
+      b_(dict(own, query=gq % "headRefOid\n latestOpinionatedReviews(first:20){nodes{author{login} state commit{oid}}}")))
+    for name, q in (
+        ("mutation-after-comment", "# c\nmutation{addComment(input:{subjectId:\"X\",body:\"y\"}){clientMutationId}}"),
+        ("mutation-after-comma", ",mutation{x}"),
+        ("second-operation", gq % "headRefOid" + " mutation B{x}"),
+        ("mutation-in-selection", gq % "headRefOid } } } mutation B{ x {"),
+        ("other-variables", "query($a:String!,$b:String!){repository(owner:$a,name:$b){issues(first:5){nodes{title}}}}"),
+        ("node-id", '{node(id:"R_kgDOxxxx"){... on Repository{nameWithOwner}}}'),
+        ("organization", '{organization(login:"other"){repositories(first:5){nodes{nameWithOwner}}}}'),
+        ("viewer", "{viewer{repositories(first:50){nodes{nameWithOwner}}}}"),
+        ("selection-unknown", gq % "headRefOid files(first:100){nodes{path}}"),
+        ("selection-alias", gq % "x: headRefOid"),
+        ("selection-big-count", gq % "labels(first:1000){nodes{name}}"),
+        ("selection-word-prefix", gq % "idx"),
+        ("selection-words-run-together", gq % "idbody"),
+        ("unterminated", gq.rsplit("}", 3)[0] % "headRefOid" + " xyz"),
+    ):
+        t("finding3-4-gql-" + name, True, is_refused(b_, dict(own, query=q)))
+    t("finding4-gql-repo-not-member", True, is_refused(b_, dict(own, repo="other/secret", query=gq % "id")))
+    t("finding4-gql-variables-field", True, is_refused(b_, dict(own, query=gq % "id", variables={"owner": "other"})))
+    t("finding1-label-flaglike-refused", True, is_refused(b_, {"op": "pr_list", "labels": ["-Fbody=@x"]}))
+    t("finding1-label-file-refused", True, is_refused(b_, {"op": "pr_list", "labels": ["@x"]}))
+    t("finding4-search-refused", True, is_refused(b_, {"op": "issue_list", "search": "repo:other/secret is:open"}))
+    t("finding4-repo-other", True, is_refused(b_, {"op": "issue_view", "repo": "other/secret", "number": 3}))
+    t("finding4-api-other", True, is_refused(b_, {"op": "api_get", "path": "repos/other/secret/contents/x"}))
+    t("finding4-api-other-fork", True, is_refused(b_, {"op": "api_get", "path": "repos/someone/app"}))
+    t("finding4-pr-url", True, is_refused(b_, {"op": "pr_view", "pr": "https://github.com/other/x/pull/1"}))
+    t("finding4-gql-select-other", True, is_refused(b_, dict(own, select=[{"g": "orgs", "n": 1}])))
+    # The engine's shipped queries all fit the shape (duty-builder.sh, as run).
+    import re as _re
+    src = open(os.path.join(ROOT, "shared", "lib", "duty-builder.sh")).read()
+    shipped = [q.replace("'\"$OPERATING_LIMIT_GITHUB_PANEL_NODES\"'", "20")
+                .replace("'\"$OPERATING_LIMIT_GITHUB_CONNECTION_NODES\"'", "100")
+               for q in _re.findall(r"gh api graphql -f query='(query\(.*?)'\s+-f owner", src, _re.S)]
+    t("gql-shipped-queries-found", True, len(shipped) >= 5)
+    t("gql-shipped-queries-answered", [], [q[:60] for q in shipped if is_refused(b_, dict(own, query=q))])
 
     # The member's repositories: FLEET_REPO, else its own selection within repos.txt.
     os.makedirs(os.path.join(CONF, "repos.d"))
@@ -239,11 +266,13 @@ try:
             return None
         return tuple(open(os.path.join(d, n), "rb").read() for n in ("out", "err", "rc"))
 
-    msg = {"type": "gh-read", "body": json.dumps(["pr", "view", "--json", "headRefOid"]),
-           "cwd_repo": "acme/app", "branch": "bot-one:feat/12-x", "sender": "b2"}
+    msg = {"type": "gh-read", "body": json.dumps({"op": "pr_view", "repo": "acme/app", "pr": "bot-one:feat/12-x",
+                                                  "fields": ["headRefOid"]}), "sender": "b2"}
     t("handle-delivered", True, ghread.handle("b1", "m1", msg, command=door))
     rec = last_gh()
-    t("gh-argv-scoped", ["pr", "view", "bot-one:feat/12-x", "-R", "acme/app", "--json", "headRefOid"], rec["argv"])
+    t("gh-argv-built", ["pr", "view", "--repo=acme/app", "--json=headRefOid", "--", "bot-one:feat/12-x"], rec["argv"])
+    t("finding2-gh-env-minimal", ["GH_CONFIG_DIR", "GH_HOST", "GH_NO_UPDATE_NOTIFIER", "GH_PAGER", "GH_PROMPT_DISABLED",
+                                  "GH_TOKEN", "HOME", "LANG", "NO_COLOR", "PATH", "TMPDIR"], rec["env_keys"])
     t("gh-member-token", "ghp_MEMBER_ONE", rec["env"]["GH_TOKEN"])
     t("gh-no-ambient-github-token", None, rec["env"]["GITHUB_TOKEN"])
     t("gh-host-pinned", "github.com", rec["env"]["GH_HOST"])
@@ -255,17 +284,17 @@ try:
     t("sender-field-never-read", "ghp_MEMBER_ONE", last_gh()["env"]["GH_TOKEN"])
 
     open(os.path.join(TMP, "gh.rc"), "w").write("4")
-    ghread.handle("b1", "m2", {"body": json.dumps(["issue", "view", "3"])}, command=door)
+    ghread.handle("b1", "m2", {"body": json.dumps({"op": "issue_view", "number": 3})}, command=door)
     t("gh-status-carried", b"4\n", landed("m2")[2])
     os.unlink(os.path.join(TMP, "gh.rc"))
 
     n_before = sum(1 for _ in open(GHLOG))
-    ghread.handle("b1", "m3", {"body": json.dumps(["pr", "merge", "1"])}, command=door)
+    ghread.handle("b1", "m3", {"body": json.dumps({"op": "pr_merge", "pr": 1})}, command=door)
     out, err, rc = landed("m3")
     t("refusal-delivered", (b"", b"1\n"), (out, rc))
-    t("refusal-says-why", True, b"the host refused this read" in err and b"allow-list" in err)
+    t("refusal-says-why", True, b"the host refused this read" in err and b"not a read this host answers" in err)
     t("refusal-never-runs-gh", n_before, sum(1 for _ in open(GHLOG)))
-    ghread.handle("b2", "m4", {"body": json.dumps(["issue", "view", "3"])}, command=door)
+    ghread.handle("b2", "m4", {"body": json.dumps({"op": "issue_view", "number": 3})}, command=door)
     t("no-credential-delivered-as-refusal", True, b"crew creds assign b2" in landed("m4")[1])
     ghread.handle("b1", "m5", {"body": "not json"}, command=door)
     t("bad-body-refused", b"1\n", landed("m5")[2])
@@ -273,15 +302,19 @@ try:
     open(os.path.join(TMP, "gh.big"), "w").write("64")
     old_max = ghread.MAX_OUT
     ghread.MAX_OUT = 32
-    ghread.handle("b1", "m6", {"body": json.dumps(["pr", "diff", "1"])}, command=door)
+    import time as _time
+    t0 = _time.time()
+    ghread.handle("b1", "m6", {"body": json.dumps({"op": "pr_diff", "pr": 1})}, command=door)
     t("answer-past-cap-refused", (b"", b"1\n"), (landed("m6")[0], landed("m6")[2]))
+    t("finding7-answer-past-cap-says-size", True, b"past" in landed("m6")[1] and b"MiB" in landed("m6")[1])
+    t("finding7-answer-past-cap-not-a-hang", True, _time.time() - t0 < 15)
     ghread.MAX_OUT = old_max
     os.unlink(os.path.join(TMP, "gh.big"))
 
     with open(os.path.join(CONF, "fleet.conf"), "w") as f:
         f.write("HOST_MIRROR=0\n")
     n_before = sum(1 for _ in open(GHLOG))
-    ghread.handle("b1", "m7", {"body": json.dumps(["issue", "view", "3"])}, command=door)
+    ghread.handle("b1", "m7", {"body": json.dumps({"op": "issue_view", "number": 3})}, command=door)
     t("switch-off-refused", True, b"HOST_MIRROR is off" in landed("m7")[1])
     t("switch-off-never-runs-gh", n_before, sum(1 for _ in open(GHLOG)))
     with open(os.path.join(CONF, "fleet.conf"), "w") as f:
@@ -293,12 +326,64 @@ try:
       (subprocess.run(door("b1", "m8"), input=b"CREW-GH 1 0 10 0\nabc", stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL).returncode, landed("m8")))
 
+    # --- the pool: no one box takes it (finding 5) ------------------------------
+    ran, refusals, now = [], [], [1000.0]
+    pool = ghread.Reads(run=lambda box, mid, m: ran.append((box, mid)),
+                        refuse=lambda box, mid, why: refusals.append((box, mid, why)),
+                        clock=lambda: now[0], start=False)
+    for i in range(ghread.MAX_QUEUED):
+        pool.submit("b1", "q%d" % i, msg)
+    t("pool-queue-cap-accepts", True, pool.submit("b2", "other", msg))
+    t("finding5-queue-cap-refuses", False, pool.submit("b1", "over", msg))
+    _time.sleep(0.2)
+    t("finding5-queue-cap-refusal-sent", True, any(r[1] == "over" and "waiting" in r[2] for r in refusals))
+    with pool._cv:
+        order = [pool.take()[0] for _ in range(3)]
+    t("pool-takes-boxes-in-turn", ["b1", "b2", "b1"], order)
+    with pool._cv:
+        t("pool-running-cap", None if ghread.MAX_RUNNING == 2 else "x", pool.take())
+    pool.done("b1")
+    rate = ghread.Reads(run=lambda *a: None, refuse=lambda box, mid, why: refusals.append((box, mid, why)),
+                        clock=lambda: now[0], start=False)
+    for i in range(ghread.RATE_MAX):
+        rate.submit("b3", "r%d" % i, msg)
+        with rate._cv:
+            job = rate.take()
+        rate.done(job[0])
+    t("finding5-rate-refuses", False, rate.submit("b3", "r-over", msg))
+    now[0] += ghread.RATE_WINDOW_S + 1
+    t("finding5-rate-window-passes", True, rate.submit("b3", "r-later", msg))
+    live = ghread.Reads(run=lambda box, mid, m: ran.append((box, mid)), refuse=lambda *a: None, workers=1)
+    live.submit("b1", "live1", msg)
+    for _ in range(50):
+        if ("b1", "live1") in ran:
+            break
+        _time.sleep(0.05)
+    t("pool-worker-runs", True, ("b1", "live1") in ran)
+
+    # The log keeps no gh-read payload (finding 5); other types keep theirs.
+    store = os.path.join(TMP, "bus.sqlite")
+    raw = json.dumps({"type": "gh-read", "body": json.dumps({"op": "user"})}).encode()
+    bus.collect("b1", "p1", raw, roles=["builder"], path=store)
+    bus.register_type("test-keep", ["builder"])
+    bus.collect("b1", "p2", json.dumps({"type": "test-keep"}).encode(), roles=["builder"], path=store)
+    import sqlite3
+    rows = dict(sqlite3.connect(store).execute("SELECT msg_id, payload FROM events WHERE kind='bus-message'").fetchall())
+    t("finding5-gh-read-no-payload", None, rows.get("p1"))
+    t("bus-other-types-keep-payload", True, bool(rows.get("p2")))
+
     # --- the hook -------------------------------------------------------------
-    queued = []
-    ghread.on_message("b1", "rerun", msg, "x1", submit=queued.append)
-    t("hook-ignores-other-types", [], queued)
-    ghread.on_message("b1", "gh-read", msg, "x2", submit=queued.append)
-    t("hook-queues-off-thread", 1, len(queued))
+    class Rec:
+        def __init__(self):
+            self.got = []
+
+        def submit(self, box, mid, m):
+            self.got.append(mid)
+    r = Rec()
+    ghread.on_message("b1", "rerun", msg, "x1", reads=r)
+    t("hook-ignores-other-types", [], r.got)
+    ghread.on_message("b1", "gh-read", msg, "x2", reads=r)
+    t("hook-queues-off-thread", ["x2"], r.got)
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

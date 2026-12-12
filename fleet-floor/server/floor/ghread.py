@@ -1,48 +1,62 @@
 """The bus type `gh-read` (#1024 PR 1): a member's GitHub reads, answered by
-the engine.
+the engine through a fixed set of TYPED operations.
 
-THE ASK. A member box whose fleet reads through the host (HOST_MIRROR=1 in
-its fleet.conf) has `gh` on its PATH as shared/bin/crew-gh.sh. An allow-listed
-read is posted, never run in the box:
+THE BOUNDARY IS HERE, NOT IN THE BOX. No string the box sends is ever handed
+to gh as an argument it could read as a flag, a field, a file, a template or
+an endpoint: a request names one operation and gives typed, validated fields,
+and the host builds gh's argv itself from that operation's fixed template.
+Values go after `--`, or attached to a flag the template names (`--state=…`),
+or as a fixed `--raw-field=k=v` whose value is validated; nothing a box sends
+can start with `-` or `@` where gh would read it. gh never runs a jq program
+or a Go template here (`--jq env` would print the environment): the host
+returns gh's raw output and the box's shim (shared/bin/crew-gh.sh) applies
+any --jq itself, in the box.
 
-    crew-post.sh gh-read --body '["pr","view","12","--json","headRefOid"]' \
-        --set cwd_repo=acme/app --set branch=bot:feat/12-x
+THE ASK, posted by the shim, which turns the box's `gh …` into one operation
+or, when it cannot, runs the box's own gh (PR 1; refused from PR 3):
 
-WHAT THE ENGINE DOES, off the stream's thread (a small pool):
+    crew-post.sh gh-read --body '{"op":"pr_view","repo":"acme/app","pr":"12","fields":["headRefOid"]}'
 
-  1. Reads the ask: `body` is gh's argv, a JSON array of strings.
-  2. Checks it against the allow-list again (`check`), never trusting the
-     box's sorting: issue view|list, pr view|list|diff|checks, run view|list,
-     repo view, release view|list, label list, workflow view|list,
-     search issues|prs|commits with --repo, and `api` that reads — GET only,
-     no field or input, except a graphql query that is not a mutation. No
-     argument may read a host file (`@file`, --input), name another host
-     (--hostname, a URL that is not github.com), open a browser or wait.
-  3. Scopes it (`scope`): every repository it names — -R/--repo, a
-     github.com URL, `repos/<owner>/<name>/…`, graphql owner/name — is one of
-     the member's (FLEET_REPO, #1014; else its per-box selection within
-     repos.txt; else repos.txt) or the member's own fork of one. A command
-     that takes -R and names none gets the checkout's (`cwd_repo`) or the
-     member's only one; `{owner}`/`{repo}` in an api path are filled the
-     same way; `pr view|checks|diff` with no pull request named gets the
-     branch the shim sent, as gh would have read it from the working copy.
-  4. Runs gh on the HOST with the member's OWN GitHub entry from the host's
-     credential pool (#774, the `creds=gh:<name>` on its roster line) — so
-     `@me`, `--author $ME` and `api user` mean what they meant in the box, and
-     no member reads more than its own token could. Never the engine's App,
-     never the host's login: a member with no gh entry is refused by name.
-     gh runs in an empty directory (no host repository is ever its context)
-     with an empty GH_CONFIG_DIR, no pager, a deadline and a size cap.
-  5. Writes the answer back through the one door into the box
-     (boxentry.box_exec, as the agent): `crew-gh.sh --deliver <id>` puts
-     stdout, stderr and gh's status in $DUTY_DIR/ghread/<id>/, whole or not
-     at all. A refusal is an answer too: status 1 and the reason on stderr.
+THE OPERATIONS (OPS), each with its fields:
 
-The bus has already stored the ask (its event log); the answer is not stored.
+    pr_list      repo state author head base labels limit fields
+    pr_view      repo pr fields comments          (pr: a number or [owner:]branch)
+    pr_checks    repo pr fields
+    pr_diff      repo pr name_only patch
+    issue_list   repo state author assignee labels limit fields
+    issue_view   repo number fields comments
+    run_list     repo branch workflow status commit limit fields
+    run_view     repo run job mode fields         (mode: summary | log | log_failed)
+    repo_view    repo fields
+    api_get      path query paginate              (path: repos/<owner>/<name>/…)
+    graphql_pr   repo number select               (select: named field groups, GQL_GROUPS)
+    user
+
+`fields` given asks for gh's JSON (`--json`); absent, gh's own text. Every
+repository is one of the member's (FLEET_REPO, #1014; else its per-box
+selection within repos.txt; else repos.txt); `api_get` may also read the
+member's own fork of one. GraphQL is one query shape the engine ships — a
+pull request of the member's repository and a selection of named field
+groups with bounded counts — never a document the box wrote.
+
+WHAT THE ENGINE DOES, on its own small pool (per box: at most MAX_QUEUED
+waiting, MAX_RUNNING at once, RATE_MAX per RATE_WINDOW_S; past either, a
+refusal):
+
+  1. Builds the argv (`build`); a field that does not validate is a refusal.
+  2. Runs gh on the HOST as the member's OWN gh entry from the host's
+     credential pool (#774, `creds=gh:<name>` on its roster line), never the
+     App or the host's login, in an empty directory with an empty config
+     and a minimal environment, under a deadline and a size cap.
+  3. Writes the answer back through the one door into the box
+     (boxentry.box_exec, as the agent): `crew-gh.sh --deliver <id>`.
+
+The bus keeps no payload for this type (bus.register_type payload=False):
+the log records that a member read, not what.
 Disabled with the switch: a fleet without HOST_MIRROR=1 refuses every ask.
 """
 
-import concurrent.futures
+import collections
 import json
 import os
 import re
@@ -50,6 +64,8 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
+import urllib.parse
 
 from floor import bus
 
@@ -60,55 +76,21 @@ REQUIRED = ("body",)
 RUN_TIMEOUT_S = float(os.environ.get("CREW_GHREAD_TIMEOUT_S", "") or 60)
 DELIVER_TIMEOUT_S = 60
 MAX_OUT = 16 * 1024 * 1024
-MAX_ARGS = 64
-MAX_ARG = 16384
 WORKERS = 4
+MAX_QUEUED = 16
+MAX_RUNNING = 2
+RATE_MAX = int(os.environ.get("CREW_GHREAD_RATE_MAX", "") or 300)
+RATE_WINDOW_S = 300.0
 
 RE_REPO = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
-RE_BRANCH = re.compile(r"\A([A-Za-z0-9][A-Za-z0-9-]{0,38}:)?[A-Za-z0-9._/-]{1,200}\Z")
-RE_GH_URL = re.compile(r"https?://(?:www\.)?github\.com/([^/\s]+)/([^/\s#?]+)", re.I)
-RE_URL = re.compile(r"[a-z][a-z0-9+.-]*://", re.I)
-RE_MUTATION = re.compile(r"\A\s*(mutation|subscription)\b")
-RE_GQL_REPO = re.compile(r"""repository\s*\(\s*owner\s*:\s*"([^"]*)"\s*,\s*name\s*:\s*"([^"]*)"\s*\)""")
-RE_GQL_LITERAL_OWNER = re.compile(r"""\b(owner|name|nameWithOwner)\s*:\s*"[^"]*\"""")
-
-READS = {("issue", "view"), ("issue", "list"), ("pr", "view"), ("pr", "list"), ("pr", "diff"),
-         ("pr", "checks"), ("run", "view"), ("run", "list"), ("repo", "view"), ("release", "view"),
-         ("release", "list"), ("label", "list"), ("workflow", "view"), ("workflow", "list"),
-         ("search", "issues"), ("search", "prs"), ("search", "commits")}
-# The commands that take -R, and the one whose repository is positional.
-TAKES_R = {"issue", "pr", "run", "release", "label", "workflow", "search"}
-PR_BY_BRANCH = {("pr", "view"), ("pr", "checks"), ("pr", "diff")}
-# Never, in any read: a browser, a wait, another host, a prompt.
-DENIED_FLAGS = {"--web", "-w", "--watch", "--interactive", "-i", "--hostname"}
-# gh api flags that take a value; the value is checked where it matters.
-API_VALUE_FLAGS = {"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input", "-H", "--header",
-                   "-q", "--jq", "-t", "--template", "--cache", "-p", "--preview", "--hostname"}
-# Endpoints outside repos/… a member may read: its own.
-API_OWN = re.compile(r"\A(user|rate_limit|notifications(/threads/\d+)?|issues)\Z")
-
-
-# Flags of the allow-listed commands that take a value: what is NOT a
-# positional argument (the pull request, the repository).
-CMD_VALUE_FLAGS = {"-R", "--repo", "--json", "-q", "--jq", "-t", "--template", "--color", "-b", "--branch",
-                   "-L", "--limit", "-s", "--state", "-A", "--author", "-l", "--label", "-a", "--assignee",
-                   "-B", "--base", "-H", "--head", "-S", "--search", "--app", "-j", "--job", "-u", "--user",
-                   "-w", "--workflow", "-c", "--commit", "-e", "--event", "-O", "--order", "--sort",
-                   "--mention", "--milestone", "--interval", "--created", "--status"}
-
-
-def _positionals(args):
-    pos, skip = [], False
-    for a in args:
-        if skip:
-            skip = False
-            continue
-        if a in CMD_VALUE_FLAGS:
-            skip = True
-            continue
-        if not a.startswith("-"):
-            pos.append(a)
-    return pos
+RE_LOGIN = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
+RE_BRANCH = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}\Z")
+RE_FIELD = re.compile(r"\A[a-zA-Z][a-zA-Z0-9]{0,39}\Z")
+RE_LABEL = re.compile(r"\A[^\x00-\x1f\x7f,\-@][^\x00-\x1f\x7f,]{0,99}\Z")
+RE_WORKFLOW = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9._ -]{0,99}\Z")
+RE_SHA = re.compile(r"\A[0-9a-f]{7,40}\Z")
+RE_SEGMENT = re.compile(r"\A[A-Za-z0-9_~-][A-Za-z0-9._~-]{0,199}\Z")  # no leading dot: never . or ..
+RE_QKEY = re.compile(r"\A[a-z][a-z_]{0,39}\Z")
 
 
 class Refused(Exception):
@@ -208,225 +190,329 @@ def credential_of(box, config_dir=None, roster=None):
     return token, login
 
 
+
 # --------------------------------------------------------------------------
-# the allow-list and the scope
+# the operations: typed fields in, gh's argv built here
 # --------------------------------------------------------------------------
 
-def parse_body(msg):
-    try:
-        argv = json.loads(msg.get("body") or "")
-    except (ValueError, TypeError):
-        raise Refused("body must be gh's arguments as a JSON array of strings")
-    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
-        raise Refused("body must be gh's arguments as a JSON array of strings")
-    if len(argv) > MAX_ARGS or any(len(a) > MAX_ARG or "\x00" in a for a in argv):
-        raise Refused("too many or too long arguments")
-    return argv
+def _gql_norm(text):
+    """One spelling of a GraphQL selection: whitespace runs to one space,
+    none beside punctuation. The shim's queries and GQL_GROUPS compare in it."""
+    t = re.sub(r"\s+", " ", text or "").strip()
+    return re.sub(r" ?([{}():,!]) ?", r"\1", t)
 
 
-def _api_parts(args):
-    """(endpoint, method, fields [(flag, value)], headers, inputs) of `gh api ARGS`."""
-    endpoint, method, fields, headers, inputs = None, None, [], [], 0
-    i = 0
-    while i < len(args):
-        a = args[i]
-        flag, val = a, None
-        if a.startswith("--") and "=" in a:
-            flag, val = a.split("=", 1)
-        elif a.startswith("-X") and len(a) > 2 and not a.startswith("--"):
-            flag, val = "-X", a[2:]
-        if flag in API_VALUE_FLAGS:
-            if val is None:
-                if i + 1 >= len(args):
-                    raise Refused("%s needs a value" % flag)
-                val = args[i + 1]
-                i += 1
-            if flag in ("-X", "--method"):
-                method = val.upper()
-            elif flag in ("-f", "-F", "--field", "--raw-field"):
-                fields.append((flag, val))
-            elif flag in ("-H", "--header"):
-                headers.append(val)
-            elif flag == "--input":
-                inputs += 1
-            elif flag == "--hostname":
-                raise Refused("--hostname is not a read this host answers")
-        elif a.startswith("-"):
-            pass
-        elif endpoint is None:
-            endpoint = a
-        i += 1
-    return endpoint, method, fields, headers, inputs
+GQL_PREFIX = _gql_norm("query($owner:String!,$name:String!,$num:Int!){"
+                       " repository(owner:$owner,name:$name){ pullRequest(number:$num){")
+GQL_SUFFIX = "}}}"
+# The field groups a pull request query may select: name -> its text, with N a
+# count from 1 to 100. Scalars match only as whole words.
+GQL_GROUPS = collections.OrderedDict((name, _gql_norm(text)) for name, text in (
+    ("id", "id"), ("isDraft", "isDraft"), ("headRefOid", "headRefOid"), ("body", "body"),
+    ("mergeable", "mergeable"), ("author", "author{login}"),
+    ("labels", "labels(first:N){nodes{name}}"),
+    ("comments_last", "comments(last:N){nodes{author{login} body createdAt}}"),
+    ("comments_first", "comments(first:N){totalCount nodes{author{login} body url createdAt}}"),
+    ("review_requests", "reviewRequests(first:N){nodes{requestedReviewer{... on User{login}}}}"),
+    ("verdicts", "latestOpinionatedReviews(first:N){nodes{author{login} state submittedAt commit{oid}}}"),
+    ("verdicts_short", "latestOpinionatedReviews(first:N){nodes{author{login} state commit{oid}}}"),
+    ("commits_last", "commits(last:N){totalCount nodes{commit{oid committedDate}}}"),
+    ("reviews_first", "reviews(first:N){totalCount nodes{author{login} state commit{oid} submittedAt}}"),
+))
+_GQL_RX = collections.OrderedDict(
+    (name, re.compile(re.escape(text).replace(":N\\)", ":([1-9][0-9]?|100)\\)") + (r"(?![A-Za-z0-9_])" if text.isalnum() else "")))
+    for name, text in GQL_GROUPS.items())
 
 
-def check(argv):
-    """Refused unless ARGV is an allow-listed read. Returns the kind:
-    ("cmd", (cmd, sub)) or ("api", parts)."""
-    for a in argv:
-        flag = a.split("=", 1)[0] if a.startswith("--") else a
-        if flag in DENIED_FLAGS:
-            raise Refused("%s is not a read this host answers" % flag)
-    if argv[0] != "api":
-        pair = (argv[0], argv[1] if len(argv) > 1 else "")
-        if pair not in READS:
-            raise Refused("gh %s is not on the read allow-list" % " ".join(pair).strip())
-        if pair[0] == "search" and not any(a in ("--repo", "-R") or a.startswith("--repo=") for a in argv):
-            raise Refused("gh search is answered only within the member's repository (--repo)")
-        for a in argv:
-            if RE_URL.match(a) and not RE_GH_URL.match(a):
-                raise Refused("a URL that is not github.com")
-        return "cmd", pair
-    endpoint, method, fields, headers, inputs = _api_parts(argv[1:])
-    if not endpoint:
-        raise Refused("gh api needs an endpoint")
-    if RE_URL.match(endpoint):
-        raise Refused("gh api takes a path here, never a URL")
-    if inputs:
-        raise Refused("--input sends a body: not a read")
-    for _flag, val in fields:
-        if "=" in val and val.split("=", 1)[1].startswith("@"):
-            raise Refused("a field read from a file (@…) is not answered")
-    for h in headers:
-        if h.split(":", 1)[0].strip().lower() in ("authorization", "host"):
-            raise Refused("that header is not the box's to set")
-    path = endpoint.lstrip("/").split("?", 1)[0]
-    if method is not None:
-        if method != "GET":
-            raise Refused("gh api -X %s is not a read" % method)
-    elif fields:
-        query = next((v.split("=", 1)[1] for _f, v in fields if v.startswith("query=")), None)
-        if path != "graphql" or query is None:
-            raise Refused("fields without -X GET are a write")
-        if RE_MUTATION.match(query):
-            raise Refused("a graphql mutation is not a read")
-    return "api", (endpoint, method, fields)
+def gql_select(query):
+    """The named groups (name, count) a pull request query selects, or Refused.
+    The box's text is only read here; the query gh runs is built from GQL_GROUPS."""
+    q = _gql_norm(query)
+    if not (q.startswith(GQL_PREFIX) and q.endswith(GQL_SUFFIX)):
+        raise Refused("graphql is answered only for the engine's pull request query shape")
+    body, pos, out = q[len(GQL_PREFIX):-len(GQL_SUFFIX)], 0, []
+    while pos < len(body):
+        if body[pos] == " ":
+            pos += 1
+            continue
+        for name, rx in _GQL_RX.items():
+            m = rx.match(body, pos)
+            if m:
+                out.append({"g": name, "n": int(m.group(1)) if m.groups() else 0})
+                pos = m.end()
+                break
+        else:
+            raise Refused("graphql selects a field the engine does not answer (at %r)" % body[pos:pos + 40])
+    if not out or len(out) > 20:
+        raise Refused("graphql selects nothing, or too much")
+    return out
 
 
-def _in(repo, allowed):
-    return repo.lower() in {r.lower() for r in allowed}
+def gql_query(select):
+    parts = []
+    for s in select:
+        if not isinstance(s, dict) or s.get("g") not in GQL_GROUPS:
+            raise Refused("an unknown graphql group")
+        text = GQL_GROUPS[s["g"]]
+        if ":N)" in text:
+            n = s.get("n")
+            if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 100:
+                raise Refused("a graphql count is 1 to 100")
+            text = text.replace(":N)", ":%d)" % n)
+        parts.append(text)
+    return GQL_PREFIX + " ".join(parts) + GQL_SUFFIX
 
 
-def scope(argv, repos, login="", cwd_repo="", branch=""):
-    """ARGV made to read only the member's repositories (REPOS, and LOGIN's
-    fork of one of them); Refused when it names any other."""
-    if not repos:
-        raise Refused("the member works no repository on this fleet")
-    forks = ["%s/%s" % (login, r.split("/", 1)[1]) for r in repos] if login else []
-    mine = list(repos) + forks
-    default = cwd_repo if cwd_repo and _in(cwd_repo, repos) else (repos[0] if len(repos) == 1 else "")
-    out = list(argv)
-    kind, what = check(out)
+def _str(req, key, rx, what=None, required=False):
+    v = req.get(key)
+    if v is None or v == "":
+        if required:
+            raise Refused("%s is required" % (what or key))
+        return None
+    if not isinstance(v, str) or not rx.match(v):
+        raise Refused("%s is not valid" % (what or key))
+    return v
 
-    def need(repo, what="repository"):
-        if not RE_REPO.match(repo or "") or not _in(repo, mine):
-            raise Refused("%s %s is not one of this member's" % (what, repo or "(none)"))
 
-    for a in out:
-        for m in RE_GH_URL.finditer(a):
-            need("%s/%s" % (m.group(1), re.sub(r"\.git\Z", "", m.group(2))), "the URL's repository")
-    if kind == "cmd":
-        cmd, sub = what
-        named = []
-        for i, a in enumerate(out):
-            if a in ("-R", "--repo") and i + 1 < len(out):
-                named.append(out[i + 1])
-            elif a.startswith("--repo="):
-                named.append(a.split("=", 1)[1])
-            elif a.startswith("-R") and len(a) > 2:
-                named.append(a[2:])
-        for r in named:
-            need(r)
-        if cmd == "repo":
-            pos = _positionals(out[2:])
-            if pos:
-                need(pos[0])
-            elif default:
-                out.insert(2, default)
-            else:
-                raise Refused("gh repo view names no repository, and the member works several")
-        elif cmd in TAKES_R and not named:
-            if not default:
-                raise Refused("which repository? the member works several; name one with -R")
-            out[2:2] = ["-R", default]
-        if (cmd, sub) in PR_BY_BRANCH:
-            # gh would read the pull request off the working copy's branch.
-            if not _positionals(out[2:]):
-                if not branch or not RE_BRANCH.match(branch):
-                    raise Refused("which pull request? none was named and the checkout is on no branch")
-                out.insert(2, branch)
-        return out
-    endpoint, _method, fields = what
-    filled = endpoint
-    if "{owner}" in filled or "{repo}" in filled:
-        if not default:
-            raise Refused("{owner}/{repo} needs the checkout's repository")
-        filled = filled.replace("{owner}", default.split("/")[0]).replace("{repo}", default.split("/")[1])
-    out[out.index(endpoint)] = filled
-    path = filled.lstrip("/").split("?", 1)[0]
-    if path == "graphql":
-        variables = {}
-        for _f, v in fields:
-            k, _, val = v.partition("=")
-            variables[k] = val
-        query = variables.get("query", "")
-        if re.search(r"\bsearch\s*\(", query):
-            raise Refused("a graphql search is not answered here")
-        if "owner" in variables or "name" in variables or "repo" in variables:
-            repo = variables.get("repo") or "%s/%s" % (variables.get("owner", ""), variables.get("name", ""))
-            need(repo)
-        for o, n in RE_GQL_REPO.findall(query):
-            need("%s/%s" % (o, n))
-        stripped = RE_GQL_REPO.sub("", query)
-        if RE_GQL_LITERAL_OWNER.search(stripped):
-            raise Refused("a graphql query naming a repository other than by repository(owner:, name:)")
-        return out
-    if path.startswith("repos/"):
-        parts = path.split("/")
-        if len(parts) < 3:
-            raise Refused("gh api repos/ needs OWNER/NAME")
-        need("%s/%s" % (parts[1], parts[2]))
-        return out
-    if API_OWN.match(path):
-        return out
-    raise Refused("gh api %s is outside the member's repositories" % path)
+def _int(req, key, lo, hi, required=False):
+    v = req.get(key)
+    if v is None:
+        if required:
+            raise Refused("%s is required" % key)
+        return None
+    if isinstance(v, str) and v.isdigit():
+        v = int(v)
+    if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+        raise Refused("%s must be a number from %d to %d" % (key, lo, hi))
+    return v
+
+
+def _enum(req, key, values, default=None):
+    v = req.get(key, default)
+    if v is None:
+        return None
+    if v not in values:
+        raise Refused("%s must be one of %s" % (key, ", ".join(values)))
+    return v
+
+
+def _bool(req, key):
+    v = req.get(key, False)
+    if not isinstance(v, bool):
+        raise Refused("%s must be true or false" % key)
+    return v
+
+
+def _fields(req):
+    v = req.get("fields")
+    if v is None:
+        return []
+    if not isinstance(v, list) or not 1 <= len(v) <= 60 or not all(isinstance(f, str) and RE_FIELD.match(f) for f in v):
+        raise Refused("fields must be 1 to 60 field names")
+    return ["--json=" + ",".join(v)]
+
+
+def _labels(req, key="labels"):
+    v = req.get(key) or []
+    if not isinstance(v, list) or len(v) > 10 or not all(isinstance(x, str) and RE_LABEL.match(x) for x in v):
+        raise Refused("labels must be at most 10 label names")
+    return ["--label=" + x for x in v]
+
+
+def _person(req, key):
+    v = req.get(key)
+    if v is None:
+        return []
+    if v != "@me" and not (isinstance(v, str) and RE_LOGIN.match(v)):
+        raise Refused("%s must be @me or a login" % key)
+    return ["--%s=%s" % (key, v)]
+
+
+def _pr(req):
+    """A pull request: a number, or a branch (`owner:branch` for a fork's)."""
+    v = req.get("pr")
+    if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 10 ** 9:
+        return str(v)
+    if isinstance(v, str):
+        if v.isdigit() and 1 <= int(v) <= 10 ** 9:
+            return v
+        owner, _, branch = v.rpartition(":")
+        if (not owner or RE_LOGIN.match(owner)) and RE_BRANCH.match(branch) and ".." not in branch:
+            return v
+    raise Refused("pr must be a number or a branch")
+
+
+def _repo(req, repos):
+    v = req.get("repo")
+    if v is None and len(repos) == 1:
+        return repos[0]
+    if v is None:
+        raise Refused("which repository? the member works several; name one with -R")
+    if not isinstance(v, str) or not RE_REPO.match(v) or v.lower() not in {r.lower() for r in repos}:
+        raise Refused("repository %s is not one of this member's" % (v if isinstance(v, str) else "?"))
+    return v
+
+
+def api_path(req, repos, login):
+    """`repos/<owner>/<name>/…` of one of the member's repositories (or its own
+    fork of one), its segments plain, and the typed query URL-encoded here."""
+    p = req.get("path")
+    if not isinstance(p, str) or len(p) > 1000:
+        raise Refused("path must be repos/<owner>/<name>/…")
+    segs = p.strip("/").split("/")
+    if len(segs) < 3 or segs[0] != "repos" or not all(RE_SEGMENT.match(s) for s in segs[1:]):
+        raise Refused("path must be repos/<owner>/<name>/… with plain segments")
+    repo = "%s/%s" % (segs[1], segs[2])
+    mine = {r.lower() for r in repos}
+    if login:
+        mine |= {("%s/%s" % (login, r.split("/", 1)[1])).lower() for r in repos}
+    if repo.lower() not in mine:
+        raise Refused("repository %s is not one of this member's" % repo)
+    q = req.get("query") or {}
+    if not isinstance(q, dict) or len(q) > 20:
+        raise Refused("query must be at most 20 key/value pairs")
+    pairs = []
+    for k in sorted(q):
+        v = q[k]
+        if isinstance(v, int) and not isinstance(v, bool):
+            v = str(v)
+        if not RE_QKEY.match(k) or not isinstance(v, str) or len(v) > 400 or re.search(r"[\x00-\x1f\x7f]", v):
+            raise Refused("query key %r or its value is not valid" % k)
+        pairs.append((k, v))
+    path = "/".join(segs)
+    return path + ("?" + urllib.parse.urlencode(pairs) if pairs else "")
+
+
+# Each operation's fields; a request naming any other is refused, so nothing
+# a box adds is ever quietly dropped or passed on.
+KEYS = {
+    "user": (), "api_get": ("path", "query", "paginate"),
+    "pr_list": ("repo", "state", "author", "head", "base", "labels", "limit", "fields"),
+    "issue_list": ("repo", "state", "author", "assignee", "labels", "limit", "fields"),
+    "pr_view": ("repo", "pr", "fields", "comments"), "pr_checks": ("repo", "pr", "fields"),
+    "pr_diff": ("repo", "pr", "name_only", "patch"), "issue_view": ("repo", "number", "fields", "comments"),
+    "run_list": ("repo", "branch", "workflow", "status", "commit", "limit", "fields"),
+    "run_view": ("repo", "run", "job", "mode", "fields"), "repo_view": ("repo", "fields"),
+    "graphql_pr": ("repo", "number", "query", "select"),
+}
+
+
+def build(req, repos, login=""):
+    """gh's argv for one typed request; Refused when any field does not validate.
+    Never a --jq, --template, --input, a field from a file, or a box string
+    where gh would read a flag."""
+    if not isinstance(req, dict):
+        raise Refused("a read is a JSON object naming an op")
+    op = req.get("op")
+    if op not in KEYS:
+        raise Refused("%r is not a read this host answers" % (op,))
+    extra = sorted(set(req) - set(KEYS[op]) - {"op"})
+    if extra:
+        raise Refused("%s takes no %s" % (op, ", ".join(extra)))
+    if op == "user":
+        return ["api", "--method=GET", "--", "user"]
+    if op == "api_get":
+        argv = ["api", "--method=GET"] + (["--paginate"] if _bool(req, "paginate") else [])
+        return argv + ["--", api_path(req, repos, login)]
+    repo = _repo(req, repos)
+    r = "--repo=" + repo
+    if op == "pr_list":
+        argv = ["pr", "list", r, "--state=" + _enum(req, "state", ("open", "closed", "merged", "all"), "open"),
+                "--limit=%d" % (_int(req, "limit", 1, 1000) or 30)]
+        argv += _person(req, "author")
+        for k in ("head", "base"):
+            v = _str(req, k, RE_BRANCH)
+            if v:
+                argv.append("--%s=%s" % (k, v))
+        return argv + _labels(req) + _fields(req)
+    if op == "issue_list":
+        argv = ["issue", "list", r, "--state=" + _enum(req, "state", ("open", "closed", "all"), "open"),
+                "--limit=%d" % (_int(req, "limit", 1, 1000) or 30)]
+        return argv + _person(req, "author") + _person(req, "assignee") + _labels(req) + _fields(req)
+    if op == "pr_view":
+        return ["pr", "view", r] + _fields(req) + (["--comments"] if _bool(req, "comments") else []) + ["--", _pr(req)]
+    if op == "pr_checks":
+        return ["pr", "checks", r] + _fields(req) + ["--", _pr(req)]
+    if op == "pr_diff":
+        return (["pr", "diff", r, "--color=never"] + (["--name-only"] if _bool(req, "name_only") else [])
+                + (["--patch"] if _bool(req, "patch") else []) + ["--", _pr(req)])
+    if op == "issue_view":
+        n = _int(req, "number", 1, 10 ** 9, required=True)
+        return ["issue", "view", r] + _fields(req) + (["--comments"] if _bool(req, "comments") else []) + ["--", str(n)]
+    if op == "run_list":
+        argv = ["run", "list", r, "--limit=%d" % (_int(req, "limit", 1, 1000) or 20)]
+        for k, rx in (("branch", RE_BRANCH), ("workflow", RE_WORKFLOW), ("commit", RE_SHA)):
+            v = _str(req, k, rx)
+            if v:
+                argv.append("--%s=%s" % (k, v))
+        st = _enum(req, "status", ("queued", "completed", "in_progress", "requested", "waiting", "pending",
+                                   "action_required", "cancelled", "failure", "neutral", "skipped", "stale",
+                                   "startup_failure", "success", "timed_out"))
+        return argv + (["--status=" + st] if st else []) + _fields(req)
+    if op == "run_view":
+        run = _int(req, "run", 1, 10 ** 15, required=True)
+        job = _int(req, "job", 1, 10 ** 15)
+        mode = _enum(req, "mode", ("summary", "log", "log_failed"), "summary")
+        argv = ["run", "view", r] + (["--job=%d" % job] if job else [])
+        if mode == "log":
+            argv.append("--log")
+        elif mode == "log_failed":
+            argv.append("--log-failed")
+        else:
+            argv += _fields(req)
+        return argv + ["--", str(run)]
+    if op == "repo_view":
+        return ["repo", "view"] + _fields(req) + ["--", repo]
+    # graphql_pr: the engine's own query text, the member's repository's
+    # owner and name, and a number.
+    n = _int(req, "number", 1, 10 ** 9, required=True)
+    sel = req.get("select")
+    if isinstance(req.get("query"), str):
+        sel = gql_select(req["query"])
+    if not isinstance(sel, list):
+        raise Refused("graphql_pr needs its query or its selection")
+    owner, name = repo.split("/", 1)
+    return ["api", "graphql", "--raw-field=query=" + gql_query(sel),
+            "--raw-field=owner=" + owner, "--raw-field=name=" + name, "--field=num=%d" % n]
 
 
 # --------------------------------------------------------------------------
 # running gh, and the answer back into the box
 # --------------------------------------------------------------------------
 
-def _read_capped(stream, cap, sink, over):
+def _read_capped(stream, cap, sink, over, proc):
+    """Read STREAM into SINK; past CAP, kill gh at once (a writer blocked on
+    a full pipe would otherwise hold the answer until the deadline)."""
     while True:
-        chunk = stream.read(65536)
+        chunk = stream.read1(65536)
         if not chunk:
             return
         if sum(len(c) for c in sink) + len(chunk) > cap:
             over.set()
+            _killpg(proc, wait=False)
             return
         sink.append(chunk)
 
 
 def run_gh(argv, token, timeout=None):
     """(rc, stdout bytes, stderr bytes) of gh ARGV, as TOKEN, in an empty
-    directory with an empty gh config; never the host's own login."""
+    directory with an empty gh config and nothing else of the host's
+    environment; never the host's own login."""
     gh = os.environ.get("CREW_GHREAD_GH") or shutil.which("gh") or "gh"
     work = tempfile.mkdtemp(prefix="crew-ghread.")
     try:
         os.makedirs(os.path.join(work, "config"))
-        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": work, "LANG": "C.UTF-8",
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": work, "LANG": "C.UTF-8", "TMPDIR": work,
                "GH_TOKEN": token, "GH_HOST": "github.com", "GH_CONFIG_DIR": os.path.join(work, "config"),
-               "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "GH_PAGER": "cat", "PAGER": "cat",
-               "NO_COLOR": "1", "TMPDIR": work}
-        if os.environ.get("CREW_GITHUB_API"):
-            env["CREW_GITHUB_API"] = os.environ["CREW_GITHUB_API"]
+               "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "GH_PAGER": "cat", "NO_COLOR": "1"}
         try:
             p = subprocess.Popen([gh] + list(argv), cwd=work, env=env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         except OSError as e:
             return 127, b"", ("crew-gh: gh could not run on the host: %s\n" % e).encode()
         out, err, over = [], [], threading.Event()
-        readers = [threading.Thread(target=_read_capped, args=(p.stdout, MAX_OUT, out, over), daemon=True),
-                   threading.Thread(target=_read_capped, args=(p.stderr, MAX_OUT, err, over), daemon=True)]
+        readers = [threading.Thread(target=_read_capped, args=(p.stdout, MAX_OUT, out, over, p), daemon=True),
+                   threading.Thread(target=_read_capped, args=(p.stderr, MAX_OUT, err, over, p), daemon=True)]
         for r in readers:
             r.start()
         try:
@@ -437,22 +523,23 @@ def run_gh(argv, token, timeout=None):
         for r in readers:
             r.join(5)
         if over.is_set():
-            _killpg(p)
-            return 1, b"", ("crew-gh: the answer is past %d MiB; narrow the read (--jq, --limit)\n" % (MAX_OUT >> 20)).encode()
+            return 1, b"", ("crew-gh: the answer is past %d MiB; narrow the read (--limit, fewer fields)\n"
+                            % max(1, MAX_OUT >> 20)).encode()
         return rc, b"".join(out), b"".join(err)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _killpg(p):
+def _killpg(p, wait=True):
     try:
         os.killpg(p.pid, 9)
     except OSError:
         pass
-    try:
-        p.wait(5)
-    except subprocess.TimeoutExpired:
-        pass
+    if wait:
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 DELIVER_SCRIPT = 'exec "${DUTY_DIR:-$HOME/duty}/bin/crew-gh.sh" --deliver "$0"'
@@ -484,19 +571,23 @@ def deliver(box, msg_id, rc, out, err, command=None):
     return True
 
 
+def refusal(reason):
+    return 1, b"", ("crew-gh: the host refused this read: %s\n" % reason).encode()
+
+
 def answer(box, msg, config_dir=None, roster=None, gh=None):
     """(rc, stdout, stderr) for one ask: gh's own, or a refusal's."""
     try:
         if not enabled(config_dir):
             raise Refused("this fleet does not read through the host (HOST_MIRROR is off)")
-        argv = parse_body(msg)
-        check(argv)
+        try:
+            req = json.loads(msg.get("body") or "")
+        except (ValueError, TypeError):
+            raise Refused("body must be a JSON object naming an op")
         token, login = credential_of(box, config_dir, roster)
-        cwd_repo = msg.get("cwd_repo") if isinstance(msg.get("cwd_repo"), str) else ""
-        branch = msg.get("branch") if isinstance(msg.get("branch"), str) else ""
-        argv = scope(argv, member_repos(box, config_dir), login, cwd_repo, branch)
+        argv = build(req, member_repos(box, config_dir), login)
     except Refused as e:
-        return 1, b"", ("crew-gh: the host refused this read: %s\n" % e).encode()
+        return refusal(e)
     return (gh or run_gh)(argv, token)
 
 
@@ -506,32 +597,107 @@ def handle(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
 
 
 # --------------------------------------------------------------------------
-# the bus
+# the bus, and the pool: no one box takes it
 # --------------------------------------------------------------------------
 
-_pool = None
-_pool_lock = threading.Lock()
+class Reads:
+    """WORKERS threads answering asks box by box in turn. Per box: at most
+    MAX_QUEUED waiting and MAX_RUNNING running, and at most RATE_MAX asks a
+    RATE_WINDOW_S; an ask past either is answered with a refusal at once."""
+
+    def __init__(self, run=None, refuse=None, workers=WORKERS, clock=time.time, start=True):
+        self._run = run or (lambda box, mid, msg: handle(box, mid, msg))
+        self._refuse = refuse or (lambda box, mid, why: deliver(box, mid, *refusal(why)))
+        self._queues = collections.OrderedDict()
+        self._running = collections.Counter()
+        self._seen = collections.defaultdict(collections.deque)
+        self._cv = threading.Condition()
+        self._clock = clock
+        if start:
+            for i in range(workers):
+                threading.Thread(target=self._worker, daemon=True, name="ghread-%d" % i).start()
+
+    def submit(self, box, msg_id, msg):
+        """True when queued; False when refused (and the refusal is sent)."""
+        why = None
+        with self._cv:
+            now = self._clock()
+            seen = self._seen[box]
+            while seen and now - seen[0] > RATE_WINDOW_S:
+                seen.popleft()
+            q = self._queues.get(box)
+            if q is not None and len(q) >= MAX_QUEUED:
+                why = "this box has %d reads waiting already; read less at once" % MAX_QUEUED
+            elif len(seen) >= RATE_MAX:
+                why = "this box asked %d reads in %ds, the most it may" % (RATE_MAX, RATE_WINDOW_S)
+            else:
+                seen.append(now)
+                self._queues.setdefault(box, collections.deque()).append((msg_id, msg))
+                self._cv.notify()
+        if why is None:
+            return True
+        threading.Thread(target=self._refuse_safely, args=(box, msg_id, why), daemon=True).start()
+        return False
+
+    def _refuse_safely(self, box, msg_id, why):
+        try:
+            self._refuse(box, msg_id, why)
+        except Exception as e:                              # noqa: BLE001
+            bus._log("%s: gh-read %s refusal failed: %s" % (box, msg_id, e))
+
+    def take(self):
+        """The next (box, id, msg) in turn, or None; the caller holds _cv."""
+        for box in list(self._queues):
+            q = self._queues[box]
+            if q and self._running[box] < MAX_RUNNING:
+                mid, msg = q.popleft()
+                if not q:
+                    del self._queues[box]
+                else:
+                    self._queues.move_to_end(box)
+                self._running[box] += 1
+                return box, mid, msg
+        return None
+
+    def done(self, box):
+        with self._cv:
+            self._running[box] -= 1
+            self._cv.notify_all()
+
+    def _worker(self):
+        while True:
+            with self._cv:
+                job = self.take()
+                while job is None:
+                    self._cv.wait()
+                    job = self.take()
+            box, mid, msg = job
+            try:
+                self._run(box, mid, msg)
+            except Exception as e:                          # noqa: BLE001
+                bus._log("%s: gh-read %s failed: %s: %s" % (box, mid, type(e).__name__, e))
+            finally:
+                self.done(box)
+
+
+_reads = None
+_reads_lock = threading.Lock()
 
 
 def register():
-    bus.register_type(TYPE, ROLES, REQUIRED)
+    # No payload kept: the event log says a member read, not what (#1024).
+    bus.register_type(TYPE, ROLES, REQUIRED, payload=False)
 
 
-def on_message(box, mtype, msg, msg_id=None, submit=None):
+def on_message(box, mtype, msg, msg_id=None, reads=None):
     """The bus's accept hook: answered on the pool, never on the stream's
     thread (a read can take seconds; the stream keeps acking)."""
-    global _pool
+    global _reads
     if mtype != TYPE or not msg_id:
         return
-    if submit is None:
-        with _pool_lock:
-            if _pool is None:
-                _pool = concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="ghread")
-        submit = _pool.submit
-
-    def job():
-        try:
-            handle(box, msg_id, msg)
-        except Exception as e:                              # noqa: BLE001
-            bus._log("%s: gh-read %s failed: %s: %s" % (box, msg_id, type(e).__name__, e))
-    submit(job)
+    if reads is None:
+        with _reads_lock:
+            if _reads is None:
+                _reads = Reads()
+        reads = _reads
+    reads.submit(box, msg_id, msg)

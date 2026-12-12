@@ -127,12 +127,14 @@ TYPES = {}
 VIAS = ("box", "service")
 
 
-def register_type(name, roles, required=(), via="box"):
+def register_type(name, roles, required=(), via="box", payload=True):
     """Add a type to the registry (phase 2's acting types; tests' fixtures).
-    VIA "service": taken only from a role service's own outbox (#994)."""
+    VIA "service": taken only from a role service's own outbox (#994).
+    PAYLOAD False: an accepted message of this type is logged without its
+    body — a high-volume ask the log need only count (#1024's gh-read)."""
     if via not in VIAS:
         raise ValueError("via must be one of %s" % ", ".join(VIAS))
-    TYPES[name] = {"roles": set(roles), "required": tuple(required), "via": via}
+    TYPES[name] = {"roles": set(roles), "required": tuple(required), "via": via, "payload": bool(payload)}
 
 
 def _log(msg):
@@ -281,6 +283,8 @@ def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None, big_si
     oversize = big_size is not None or len(raw) > MAX_BYTES
     at = fleet_store.now_iso(now)
     payload = None if oversize else raw.decode("utf-8", errors="replace")
+    if verdict == "accepted" and not TYPES.get(mtype, {}).get("payload", True):
+        payload = None
     row = (mtype, verdict, reason or None, payload)
     reply_text = reply_body(msg_id, mtype, "rejected", reason) if verdict == "rejected" else None
     # THE LINE between a message's fault and the host's: everything a message

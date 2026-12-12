@@ -2,11 +2,11 @@
 # shared/test/ghread.sh — a member's gh reads answered by the engine (#1024
 # PR 1), end to end with no box and no GitHub.
 #
-# The engine half (fleet-floor/server/floor/ghread.py: the allow-list, the
-# scope, the member's own credential, how gh runs, the answer) is tested by
+# The engine half (fleet-floor/server/floor/ghread.py: the typed operations,
+# the scope, the member's own credential, how gh runs, the answer) is tested by
 # fleet-floor/test/ghread.py; this suite runs it, then the box half:
-# shared/bin/crew-gh.sh's sorting (a read goes to the engine, anything else to
-# the box's own gh), its place on PATH (load_conf, only with the switch on),
+# shared/bin/crew-gh.sh's parsing (a gh it knows becomes one typed operation
+# for the engine; anything else runs the box's own gh), its place on PATH (load_conf, only with the switch on),
 # and one read the whole way round — the REAL shim posts through the REAL
 # crew-post.sh, the REAL watcher carries it, the REAL floor/bus.py collects it
 # and hands it to ghread.py, which runs a stub gh and writes the answer back
@@ -30,30 +30,47 @@ if out="$(python3 "$ROOT/fleet-floor/test/ghread.py" 2>&1)"; then r=ok; else r=F
 t engine-suite ok "$r"
 t engine-suite-ran-its-assertions 1 "$(grep -c '^ghread: passed [1-9][0-9]*, failed 0$' <<<"$out")"
 
-# --- the shim's sorting ---------------------------------------------------------
-kind() { bash "$SHIM" --kind "$@"; }
-t kind-pr-view read "$(kind pr view 12 --json headRefOid)"
-t kind-pr-list read "$(kind pr list -R acme/app --author @me)"
-t kind-issue-view read "$(kind issue view 3)"
-t kind-run-view read "$(kind run view 9 --log-failed)"
-t kind-api-get read "$(kind api repos/acme/app/issues/3/comments --paginate)"
-t kind-api-explicit-get read "$(kind api -X GET repos/acme/app/issues -f labels=ready)"
-t kind-api-graphql-query read "$(kind api graphql -f 'query=query($n:Int!){ repository(owner:"a",name:"b"){ pullRequest(number:$n){id} } }' -F n=1)"
-t kind-api-graphql-mutation pass "$(kind api graphql -f 'query=mutation($id:ID!){ markPullRequestReadyForReview(input:{pullRequestId:$id}){clientMutationId} }')"
-t kind-api-post pass "$(kind api repos/acme/app/issues/1/comments -X POST -f body=x)"
-t kind-api-implicit-post pass "$(kind api repos/acme/app/issues/1/comments -f body=x)"
-t kind-api-delete-glued pass "$(kind api -XDELETE repos/acme/app/issues/1/labels/x)"
-t kind-api-patch pass "$(kind api --method=PATCH repos/acme/app/pulls/1 --input -)"
-t kind-api-file-query pass "$(kind api graphql -F query=@q.graphql)"
-t kind-pr-create pass "$(kind pr create --draft --title x)"
-t kind-pr-comment pass "$(kind pr comment 1 -b x)"
-t kind-issue-edit pass "$(kind issue edit 1 --add-label x)"
-t kind-run-rerun pass "$(kind run rerun 9)"
-t kind-auth pass "$(kind auth status)"
-t kind-watch pass "$(kind pr checks 12 --watch)"
-t kind-web pass "$(kind pr view 12 --web)"
-t kind-search-unscoped pass "$(kind search prs fix)"
-t kind-search-scoped read "$(kind search prs --repo acme/app fix)"
+# --- the shim's parsing: a gh it knows, as one typed operation ---------------------
+parse() { (cd "$TMP" && bash "$SHIM" --parse "$@") 2>&1 || echo pass; }
+t parse-pr-view '{"fields":["headRefOid"],"pr":"12","repo":"acme/app","op":"pr_view"}
+jq: .headRefOid' "$(parse pr view 12 -R acme/app --json headRefOid -q .headRefOid)"
+t parse-pr-list '{"author":"@me","state":"all","labels":["ready","x y"],"fields":["number"],"repo":"acme/app","op":"pr_list"}' \
+  "$(parse pr list --repo=acme/app --author @me --state all -l ready --label "x y" --json number)"
+t parse-issue-view '{"comments":true,"number":"3","repo":"acme/app","op":"issue_view"}' "$(parse issue view '#3' -R acme/app -c)"
+t parse-run-view-log '{"mode":"log_failed","run":"9","repo":"acme/app","op":"run_view"}' "$(parse run view 9 --log-failed -R acme/app)"
+t parse-api-get '{"query":{"state":"open","per_page":"100"},"op":"api_get","path":"repos/acme/app/pulls","paginate":true}' \
+  "$(parse api "/repos/acme/app/pulls?state=open&per_page=100" --paginate)"
+t parse-api-explicit-get '{"query":{"labels":"ready"},"op":"api_get","path":"repos/acme/app/issues"}' \
+  "$(parse api -X GET repos/acme/app/issues -f labels=ready)"
+t parse-api-user '{"op":"user"}
+jq: .login' "$(parse api user --jq .login)"
+t parse-api-graphql '{"op":"graphql_pr","repo":"acme/app","number":"3","query":"query{x}"}' \
+  "$(parse api graphql -f 'query=query{x}' -f owner=acme -f name=app -F num=3)"
+# Everything else is the box's own gh (refused from #1024's PR 3).
+t parse-gql-other-variables pass "$(parse api graphql -f 'query=query($me:String!){x}' -f owner=a -f name=b -F num=1 -f me=x)"
+t parse-gql-mutation-no-vars pass "$(parse api graphql -f 'query=mutation{x}')"
+t parse-gql-file pass "$(parse api graphql -F query=@q.graphql -f owner=a -f name=b -F num=1)"
+t parse-api-post pass "$(parse api repos/acme/app/issues/1/comments -X POST -f body=x)"
+t parse-api-implicit-post pass "$(parse api repos/acme/app/issues/1/comments -f body=x)"
+t parse-api-file-field pass "$(parse api -Fbody=@/etc/passwd repos/acme/app/issues/1/comments)"
+t parse-api-get-file-field pass "$(parse api -X GET repos/acme/app/issues -F q=@/etc/passwd)"
+t parse-api-delete-glued pass "$(parse api -iXDELETE repos/acme/app/git/refs/heads/main)"
+t parse-api-patch pass "$(parse api --method=PATCH repos/acme/app/pulls/1 --input -)"
+t parse-api-header pass "$(parse api -H 'Accept: x' repos/acme/app)"
+t parse-api-not-repos pass "$(parse api "/issues?filter=assigned")"
+t parse-api-encoded-query pass "$(parse api "repos/acme/app/issues?labels=a%20b")"
+t parse-pr-create pass "$(parse pr create --draft --title x)"
+t parse-pr-comment pass "$(parse pr comment 1 -b x)"
+t parse-run-rerun pass "$(parse run rerun 9)"
+t parse-auth pass "$(parse auth status)"
+t parse-watch pass "$(parse pr checks 12 --watch)"
+t parse-web pass "$(parse pr view 12 --web)"
+t parse-template pass "$(parse pr view 12 --json title -t '{{.title}}')"
+t parse-search-flag pass "$(parse pr list -S 'repo:other/secret')"
+t parse-search pass "$(parse search prs --repo acme/app fix)"
+t parse-url pass "$(parse pr view https://github.com/other/x/pull/1)"
+t parse-unknown-flag pass "$(parse pr list --draft)"
+t parse-two-positionals pass "$(parse issue view 3 4)"
 
 # A pass-through runs the box's own gh, with the same arguments and status.
 mkdir -p "$TMP/realbin"
@@ -130,8 +147,17 @@ out="$(cd "$work" && PATH="$TMP/shimbin:$TMP/realbin:$PATH" DUTY_DIR="$DUTY" CRE
   gh pr view --json headRefOid 2>"$TMP/shim.err")"; rc=$?
 t e2e-answer '{"headRefOid":"abc"}' "$out"
 t e2e-status 0 "$rc"
-t e2e-gh-ran-scoped "pr view bot-one:feat/12-x -R acme/app --json headRefOid" "$(tail -n1 "$TMP/gh-stub.log" 2>/dev/null)"
+t e2e-gh-ran-built "pr view --repo=acme/app --json=headRefOid -- bot-one:feat/12-x" "$(tail -n1 "$TMP/gh-stub.log" 2>/dev/null)"
 t e2e-answer-consumed 0 "$(find "$DUTY/ghread" -mindepth 1 -maxdepth 1 2>/dev/null | n)"
+# A --jq program runs in the box, on the host's raw JSON; gh on the host never
+# sees one (#1027 review, finding 2: `--jq env` printed the host's token).
+out="$(cd "$work" && PATH="$TMP/shimbin:$TMP/realbin:$PATH" DUTY_DIR="$DUTY" CREW_GH_WAIT_S=30 \
+  gh pr view 12 --json headRefOid --jq .headRefOid 2>"$TMP/shim.err")"; rc=$?
+t e2e-jq-applied-in-box "abc 0" "$out $rc"
+t e2e-jq-never-on-host "pr view --repo=acme/app --json=headRefOid -- 12" "$(tail -n1 "$TMP/gh-stub.log" 2>/dev/null)"
+out="$(cd "$work" && PATH="$TMP/shimbin:$TMP/realbin:$PATH" DUTY_DIR="$DUTY" CREW_GH_WAIT_S=30 \
+  GH_TOKEN=box-side gh pr view 12 --json headRefOid --jq 'env.GH_TOKEN // "none"' 2>"$TMP/shim.err")"
+t e2e-jq-env-is-the-box-s "box-side" "$out"
 # The same read from a member the bus refuses: said at once, by the shim.
 rm -f "$TMP/role-builder"
 start="$(date +%s)"

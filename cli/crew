@@ -8881,6 +8881,7 @@ fleet_rm() {
 }
 fleet_rm_run() { # ID DIR
   rm -rf -- "$2" || { echo "fleet $1: $2 could not be deleted whole — what is left is listed by: ls $2"; return 1; }
+  mirror_forget "$1"
   host_job_log "fleet $1 deleted by cli:${USER:-?}"
   echo "fleet $1: deleted ($2) — its building comes down from the world's layout"
 }

@@ -71,7 +71,9 @@ cat >"$TMP/bin/box" <<'BOX'
 shift; b="$1"; shift; [ "${1:-}" = -- ] && shift
 [ ! -e "$STUB_BOXES/$b.down" ] || { echo "Error: Instance is not running" >&2; exit 1; }
 mkdir -p "$STUB_BOXES/$b/duty/bin"
-ln -sf "$CREW_ROOT/shared/bin/crew-mirror-recv.sh" "$STUB_BOXES/$b/duty/bin/crew-mirror-recv.sh"
+recv="$CREW_ROOT/shared/bin/crew-mirror-recv.sh"
+[ ! -e "$STUB_BOXES/$b.recv" ] || recv="$STUB_BOXES/$b.recv"
+ln -sf "$recv" "$STUB_BOXES/$b/duty/bin/crew-mirror-recv.sh"
 printf '%s %s\n' "$b" "$*" >>"$STUB_BOXES/exec.log"
 export HOME="$STUB_BOXES/$b" DUTY_DIR="$STUB_BOXES/$b/duty"
 exec "$@"
@@ -255,6 +257,87 @@ t checkout-unfed-no-clone none "$(co unfed-dir)"
 t checkout-unfed-no-github 0 "$(co unfed-gh)"
 t checkout-unfed-said yes "$(grep -q 'waiting for the host' "$TMP/checkout.log" && echo yes || echo no)"
 
+# 9b. Upkeep: the copy repacked by its sync, the replica by its feed.
+MIRROR_GC_S=0
+mirror_sync acme/app 2>/dev/null
+t gc-copy-packed "count: 0 packs: 1" "$(git -C "$COPY" count-objects -v | awk '$1 == "count:" || $1 == "packs:"' | paste -sd' ' -)"
+MIRROR_GC_S=86400
+t gc-replica-packs-before yes "$(n="$(find "$(replica b1 acme/app)/objects/pack" -name '*.pack' | wc -l)"; [ "$n" -gt 1 ] && echo yes || echo "no: $n")"
+commit g.txt five
+git -C "$W" push -q "$GH/acme/app.git" main
+mirror_sync acme/app 2>/dev/null
+CREW_MIRROR_PACKS_MAX=1 mirror_feed b1 acme/app >/dev/null 2>&1
+t gc-replica-repacked 1 "$(find "$(replica b1 acme/app)/objects/pack" -name '*.pack' | wc -l)"
+t gc-replica-still-equal "$(refs_of "$COPY")" "$(refs_of "$(replica b1 acme/app)")"
+
+# A feed reads the copy under a SHARED lock: a fetch (exclusive) holds it
+# off; another reader does not.
+mkdir -p "$TMP/lockt"
+flock -x "$COPY.lock" sleep 2 &
+holder=$!
+sleep 0.3
+start="$(date +%s%N)"
+_mirror_delta "$COPY" "" "$(mirror_manifest "$COPY")" "$TMP/lockt"
+t lock-feed-waits-for-fetch yes "$([ $(( ($(date +%s%N) - start) / 1000000 )) -ge 1200 ] && echo yes || echo no)"
+wait "$holder"
+flock -s "$COPY.lock" sleep 2 &
+holder=$!
+sleep 0.3
+start="$(date +%s%N)"
+_mirror_delta "$COPY" "" "$(mirror_manifest "$COPY")" "$TMP/lockt"
+t lock-feeds-share yes "$([ $(( ($(date +%s%N) - start) / 1000000 )) -lt 1200 ] && echo yes || echo no)"
+wait "$holder"
+
+# 9c. A hostile box (#1027 review, finding 6): one that hangs, one that
+# prints without end, one that always says objects are missing. Each costs
+# the host a deadline at most, and the last no fresh bundle and no retry
+# until its wait is over.
+printf '#!/usr/bin/env bash\nexec sleep 317\n' >"$STUB_BOXES/h1.recv"
+printf '#!/usr/bin/env bash\nexec yes tips\n' >"$STUB_BOXES/h2.recv"
+cat >"$STUB_BOXES/h3.recv" <<H3
+#!/usr/bin/env bash
+cat >/dev/null
+[ "\${1:-}" != --tips ] || { echo "$(git -C "$COPY" rev-parse main~2) refs/heads/main"; exit 0; }
+exit 3
+H3
+chmod +x "$STUB_BOXES"/h?.recv
+MIRROR_EXEC_S=2
+start="$(date +%s)"
+out="$(mirror_feed h1 acme/app 2>&1)"; rc=$?
+t hostile-hang-fails 1 "$rc"
+t hostile-hang-bounded yes "$([ $(( $(date +%s) - start )) -lt 15 ] && echo yes || echo no)"
+t hostile-hang-said yes "$(grep -q 'did not answer within 2s' <<<"$out" && echo yes || echo "no: $out")"
+# shellcheck disable=SC2009 # one exact command line, never a pattern that matches itself
+t hostile-hang-left-nothing 0 "$(ps -eo args | grep -cx 'sleep 317')"
+start="$(date +%s)"
+out="$(mirror_feed h2 acme/app 2>&1)"; rc=$?
+t hostile-endless-fails 1 "$rc"
+t hostile-endless-bounded yes "$([ $(( $(date +%s) - start )) -lt 15 ] && echo yes || echo no)"
+t hostile-endless-said yes "$(grep -q 'printed more than' <<<"$out" && echo yes || echo "no: $out")"
+seed_at="$(stat -c %Y "$COPY.seed.bundle")"
+: >"$STUB_BOXES/exec.log"
+out="$(mirror_feed h3 acme/app 2>&1)"; rc=$?
+t hostile-exit3-fails 1 "$rc"
+t hostile-exit3-tips-delta-seed 3 "$(execs h3)"
+t hostile-exit3-seed-not-rebuilt "$seed_at" "$(stat -c %Y "$COPY.seed.bundle")"
+t hostile-exit3-no-full-bundle 0 "$(find "${TMPDIR:-/tmp}" -maxdepth 2 -name full.bundle -newer "$COPY.seed.bundle" 2>/dev/null | wc -l)"
+out="$(mirror_feed h3 acme/app 2>&1)"; rc=$?
+t hostile-backoff-skips 3 "$(execs h3)"
+t hostile-backoff-said yes "$(grep -q 'waits [0-9]*s more' <<<"$out" && echo yes || echo "no: $out")"
+read -r _ wait <"$COPY.backoff/h3"
+t hostile-backoff-first "$MIRROR_BACKOFF_S" "$wait"
+printf '1 %s\n' "$wait" >"$COPY.backoff/h3"
+mirror_feed h3 acme/app >/dev/null 2>&1
+read -r _ wait <"$COPY.backoff/h3"
+t hostile-backoff-doubles "$((MIRROR_BACKOFF_S * 2))" "$wait"
+MIRROR_EXEC_S=300
+rm -f "$STUB_BOXES"/h?.recv
+
+# The fleet is named, never guessed: no `default` copy.
+t fleet-default-refused 2 "$(FLEET_ID=default; mirror_path acme/app >/dev/null 2>&1; echo $?)"
+t fleet-unset-refused 2 "$(unset FLEET_ID; mirror_path acme/app >/dev/null 2>&1; echo $?)"
+t fleet-default-no-dir absent "$([ -e "$HOST_STATE_DIR/mirrors/default" ] && echo present || echo absent)"
+
 # 10. The tick's pass: every running member, once; a stopped one untouched.
 touch "$STUB_BOXES/b2.down"
 MIRROR_FED=()
@@ -274,6 +357,7 @@ MIRROR_FED=()
 mirror_pass 0 >/dev/null 2>&1
 mirror_feed_member b1 >/dev/null 2>&1
 t switch-off-again-feeds-nothing 0 "$(execs b1)"
+t switch-off-removes-copies absent "$([ -e "$HOST_STATE_DIR/mirrors/fleet-a" ] && echo present || echo absent)"
 
 # 11. The CLI's doors to it: sourced, every wake feeds, every tick passes, a verb.
 CLI="$ROOT/cli/crew"
@@ -281,6 +365,7 @@ body_of() { awk -v f="$1() {" 'index($0, f) == 1 {on=1} on {print} on && /^}/ {e
 t cli-sources-mirror 1 "$(grep -c '^source "$CREW_ROOT/shared/lib/host/mirror.sh"$' "$CLI")"
 t cli-wake-feeds 1 "$(body_of tick_restage | grep -c 'mirror_feed_member "$name" >/dev/null 2>"$feed_err"')"
 t cli-tick-passes 1 "$(body_of tick_run | grep -c '^  mirror_pass "$dry"$')"
+t cli-fleet-rm-forgets 1 "$(body_of fleet_rm_run | grep -c '^  mirror_forget "$1"$')"
 t cli-verb-row 1 "$(grep -c '^  "mirror^.*^cmd_mirror"$' "$CLI")"
 out="$(CREW_CONFIG_DIR="$CONFIG_DIR" bash "$CLI" help mirror 2>&1)"
 t cli-help-mirror yes "$(grep -q 'crew mirror \[status\] | sync | feed <box>' <<<"$out" && echo yes || echo "no: $out")"

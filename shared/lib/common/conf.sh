@@ -44,8 +44,8 @@ load_conf() {
 }
 
 # gh_shim_path — a fleet that reads through the host (HOST_MIRROR=1, #1024)
-# has `gh` first on PATH as crew-gh.sh: the duty scripts' and the agent's
-# allow-listed reads go to the engine, everything else to the box's own gh.
+# has `gh` first on PATH as crew-gh.sh: the reads it knows go to the engine
+# as typed operations, the rest to the box's own gh.
 # Off, the shim directory is gone and PATH is as it was.
 gh_shim_path() {
   local shim="$DUTY_DIR/.gh-shim"

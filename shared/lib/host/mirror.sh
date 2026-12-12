@@ -18,7 +18,7 @@
 #     replica (shared/lib/common/checkout.sh) — a box reads no GitHub for git;
 #   - the box's `gh` reads go to the engine instead (shared/bin/crew-gh.sh,
 #     fleet-floor/server/floor/ghread.py). The box's own token stays until
-#     #1024's third PR, but no allow-listed read uses it.
+#     #1024's third PR, but no read the shim maps to an operation uses it.
 #
 # WHERE: $HOST_STATE_DIR/mirrors/<fleet>/<owner>/<name>.git, a bare repo
 # holding the upstream's branches, tags and pull request heads (MIRROR_REFSPECS).
@@ -41,12 +41,27 @@
 # WHEN: every wake (tick_restage, beside the fleet definition) and every host
 # tick for every running member (mirror_pass); a copy older than
 # MIRROR_FRESH_S is fetched before it feeds.
+#
+# A BOX IS NOT TRUSTED to answer well: every exec into it runs under a
+# deadline (MIRROR_EXEC_S) and the host reads at most MIRROR_TIPS_MAX bytes
+# of what it prints (mirror_box_in). A box that refuses a delta for missing
+# objects (3) is sent the cached seed, never a fresh whole bundle; a feed
+# that fails anyway waits (MIRROR_BACKOFF_S, doubling to an hour) before the
+# next try, so no box makes the host bundle or send without end.
+# The copy is repacked daily (mirror_sync); a feed reads it under a shared
+# lock that a fetch waits for. The copies of a fleet go with `fleet rm`, and
+# when its switch goes off (mirror_pass).
 
 MIRROR_REFSPECS=('+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*' '+refs/pull/*/head:refs/pull/*/head')
 MIRROR_FRESH_S="${CREW_MIRROR_FRESH_S:-60}"
 MIRROR_SEED_MAX_S="${CREW_MIRROR_SEED_MAX_S:-86400}"
 # The fetch's upstream. A suite points it at a local directory of bare repos.
 MIRROR_GITHUB="${CREW_MIRROR_GITHUB:-https://github.com}"
+MIRROR_EXEC_S="${CREW_MIRROR_EXEC_S:-300}"
+MIRROR_TIPS_MAX="${CREW_MIRROR_TIPS_MAX:-4194304}"
+MIRROR_BACKOFF_S="${CREW_MIRROR_BACKOFF_S:-60}"
+MIRROR_BACKOFF_MAX_S=3600
+MIRROR_GC_S=86400
 declare -gA MIRROR_FED=()
 
 mirror_conf() { # KEY — the last assignment wins, fleet.conf after the defaults
@@ -74,8 +89,18 @@ mirror_repos() {
     done | awk '!seen[$0]++'
 }
 
-mirror_fleet() { # the fleet this definition is, as the scheduler names it
-  if declare -F sched_fleet_id >/dev/null; then sched_fleet_id; else printf '%s\n' "${FLEET_ID:-default}"; fi
+mirror_fleet() { # the fleet this definition is: one of the host's fleets, or FLEET_ID — never a guess
+  local id dir
+  if declare -F fleet_dirs >/dev/null; then
+    while IFS=$'\t' read -r id dir; do
+      [ "$dir" != "$CONFIG_DIR" ] || { printf '%s\n' "$id"; return 0; }
+    done < <(fleet_dirs 2>/dev/null)
+  fi
+  if [ -z "${FLEET_ID:-}" ] || [ "$FLEET_ID" = default ]; then
+    echo "mirror: this configuration is none of the host's fleets; the host copy is kept per fleet (crew --fleet <id>)" >&2
+    return 1
+  fi
+  printf '%s\n' "$FLEET_ID"
 }
 
 # mirror_path REPO — this fleet's copy of REPO; refused for a repository the
@@ -85,7 +110,7 @@ mirror_path() {
   mirror_repo_ok "$repo" || { echo "mirror: '$repo' is not OWNER/NAME" >&2; return 2; }
   grep -qixF -- "$repo" <<<"$(mirror_repos)" \
     || { echo "mirror: $repo is not a repository of this fleet" >&2; return 2; }
-  fleet="$(mirror_fleet)"
+  fleet="$(mirror_fleet)" || return 2
   [[ "$fleet" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || { echo "mirror: '$fleet' is not a fleet id" >&2; return 2; }
   printf '%s/mirrors/%s/%s.git\n' "$HOST_STATE_DIR" "$fleet" "$repo"
 }
@@ -115,7 +140,7 @@ mirror_git_auth() {
 # mirror_sync REPO — fetch this fleet's copy of REPO from upstream, as the
 # host; made on first use. One fetch at a time per copy.
 mirror_sync() {
-  local repo="$1" m url head rc=0
+  local repo="$1" m url head rc=0 at
   m="$(mirror_path "$repo")" || return 2
   url="$MIRROR_GITHUB/$repo.git"
   mkdir -p "$(dirname "$m")" || return 1
@@ -136,6 +161,11 @@ mirror_sync() {
       [ -z "$head" ] || git -C "$m" symbolic-ref HEAD "$head"
     fi
     date +%s >"$m.synced"
+    # Each fetch leaves a pack; a day's worth go into one.
+    at="$(stat -c %Y "$m.gc" 2>/dev/null)"
+    if ! [[ "$at" =~ ^[0-9]+$ ]] || [ $(( $(date +%s) - at )) -ge "$MIRROR_GC_S" ]; then
+      git -C "$m" gc --quiet --prune=now 2>/dev/null && touch "$m.gc"
+    fi
   ) 9>"$m.lock" || rc=$?
   return "$rc"
 }
@@ -157,6 +187,24 @@ mirror_manifest() { # COPY — every ref the copy holds, `<sha> <ref>`, then `HE
 # mirror_send BOX REPO MANIFEST BUNDLE — one feed into BOX's replica. BUNDLE
 # may be empty (refs moved onto objects the replica holds, or only deleted).
 # rc 3 is the receiver's "objects missing".
+# mirror_box_in BOX ARGS… — box_in under MIRROR_EXEC_S, its stdout cut at
+# MIRROR_TIPS_MAX (past it: 1) and its stderr at 4 KiB.
+mirror_box_in() {
+  local out rc=0 LC_ALL=C
+  # The `.` keeps a last newline that $( ) would strip, so the size is the bytes read.
+  # shellcheck disable=SC2317 # box() is called by box_in
+  out="$( (box() { timeout -k 5 "$MIRROR_EXEC_S" box "$@"; }; box_in "$@") 2> >(head -c 4096 >&2) \
+          | head -c "$((MIRROR_TIPS_MAX + 1))"; r="${PIPESTATUS[0]}"; printf .; exit "$r")" || rc=$?
+  out="${out%.}"
+  if [ "${#out}" -gt "$MIRROR_TIPS_MAX" ]; then
+    echo "mirror: $1 printed more than $MIRROR_TIPS_MAX bytes; not read" >&2
+    return 1
+  fi
+  [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] || echo "mirror: $1 did not answer within ${MIRROR_EXEC_S}s" >&2
+  [ -z "$out" ] || printf '%s' "$out"
+  return "$rc"
+}
+
 mirror_send() {
   local box="$1" repo="$2" manifest="$3" bundle="$4" refs head bytes=0
   refs="$(awk 'NF == 2 && $1 != "HEAD"' <<<"$manifest")"
@@ -166,7 +214,7 @@ mirror_send() {
     printf 'CREW-MIRROR 1 %s %s %s\n' "$(grep -c . <<<"$refs" || true)" "$bytes" "${head:--}"
     [ -z "$refs" ] || printf '%s\n' "$refs"
     [ -z "$bundle" ] || cat -- "$bundle"
-  } | box_in "$box" -- bash -lc "exec \"\${DUTY_DIR:-\$HOME/duty}/bin/crew-mirror-recv.sh\" $(printf '%q' "$repo")"
+  } | mirror_box_in "$box" -- bash -lc "exec \"\${DUTY_DIR:-\$HOME/duty}/bin/crew-mirror-recv.sh\" $(printf '%q' "$repo")"
 }
 
 # mirror_seed REPO COPY — the copy's seed: one whole bundle and its manifest,
@@ -179,7 +227,8 @@ mirror_seed() {
     return 0
   fi
   (
-    flock -w 300 9 || exit 1
+    flock -w 300 8 || exit 1
+    flock -s -w 300 9 || exit 1
     mirror_manifest "$m" >"$m.seed.refs.tmp" || exit 1
     if grep -q '^[0-9a-f]' "$m.seed.refs.tmp"; then
       git -C "$m" bundle create -q "$m.seed.bundle.tmp" --all 2>/dev/null || exit 1
@@ -187,59 +236,124 @@ mirror_seed() {
       : >"$m.seed.bundle.tmp"
     fi
     mv -f "$m.seed.bundle.tmp" "$m.seed.bundle" && mv -f "$m.seed.refs.tmp" "$m.seed.refs"
-  ) 9>"$m.lock"
+  ) 8>"$m.seed.lock" 9>"$m.lock"
 }
 
 # mirror_feed BOX REPO — bring BOX's replica of REPO to this fleet's copy.
 # Prints one line: what was sent. rc 0 fed or already current.
+# _mirror_delta M TIPS WANT DIR — under the copy's shared lock: DIR/delta.bundle
+# of what WANT's moved refs need beyond what TIPS' ids the copy holds (none
+# when nothing new is needed).
+_mirror_delta() {
+  local m="$1" tips="$2" want="$3" dir="$4" changed have
+  (
+    flock -s -w 300 9 || exit 1
+    rm -f "$dir/delta.bundle"
+    printf '%s\n' "$tips" >"$dir/tips"
+    changed="$(awk 'NR == FNR { if ($1 != "HEAD") had[$2] = $1; next }
+                    $1 != "HEAD" && had[$2] != $1 { print $2 }' "$dir/tips" - <<<"$want")"
+    have="$(awk 'NF == 2 && $1 != "HEAD" {print $1}' <<<"$tips" | sort -u \
+      | git -C "$m" cat-file --batch-check='%(objectname)' 2>/dev/null | awk 'NF == 1 {print "^" $1}')"
+    [ -n "$changed" ] || exit 0
+    { printf '%s\n' "$changed"; [ -z "$have" ] || printf '%s\n' "$have"; } \
+      | git -C "$m" bundle create -q "$dir/delta.bundle" --stdin 2>/dev/null || rm -f "$dir/delta.bundle"
+    exit 0
+  ) 9>"$m.lock"
+}
+
+# The wait before BOX is fed REPO again, after a feed that failed.
+_mirror_backoff_file() { printf '%s.backoff/%s\n' "$1" "$2"; }
+mirror_backoff_left() { # M BOX — seconds still to wait (0: feed)
+  local f until
+  f="$(_mirror_backoff_file "$1" "$2")"
+  read -r until _ 2>/dev/null <"$f" || { echo 0; return; }
+  [[ "$until" =~ ^[0-9]+$ ]] || { echo 0; return; }
+  echo $(( until > $(date +%s) ? until - $(date +%s) : 0 ))
+}
+_mirror_backoff_set() { # M BOX
+  local f wait
+  f="$(_mirror_backoff_file "$1" "$2")"
+  read -r _ wait 2>/dev/null <"$f" || wait=0
+  [[ "$wait" =~ ^[0-9]+$ ]] && [ "$wait" -gt 0 ] && wait=$((wait * 2)) || wait="$MIRROR_BACKOFF_S"
+  [ "$wait" -le "$MIRROR_BACKOFF_MAX_S" ] || wait="$MIRROR_BACKOFF_MAX_S"
+  mkdir -p "$(dirname "$f")" && printf '%s %s\n' "$(( $(date +%s) + wait ))" "$wait" >"$f"
+}
+
 mirror_feed() {
-  local box="$1" repo="$2" m tips want have changed tmp rc=0 bytes=0 delta seeded=""
+  local box="$1" repo="$2" m tips want tmp rc=0 bytes=0 seeded="" left
   m="$(mirror_path "$repo")" || return 2
+  [[ "$box" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$ ]] || { echo "mirror: '$box' is not a box name" >&2; return 2; }
+  left="$(mirror_backoff_left "$m" "$box")"
+  if [ "$left" -gt 0 ]; then
+    echo "mirror: $box: $repo waits ${left}s more after a failed feed" >&2
+    return 1
+  fi
   mirror_fresh "$repo" || return 1
-  tips="$(box_in "$box" -- bash -lc "exec \"\${DUTY_DIR:-\$HOME/duty}/bin/crew-mirror-recv.sh\" --tips $(printf '%q' "$repo")" </dev/null)" \
-    || { echo "mirror: $box: its replica of $repo could not be read" >&2; return 1; }
+  if ! tips="$(mirror_box_in "$box" -- bash -lc "exec \"\${DUTY_DIR:-\$HOME/duty}/bin/crew-mirror-recv.sh\" --tips $(printf '%q' "$repo")" </dev/null)"; then
+    echo "mirror: $box: its replica of $repo could not be read" >&2
+    _mirror_backoff_set "$m" "$box"
+    return 1
+  fi
+  tips="$(awk 'NF == 2' <<<"$tips")"
+  tmp="$(mktemp -d)" || return 1
   if ! grep -q '^[0-9a-f]' <<<"$tips"; then
     # Nothing there yet: the seed first, then the delta since it.
-    mirror_seed "$repo" "$m" || { echo "mirror: $repo: the seed could not be built" >&2; return 1; }
+    _mirror_seed_send "$box" "$repo" "$m" || rc=$?
+    [ "$rc" -eq 0 ] || { rm -rf "$tmp"; _mirror_backoff_set "$m" "$box"; return 1; }
     if [ -s "$m.seed.bundle" ]; then
-      mirror_send "$box" "$repo" "$(cat "$m.seed.refs")" "$m.seed.bundle" >/dev/null \
-        || { echo "mirror: $box: the seed of $repo was refused" >&2; return 1; }
       bytes="$(stat -c %s "$m.seed.bundle")"
       seeded=" (seeded, $bytes bytes)"
       tips="$(cat "$m.seed.refs")"
     fi
   fi
-  want="$(mirror_manifest "$m")"
+  want="$( (flock -s -w 300 9 || exit 1; mirror_manifest "$m") 9>"$m.lock")" || { rm -rf "$tmp"; return 1; }
   if [ "$(sort <<<"$want")" = "$(sort <<<"$tips")" ]; then
+    rm -rf "$tmp"; rm -f "$(_mirror_backoff_file "$m" "$box")"
     echo "mirror: $box: $repo current$seeded"
     return 0
   fi
-  tmp="$(mktemp -d)" || return 1
-  # The refs that moved or are new, as what the bundle carries; the box's own
-  # tips that the copy holds, as what it may leave out.
-  printf '%s\n' "$tips" >"$tmp/tips"
-  changed="$(awk 'NR == FNR { if ($1 != "HEAD") had[$2] = $1; next }
-                  $1 != "HEAD" && had[$2] != $1 { print $2 }' "$tmp/tips" - <<<"$want")"
-  have="$(awk 'NF == 2 && $1 != "HEAD" {print $1}' <<<"$tips" | sort -u \
-    | git -C "$m" cat-file --batch-check='%(objectname)' 2>/dev/null | awk 'NF == 1 {print "^" $1}')"
-  delta=""
-  if [ -n "$changed" ] && { printf '%s\n' "$changed"; [ -z "$have" ] || printf '%s\n' "$have"; } \
-       | git -C "$m" bundle create -q "$tmp/delta.bundle" --stdin 2>"$tmp/err"; then
-    delta="$tmp/delta.bundle"
-  fi
+  _mirror_delta "$m" "$tips" "$want" "$tmp" || { rm -rf "$tmp"; return 1; }
   # No bundle: nothing new to send (deletions, or refs onto objects the box
-  # holds). If it does lack one, the receiver says so (3), and it is sent
-  # everything the refs reach instead.
-  mirror_send "$box" "$repo" "$want" "$delta" >/dev/null || rc=$?
+  # holds). If it does lack one, the receiver says so (3): it is sent the
+  # cached seed and the delta since that — never a whole bundle made for it.
+  mirror_send "$box" "$repo" "$want" "$( [ -s "$tmp/delta.bundle" ] && echo "$tmp/delta.bundle")" >/dev/null || rc=$?
+  [ ! -s "$tmp/delta.bundle" ] || bytes=$((bytes + $(stat -c %s "$tmp/delta.bundle")))
   if [ "$rc" -eq 3 ]; then
     rc=0
-    git -C "$m" bundle create -q "$tmp/full.bundle" --all 2>/dev/null && delta="$tmp/full.bundle" \
-      && mirror_send "$box" "$repo" "$want" "$delta" >/dev/null || rc=$?
+    _mirror_seed_send "$box" "$repo" "$m" || rc=$?
+    if [ "$rc" -eq 0 ] && [ -s "$m.seed.bundle" ]; then
+      bytes=$((bytes + $(stat -c %s "$m.seed.bundle")))
+      _mirror_delta "$m" "$(cat "$m.seed.refs")" "$want" "$tmp" || rc=1
+      [ "$rc" -ne 0 ] || mirror_send "$box" "$repo" "$want" "$( [ -s "$tmp/delta.bundle" ] && echo "$tmp/delta.bundle")" >/dev/null || rc=$?
+    fi
   fi
-  [ -z "$delta" ] || bytes=$((bytes + $(stat -c %s "$delta")))
   rm -rf "$tmp"
-  if [ "$rc" -ne 0 ]; then echo "mirror: $box: the feed of $repo was refused (rc $rc)" >&2; return 1; fi
+  if [ "$rc" -ne 0 ]; then
+    echo "mirror: $box: the feed of $repo was refused (rc $rc)" >&2
+    _mirror_backoff_set "$m" "$box"
+    return 1
+  fi
+  rm -f "$(_mirror_backoff_file "$m" "$box")"
   echo "mirror: $box: $repo fed ($bytes bytes)"
+}
+
+# _mirror_seed_send BOX REPO M — the cached seed, as it stands, to BOX.
+_mirror_seed_send() {
+  local box="$1" repo="$2" m="$3"
+  mirror_seed "$repo" "$m" || { echo "mirror: $repo: the seed could not be built" >&2; return 1; }
+  [ -s "$m.seed.bundle" ] || return 0
+  mirror_send "$box" "$repo" "$(cat "$m.seed.refs")" "$m.seed.bundle" >/dev/null \
+    || { echo "mirror: $box: the seed of $repo was refused" >&2; return 1; }
+}
+
+# mirror_forget [FLEET] — the fleet's host copies, gone (fleet rm; the switch off).
+mirror_forget() {
+  local fleet="${1:-}" d
+  [ -n "$fleet" ] || fleet="$(mirror_fleet 2>/dev/null)" || return 0
+  [[ "$fleet" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || return 0
+  d="$HOST_STATE_DIR/mirrors/$fleet"
+  [ -d "$d" ] || return 0
+  rm -rf -- "$d" && echo "mirror: the host copies of fleet $fleet removed ($d)"
 }
 
 # mirror_feed_member NAME — every repository of the fleet into NAME's box,
@@ -260,7 +374,10 @@ mirror_feed_member() {
 # running member that this tick did not feed already.
 mirror_pass() {
   local dry="${1:-0}" repo name
-  mirror_enabled || return 0
+  if ! mirror_enabled; then
+    [ "$dry" -eq 1 ] || mirror_forget "" | sed 's/^/  /'
+    return 0
+  fi
   if [ "$dry" -eq 1 ]; then echo "  mirror: would fetch $(mirror_repos | paste -sd' ' -) and feed every running member"; return 0; fi
   while IFS= read -r repo; do
     [ -n "$repo" ] || continue
