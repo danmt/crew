@@ -1650,7 +1650,7 @@ _wt_push_gate_hits() {
     # read as objects, below.
     : >"$revs"
     for sha in "${pushed[@]}"; do
-      typ="$("${g[@]}" cat-file -t "$sha^{}" 2>/dev/null)" || typ=""
+      typ="$("${g[@]}" cat-file -t "$sha^{}" 2>/dev/null)" || typ="" # Decision-path empty fallback: an unreadable object is walked as history, whose read then fails and blocks the push as unknown.
       case "$typ" in
         commit|"") printf '%s\n' "$sha" >>"$revs" ;;
         *) nonc+=("$("${g[@]}" rev-parse --verify -q "$sha^{}" 2>/dev/null)") ;;

@@ -189,7 +189,7 @@ source "$LIB/duty-builder.sh" >/dev/null 2>&1 || true
 # DUTY_DIR and HOME, which a session can change: unenforceable here, #1024.)
 PUSH_GATE_ALLOW_NAMES="$(bash -c 'PUSH_GATE_ALLOW_NAMES=""
   for f in "$1/fleet.defaults.conf" "$1/fleet.conf"; do [ ! -r "$f" ] || source "$f"; done >/dev/null 2>&1
-  printf "%s" "${PUSH_GATE_ALLOW_NAMES:-}"' _ "${CONF_DIR:-$DUTY_DIR/conf}" 2>/dev/null </dev/null)" || PUSH_GATE_ALLOW_NAMES=""
+  printf "%s" "${PUSH_GATE_ALLOW_NAMES:-}"' _ "${CONF_DIR:-$DUTY_DIR/conf}" 2>/dev/null </dev/null)" || PUSH_GATE_ALLOW_NAMES="" # Decision-path empty fallback: no allow list is the strictest gate, every high-risk name stays blocked.
 if declare -F _wt_gate_allow_globs >/dev/null && ! _wt_gate_allow_globs >/dev/null; then
   echo "crew push gate: PUSH_GATE_ALLOW_NAMES in fleet.conf has a glob that matches every path; the whole list is ignored. Tell the operator." >&2
   PUSH_GATE_ALLOW_NAMES=""
