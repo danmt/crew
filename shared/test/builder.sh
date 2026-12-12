@@ -6410,6 +6410,28 @@ t p981-rollup-red-still-holds '' "$(rc981 green red)"
 # A maintainer's ci:waived over a workflow that never reported proceeds
 # like green (ready-ci.jq names the rules), as ceremony's merge gate does.
 t p981-request-on-a-waiver 'request:rev-a,label' "$(rc981 waived green)"
+# Round 9 F2/F3: the rollup's own exits reach the hold. A red rollup ends a
+# raised hold (its alert goes), as the gate's red does; a pending rollup on
+# a PR back from draft re-arms off the ready moment its payload carries.
+rc981_rollup() ( # -> stuck lines after a raised hold then a red rollup; after a re-armed pending rollup; busy
+  DUTY_DIR="$READY_CI_STATE_DIR"; rm -f "$DUTY_DIR/.ready-ci-seen" "$DUTY_DIR/.ci-alerts" "$DUTY_DIR/.tick-held-ci"
+  local t0=1800000000 a b p
+  READY_CI_NOW=$t0 rc981 missing green >/dev/null; READY_CI_NOW=$((t0 + 14500)) rc981 missing green >/dev/null
+  a="$(grep -c '^stuck owner/repo#7 ' "$DUTY_DIR/.ci-alerts")"
+  READY_CI_NOW=$((t0 + 14600)) rc981 green red >/dev/null
+  a="$a/$(grep -c '^stuck owner/repo#7 ' "$DUTY_DIR/.ci-alerts")"
+  rm -f "$DUTY_DIR/.ready-ci-seen" "$DUTY_DIR/.ci-alerts"
+  READY_CI_NOW=$t0 rc981 green pending >/dev/null; READY_CI_NOW=$((t0 + 14500)) rc981 green pending >/dev/null
+  b="$(grep -c '^stuck owner/repo#7 ' "$DUTY_DIR/.ci-alerts")"
+  p="$(jq -c --arg at "$(date -u -d "@$((t0 + 18000))" +%Y-%m-%dT%H:%M:%SZ)" \
+    '.data.repository.pullRequest.ready = {nodes: [{createdAt: $at}]}' <<<"$RC_SIGNALLED")"
+  rm -f "$DUTY_DIR/.tick-held-ci"
+  READY_CI_NOW=$((t0 + 18100)) READY_CI_FIXTURE=green RC_CHECK=pending rc_request "$p" >/dev/null
+  b="$b/$(grep -c '^stuck owner/repo#7 ' "$DUTY_DIR/.ci-alerts")"
+  printf '%s %s %s' "$a" "$b" "$([ -e "$DUTY_DIR/.tick-held-ci" ] && echo busy || echo idle)"
+)
+t p981-rollup-red-ends-and-pending-re-arms "1/0 1/0 busy" "$(rc981_rollup)"
+t p981-the-sweep-reads-the-ready-moment 1 "$(grep -c 'ready: timelineItems(last:20, itemTypes:\[READY_FOR_REVIEW_EVENT, REOPENED_EVENT\])' "$BUILDER_MOD")"
 # A builder's own PR back in draft (#981, round 8): the sweep forgets it at
 # once — its first-seen line and its stuck alert go, a ready PR's stay, and
 # no GitHub call is made.

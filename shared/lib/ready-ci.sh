@@ -328,6 +328,17 @@ _ready_ci_put() {
     && mv "$f.tmp" "$f"; } 2>/dev/null
 }
 
+# ready_ci_note_ready REPO NUM PAYLOAD — the PR's newest ready moment
+# (READY_FOR_REVIEW or REOPENED, the payload's `ready` timeline) for
+# _ready_ci_track's re-arm: READY_CI_READY_AT, for READY_CI_READY_KEY. Any
+# payload that carries `pullRequest.ready` will do, so a caller with its own
+# read (the builder's sweep) needs no second call.
+ready_ci_note_ready() {
+  READY_CI_READY_KEY="$1#$2"
+  READY_CI_READY_AT="$(jq -r '[.data.repository.pullRequest.ready.nodes[]?.createdAt // empty] | max // ""
+    | if . == "" then "" else sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 end' 2>/dev/null <<<"$3")" || READY_CI_READY_AT=""
+}
+
 # _ready_ci_hold_word WORD — is WORD a hold: CI has not passed nor failed at
 # the head (pending, missing, notrun, none) or could not be read (unknown).
 _ready_ci_hold_word() { case "$1" in pending|missing|notrun|none|unknown) return 0 ;; esac; return 1; }
@@ -503,9 +514,7 @@ ready_ci_signal() {
     moved) READY_CI_WORD=moved; return 0 ;;
   esac
   # The newest ready moment: a PR back from draft re-arms its record.
-  READY_CI_READY_KEY="$repo#$num"
-  READY_CI_READY_AT="$(jq -r '[.data.repository.pullRequest.ready.nodes[]?.createdAt // empty] | max // ""
-    | if . == "" then "" else sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 end' 2>/dev/null <<<"$payload")" || READY_CI_READY_AT=""
+  ready_ci_note_ready "$repo" "$num" "$payload"
   case "$word" in
     green|red|pending|missing|notrun|none) _ready_ci_track "$repo" "$num" "$head" "$word" ;;
     waived)
@@ -526,8 +535,9 @@ ready_ci_signal() {
     log "$repo#$num: no CI ran for head ${head:0:12} after ${READY_CI_GRACE_SECONDS}s; treating it as no CI (#981)"
     log "$repo: has no PR CI workflow at all (ceremony workflows missing?) — raised for a person (#981)"
     _ready_ci_alert_no_ci "$repo"
-    # The request goes out: this PR is no longer held.
-    _ready_ci_put "$(_ready_ci_dir)/.ci-alerts" "\$1 == \"stuck\" && \$2 == \"$repo#$num\"" || :
+    # The request goes out: the hold ends (an ending word, so a later hold —
+    # a re-request's grace, PR CI added — starts a fresh clock).
+    _ready_ci_track "$repo" "$num" "$head" expired
     READY_CI_WORD=expired
   else
     READY_CI_WORD=awaiting

@@ -928,8 +928,13 @@ _request_panel() {
   case "$check_state" in
     green|none) : ;;
     *) # A running check is a CI wait like the gate's below (#981): the tick
-       # is busy, so the box does not idle-stop while CI visibly runs.
-       if [ "$check_state" = pending ]; then READY_CI_WORD=pending; ready_ci_note_hold "$repo" "$num" "$gql_head"; fi
+       # is busy, so the box does not idle-stop while CI visibly runs. A red
+       # one ends the hold, and clears its alert, as the gate's red does. The
+       # payload carries the ready moment, so a PR back from draft re-arms.
+       case "$check_state" in pending|red)
+         ready_ci_note_ready "$repo" "$num" "$payload"
+         READY_CI_WORD="$check_state"; ready_ci_note_hold "$repo" "$num" "$gql_head" ;;
+       esac
        log "$repo#$num: round answered but check at head is ${check_state:-unknown} — holding request (#45/#133)"; return 0 ;;
   esac
   # The green verdict must be ABOUT the head we would request on. head-checks.jq
@@ -3952,6 +3957,8 @@ _builder_repo() {
           comments(last:'"$OPERATING_LIMIT_GITHUB_CONNECTION_NODES"'){nodes{author{login} body createdAt}}
           reviewRequests(first:'"$OPERATING_LIMIT_GITHUB_PANEL_NODES"'){nodes{requestedReviewer{... on User{login}}}}
           latestOpinionatedReviews(first:'"$OPERATING_LIMIT_GITHUB_PANEL_NODES"'){nodes{author{login} state submittedAt commit{oid}}}
+          ready: timelineItems(last:20, itemTypes:[READY_FOR_REVIEW_EVENT, REOPENED_EVENT]){
+            nodes{ ... on ReadyForReviewEvent{createdAt} ... on ReopenedEvent{createdAt} }}
         } } }' -f owner="$owner" -f name="$name" -F num="$N" 2>/dev/null)"; then
         warn "$R#$N: PR state fetch failed; skipping request and handoff this tick"
         continue

@@ -766,7 +766,7 @@ t review-981-no-ci-at-the-grace none "$(d981_pickup "$D981_SN" "$D981_CI_NONE" "
 t review-981-no-ci-is-said 1 \
   "$(grep -c "no CI ran for head ${D981_HEAD:0:12} after 900s; treating it as no CI" "$TMP/review-981-log")"
 t review-981-first-seen-is-per-pr-and-head 1 \
-  "$(grep -c "^fx/repo#9 $D981_HEAD $D981_T0 none $D981_T0 $((D981_T0 + 900))\$" "$READY_CI_STATE_DIR/.ready-ci-seen")"
+  "$(grep -c "^fx/repo#9 $D981_HEAD $D981_T0 expired $((D981_T0 + 900)) $((D981_T0 + 900))\$" "$READY_CI_STATE_DIR/.ready-ci-seen")"
 t review-981-a-new-head-starts-over awaiting \
   "$(d981_pickup "$(d981_snap false "$D981_OLD")" "$(d981_ci "[$D981_HK]" null "$D981_OLD")" "$D981_WFP_NOCI" 1000 "$D981_OLD")"
 # F3: the reviewer's grace runs from the later of its first sight of the
@@ -971,6 +971,51 @@ t review-981-a-newer-ready-moment-re-arms "1 0 busy $((D981_T0 + 18100))" \
   "$d981_m2b $(d981_alerts 'stuck fx/repo#9 ') $(d981_busy) $(awk '$1 == "fx/repo#9" { print $3 }' "$READY_CI_STATE_DIR/.ready-ci-seen")"
 d981_pickup "$D981_SN" "$(d981_ci "[$D981_DRAFT_CI,$D981_GUARDS,$D981_HK]" null "$D981_HEAD" false '' "$D981_REARM")" '' 18200 >/dev/null
 t review-981-and-once-only $((D981_T0 + 18100)) "$(awk '$1 == "fx/repo#9" { print $3 }' "$READY_CI_STATE_DIR/.ready-ci-seen")"
+# Round 9 probes. F1 (P1): expiry ends the hold — a re-request's fresh grace
+# is a fresh clock, busy, never raised "none for 5h" at once.
+d981_iso() { date -u -d "@$((D981_T0 + $1))" +%Y-%m-%dT%H:%M:%SZ; }
+d981_st() { printf '%s/%s/%s' "$(d981_pickup "$@")" "$(d981_busy)" "$(d981_alerts 'stuck fx/repo#9 ')"; rm -f "$READY_CI_STATE_DIR/.tick-held-ci"; }
+d981_fresh
+D981_RQ="$(d981_ci "[$D981_HK]" null "$D981_HEAD" false "$(d981_iso 19950)")"
+t review-981-expiry-ends-the-hold "awaiting/busy/0 none/idle/0 awaiting/busy/0 awaiting/busy/0 none/idle/0" \
+  "$(d981_st "$D981_SN" "$D981_CI_NONE" "$D981_WFP_NOCI" 0) $(d981_st "$D981_SN" "$D981_CI_NONE" "$D981_WFP_NOCI" 1000) $(d981_st "$D981_SN" "$D981_RQ" "$D981_WFP_NOCI" 20000) $(d981_st "$D981_SN" "$D981_RQ" "$D981_WFP_NOCI" 20500) $(d981_st "$D981_SN" "$D981_RQ" "$D981_WFP_NOCI" 20900)"
+t review-981-never-raised-as-none 0 "$(grep -c 'has been none' "$TMP/review-981-log")"
+# P2: the repository gains PR CI a day after expiry — a fresh clock.
+d981_fresh
+d981_st "$D981_SN" "$D981_CI_NONE" "$D981_WFP_NOCI" 0 >/dev/null; d981_st "$D981_SN" "$D981_CI_NONE" "$D981_WFP_NOCI" 1000 >/dev/null
+t review-981-ci-added-after-expiry-is-a-fresh-hold "missing/busy/0 missing/idle/1" \
+  "$(d981_st "$D981_SN" "$D981_CI_JUST" '' 86400) $(d981_st "$D981_SN" "$D981_CI_JUST" '' $((86400 + 14400)))"
+# P3: red and unknown alternating — each unknown after red is a fresh clock,
+# and a persistent unknown is raised 4 h after the last red.
+d981_fresh
+d981_st "$D981_SN" "$D981_CI_JUST" '' 0 >/dev/null
+t review-981-red-unknown-oscillation "missing/idle/1 red/idle/0 unknown/busy/0 red/idle/0 unknown/busy/0 unknown/busy/0 unknown/idle/1" \
+  "$(d981_st "$D981_SN" "$D981_CI_JUST" '' 14500) $(d981_st "$D981_SN" "$D981_CI_RED" '' 14600) $(d981_st "$D981_SN" ERR '' 14700) $(d981_st "$D981_SN" "$D981_CI_RED" '' 14800) $(d981_st "$D981_SN" ERR '' 14900) $(d981_st "$D981_SN" ERR '' 29299) $(d981_st "$D981_SN" ERR '' 29300)"
+# P4: waived ends the hold; an unknown after it is a fresh one.
+d981_fresh
+t review-981-waived-then-unknown "busy/0/ idle/1/missing idle/0/ busy/0/ busy/0/ idle/1/unknown" \
+  "$(d981_flap 0 missing) $(d981_flap 14500 missing) $(d981_flap 14600 waived) $(d981_flap 14700 unknown) $(d981_flap 29000 unknown) $(d981_flap 29100 unknown)"
+# P6: closed, then reopened at the same head — the REOPENED event re-arms.
+d981_fresh
+d981_st "$D981_SN" "$D981_CI_JUST" '' 0 >/dev/null; d981_st "$D981_SN" "$D981_CI_JUST" '' 14500 >/dev/null
+D981_RO="$(d981_ci "[$D981_DRAFT_CI,$D981_GUARDS,$D981_HK]" null "$D981_HEAD" false '' "[\"$(d981_iso 0)\",\"$(d981_iso 21600)\"]")"
+t review-981-a-reopen-re-arms "missing/busy/0 missing/busy/0 missing/idle/1" \
+  "$(d981_st "$D981_SN" "$D981_RO" '' 21700) $(d981_st "$D981_SN" "$D981_RO" '' 36099) $(d981_st "$D981_SN" "$D981_RO" '' 36100)"
+# F4 / P7: the skew margin — a ready moment up to 60 s after the first sight
+# is that same moment (no re-arm); 61 s after is a new one.
+d981_skew() { # ready-moment-offset -> first-seen after a later pickup, relative to T0
+  d981_fresh
+  local p; p="$(d981_ci "[$D981_DRAFT_CI,$D981_GUARDS,$D981_HK]" null "$D981_HEAD" false '' "[\"$(d981_iso "$1")\"]")"
+  d981_pickup "$D981_SN" "$p" '' 0 >/dev/null; d981_pickup "$D981_SN" "$p" '' 300 >/dev/null
+  echo $(( $(awk '$1 == "fx/repo#9" { print $3 }' "$READY_CI_STATE_DIR/.ready-ci-seen") - D981_T0 ))
+}
+t review-981-the-skew-margin "0 0 0 300" "$(d981_skew -100) $(d981_skew 30) $(d981_skew 60) $(d981_skew 61)"
+# P9 (F3, unit): a hold noted with no signal of its own re-arms off the ready
+# moment its caller's payload carries.
+d981_fresh
+d981_flap 0 pending >/dev/null; d981_flap 14500 pending >/dev/null
+t review-981-a-noted-ready-moment-re-arms "1 0 busy" \
+  "$(d981_alerts 'stuck fx/repo#5 ') $(ready_ci_note_ready fx/repo 5 "$(d981_ci '[]' null "$D981_HEAD" false '' "[\"$(d981_iso 18000)\"]")"; d981_flap 18100 pending >/dev/null; d981_alerts 'stuck fx/repo#5 ') $( : ; d981_flap 18200 pending | cut -d/ -f1)"
 # The state cannot be written: said once, and kept in memory for the tick,
 # so the grace still runs within it.
 # shellcheck disable=SC2317  # the stubs are reached only through the library
