@@ -362,8 +362,15 @@ mechanic box answers diagnoses as before.
 
 ## Running the mechanic as a service (part 2, PR B)
 
-The host's half lives in `shared/lib/host/mechsvc.sh`, and the operator's
-steps are three `crew mechanic` verbs. It stays opt-in per host. The default
+The host's half lives in `shared/lib/host/rolesvc.sh`, the role-agnostic
+layer every host chair's service shares (the switch, staging, the wake and
+its watcher, backoff and give-up, the KillMode fallback, init, retire and
+the way back, as `svc_* <role>`), and `shared/lib/host/mechsvc.sh`, the
+mechanic's descriptor and hooks on it: what it answers (the open
+diagnoses), what it stages (`diagnoses.json`) and its wake's own argument
+(`--autonomy`). A later role plugs in with its own descriptor and hooks
+(the contract is in `rolesvc.sh`'s header). The operator's steps are three
+`crew mechanic` verbs. It stays opt-in per host. The default
 flips only once the drill's numbers are recorded on #994.
 
 **`crew mechanic init --service [--box <b>]`** (default box `crew-host`)
