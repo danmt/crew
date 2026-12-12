@@ -3312,6 +3312,21 @@ _builder_waits_clear() {
   for num in $2; do rm -f "$DUTY_DIR/.wait-${repo//\//_}-$num"; done
 }
 
+# _builder_forget_drafts REPO MINE_JSON — the CI gate's record of each of my
+# PRs that is a draft now (#981): its first-seen line, hold clock and stuck
+# alert go at once, so a builder's own return to draft clears Needs you
+# without waiting for the prune. Local files only, no GitHub call.
+_builder_forget_drafts() {
+  local n
+  declare -F _ready_ci_forget >/dev/null || {
+    # shellcheck source=shared/lib/ready-ci.sh
+    source "$BUILDER_LIB_DIR/ready-ci.sh"
+  }
+  for n in $(printf '%s' "$2" | jq -r '.[]? | select(.isDraft == true) | .number' 2>/dev/null); do
+    _ready_ci_forget "$1" "$n"
+  done
+}
+
 _builder_repo() {
   local R="$1"
   local slug="${R//\//__}" owner="${R%%/*}" name="${R##*/}"
@@ -3907,6 +3922,8 @@ _builder_repo() {
     # whose round was just evaluated.
     my_open="$(printf '%s' "$mine_json" \
       | jq -r '.[] | select(.isDraft | not) | .number')"
+    # A draft of mine is no ready head: its CI hold, clock and alert end now (#981).
+    _builder_forget_drafts "$R" "$mine_json"
     for N in $my_open; do
       # Round-log mirroring runs EVERY tick over my open PRs — not only at
       # handoff — so the body's Round log tracks each round as it is answered

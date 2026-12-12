@@ -6410,6 +6410,24 @@ t p981-rollup-red-still-holds '' "$(rc981 green red)"
 # A maintainer's ci:waived over a workflow that never reported proceeds
 # like green (ready-ci.jq names the rules), as ceremony's merge gate does.
 t p981-request-on-a-waiver 'request:rev-a,label' "$(rc981 waived green)"
+# A builder's own PR back in draft (#981, round 8): the sweep forgets it at
+# once — its first-seen line and its stuck alert go, a ready PR's stay, and
+# no GitHub call is made.
+# shellcheck disable=SC2317  # the stub proves no call is made
+p981_drafts() ( # mine-json -> what is left of fx/repo#7's and #8's lines, and gh calls
+  gh() { echo gh >>"$TMP/p981-gh"; return 1; }
+  : >"$TMP/p981-gh"
+  printf 'fx/repo#7 h7 1 missing 1 1\nfx/repo#8 h8 1 missing 1 1\n' >"$READY_CI_STATE_DIR/.ready-ci-seen"
+  printf 'stuck fx/repo#7 h7 missing 1 1\nstuck fx/repo#8 h8 missing 1 1\n' >"$READY_CI_STATE_DIR/.ci-alerts"
+  _builder_forget_drafts fx/repo "$1"
+  printf '%s %s %s' "$(awk '{print $1}' "$READY_CI_STATE_DIR/.ready-ci-seen" | paste -sd, -)" \
+    "$(awk '{print $2}' "$READY_CI_STATE_DIR/.ci-alerts" | paste -sd, -)" "$(grep -c . "$TMP/p981-gh")"
+)
+t p981-a-draft-of-mine-is-forgotten "fx/repo#8 fx/repo#8 0" \
+  "$(p981_drafts '[{"number":7,"isDraft":true},{"number":8,"isDraft":false}]')"
+t p981-no-draft-forgets-nothing "fx/repo#7,fx/repo#8 fx/repo#7,fx/repo#8 0" "$(p981_drafts '[]')"
+t p981-the-sweep-forgets-its-drafts 1 "$(grep -c "^    _builder_forget_drafts \"\\\$R\" \"\\\$mine_json\"\$" "$BUILDER_MOD")"
+rm -f "$READY_CI_STATE_DIR/.ready-ci-seen" "$READY_CI_STATE_DIR/.ci-alerts"
 # A hold that waits on CI marks the tick busy; a red or draft hold does not.
 rc981_mark() { rm -f "$READY_CI_STATE_DIR/.tick-held-ci"; rc981 "$1" green >/dev/null
   [ -e "$READY_CI_STATE_DIR/.tick-held-ci" ] && echo busy || echo idle; }
@@ -6438,6 +6456,7 @@ t p981-a-long-ci-hold-still-requests '||||| idle=0 then request:rev-a,label' "$(
 # count idle again — the host may stop the box — but the request stays held,
 # and goes out when CI settles.
 rc981_capped() (
+  # shellcheck disable=SC2030  # this subshell's own duty dir
   DUTY_DIR="$READY_CI_STATE_DIR"; rm -f "$DUTY_DIR/.ready-ci-seen" "$DUTY_DIR/.ci-alerts"; printf '0\n' >"$DUTY_DIR/.idle-ticks"
   local at t0=1800000000 out=""
   for at in 0 3600 14400 18000; do
