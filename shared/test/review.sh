@@ -683,8 +683,14 @@ d981_gh() { # the gate's reads; the duty_review fixture adds its own first
     "pr view")
       if [[ "$*" == *'state,headRefOid'* ]]; then   # the prune's PR-state read
         local st; st="$(awk -v k="$5#$3" '$1 == k { print $2, $3 }' <<<"${D981_PRSTATE:-}")"
-        [ -n "$st" ] && [ "$st" != "ERR -" ] || return 1
-        jq -cn --arg s "${st% *}" --arg h "${st#* }" '{state:$s, headRefOid:$h}'; return 0
+        printf '%s\n' "$5#$3" >>"$TMP/review-981-prstate-calls"
+        case "$st" in
+          ''|"ERR -") echo "HTTP 502: Bad Gateway" >&2; return 1 ;;
+          "GONE -") echo "GraphQL: Could not resolve to a PullRequest with the number of $3. (repository.pullRequest)" >&2; return 1 ;;
+          DRAFT\ *) jq -cn --arg h "${st#* }" '{state:"OPEN", headRefOid:$h, isDraft:true}' ;;
+          *) jq -cn --arg s "${st% *}" --arg h "${st#* }" '{state:$s, headRefOid:$h, isDraft:false}' ;;
+        esac
+        return 0
       fi
       [ "$D981_SNAP" != ERR ] || return 1; printf '%s\n' "$D981_SNAP" ;;
     "api graphql")
@@ -862,6 +868,41 @@ t review-981-a-held-pr-keeps-its-lines "1 1 renewed" "$(d981_prune_case "held/re
 t review-981-a-moved-head-drops-them "0 0 " "$(d981_prune_case "held/repo#3 OPEN $D981_HEAD")"
 t review-981-a-closed-pr-drops-them "0 0 " "$(d981_prune_case "held/repo#3 CLOSED $D981_OLD")"
 t review-981-an-unread-pr-keeps-them "1 1 renewed" "$(d981_prune_case "held/repo#3 ERR -")"
+# Round 7: a PR GitHub cannot resolve (gone, or no longer readable) is gone;
+# a draft again is no ready head, so its hold and alert go too.
+t review-981-a-gone-pr-drops-them "0 0 " "$(d981_prune_case "held/repo#3 GONE -")"
+t review-981-a-draft-again-drops-them "0 0 " "$(d981_prune_case "held/repo#3 DRAFT $D981_OLD")"
+# A renewed line is not read again on the next signal: one read a day (or a
+# week), not one per signal — for the first-seen line as for the alert.
+d981_fresh; : >"$TMP/review-981-prstate-calls"
+printf 'held/repo#4 %s 1 pending 1 %s\n' "$D981_OLD" "$((D981_T0 - 8 * 86400))" >"$READY_CI_STATE_DIR/.ready-ci-seen"
+D981_PRSTATE="held/repo#4 OPEN $D981_OLD" d981_pickup "$D981_SN" "$D981_CI_GREEN" >/dev/null
+D981_PRSTATE="held/repo#4 OPEN $D981_OLD" d981_pickup "$D981_SN" "$D981_CI_GREEN" '' 60 >/dev/null
+t review-981-a-renewed-first-seen-line-is-read-once "1 1" \
+  "$(grep -c '^held/repo#4$' "$TMP/review-981-prstate-calls") $(grep -c '^held/repo#4 ' "$READY_CI_STATE_DIR/.ready-ci-seen")"
+# Round 7 item 1 (flap.sh): one failed read neither lifts a raised alert nor
+# restarts its clock; the word that was recorded stands.
+d981_flap() ( # offset word -> busy/stuck-lines/stuck-word
+  READY_CI_NOW=$((D981_T0 + $1)); READY_CI_WORD=$2
+  log() { printf 'LOG %s\n' "$*" >>"$TMP/review-981-log"; }
+  ready_ci_note_hold fx/repo 5 "$D981_HEAD"
+  [ -e "$READY_CI_STATE_DIR/.ci-alerts" ] || : >"$READY_CI_STATE_DIR/.ci-alerts"
+  printf '%s/%s/%s' "$(d981_busy)" "$(d981_alerts 'stuck fx/repo#5 ')" "$(awk '$1 == "stuck" && $2 == "fx/repo#5" { print $4 }' "$READY_CI_STATE_DIR/.ci-alerts")"
+  rm -f "$READY_CI_STATE_DIR/.tick-held-ci"
+)
+d981_fresh
+t review-981-one-failed-read-keeps-the-alert "busy/0/ idle/1/missing idle/1/missing idle/1/missing" \
+  "$(d981_flap 0 missing) $(d981_flap 14500 missing) $(d981_flap 14600 unknown) $(d981_flap 14700 missing)"
+t review-981-and-its-clock "1 missing" \
+  "$(grep -c 'has been missing for 4h' "$TMP/review-981-log") $(awk '$1 == "fx/repo#5" { print $4 }' "$READY_CI_STATE_DIR/.ready-ci-seen")"
+d981_fresh
+t review-981-a-failed-read-under-the-cap-is-busy-on-the-words-clock "busy/0/ busy/0/ idle/1/missing" \
+  "$(d981_flap 0 missing) $(d981_flap 7200 unknown) $(d981_flap 14400 missing)"
+# With no word yet, unknown runs its own clock; a real word then replaces it.
+d981_fresh
+t review-981-unknown-alone-runs-its-own-clock "busy/0/ idle/1/unknown busy/0/" \
+  "$(d981_flap 0 unknown) $(d981_flap 14400 unknown) $(d981_flap 14500 pending)"
+t review-981-a-real-word-ends-the-unknown-clock 0 "$(grep -c '^fx/repo#5 ' "$READY_CI_STATE_DIR/.ready-ci-unknown")"
 # The state cannot be written: said once, and kept in memory for the tick,
 # so the grace still runs within it.
 # shellcheck disable=SC2317  # the stubs are reached only through the library

@@ -203,7 +203,7 @@ def detect(fleets, state_dir, policy, now=None, was=None):
                         flag("unreachable", box, "critical",
                              "%s has not answered a pull for %d min" % (box, (now - _epoch(bad[1])) // 60),
                              {"failed_pulls": bad[0], "since": bad[1], "last_ok": p}, fleet)
-                for box, f in ci_alerts(conn, now, os.path.join(fdir, "store", "wake")):
+                for box, f in ci_alerts(conn, now, os.path.join(fdir, "store", "wake"), _fleet_registry(fdir)):
                     flag(f["kind"], f["subject"], "warn", f["what"], dict(f["evidence"], box=box), fleet, human=True)
                 for box in sorted(members):
                     lines = [r[0] for r in conn.execute(
@@ -322,7 +322,17 @@ def _open_prs(wake_dir, repo):
     return prs, truncated
 
 
-def ci_alerts(conn, now, wake_dir=None):
+def _fleet_registry(fdir):
+    """The repositories this fleet's work registry (repos.txt) names, lower
+    case; None when it cannot be read (no filter then)."""
+    try:
+        with open(os.path.join(fdir, "repos.txt"), encoding="utf-8") as f:
+            return {ln.split()[0].lower() for ln in f if ln.strip() and not ln.lstrip().startswith("#")}
+    except OSError:
+        return None
+
+
+def ci_alerts(conn, now, wake_dir=None, registry=None):
     """The CI gate's alerts (#981): (box, finding) for each line of every
     box's `.ci-alerts` (shared/lib/ready-ci.sh). The id is per repository for
     no-pr-ci and per PR and head for ci-stuck, so boxes that saw the same
@@ -334,8 +344,9 @@ def ci_alerts(conn, now, wake_dir=None):
     dismisses it, when the PR is gone — closed or merged — or when its head
     moved, both read off the host's last board reading in WAKE_DIR. A PR not
     listed on a reading that hit the PR limit is kept. Only where the host
-    has no reading of that board does a line age out, two days after its box
-    last saw it.
+    has no reading of that board — or the board's repository is no longer in
+    the fleet's REGISTRY, so its reading is stale — does a line age out, two
+    days after its box last saw it.
     A no-ci line ages out so, always."""
     out = []
 
@@ -344,7 +355,10 @@ def ci_alerts(conn, now, wake_dir=None):
 
     def live(key, head, seen):
         repo, _, num = key.rpartition("#")
-        board = _open_prs(wake_dir, repo) if repo else None
+        # A repository no longer in the fleet's registry is read no more: its
+        # cache is stale, so its lines fall back to the age-out.
+        listed = registry is None or repo.lower() in registry
+        board = _open_prs(wake_dir, repo) if repo and listed else None
         if board is None:
             return fresh(seen)
         prs, truncated = board

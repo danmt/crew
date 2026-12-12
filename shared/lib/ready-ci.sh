@@ -29,6 +29,9 @@
 #                   per repository however many PRs;
 #                   `stuck <repo>#<num> <head> <word> <since> <last-seen>` —
 #                   a hold past READY_CI_HOLD_HOURS.
+#   .ready-ci-unknown  `<repo>#<num> <head> <since> <last-seen>`: how long a
+#                   head with no word yet has been unreadable (its own clock;
+#                   a failed read never touches a word already recorded).
 
 READY_CI_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Seconds a ready head in a repository with no PR CI waits before it reads as
@@ -344,6 +347,8 @@ _ready_ci_track() {
     _ready_ci_put "$(_ready_ci_dir)/.ci-alerts" "\$1 == \"stuck\" && \$2 == \"$key\"" || :
   fi
   READY_CI_FIRST="$first"; READY_CI_SINCE="$since"
+  [ ! -e "$(_ready_ci_dir)/.ready-ci-unknown" ] \
+    || _ready_ci_put "$(_ready_ci_dir)/.ready-ci-unknown" "\$1 == \"$key\"" || :
   line="$key $head $first $word $since $now"
   if _ready_ci_put "$f" "\$1 == \"$key\"" "$line"; then
     unset "_READY_CI_MEM[$key]"
@@ -363,6 +368,8 @@ _ready_ci_forget() {
   unset "_READY_CI_MEM[$key]"
   _ready_ci_put "$(_ready_ci_dir)/.ready-ci-seen" "\$1 == \"$key\"" || :
   _ready_ci_put "$(_ready_ci_dir)/.ci-alerts" "\$1 == \"stuck\" && \$2 == \"$key\"" || :
+  [ ! -e "$(_ready_ci_dir)/.ready-ci-unknown" ] \
+    || _ready_ci_put "$(_ready_ci_dir)/.ready-ci-unknown" "\$1 == \"$key\"" || :
 }
 
 # _ready_ci_alert_no_ci REPO — one line per repository with no PR CI.
@@ -373,12 +380,14 @@ _ready_ci_alert_no_ci() {
 
 # _ready_ci_prune — on every signal. A no-ci alert lifts itself once nothing
 # refreshes it for a day (its repository gained PR CI, which also lifts it at
-# once below). A PR's lines go by the PR's state, not their age: a stuck line
-# unrefreshed for a day, or a first-seen line for a week, is checked against
-# GitHub — kept, its last-seen renewed, while the PR is open at that head
-# (still held, so its finding, its dismissal and its hold cap stand); dropped
-# once the PR is closed, merged or at another head. A check that fails keeps
-# and renews them too, so an unreadable PR costs one read a day, not one a
+# once below). A PR's lines go by the PR's state, not their age: a stuck or
+# unknown-clock line unrefreshed for a day, or a first-seen line for a week,
+# is checked against GitHub — kept, its last-seen renewed, while the PR is
+# open, ready and at that head (still held, so its finding, its dismissal and
+# its hold cap stand); dropped once the PR is closed, merged, gone (not found,
+# or no longer readable to this box), a draft again (a CI hold is about a
+# ready head) or at another head. A read that fails for any other reason
+# keeps and renews them, so a flaky read costs one read a day, not one a
 # signal.
 _ready_ci_prune() {
   local now d key head st
@@ -387,29 +396,42 @@ _ready_ci_prune() {
   while read -r key head; do
     [ -n "$key" ] || continue
     st="$(_ready_ci_pr_state "$key")" || st=unread
-    if [ "$st" = "OPEN $head" ] || [ "$st" = unread ]; then
-      _ready_ci_renew "$d/.ci-alerts" "\$1 == \"stuck\" && \$2 == \"$key\" && \$3 == \"$head\"" "$now"
-      _ready_ci_renew "$d/.ready-ci-seen" "\$1 == \"$key\" && \$2 == \"$head\"" "$now"
+    if [ "$st" = "OPEN $head false" ] || [ "$st" = unread ]; then
+      _ready_ci_renew "$d/.ci-alerts" "\$1 == \"stuck\" && \$2 == \"$key\" && \$3 == \"$head\"" "$now" 6
+      _ready_ci_renew "$d/.ready-ci-seen" "\$1 == \"$key\" && \$2 == \"$head\"" "$now" 6
+      _ready_ci_renew "$d/.ready-ci-unknown" "\$1 == \"$key\" && \$2 == \"$head\"" "$now" 4
     else
       _ready_ci_put "$d/.ci-alerts" "\$1 == \"stuck\" && \$2 == \"$key\" && \$3 == \"$head\"" || :
       _ready_ci_put "$d/.ready-ci-seen" "\$1 == \"$key\" && \$2 == \"$head\"" || :
+      [ ! -e "$d/.ready-ci-unknown" ] || _ready_ci_put "$d/.ready-ci-unknown" "\$1 == \"$key\" && \$2 == \"$head\"" || :
     fi
   done <<<"$( { awk -v n="$now" '$1 == "stuck" && n - $6 >= 86400 { print $2, $3 }' "$d/.ci-alerts"
-               awk -v n="$now" 'NF >= 6 && n - $6 >= 604800 { print $1, $2 }' "$d/.ready-ci-seen"; } 2>/dev/null | sort -u)"
+               awk -v n="$now" 'NF >= 6 && n - $6 >= 604800 { print $1, $2 }' "$d/.ready-ci-seen"
+               awk -v n="$now" 'NF >= 4 && n - $4 >= 86400 { print $1, $2 }' "$d/.ready-ci-unknown"; } 2>/dev/null | sort -u)"
 }
 
-# _ready_ci_pr_state REPO#NUM — "<STATE> <head>" of the pull request (OPEN,
-# CLOSED or MERGED); rc 1 when it cannot be read.
+# _ready_ci_pr_state REPO#NUM — "<STATE> <head> <isDraft>" of the pull
+# request (OPEN, CLOSED or MERGED; true or false), or GONE when GitHub says
+# it cannot resolve it (not found, or not readable to this box); rc 1 on any
+# other failure (transient: try again later).
 _ready_ci_pr_state() {
-  local repo="${1%#*}" num="${1##*#}" out
-  out="$(gh pr view "$num" -R "$repo" --json state,headRefOid 2>/dev/null </dev/null)" || return 1
-  jq -er '"\(.state | strings) \(.headRefOid | strings)"' 2>/dev/null <<<"$out"
+  local repo="${1%#*}" num="${1##*#}" out err
+  err="$(mktemp 2>/dev/null)" || return 1
+  if ! out="$(gh pr view "$num" -R "$repo" --json state,headRefOid,isDraft 2>"$err" </dev/null)"; then
+    if grep -qiE 'could not resolve|HTTP 404|not found' "$err" 2>/dev/null; then
+      rm -f -- "$err"; echo GONE; return 0
+    fi
+    rm -f -- "$err"; return 1
+  fi
+  rm -f -- "$err"
+  jq -er '"\(.state | strings) \(.headRefOid | strings) \(.isDraft | booleans)"' 2>/dev/null <<<"$out"
 }
 
-# _ready_ci_renew FILE MATCH NOW — set the last-seen (sixth) field of the
-# lines MATCH selects to NOW.
+# _ready_ci_renew FILE MATCH NOW FIELD — set the last-seen field (FIELD) of
+# the lines MATCH selects to NOW.
 _ready_ci_renew() {
-  { awk -v n="$3" "{ if ($2) \$6 = n; print }" "$1" >"$1.tmp" && mv "$1.tmp" "$1"; } 2>/dev/null || :
+  [ -e "$1" ] || return 0
+  { awk -v n="$3" -v c="$4" "{ if ($2) \$c = n; print }" "$1" >"$1.tmp" && mv "$1.tmp" "$1"; } 2>/dev/null || :
 }
 
 # ready_ci_signal REPO NUM HEAD [review] — set READY_CI_WORD for HEAD
@@ -495,7 +517,8 @@ ready_ci_signal() {
 }
 
 # ready_ci_note_hold REPO NUM HEAD — the gate held a request to wait for CI
-# (READY_CI_WORD pending, awaiting, missing, notrun or unknown). Marks the tick busy, so the host does
+# (READY_CI_WORD pending, awaiting, missing, notrun or unknown). Marks the
+# tick busy, so the host does
 # not stop a box that owes a request the moment CI settles
 # (idle_ticks_account, shared/lib/common/session.sh) — for at most
 # READY_CI_HOLD_HOURS on the same PR, head and word. Past that the wait is a
@@ -504,9 +527,10 @@ ready_ci_signal() {
 # word changing, re-arms it. duty.sh clears the mark every tick.
 ready_ci_note_hold() {
   local repo="$1" num="$2" head="$3" key now f cap held
-  # unknown — the workflows or the head's CI could not be read — holds as
-  # missing does: busy, then raised past the cap, never a silent idle.
-  case "$READY_CI_WORD" in pending|awaiting|missing|notrun|unknown) ;; *) return 0 ;; esac
+  # unknown — the workflows or the head's CI could not be read — holds, never
+  # a silent idle, but is no word of its own (_ready_ci_hold_unknown).
+  if [ "$READY_CI_WORD" = unknown ]; then _ready_ci_hold_unknown "$repo" "$num" "$head"; return 0; fi
+  case "$READY_CI_WORD" in pending|awaiting|missing|notrun) ;; *) return 0 ;; esac
   key="$repo#$num"; now="$(_ready_ci_now)"; f="$(_ready_ci_dir)/.ci-alerts"
   # The clock is this PR's own (READY_CI_SINCE may be another PR's): a
   # repeat of the signal's own record changes nothing.
@@ -521,4 +545,34 @@ ready_ci_note_hold() {
     log "$key: CI at ${head:0:12} has been $READY_CI_WORD for $((held / 3600))h — raised for a person; the request stays held, the box may stop (#981)"
   fi
   _ready_ci_put "$f" "\$1 == \"stuck\" && \$2 == \"$key\"" "stuck $key $head $READY_CI_WORD $READY_CI_SINCE $now" || :
+}
+
+# _ready_ci_hold_unknown REPO NUM HEAD — a hold whose read failed. A failed
+# read is no new word: when this head already has one, its word, its clock
+# and any stuck alert stand untouched (one flaky read must not lift an alert
+# or restart the cap), and the tick is busy while that clock is under the
+# cap. Only a head with no word yet runs its own clock (.ready-ci-unknown),
+# raised past the cap as `unknown` — dropped once a real word is recorded.
+_ready_ci_hold_unknown() {
+  local repo="$1" num="$2" head="$3" key now d h w since cap u held
+  key="$repo#$num"; now="$(_ready_ci_now)"; d="$(_ready_ci_dir)"
+  cap=$(( ${READY_CI_HOLD_HOURS:-4} * 3600 ))
+  read -r _ h _ w since _ <<<"$(awk -v k="$key" '$1 == k { print; exit }' "$d/.ready-ci-seen" 2>/dev/null)"
+  [ "$h" = "$head" ] || [ -z "${_READY_CI_MEM[$key]:-}" ] || read -r _ h _ w since _ <<<"${_READY_CI_MEM[$key]}"
+  if [ "$h" = "$head" ] && [ -n "$w" ] && [ -n "$since" ]; then
+    _ready_ci_renew "$d/.ready-ci-seen" "\$1 == \"$key\" && \$2 == \"$head\"" "$now" 6
+    _ready_ci_renew "$d/.ci-alerts" "\$1 == \"stuck\" && \$2 == \"$key\" && \$3 == \"$head\"" "$now" 6
+    held=$((now - since))
+  else
+    u="$(awk -v k="$key" -v h="$head" '$1 == k && $2 == h { print $3; exit }' "$d/.ready-ci-unknown" 2>/dev/null)"
+    case "$u" in ''|*[!0-9]*) u="$now" ;; esac
+    _ready_ci_put "$d/.ready-ci-unknown" "\$1 == \"$key\"" "$key $head $u $now" || :
+    held=$((now - u))
+    if [ "$held" -ge "$cap" ]; then
+      awk -v k="$key" -v h="$head" '$1 == "stuck" && $2 == k && $3 == h { f = 1 } END { exit !f }' "$d/.ci-alerts" 2>/dev/null \
+        || log "$key: CI at ${head:0:12} has been unknown for $((held / 3600))h (its workflows or checks cannot be read) — raised for a person; the request stays held, the box may stop (#981)"
+      _ready_ci_put "$d/.ci-alerts" "\$1 == \"stuck\" && \$2 == \"$key\"" "stuck $key $head unknown $u $now" || :
+    fi
+  fi
+  [ "$held" -ge "$cap" ] || { : >"$d/.tick-held-ci"; } 2>/dev/null || true
 }

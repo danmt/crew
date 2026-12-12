@@ -128,6 +128,19 @@ t("a truncated reading keeps a PR it did not list",
   ["ci-stuck:acme/site#13@" + "e" * 12, "ci-stuck:acme/site#14@" + "a" * 12, "ci-stuck:acme/site#8@" + "b" * 12],
   sorted(k for k in f if k.startswith("ci-stuck")))
 record("alpha", ["stuck acme/site#8 %s pending %d %d" % ("b" * 40, LONG - 3600, LONG)])
+# A repository the fleet's registry no longer names: its cache is stale, so
+# its holds fall back to the two-day age-out; while it is named, it stands.
+with open(os.path.join(WAKE, "acme_site.merge"), "w") as fh:
+    fh.write("8 ok %s\n" % ("b" * 40))
+with open(os.path.join(FLEET, "repos.txt"), "w") as fh:
+    fh.write("# work\nacme/other\n")
+f = found()
+t("a repository out of the registry ages out", False, ("ci-stuck:acme/site#8@" + "b" * 12) in f)
+with open(os.path.join(FLEET, "repos.txt"), "w") as fh:
+    fh.write("Acme/Site\n")
+f = found()
+t("one in the registry stands", True, ("ci-stuck:acme/site#8@" + "b" * 12) in f)
+os.remove(os.path.join(FLEET, "repos.txt"))
 # The operator dismisses it: Needs you skips a finding whose ack names its
 # `since`, and `since` holds while the finding stands — three days on, with
 # its box still stopped, it is the same finding, so the dismissal holds.
