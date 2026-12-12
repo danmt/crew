@@ -94,7 +94,7 @@ POSTED_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}
 TEXT_MAX = 1000
 # Open asks one member may hold at once; one past it is refused with a reply.
 OPEN_MAX = 5
-# What a message may carry: the ask's own fields, crew post's stamps, the
+# What a message may carry: the ask's own fields, crew-post.sh's stamps, the
 # bus's repo, and the sender-like fields the bus ignores (never read here).
 ALLOWED = set(REQUIRED) | {"type", "id", "posted_at", "repo", "ref", "expires", "default"} | set(bus.SENDER_FIELDS)
 OPTION_KEYS = {"id", "label", "consequence"}

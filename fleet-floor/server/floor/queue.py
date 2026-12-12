@@ -293,7 +293,7 @@ def _journal_reject(actor, source, ref, ok, reason):
 
 def answer(ref, actor, option=None, text=None, fleet=None):
     """(status, body): the operator's answer to an open ask (floor/ask.py).
-    A store this crew cannot open (newer than it) is 503, never a dead
+    A store newer than this release (one it cannot open) is 503, never a dead
     request."""
     from floor import ask
     try:

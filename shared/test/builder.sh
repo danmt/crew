@@ -2306,7 +2306,8 @@ assert_doctrine_quote "$RG_PROMPT" 'under Claiming:' \
 # fragment-wt-rules.txt,
 # hygiene.txt, mention.txt,
 # rebase.txt, release.txt, review.txt, triage.txt, and the planner's planner.txt,
-# plan.txt and fragment-escalate.txt (#938) contain no direct occurrence.
+# plan.txt and fragment-escalate.txt (#938), and the judgment roles'
+# fragment-ask.txt (#1016) contain no direct occurrence.
 # fragment-round-count.txt is sizing evidence read by TRIAGE, so it cites no
 # builder doctrine slot even though its subject is the builder's round cap.
 declare -A doctrine_builder_occurrences=(
@@ -2321,6 +2322,7 @@ declare -A doctrine_builder_occurrences=(
   [hygiene.txt]=0 [mention.txt]=0
   [rebase.txt]=0 [release.txt]=0 [resume.txt]=4 [review.txt]=0 [triage.txt]=0
   [planner.txt]=0 [plan.txt]=0 [fragment-escalate.txt]=0 [sentinel.txt]=0 [mechanic.txt]=0 [mechanic-service.txt]=0
+  [fragment-ask.txt]=0
 )
 for doctrine_prompt in "$SHARED"/prompts/*.txt; do
   doctrine_prompt_name="$(basename "$doctrine_prompt")"
@@ -5057,8 +5059,11 @@ for prompt_path in "$SHARED"/prompts/*.txt; do
   # triage.txt's escalation clause (#937) is render_prompt's own fragment.
   [ "$prompt_name" != triage.txt ] || \
     expected="${expected//"{{ESCALATE_CLAUSE}}"/"$(sed "s/{{LABEL_CROSS_REPO}}/${LABEL_CROSS_REPO:-cross-repo}/g" "$SHARED/prompts/fragment-escalate.txt")"}"
+  # The judgment roles' ask rule (#1016) is render_prompt's own fragment too,
+  # rendered here with a fixed duty dir so both sides read the same paths.
+  expected="${expected//"{{ASK_RULES}}"/"$(sed -e 's|{{BIN}}|/d1016/bin|g' -e 's|{{INBOX}}|/d1016/inbox/new|g' "$SHARED/prompts/fragment-ask.txt")"}"
   t "doctrine-default-byte-identical-$prompt_name" "$expected" \
-    "$(render_prompt "$prompt_name")"
+    "$(BIN_DIR=/d1016/bin DUTY_DIR=/d1016 render_prompt "$prompt_name")"
 done
 
 # shellcheck disable=SC2034  # consumed indirectly by sourced render_prompt
