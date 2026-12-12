@@ -39,12 +39,25 @@
 # passes root's environment through, and until the wake's first line runs a
 # process of the role's uid could read it. The PATH given is the wake's own
 # allow-list. The wake runs in the background (it may take minutes); one at a
-# time, by its own lock in the box and by the host's pid file here. Only a
-# wake that ends 0 marks what it was handed (woken.digest, and the role's
-# `handing` keys into `handed`, written by the background watcher): a wake
-# that failed is woken again on the next pass. The tick's unit is
-# KillMode=process (shared/lib/host/service.sh) so the wake outlives the tick
-# that started it.
+# time, by its own lock in the box and by the host's pid file here — and one
+# per BOX across the roles that share it (svc_box_busy): the host box is 2 CPU
+# and 4GiB. Only a wake that ends 0 marks what it was handed (woken.digest,
+# written by the background watcher): a wake that failed is woken again on
+# the next pass. The tick's unit is KillMode=process
+# (shared/lib/host/service.sh) so the wake outlives the tick that started it.
+#
+# THE LEDGER, for a role that keeps one (SVC_LEDGER=1): an exit 0 says only
+# that the CLI ended well, never which items it answered — it may answer 3 of
+# 8 (its turn budget, a refused call). So no item is marked from the wake's
+# rc. The FLOOR marks an item handed when it accepts that item's answer
+# (floor/services.py mark_handed: the authoritative point, its key appended
+# to service/handed). Each pass then, under service/.failures.lock:
+#   - prunes `handed` to the keys still open (written whole, by a rename);
+#   - settles the last wake: one that ended 0 yet left an item it was handed
+#     open and unanswered counts as a failed wake (the backoff below) — the
+#     item stays eligible and is staged again, never dropped unsaid;
+#   - stages only the open items not handed, at most SVC_MAX of them.
+# `crew <role> service off|retry` and `init --service` clear the ledger.
 #
 # THE TREE, /opt/crew in the box: crew's files every service runs from
 # (SVC_FILES: all roles', since one box may host several), root's and not
@@ -60,8 +73,14 @@
 # tenant's own inside its home: root reads nothing on the tenant's behalf.
 #
 # THE BOX is one crew minted for a service (`init --service` records it in
-# <chair fleet>/service/minted, any role's record counts): never a box on any
-# fleet's roster, never one crew did not make for this.
+# <chair fleet>/service/minted, with the box's identity — its creation time,
+# from `box info` — in minted.<box>.id): never a box on any fleet's roster,
+# never one crew did not make for this. THE ROLES SHARE THAT TRUST: one
+# role's record lets another role's init install into the same box (it
+# copies the record into its own). A record whose box is gone, or whose box
+# now has another identity (removed and made again by hand under the name),
+# is pruned and refused. A record from before identities were kept (no .id)
+# is trusted once, and takes the identity the box has then.
 #
 # THE LOGIN the service runs on is the chair member's own `agent:` pool entry
 # (shared/lib/host/pool.sh), sent into the folder's `credential` over stdin
@@ -74,10 +93,11 @@
 #   <role>-staged.json     what it last staged (floor/services.py staged_path)
 #   woken.digest           the items (the role's keys) of the last wake that
 #                          ended 0
-#   handing, handed        the role's per-item ledger, when it keeps one: the
-#                          keys handed to the wake in flight, and those of
-#                          every wake that ended 0
-#   minted                 the boxes crew minted for the service, one a line
+#   handing, handed        the role's per-item ledger, when it keeps one
+#                          (SVC_LEDGER): the keys handed to the last wake, and
+#                          the keys whose answer the floor accepted
+#   minted, minted.<box>.id  the boxes crew minted for the service, one a
+#                          line, and each one's identity
 #   credential.<box>.digest  the login's digest that box holds (forgotten at
 #                          each install: a new folder holds none)
 #   wake.pid, last-wake.log, last-wake.rc  the wake's watcher in flight, the
@@ -89,16 +109,19 @@
 #                                   answers, plural), SVC_OUT (what it writes,
 #                                   plural), SVC_STAGE (the file staged),
 #                                   SVC_ONE (one of SVC_IN), SVC_LIST_JQ
-#                                   (status: the staged items, by jq)
+#                                   (status: the staged items, by jq), and
+#                                   optionally SVC_LEDGER=1 (keep the ledger
+#                                   above) and SVC_MAX (items a wake, 0: all)
 #   <role>svc_prime HOME (optional) run first, in the tick's own shell
 #   <role>svc_items HOME SD         the items waiting, as a JSON array of
-#                                   {key, label, …}; 1 when unreadable
+#                                   {key, label, …}; 1 when unreadable. With a
+#                                   ledger: every OPEN item, handed or not —
+#                                   the layer prunes and filters
 #   <role>svc_unreadable HOME       said when they could not be read
 #   <role>svc_none HOME             said when nothing waits
 #   <role>svc_staged HOME BOXES     stdin the items: the staged JSON
 #   <role>svc_wake_extra            sets SVC_WAKE_EXTRA (the wake's own args)
 #                                   and SVC_WAKE_NOTE (said in parentheses)
-#   <role>svc_handing (optional)    stdin the items: the ledger keys handed
 
 SVC_FLEET=host
 SVC_TREE=/opt/crew
@@ -114,7 +137,13 @@ shared/bin/crew-service-outbox-watch.py shared/lib/services.sh shared/conf/agent
 # The wake's own PATH allow-list (crew-service-wake.sh WAKE_PATH).
 SVC_WAKE_PATH=/usr/local/bin:/usr/bin:/bin
 
-svc_is_role() { case " $SVC_ROLES " in *" ${1:-} "*) return 0 ;; *) return 1 ;; esac; }
+# A role is one word of lowercase letters: its user (crew-svc-<role>-host)
+# and its switch (<ROLE>_SERVICE_BOX) must read back one way, so a name with
+# a hyphen (or anything else) is never a role, even when listed.
+svc_is_role() {
+  [[ "${1:-}" =~ ^[a-z]{1,16}$ ]] || return 1
+  case " $SVC_ROLES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
 
 # svc_role ROLE — the descriptor: SVC_USER, SVC_KEY (the switch), SVC_UPPER,
 # then the role's own (svc_role_<role>: SVC_IN, SVC_ONE, SVC_OUT, SVC_STAGE,
@@ -122,6 +151,7 @@ svc_is_role() { case " $SVC_ROLES " in *" ${1:-} "*) return 0 ;; *) return 1 ;; 
 svc_role() {
   svc_is_role "$1" || return 1
   SVC_UPPER="${1^^}"; SVC_USER="crew-svc-$1-$SVC_FLEET"; SVC_KEY="${SVC_UPPER}_SERVICE_BOX"
+  SVC_LEDGER=0; SVC_MAX=0
   "svc_role_$1"
 }
 
@@ -142,16 +172,25 @@ svc_box() {
 }
 
 # svc_switch_write ROLE DIR [BOX] — fleet.conf without any <ROLE>_SERVICE_BOX
-# line, then BOX's (none: unset). Written whole, in one rename.
+# line, then BOX's (none: unset). Under the fleet definition's .config.lock
+# (every fleet.conf and roster writer takes it, #1022), held from the read to
+# the rename: a `crew config set` racing it never loses its change, nor this
+# one. Written whole, in one rename — of the file a symlinked fleet.conf
+# leads to, so the link stays a link.
 svc_switch_write() {
-  local role="$1" conf="$2/fleet.conf" tmp key="${1^^}_SERVICE_BOX"
-  tmp="$(mktemp "$conf.XXXXXX")" || return 1
+  local role="$1" conf="$2/fleet.conf" tmp key="${1^^}_SERVICE_BOX" lk rc=0
+  exec {lk}>>"$2/.config.lock" || return 1
+  if ! flock -w 30 "$lk"; then exec {lk}>&-; return 1; fi
+  [ ! -L "$conf" ] || conf="$(readlink -f "$conf")"
+  if ! tmp="$(mktemp "$conf.XXXXXX")"; then exec {lk}>&-; return 1; fi
   if ! { grep -vE "^[[:space:]]*(export[[:space:]]+)?$key=|^# The $role runs as a service" "$conf" 2>/dev/null || true; } >"$tmp"; then
-    rm -f "$tmp"; return 1
+    rm -f "$tmp"; exec {lk}>&-; return 1
   fi
   [ -z "${3:-}" ] || printf '# The %s runs as a service in this box (#994): crew %s service off returns it to its box.\n%s=%s\n' "$role" "$role" "$key" "$3" >>"$tmp"
   chmod --reference="$conf" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
-  mv -f "$tmp" "$conf"
+  mv -f "$tmp" "$conf" || { rm -f "$tmp"; rc=1; }
+  exec {lk}>&-
+  return "$rc"
 }
 
 # svc_killmode_why — nothing when a wake can outlive the tick that starts it;
@@ -315,9 +354,9 @@ svc_awake() {
 
 # The watcher the wake runs under (bash -c's program; its $0 names it so
 # svc_awake knows it): the wake's output in last-wake.log, how it ended in
-# last-wake.rc, and what it was handed marked as handed (woken.digest, and a
-# role's `handing` keys into its `handed` ledger) ONLY when it ended 0 — a
-# wake that failed is woken again.
+# last-wake.rc, and what it was handed marked as handed (woken.digest) ONLY
+# when it ended 0 — a wake that failed is woken again. A role's ledger is
+# never written here (THE LEDGER, above).
 # shellcheck disable=SC2016  # expanded by the watcher's own bash
 SVC_WATCH='sd=$1; digest=$2; shift 2
 "$@" >"$sd/last-wake.log" 2>&1 </dev/null
@@ -327,7 +366,6 @@ printf "%s\n" "$rc" >"$sd/last-wake.rc"
   flock -w 30 9
   if [ "$rc" -eq 0 ]; then
     printf "%s\n" "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures" "$sd/gave-up"
-    if [ -f "$sd/handing" ]; then cat "$sd/handing" >>"$sd/handed"; rm -f "$sd/handing"; fi
   else
     n=0; read -r c _ <"$sd/wake.failures" 2>/dev/null && [[ "$c" =~ ^[0-9]+$ ]] && n=$c
     printf "%s %s\n" "$((n + 1))" "$(date +%s)" >"$sd/wake.failures"
@@ -362,12 +400,14 @@ svc_failures() {
   fi
 }
 
-# svc_clear_failures ROLE SD — a person's word: the count and the give-up
-# gone. Under service/.failures.lock, as every write of them is: a retry
+# svc_clear_failures ROLE SD — a person's word: the count, the give-up and
+# the ledger gone. Under service/.failures.lock, as every write of them is: a retry
 # landing while a tick decides is never undone by that tick.
 # Fails (1), said on stderr naming the lock, when the lock cannot be taken.
 svc_clear_failures() {
-  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up"; } 9>>"$2/.failures.lock" 2>/dev/null; then
+  # The ledger too: a person asked for a fresh start, so every open item is
+  # staged again.
+  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/handed" "$2/handing"; } 9>>"$2/.failures.lock" 2>/dev/null; then
     echo "$1 service: could not take $2/.failures.lock (not writable, or held over 30s) — the failed wakes are NOT cleared; run it again" >&2
     return 1
   fi
@@ -396,6 +436,69 @@ svc_boxes() {
   done < <(sched_fleets) | sort -u | jq -R . | jq -cs .
 }
 
+# svc_box_busy BOX [ROLE] — the role (other than ROLE) whose wake is in flight
+# in BOX, or nothing: one wake at a time per box, across the roles sharing it.
+svc_box_busy() {
+  local r d
+  for r in $SVC_ROLES; do
+    [ "$r" != "${2:-}" ] || continue
+    d="$(svc_dir_of "$r")"
+    [ "$(svc_box "$r" "$d")" = "$1" ] || continue
+    if svc_awake "$d/service"; then printf '%s\n' "$r"; return 0; fi
+  done
+  return 1
+}
+
+# svc_write_lines FILE — stdin's lines into FILE, whole: a temp file beside it
+# (the role's own, 0600), then one rename. Never appended in place.
+svc_write_lines() {
+  local tmp
+  tmp="$(umask 077; mktemp "$1.XXXXXX")" || return 1
+  if ! { cat >"$tmp" && mv -fT "$tmp" "$1"; }; then rm -f "$tmp"; return 1; fi
+}
+
+# svc_ledger ROLE SD OPEN DRY — THE LEDGER's pass (see the header), under
+# service/.failures.lock. OPEN: the open items' keys, a JSON array. Prints
+# `handed <JSON array>` (the keys to leave out of this wake) on its last line;
+# says before it what it settled. 1 when the lock cannot be had.
+svc_ledger() {
+  local role="$1" sd="$2" open="$3" dry="$4"
+  ( flock -w 30 9 || exit 3
+    local handed pruned rc missing n
+    handed="[]"
+    if [ -f "$sd/handed" ]; then
+      handed="$(jq -cR -s 'split("\n") | map(select(length > 0))' "$sd/handed")" || exit 1
+    fi
+    pruned="$(jq -c --argjson open "$open" '[.[] | select(. as $k | $open | index([$k]))] | unique' <<<"$handed")" || exit 1
+    if [ "$dry" -eq 0 ] && [ "$pruned" != "$(jq -c unique <<<"$handed")" ]; then
+      jq -r '.[]' <<<"$pruned" | svc_write_lines "$sd/handed" || exit 1
+    fi
+    # The last wake, settled once it has ended: what it was handed that is
+    # still open and was never answered.
+    if [ -f "$sd/handing" ] && [ "$dry" -eq 0 ]; then
+      rc="$(cat "$sd/last-wake.rc" 2>/dev/null)"
+      if [ "$rc" = 0 ]; then
+        missing="$(jq -R -s --argjson open "$open" --argjson h "$pruned" '
+          split("\n") | map(select(length > 0)) | map(select(. as $k | ($open | index([$k])) and ($h | index([$k]) | not)))' "$sd/handing")" || exit 1
+        n="$(jq length <<<"$missing")"
+        if [ "$n" -gt 0 ]; then
+          local c=0 c0
+          read -r c0 _ <"$sd/wake.failures" 2>/dev/null && [[ "$c0" =~ ^[0-9]+$ ]] && c=$c0
+          printf '%s %s\n' "$((c + 1))" "$(date +%s)" >"$sd/wake.failures"
+          echo "  $role service: its last wake ended 0 but left $n of what it was handed unanswered — counted as a failed wake; they stay open and are staged again"
+        fi
+      elif [ -z "$rc" ]; then
+        # The watcher never said how the wake ended (killed): a failed wake.
+        local c=0 c0
+        read -r c0 _ <"$sd/wake.failures" 2>/dev/null && [[ "$c0" =~ ^[0-9]+$ ]] && c=$c0
+        printf '%s %s\n' "$((c + 1))" "$(date +%s)" >"$sd/wake.failures"
+      fi
+      rm -f "$sd/handing"
+    fi
+    echo "handed $pruned"
+  ) 9>>"$sd/.failures.lock" 2>/dev/null
+}
+
 # svc_pass ROLE DRY — one host pass of the role's service (see the header).
 # Silent while the switch is unset.
 svc_pass() {
@@ -411,9 +514,23 @@ svc_pass() {
   km="$(svc_killmode_why)"
   [ -z "$km" ] || { echo "  $role service: NOT WOKEN — $km; the $role box answers meanwhile"; return 0; }
   if svc_awake "$sd"; then echo "  $role service: awake in $box — nothing staged while its wake runs"; return 0; fi
+  local other
+  if other="$(svc_box_busy "$box" "$role")"; then
+    echo "  $role service: the $other service's wake is running in $box (one wake a box) — woken once it ends"; return 0
+  fi
   ! declare -F "${role}svc_prime" >/dev/null || "${role}svc_prime" "$home"
   if ! items="$("${role}svc_items" "$home" "$sd")" || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$items"; then
     echo "  $role service: $("${role}svc_unreadable" "$home") — nothing staged"; return 0
+  fi
+  if [ "$SVC_LEDGER" = 1 ]; then
+    local led handedk
+    if ! led="$(svc_ledger "$role" "$sd" "$(jq -c '[.[].key]' <<<"$items")" "$dry")"; then
+      echo "  $role service: could not read its ledger under $sd/.failures.lock — nothing staged"; return 0
+    fi
+    grep -v '^handed ' <<<"$led" || true
+    handedk="$(sed -n 's/^handed //p' <<<"$led" | tail -1)"
+    items="$(jq -c --argjson h "${handedk:-[]}" --argjson max "${SVC_MAX:-0}" \
+      '[.[] | select(.key as $k | $h | index([$k]) | not)] | if $max > 0 then .[:$max] else . end' <<<"$items")"
   fi
   n="$(jq length <<<"$items")"
   [ "$n" -gt 0 ] || { echo "  $role service: $("${role}svc_none" "$home")"; return 0; }
@@ -463,12 +580,15 @@ svc_pass() {
   if ! printf '%s\n' "$staged" | svc_root "$box" stage "$role" "$SVC_FLEET" "$SVC_STAGE" >/dev/null 2>&1; then
     echo "  $role service: staging into $box failed (crew $role init --service installs its tree) — not woken"; return 0
   fi
-  # The role's per-item ledger: what this wake is handed, moved into
-  # `handed` by the watcher only when the wake ends 0.
-  rm -f "$sd/handing"
-  if declare -F "${role}svc_handing" >/dev/null; then
-    handing="$("${role}svc_handing" <<<"$items")"
-    [ -z "$handing" ] || ( umask 077; printf '%s\n' "$handing" >"$sd/handing" )
+  # The ledger: what this wake is handed, settled by the next pass against
+  # what the floor accepted. Written whole, and checked: a wake whose handing
+  # is not on record is not woken. last-wake.rc goes first, so the settling
+  # never reads an earlier wake's.
+  if [ "$SVC_LEDGER" = 1 ]; then
+    handing="$(jq -r '.[].key' <<<"$items")"
+    if ! { rm -f "$sd/last-wake.rc" && printf '%s\n' "$handing" | svc_write_lines "$sd/handing"; }; then
+      echo "  $role service: cannot write $sd/handing — not woken"; return 0
+    fi
   fi
   SVC_WAKE_EXTRA=(); SVC_WAKE_NOTE=""
   "${role}svc_wake_extra"
@@ -533,15 +653,62 @@ svc_fleet_box() {
   return 1
 }
 
+# svc_box_identity BOX — the box's identity, its creation time (`box info
+# --json`'s created_at), or nothing when it cannot be read.
+svc_box_identity() {
+  box info "$1" --json 2>/dev/null </dev/null \
+    | jq -r '(if type == "array" then .[0] else . end) | .created_at // empty | strings' 2>/dev/null | head -1
+}
+
+# svc_mint_record SD BOX ID — BOX recorded as minted for this role, with ID.
+svc_mint_record() {
+  grep -qx -- "$2" "$1/minted" 2>/dev/null || printf '%s\n' "$2" >>"$1/minted"
+  printf '%s\n' "$3" | svc_write_lines "$1/minted.$2.id"
+}
+
+# svc_mint_forget SD BOX — BOX's record gone from this role's.
+svc_mint_forget() {
+  [ -f "$1/minted" ] || return 0
+  grep -vx -- "$2" "$1/minted" | svc_write_lines "$1/minted"
+  rm -f "$1/minted.$2.id"
+}
+
 # svc_minted BOX — crew minted BOX for a service: any role's record (one host
-# box serves the host's chairs).
+# box serves the host's chairs, so the roles share this trust), and only while
+# the box is the one recorded (its identity). A record of another identity is
+# pruned: its box is gone, whatever now holds the name. A record with no
+# identity (made before they were kept) is trusted once and takes the box's.
 svc_minted() {
-  local r f
+  local r sd id want
+  id="$(svc_box_identity "$1")"
+  [ -n "$id" ] || return 1
   for r in $SVC_ROLES; do
-    f="$(svc_dir_of "$r")/service/minted"
-    grep -qx -- "$1" "$f" 2>/dev/null && return 0
+    sd="$(svc_dir_of "$r")/service"
+    grep -qx -- "$1" "$sd/minted" 2>/dev/null || continue
+    if [ ! -f "$sd/minted.$1.id" ]; then
+      printf '%s\n' "$id" | svc_write_lines "$sd/minted.$1.id" && return 0
+      continue
+    fi
+    want="$(cat "$sd/minted.$1.id" 2>/dev/null)"
+    [ "$want" = "$id" ] && return 0
+    svc_mint_forget "$sd" "$1"
   done
   return 1
+}
+
+# svc_minted_prune — every role's records of boxes that are gone, by a box
+# list that could be read (none read: nothing pruned).
+svc_minted_prune() {
+  local list r sd b
+  list="$(box list --json </dev/null 2>/dev/null)" && jq -e 'type == "array"' >/dev/null 2>&1 <<<"$list" || return 0
+  for r in $SVC_ROLES; do
+    sd="$(svc_dir_of "$r")/service"
+    [ -f "$sd/minted" ] || continue
+    while read -r b; do
+      [ -n "$b" ] || continue
+      jq -e --arg b "$b" 'any(.[]; .name == $b)' >/dev/null <<<"$list" || svc_mint_forget "$sd" "$b"
+    done < <(cat "$sd/minted")
+  done
 }
 
 # --- the operator's steps -------------------------------------------------------
@@ -561,6 +728,7 @@ svc_init() {
     die "$box is a member of fleet $of; the service runs in a box of its own, minted by crew for it"
   fi
   sd="$(svc_state_dir "$dir")" || die "cannot write $dir/service"
+  svc_minted_prune
   # shellcheck disable=SC1090
   ( . "$CREW_ROOT/shared/conf/agents/$agent.conf" 2>/dev/null; declare -F bot_cli_service_cmd >/dev/null && bot_cli_service_cmd /dev/null x "" >/dev/null 2>&1 ) \
     || die "the $role runs on $agent, and $agent has no verified way to run with only an MCP server's tools — only claude does today"
@@ -577,20 +745,35 @@ svc_init() {
     jq -e --arg b "$box" 'any(.[]; .name == $b)' >/dev/null <<<"$out" && die "$box exists but its state cannot be read — nothing changed"
     echo "$role: minting $box for the service ($agent tenant, 2 CPU, 4GiB memory, 20GiB disk)"
     box_mint_fresh "$box" "$agent" 2 4GiB 20GiB || die "could not mint $box"
-    grep -qx -- "$box" "$sd/minted" 2>/dev/null || printf '%s\n' "$box" >>"$sd/minted"
+    local mid
+    mid="$(svc_box_identity "$box")"
+    [ -n "$mid" ] || die "$box was minted, but its identity (box info's created_at) cannot be read — re-run crew $role init --service"
+    svc_mint_record "$sd" "$box" "$mid" || die "could not record $box as minted in $sd"
     state="$(box_state "$box")"
   elif ! svc_minted "$box"; then
     # Root runs crew's install in it, and the service's login lives there:
     # only a box crew made for this, never one somebody else holds.
     die "$box was not minted by crew for the service — name a box that does not exist yet (crew mints it), or crew $role init --service --box <new-name>"
-  elif ! grep -qx -- "$box" "$sd/minted" 2>/dev/null; then
-    # Minted for another of the host's services: this one shares it.
-    printf '%s\n' "$box" >>"$sd/minted"
+  elif ! grep -qx -- "$box" "$sd/minted" 2>/dev/null || [ ! -f "$sd/minted.$box.id" ]; then
+    # Minted for another of the host's services: this one shares it, and
+    # keeps the identity it was checked against.
+    svc_mint_record "$sd" "$box" "$(svc_box_identity "$box")" || die "could not record $box as minted in $sd"
   fi
   if [ "$state" = stopped ]; then box start "$box" </dev/null >/dev/null || die "could not start $box"; state=running; fi
   [ "$state" = running ] || die "$box is $state — start it, then re-run"
+  # The tree is every role's: never swapped while a wake of any role runs
+  # from it. Under the host maintenance lock (the tick that starts wakes
+  # takes it), so none starts during the install either.
+  local lk busy
+  mkdir -p "$HOST_STATE_DIR" 2>/dev/null
+  exec {lk}>>"$HOST_JOB_LOCK" || die "cannot open the host maintenance lock at $HOST_JOB_LOCK"
+  flock -w "${CREW_SVC_INIT_LOCK_WAIT_S:-120}" "$lk" || die "the host maintenance lock is held (a tick or another job) — nothing installed; re-run crew $role init --service"
+  if busy="$(svc_box_busy "$box")"; then
+    die "the $busy service's wake is running in $box, from the tree this would replace — nothing installed; re-run once it ends (crew $busy service says)"
+  fi
   echo "$role: installing crew's files at $SVC_TREE in $box, root's (and $agent at /usr/local/bin)"
   out="$(svc_install_script "$role" "$agent" "$(svc_payload)" | box root "$box" 2>&1)" || true
+  exec {lk}>&-
   grep -q '^crew-install: ok ' <<<"$out" || die "the install in $box failed: $(grep '^crew-install:' <<<"$out" | tail -1 | cut -c1-300)"
   grep '^crew-install: ' <<<"$out" | sed "s/^crew-install: /$role: /"
   # The folder may be new (a box minted again): the login is sent, not assumed.
