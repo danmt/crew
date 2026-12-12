@@ -667,10 +667,13 @@ remedy_authors() {
 # log in a finding) is never an action. From a mechanic box's own login, any
 # such line, as before. Fails (1) when the thread could not be read whole: a
 # partial read could hold only an older action.
-# A comment is dated by the later of its creation and its last edit: a line
-# edited after an approval is newer than that approval. Each side's line is
-# its most recently written one.
-# One side only: `one<TAB><app|box><TAB><its line><TAB><when written>`.
+# Each side's line is its last in the thread (comment order: editing an older
+# comment never makes its line the action). The time compared with an
+# approval is the newest creation or edit of any of that side's answer
+# comments: a line edited after an approval makes the approval stale. A line
+# holding a control character (a tab would forge the record's fields) is
+# never an action.
+# One side only: `one<TAB><app|box><TAB><its line><TAB><when last written>`.
 # Both stand (the service and a mechanic box answered the same diagnosis, the
 # switch flipped mid-thread): `both<TAB><app|box: whose is the
 # newest><TAB><the App's line><TAB><the box's line><TAB><when the
@@ -685,12 +688,12 @@ remedy_line() (
     body="$(printf '%s' "$b64" | base64 -d 2>/dev/null | tr -d '\r')" || exit 1
     if [ "$type" = Bot ] && grep -qixF -- "app $who" <<<"$3"; then
       printf '%s\n' "$body" | awk -v at="$at" '{ a[NR] = $0 } END { n = NR; while (n > 0 && a[n] == "") n--
-        if (n >= 2 && a[n-1] ~ /^<!-- crew-remedy [A-Za-z0-9][A-Za-z0-9._-]* -->$/ && a[n] ~ /^crew-action: /) print "app\t" a[n] "\t" at }'
+        if (n >= 2 && a[n-1] ~ /^<!-- crew-remedy [A-Za-z0-9][A-Za-z0-9._-]* -->$/ && a[n] ~ /^crew-action: / && a[n] !~ /[[:cntrl:]]/) print "app\t" a[n] "\t" at }'
     elif grep -qixF -- "box $who" <<<"$3"; then
-      { printf '%s\n' "$body" | grep -E '^crew-action: ' || true; } | sed "s/\$/\t$at/; s/^/box\t/"
+      { printf '%s\n' "$body" | grep -E '^crew-action: [^[:cntrl:]]*$' || true; } | sed "s/\$/\t$at/; s/^/box\t/"
     fi
-  done <<<"$pages" | awk -F'\t' '$1 == "app" && $3 >= ta { a = $2; ta = $3; if ($3 >= t) { last = "app"; t = $3 } }
-    $1 == "box" && $3 >= tb { b = $2; tb = $3; if ($3 >= t) { last = "box"; t = $3 } }
+  done <<<"$pages" | awk -F'\t' '$1 == "app" { a = $2; last = "app"; if ($3 > ta) ta = $3; if ($3 > t) t = $3 }
+    $1 == "box" { b = $2; last = "box"; if ($3 > tb) tb = $3; if ($3 > t) t = $3 }
     END { if (a != "" && b != "") print "both\t" last "\t" a "\t" b "\t" t; else if (a != "") print "one\tapp\t" a "\t" ta; else if (b != "") print "one\tbox\t" b "\t" tb }'
 )
 # remedy_approved_at HOME N — when the issue was last labelled `approved`
@@ -745,16 +748,21 @@ remedy_pass() { # DRY
       both$'\t'*) IFS=$'\t' read -r _ newest aline bline newest_at <<<"$line" ;;
       one$'\t'*) IFS=$'\t' read -r _ newest line newest_at <<<"$line" ;;
     esac
-    if { [ -n "$aline" ] || [[ ",$labels," == *",ambiguous,"* ]]; } && ! approved_at="$(remedy_approved_at "$home" "$n")"; then
-      echo "  mechanic: #$n — two mechanics answered, and its label events could not be read — left as it is this tick"; continue
+    if [ -n "$aline" ] && ! approved_at="$(remedy_approved_at "$home" "$n")"; then
+      echo "  mechanic: #$n — its label events could not be read — left as it is this tick"; continue
     fi
-    if [[ ",$labels," == *",approved,"* ]] && [ -n "$approved_at" ] && [ -n "$newest_at" ] && [[ "$approved_at" > "$newest_at" ]]; then
-      echo "  mechanic: #$n — $([ -n "$aline" ] && echo "both mechanics answered" || echo ambiguous); approved at $approved_at, after the newest answer ($newest_at): it runs"
-      if [ -n "$aline" ]; then
-        if [ "$newest" = app ]; then line="$aline"; also="$bline"; else line="$bline"; fi
-      fi
+    if [ -n "$aline" ] && [[ ",$labels," == *",approved,"* ]] && [ -n "$approved_at" ] && [ -n "$newest_at" ] && [[ "$approved_at" > "$newest_at" ]]; then
+      echo "  mechanic: #$n — both mechanics answered; approved at $approved_at, after the newest answer ($newest_at): it runs"
+      if [ "$newest" = app ]; then line="$aline"; also="$bline"; else line="$bline"; fi
     elif [[ ",$labels," == *",ambiguous,"* ]]; then
-      echo "  mechanic: #$n — still ambiguous (two mechanics answered) — waits for a person (Needs you)"
+      # Ambiguous with one answer no longer read: what the person was asked
+      # to approve (the newest of two) cannot be told — waits, whatever the
+      # approval. A person who removes `ambiguous` has the usual rules apply.
+      if [ -z "$aline" ]; then
+        echo "  mechanic: #$n — still ambiguous, and only one of the two answers is read now — waits for a person (Needs you; removing the ambiguous label lets the usual rules run it)"
+      else
+        echo "  mechanic: #$n — still ambiguous (two mechanics answered) — waits for a person (Needs you)"
+      fi
       # `approved` still on it from before (its removal failed, or an answer
       # came or was edited after it): taken off again, or Needs you would not
       # list it.

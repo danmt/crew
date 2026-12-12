@@ -445,16 +445,21 @@ collects the service's outbox.
   and a mechanic box's line both present, `remedy_pass` decides like this:
   - **A person approved after the newest answer:** that answer runs.
     The issue must still carry `approved`, and its last `approved` label
-    event must be newer than the newest of the two lines. A comment is
-    dated by its last edit when it was edited, so an action edited after
-    the approval is newer than it. If the label
+    event must be newer than the newest of the two lines. Each side's line
+    is its last in the thread; editing an older comment never makes its
+    line the action. The time compared with the approval is the newest
+    creation or edit of any answer comment, so an edit after the approval
+    makes it stale. A line holding a tab or another control character is
+    never an action. If the label
     events cannot be read, the issue is left as it is for that tick and
     nothing is written.
   - **Otherwise, an issue already labelled `ambiguous` waits for a
-    person.** Only an approval as above releases it. The switch coming on
-    later does not, nor one of the two answers no longer being read (the
-    App unconfigured, a login unread, a comment deleted): with one line
-    left, an `ambiguous` issue still waits for that approval. If it still carries `approved` (taking it off failed, or an
+    person.** Only an approval as above, with both answers read, releases
+    it. The switch coming on later does not. Neither does an approval when
+    one of the two answers is no longer read (the App unconfigured, a
+    login unread, a comment deleted): what the person approved (the newest
+    of two) cannot be told, so it waits, whatever the approval. A person
+    who removes the `ambiguous` label has the usual rules apply. If it still carries `approved` (taking it off failed, or an
     answer came after the approval), the host takes `approved` off again.
   - **Otherwise, the switch is set and the App's line is the newer:** the
     App's line runs, and the outcome says the box's line was set aside.
