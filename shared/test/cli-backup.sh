@@ -13,8 +13,15 @@
 # under the repository and speaks the slice of restic's CLI crew uses. Either
 # way every restic call goes through a wrapper that records its argv, so the
 # retention flags and "no secret in argv" are asserted on both. The suite
-# says which one it ran.
+# says which one it ran. CREW_TEST_RESTIC=real says the real binary is
+# expected (CI installs one, #991): then no restic on PATH fails the suite at
+# once, so CI can never fall back to the stub unnoticed.
 set -uo pipefail
+# Before anything else, so it needs nothing on PATH but restic itself.
+if [ "${CREW_TEST_RESTIC:-}" = real ] && ! command -v restic >/dev/null 2>&1; then
+  echo "cli-backup: FAIL — CREW_TEST_RESTIC=real but no restic on PATH; the stub is no substitute (#991)" >&2
+  exit 1
+fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=shared/test/lib.sh
@@ -101,6 +108,11 @@ EOF
 chmod +x "$BIN/hostname"
 if [ -n "$REAL_RESTIC" ]; then echo "cli-backup: restic is $("$REAL_RESTIC" version | head -1) — a real local repository"
 else echo "cli-backup: restic is not installed — the stub restic (CREW_TEST_RESTIC=stub, or no restic on PATH)"; fi
+# CREW_TEST_RESTIC=real with no restic on PATH fails at once and says why.
+mkdir -p "$TMP/no-restic"
+OUT="$(CREW_TEST_RESTIC=real PATH="$TMP/no-restic" "$BASH" "$HERE/cli-backup.sh" 2>&1)"; RC=$?
+t restic-real-expected-but-missing-fails 1 "$RC"
+t restic-real-expected-but-missing-says-so 1 "$(grep -c '^cli-backup: FAIL — CREW_TEST_RESTIC=real but no restic on PATH' <<<"$OUT")"
 
 # --- the fixture host -------------------------------------------------------------
 py() { PYTHONPATH="$ROOT/fleet-floor/server" python3 -c "$@"; }

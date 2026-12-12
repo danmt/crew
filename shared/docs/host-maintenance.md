@@ -1350,7 +1350,10 @@ recorded at backup time. The live store's row count is printed beside each,
 since the live store has grown since the backup. Any failure exits 1 and opens
 nothing, so read the `FAIL` line. Delete the scratch dir afterwards.
 `shared/test/cli-backup.sh` runs the same drill against a local repository in
-CI.
+CI, with a real restic (#991). The release drill's `backup` leg
+(`drill/rehearsal-backup.sh`, `shared/docs/rehearsal.md`) runs `run`, this
+restore, `prune` and `check` against a real drill bucket and records the
+outcome in the drill record.
 
 **Restoring a host for real.** Set up `/etc/crew/backup.env` and the password
 file on the new host as above. Stop the service: `systemctl stop 'crew-*.timer' crew-floor.service`. A replacement

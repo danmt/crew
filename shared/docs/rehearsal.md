@@ -392,7 +392,7 @@ against it.
 The declared legs are: `hygiene`, `breaker`, `resume`, `attention`,
 `attention-audit`, `release`, `notify`, `installer`, `config`, `app`,
 `browser`, `app-armed`, `fleet`, `workspaces`, `floor-provision`,
-`service`, `planner`, `chairs`, `teardown`. Each has an entry below, headed by its row name —
+`service`, `planner`, `chairs`, `backup`, `teardown`. Each has an entry below, headed by its row name —
 that heading IS the leg's name, and CI diffs the set of them against the
 harness's own declaration in both directions, so this runbook cannot fall a
 release behind the harness again without a red check.
@@ -1015,6 +1015,41 @@ remedy is one the mechanic may name.
 - **Teardown:** its three boxes and two sandboxes are removed unless the round
   is kept; a box or sandbox that exists before the leg is a FAIL that names
   it, never reused.
+
+### backup — `drill/rehearsal-backup.sh`
+
+Host store backups (#990) against a **real bucket**, on the drill host, as
+root (#991). `shared/test/cli-backup.sh` drills the same verbs against a local
+repository; this leg is the one that reaches Hetzner Object Storage. It stands
+on its own, like `service`: the host it backs up is a scratch one, a fleet
+store and a scheduler history the leg seeds with known rows under a root-owned
+`mktemp -d` in `/var/tmp`, with an empty etc dir, so no real crew service on
+the host is read or written. Only the credentials are the host's
+(`CREW_BACKUP_ENV=/etc/crew/backup.env`).
+
+- **Needs** passwordless sudo, restic on root's `PATH`, and
+  `/etc/crew/backup.env` with its password file, both root's and mode 600,
+  whose `RESTIC_REPOSITORY` names a **drill bucket**: its URL must contain
+  `drill`. `prune` forgets by host name, so the leg will not run against a
+  repository that may hold the host's real backups. Without one of them its
+  reading is a skip naming it and the row is INCOMPLETE. It mints no box, so
+  `--fast` keeps it.
+- **Reads**, in order: `sudo crew backup run` exits 0 and names a snapshot;
+  `sudo crew backup restore --to "$(sudo mktemp -d /var/tmp/crew-restore.XXXXXX)"`
+  exits 0, prints no `FAIL` line, an `ok` line for every database the leg
+  seeded, each `integrity ok` with the tables and rows it seeded, and the
+  `verified` line; `sudo crew backup prune` applies the retention policy;
+  `sudo crew backup check` reads the bucket clean; and `crew backup status
+  --json` records all four ok with no finding. A run that fails stops the leg
+  there and prints what run said. A failed restore still prunes and checks.
+- **Produces** the `backup` row: `ok (a snapshot to the drill bucket, restored
+  and verified …)`, `FAIL (…)`, `INCOMPLETE (leg skipped a reading: …)`, or
+  `skip (--no-backup-drill)`. The row is the outcome in the drill record.
+- **Teardown:** the scratch host and the restore dir are always removed. The
+  snapshot stays in the drill bucket, and the next rounds' `prune` ages it out.
+- **Offline:** `shared/test/drill-backup.sh` drives the leg with the real
+  `cli/crew` against a stub `sudo` and a stub restic (and the real restic with
+  a local repository, when there is one).
 
 ### teardown — `drill/teardown.sh`
 
