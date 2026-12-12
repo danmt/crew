@@ -5848,9 +5848,11 @@ tick_restage() {
     # A fleet that reads through the host (#1024): the member's replica is
     # brought to the host's copy before the wake's tick reads it. Said only
     # when it fails; the checkout waits for a feed rather than read GitHub.
-    feed_err="$(mktemp)"
-    mirror_feed_member "$name" >/dev/null 2>"$feed_err" || sed "s/^/  $name: /" "$feed_err"
-    rm -f -- "$feed_err"
+    if mirror_enabled; then
+      feed_err="$(mktemp)"
+      mirror_feed_member "$name" >/dev/null 2>"$feed_err" || sed "s/^/  $name: /" "$feed_err"
+      rm -f -- "$feed_err"
+    fi
     return 0
   fi
   echo "  $name: its fleet definition could not be re-staged on this wake — it keeps what it was last staged with"
