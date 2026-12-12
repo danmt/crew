@@ -15,7 +15,8 @@ The bus takes it from a box stream or a role service's own stream (bus.py
 `via`), from those roles only, and checks it whole (`check`, run inside the
 bus's judge): every field bounded and one line (the context two), no control
 or format character, 2-3 options with distinct ids, `recommended` and
-`default` among them, `expires` a time within MAX_EXPIRY_S of the member's `posted_at`, a
+`default` among them, `expires` a time at least MIN_WINDOW_S after the host reads it and within
+MAX_EXPIRY_S of the member's `posted_at`, a
 `default` only with an `expires`, and no field the type does not name. A
 refusal is stored and replied as every bus refusal is. An accepted ask is
 answered at once (`admit`, one transaction) with `<id>.reply` `{"outcome":
@@ -81,6 +82,9 @@ LIMITS = {"context": (400, 2), "question": (200, 1), "why": (200, 1), "ref": (12
           "label": (60, 1), "consequence": (160, 1)}
 OPTIONS_MIN, OPTIONS_MAX = 2, 3
 MAX_EXPIRY_S = 30 * 86400
+# The least time an ask leaves the operator, on the host's clock when it
+# reads the ask.
+MIN_WINDOW_S = 15 * 60
 # How far a box's clock may run ahead of the host's: a `posted_at` further
 # in the future than this is not believed.
 SKEW_S = 600
@@ -183,15 +187,19 @@ def check(msg, now=None):
         at = _when(msg["expires"])
         if at is None:
             return "expires must be a time, YYYY-MM-DDTHH:MMZ"
-        # Measured from when the member posted it (crew post's posted_at),
-        # not from when the host read it: a box that slept with the ask in
-        # its outbox still gets the window it asked for (its default lands
-        # on the next tick if that has passed).
+        # The upper bound is measured from when the member posted it (crew
+        # post's posted_at), so a box that slept with the ask in its outbox
+        # cannot stretch it past MAX_EXPIRY_S.
         base = _posted(msg.get("posted_at"), now)
         if base is None:
             return "posted_at must be a time, YYYY-MM-DDTHH:MM:SSZ, not ahead of the host's clock"
         if not base < at <= base + MAX_EXPIRY_S:
             return "expires must be within %d days after the ask was posted" % (MAX_EXPIRY_S // 86400)
+        # And a real window on the host's own clock: a posted_at the box
+        # backdated (or an ask that slept past its time) never lands as an
+        # ask the operator let lapse.
+        if at < now + MIN_WINDOW_S:
+            return "expires must be at least %d minutes after the host reads the ask" % (MIN_WINDOW_S // 60)
     if "default" in msg:
         if "expires" not in msg:
             return "a default needs an expires: it is what happens when the ask expires"
@@ -248,9 +256,14 @@ def stores():
     return out
 
 
+# An ask is OPEN once admitted (its `.reply` says `open`) and until it has an
+# answer. One stored and not yet admitted is nobody's to see, answer or
+# default: admit() may still refuse it.
+ADMITTED_SQL = ("EXISTS (SELECT 1 FROM bus_replies r WHERE r.box=e.box AND r.name=e.msg_id || '.reply'"
+                " AND json_extract(r.body, '$.outcome')='open')")
 OPEN_SQL = ("SELECT e.at, e.box, e.roles, e.msg_id, e.payload FROM events e WHERE e.kind='bus-message'"
-            " AND e.type=? AND e.verdict='accepted' AND NOT EXISTS (SELECT 1 FROM events a WHERE a.kind=?"
-            " AND a.box=e.box AND a.msg_id=e.msg_id)")
+            " AND e.type=? AND e.verdict='accepted' AND " + ADMITTED_SQL + " AND NOT EXISTS (SELECT 1 FROM"
+            " events a WHERE a.kind=? AND a.box=e.box AND a.msg_id=e.msg_id)")
 
 
 def _row(fid, r):
@@ -293,6 +306,30 @@ def needs_items(paths=None, now=None):
     return items
 
 
+def state(ref, paths=None):
+    """"open", "answered" (or refused), "pending" (stored, not yet
+    admitted), or None: what REF (`<box>:<id>`) names among the asks."""
+    parsed = parse_ref(ref)
+    if parsed is None:
+        return None
+    box, mid = parsed
+    for _fid, p in (paths if paths is not None else stores()):
+        conn = fleet_store.connect(p, readonly=True)
+        try:
+            if not conn.execute("SELECT 1 FROM events WHERE kind='bus-message' AND type=? AND verdict='accepted'"
+                                " AND box=? AND msg_id=?", (TYPE, box, mid)).fetchone():
+                continue
+            if conn.execute("SELECT 1 FROM events WHERE kind=? AND box=? AND msg_id=?", (ANSWER, box, mid)).fetchone():
+                return "answered"
+            if conn.execute("SELECT 1 FROM events e WHERE e.kind='bus-message' AND e.box=? AND e.msg_id=? AND "
+                            + ADMITTED_SQL, (box, mid)).fetchone():
+                return "open"
+            return "pending"
+        finally:
+            conn.close()
+    return None
+
+
 def parse_ref(ref):
     """(box, msg id) from a Needs-you ref `<box>:<id>`, or None."""
     box, sep, mid = str(ref or "").rpartition(":")
@@ -322,14 +359,18 @@ def _resolve(path, box, mid, choice, text, by, how, now=None):
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            r = conn.execute("SELECT payload FROM events WHERE kind='bus-message' AND type=? AND verdict='accepted'"
-                             " AND box=? AND msg_id=?", (TYPE, box, mid)).fetchone()
+            r = conn.execute("SELECT e.payload, " + ADMITTED_SQL + " AS admitted FROM events e"
+                             " WHERE e.kind='bus-message' AND e.type=? AND e.verdict='accepted' AND e.box=?"
+                             " AND e.msg_id=?", (TYPE, box, mid)).fetchone()
             if r is None:
                 raise KeyError(mid)
             have = conn.execute("SELECT verdict, payload FROM events WHERE kind=? AND box=? AND msg_id=?",
                                 (ANSWER, box, mid)).fetchone()
             if have is not None:
                 raise Answered(have["payload"] or "")
+            if not r["admitted"]:
+                # Stored, not yet admitted: admit() may still refuse it.
+                raise KeyError(mid)
             msg = json.loads(r["payload"] or "{}")
             label = None
             if choice is not None:
@@ -456,12 +497,15 @@ def admit(box, msg_id, path=None, now=None):
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            if conn.execute("SELECT 1 FROM bus_replies WHERE box=? AND name=?", (box, msg_id + ".reply")).fetchone():
+            # Already admitted, or already answered (it stands as it is: no
+            # second, contradicting reply).
+            if conn.execute("SELECT 1 FROM bus_replies WHERE box=? AND name=?", (box, msg_id + ".reply")).fetchone() \
+                    or conn.execute("SELECT 1 FROM events WHERE kind=? AND box=? AND msg_id=?",
+                                    (ANSWER, box, msg_id)).fetchone():
                 conn.execute("COMMIT")
                 return None
             held = conn.execute(OPEN_SQL.replace("SELECT e.at, e.box, e.roles, e.msg_id, e.payload", "SELECT COUNT(*)")
-                                + " AND e.box=? AND e.msg_id<>? AND e.seq<(SELECT seq FROM events WHERE kind='bus-message'"
-                                " AND box=? AND msg_id=?)", (TYPE, ANSWER, box, msg_id, box, msg_id)).fetchone()[0]
+                                + " AND e.box=? AND e.msg_id<>?", (TYPE, ANSWER, box, msg_id)).fetchone()[0]
             if held >= OPEN_MAX:
                 outcome, reason = "refused", "you already hold %d open asks; wait for an answer first" % held
                 conn.execute("INSERT OR IGNORE INTO events(at, kind, box, roles, msg_id, type, verdict, reason, payload)"

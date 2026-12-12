@@ -8883,7 +8883,7 @@ fleet_rm_run() { # ID DIR
 cmd_queue() {
   command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew queue'"
   case "${1:-}" in ''|--json|reject|answer) ;; *) usage_error "usage: crew $(synopsis_of queue)" ;; esac
-  CREW_CONFIG_DIR="$CONFIG_DIR" CREW_ACTOR="cli:${USER:-?}" python3 -c '
+  CREW_CONFIG_DIR="$CONFIG_DIR" CREW_ACTOR="cli:${USER:-?}" CREW_QUEUE_FLEET="$FLEET_ID" python3 -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 from floor import queue

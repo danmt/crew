@@ -137,7 +137,9 @@ from floor import bus
 m = {"type": "ask", "context": "c", "question": "q", "recommended": "a", "why": "w", "expires": "2020-01-01T00:00Z",
      "default": "b", "options": [{"id": "a", "label": "A", "consequence": "x"}, {"id": "b", "label": "B", "consequence": "y"}]}
 bus.TYPES["ask"] = {"roles": {"maintainer"}, "required": (), "via": "box", "check": None}
-bus.collect("m1", "old1", json.dumps(m).encode(), roles=["maintainer"])'
+bus.collect("m1", "old1", json.dumps(m).encode(), roles=["maintainer"])
+from floor import ask
+ask.admit("m1", "old1")'
 t ask-pass-dry-changes-nothing "  ask m1:old1: would default to b" "$(ask_pass 1)"
 t ask-pass-applies-the-default "  ask m1:old1: defaulted to b" "$(ask_pass 0)"
 t ask-pass-applies-it-once "" "$(ask_pass 0)"

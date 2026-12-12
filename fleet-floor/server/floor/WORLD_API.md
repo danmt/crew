@@ -294,14 +294,16 @@ ref?, repo?, expires?, default?}`. Everything under `ask`, and `title`, is the
 member's text: `untrusted: true` says so, `untrusted_fields` names them, and
 whatever draws them escapes them (`markdown` is the same ask already fenced
 for a comment or a thread). A member holds at most 5 open asks; one more is
-refused with a reply and never listed. `POST /api/queue/dismiss` on an ask's
-ref is `400` (it is answered, not dismissed).
+refused with a reply and never listed; an ask is listed only once admitted
+(its member told `open`). `POST /api/queue/dismiss` on an ask's ref is `400`
+(it is answered, not dismissed; or it was already answered).
 
 `{"ref", "fleet"?, "option": "<id>"}` or `{"ref", "fleet"?, "text": "<the
 operator's words, at most 1000 characters, and the whole answer at most 2048
 bytes of UTF-8>"}` → `200 {"ok": true, "answer": {option, text, by, at,
 how}}`; `fleet` is the item's, naming the store the ask is in; the answer is appended to the event log and delivered to the member's
-`inbox/new/<id>.answer`. `409` when it was answered first (by a person, or by
+`inbox/new/<id>.answer`. `503` when the ask's store cannot be opened (newer than this crew), `409`
+when it was answered first (by a person, or by
 its default at expiry: `answer` says which), `404` for no such ask, `400` for
 an option it does not offer, both or neither of option and text, or text too
 long. `crew queue answer <box>:<id> (--option <id> | --text <words>)` is the

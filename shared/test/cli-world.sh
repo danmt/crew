@@ -162,12 +162,16 @@ from floor import ask, bus
 ask.register()
 m = {"type": "ask", "context": "c", "question": "Which?", "recommended": "a", "why": "w",
      "options": [{"id": "a", "label": "A", "consequence": "x"}, {"id": "b", "label": "B", "consequence": "y"}]}
-bus.collect("cw-other", "q1016", json.dumps(m).encode(), roles=["triage"])' >/dev/null
+bus.collect("cw-other", "q1016", json.dumps(m).encode(), roles=["triage"])
+ask.admit("cw-other", "q1016")' >/dev/null
 capture queue
 t queue-lists-an-ask-with-its-options 1 "$(grep -c 'options: a (recommended), b' <<<"$OUT")"
 capture queue answer cw-other:q1016
 t queue-answer-wants-option-or-text 2 "$RC"
-capture queue answer cw-other:q1016 --option b
+mkdir -p "$FLEETS/side"; cp "$ROOT"/examples/{fleet.conf,repos.txt} "$FLEETS/side/"; printf '# empty\n' >"$FLEETS/side/fleet.roster"
+capture --fleet side queue answer cw-other:q1016 --option b
+t queue-answer-with-another-fleet-finds-no-ask "1 1" "$RC $(grep -c 'no ask cw-other:q1016' <<<"$OUT")"
+capture --fleet other queue answer cw-other:q1016 --option b
 t queue-answer-answers-through-the-cli "0 1" "$RC $(grep -c '^answered: cw-other:q1016$' <<<"$OUT")"
 t queue-answer-is-by-the-cli-user "cli:${USER:-?}" \
   "$(python3 -c 'import json,sqlite3,sys; print(json.loads(sqlite3.connect(sys.argv[1]).execute("SELECT payload FROM events WHERE kind=\"ask-answer\"").fetchone()[0])["by"])' "$FLEETS/other/store/fleet.sqlite")"

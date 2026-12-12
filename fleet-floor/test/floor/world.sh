@@ -445,7 +445,8 @@ ask.register()
 m = {"type": "ask", "context": "Two slices claim it.", "question": "Which keeps it?", "recommended": "a",
      "why": "half built", "options": [{"id": "a", "label": "Slice 3", "consequence": "5 waits"},
                                       {"id": "b", "label": "Slice 5", "consequence": "3 redrafted"}]}
-print(bus.collect("alpha-tri", "q1016", json.dumps(m).encode(), roles=["triage"])[0])' >/dev/null
+print(bus.collect("alpha-tri", "q1016", json.dumps(m).encode(), roles=["triage"])[0])
+ask.admit("alpha-tri", "q1016")' >/dev/null
 t "ask: Needs you lists it, to answer" "alpha-tri:q1016 answer Which keeps it? True" \
   "$(wdbody GET /api/queue | jqf "' '.join([(i['ref'] + ' ' + i['actions'][0] + ' ' + i['title'] + ' ' + str(i['untrusted'])) for i in d['items'] if i['source'] == 'ask'])")"
 t "ask: the answer needs the floor's header" 403 \

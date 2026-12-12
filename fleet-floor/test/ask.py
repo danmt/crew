@@ -194,8 +194,13 @@ def iso_m(at):
     return time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(at))
 
 
-t("an ask that slept in its outbox keeps the window it was posted with", "",
+t("an ask that expired before it arrived is refused, never defaulted", "expires must be at least 15 minutes after the host reads the ask",
   reason(posted_at=iso_s(NOW - 40 * 86400), expires=iso_m(NOW - 35 * 86400), default="a"))
+t("a backdated posted_at cannot make an ask lapse on the next tick",
+  "expires must be at least 15 minutes after the host reads the ask",
+  reason(posted_at=iso_s(NOW - 86400), expires=iso_m(NOW + 300), default="a"))
+t("an expires 15 minutes out on the host's clock is enough", "",
+  reason(posted_at=iso_s(NOW - 86400), expires=iso_m(NOW + 20 * 60), default="a"))
 t("...measured from posted_at, not from when the host read it", "expires must be within 30 days after the ask was posted",
   reason(posted_at=iso_s(NOW - 40 * 86400), expires=iso_m(NOW + 3600)))
 t("a posted_at a little ahead (clock skew) is believed", "",
@@ -224,6 +229,9 @@ t("maintain does not run a pass for an ask", True, "ask" in maintain.OWN_SERVICE
 # The host died between storing the ask and admitting it: no `open` reply.
 bus.collect("m9", "lost1", raw(msg(id="lost1")), roles=["maintainer"])
 t("an ask stored but never admitted owes nothing yet", None, dict(bus.owed_replies("m9")).get("lost1.reply"))
+t("...is not in Needs you", False, any(i["ref"] == "m9:lost1" for i in ask.needs_items()))
+t("...cannot be answered", 404, ask.answer("m9:lost1", "dan", option="a")[0])
+t("...says it is pending", "pending", ask.state("m9:lost1"))
 t("recover admits it at the floor's start", 1, ask.recover())
 t("...with its open reply", "open", json.loads(dict(bus.owed_replies("m9"))["lost1.reply"])["outcome"])
 t("recover admits nothing twice", 0, ask.recover())
@@ -240,6 +248,16 @@ t("a refused-for-the-cap ask is not in Needs you", False, any(i["ref"] == "cap:c
 t("...and is never defaulted or answered", 409, ask.answer("cap:c-over", "dan", option="a")[0])
 t("the cap counts only that member's asks", "open",
   (post("cap-other", "o1"), json.loads(dict(bus.owed_replies("cap-other"))["o1.reply"])["outcome"])[1])
+# A sixth stored and not yet admitted is nobody's yet: recover refuses it,
+# and nothing contradicts that refusal.
+bus.collect("cap", "c-pending", raw(msg(id="c-pending", expires=SOON, default="a")), roles=["maintainer"])
+t("a pending ask past the cap is not listed", False, any(i["ref"] == "cap:c-pending" for i in ask.needs_items()))
+t("...nor answerable", 404, ask.answer("cap:c-pending", "dan", option="a")[0])
+t("...nor defaulted", None, dict(ask.expire(now=NOW + 2 * 3600)).get("cap:c-pending"))
+ask.recover()
+t("...and recover refuses it, the one reply it ever gets", ("refused", None),
+  (json.loads(dict(bus.owed_replies("cap"))["c-pending.reply"])["outcome"],
+   dict(bus.owed_replies("cap")).get("c-pending.answer")))
 ask.answer("cap:c0", "dan", option="a")
 post("cap", "c-after")
 t("an answered ask frees a place", "open", json.loads(dict(bus.owed_replies("cap"))["c-after.reply"])["outcome"])
@@ -317,6 +335,16 @@ t("an answer for another fleet's store finds no ask", 404, ask.answer("m1:q6", "
                                                                      paths=[("site", STORE)], fleet="other")[0])
 t("an answer for its own fleet finds it", 200, ask.answer("m1:q6", "dan", option="a", paths=[("site", STORE)],
                                                           fleet="site")[0])
+# admit() on an ask that already has an answer leaves it as it stands.
+bus.collect("m9", "pre-answered", raw(msg(id="pre-answered")), roles=["maintainer"])
+_c = store.connect(STORE)
+_c.execute("INSERT INTO events(at, kind, box, roles, msg_id, type, verdict, reason, payload)"
+           " VALUES('2026-12-12T00:00:00Z', 'ask-answer', 'm9', NULL, 'pre-answered', 'ask', 'answered', NULL, '{}')")
+_c.close()
+t("admit on an answered ask sends nothing", (None, None),
+  (ask.admit("m9", "pre-answered"), dict(bus.owed_replies("m9")).get("pre-answered.reply")))
+t("...and its state is answered", "answered", ask.state("m9:pre-answered"))
+
 # Dismiss is not an ask's: today's page draws it for any action it does not know.
 post("m1", "q7")
 st, body = queue.dismiss("m1:q7", "dan")
@@ -324,6 +352,28 @@ t("dismissing an ask is a clear 400 pointing at the answer", (400, True),
   (st, "crew queue answer m1:q7" in body["error"]))
 t("...and nothing was answered", True, any(x["ref"] == "m1:q7" for x in ask.needs_items()))
 ask.answer("m1:q7", "dan", option="a")
+st, body = queue.dismiss("m1:q7", "dan")
+t("dismissing an answered ask says so", (400, "m1:q7 is an ask that was already answered"), (st, body["error"]))
+
+# The answer route on a store newer than this crew: 503, never a dead request.
+_answer = ask.answer
+
+
+def newer_store(*a, **k):
+    raise SystemExit("store.py: the store is schema 9; this crew reads up to 2 — upgrade crew")
+
+
+ask.answer = newer_store
+st, body = queue.answer("m1:q7", "dan", option="a")
+ask.answer = _answer
+t("an answer on a store this crew cannot open is 503", (503, True), (st, "schema 9" in body["error"]))
+
+# crew --fleet X queue answer: that fleet's store only.
+post("m1", "q9")
+os.environ["CREW_QUEUE_FLEET"] = "elsewhere"
+t("crew --fleet another queue answer finds no ask", 1, queue.main(["answer", "m1:q9", "--option", "a"]))
+os.environ["CREW_QUEUE_FLEET"] = ""
+t("...without a fleet it does", 0, queue.main(["answer", "m1:q9", "--option", "a"]))
 
 # Needs you survives a store it cannot read (a store newer than this crew).
 saved = (queue.host_planner.snapshot, queue._chair_home, queue._state_dir, queue._cli_json, ask.needs_items)

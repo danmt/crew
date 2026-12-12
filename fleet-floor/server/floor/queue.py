@@ -186,7 +186,10 @@ def approve(source, ref, actor):
 def dismiss(ref, actor):
     if ref == "service-gave-up":
         return retry_service(actor)
-    if _is_ask(ref):
+    st = _ask_state(ref)
+    if st == "answered":
+        return 400, {"ok": False, "error": "%s is an ask that was already answered" % ref}
+    if st is not None:
         return 400, {"ok": False, "error": "%s is an ask: it is answered, not dismissed — answer it in crew-world, "
                                            "or with: crew queue answer %s --option <id> | --text <words>" % (ref, ref)}
     state = _state_dir()
@@ -289,22 +292,25 @@ def _journal_reject(actor, source, ref, ok, reason):
 
 
 def answer(ref, actor, option=None, text=None, fleet=None):
-    """(status, body): the operator's answer to an open ask (floor/ask.py)."""
+    """(status, body): the operator's answer to an open ask (floor/ask.py).
+    A store this crew cannot open (newer than it) is 503, never a dead
+    request."""
     from floor import ask
-    return ask.answer(ref, actor, option=option, text=text, fleet=fleet or None)
-
-
-def _is_ask(ref):
-    """REF names an open ask (an ask's item has no Dismiss: today's page
-    draws one for any action it does not know)."""
-    from floor import ask
-    parsed = ask.parse_ref(ref)
-    if parsed is None:
-        return False
     try:
-        return any((a["box"], a["id"]) == parsed for a in ask.open_asks())
+        return ask.answer(ref, actor, option=option, text=text, fleet=fleet or None)
+    except SystemExit as e:
+        return 503, {"ok": False, "error": "the ask's store cannot be opened: %s" % e}
+
+
+def _ask_state(ref):
+    """What REF names among the asks (floor/ask.py state), or None. An ask's
+    item has no Dismiss, but today's page draws one for any action it does
+    not know."""
+    from floor import ask
+    try:
+        return ask.state(ref)
     except (Exception, SystemExit):                         # noqa: BLE001
-        return False
+        return None
 
 
 def pressure(hours=24):
@@ -328,6 +334,8 @@ def main(argv):
             return 2
         actor = os.environ.get("CREW_ACTOR") or os.environ.get("SUDO_USER") or os.environ.get("USER") or "cli"
         kw = {"option": args[2]} if args[1] == "--option" else {"text": args[2]}
+        # `crew --fleet X queue answer`: that fleet's store only.
+        kw["fleet"] = os.environ.get("CREW_QUEUE_FLEET") or None
         status, body = answer(args[0], actor, **kw)
         if status == 200:
             print("answered: %s" % args[0])
