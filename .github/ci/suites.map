@@ -145,5 +145,6 @@ fleet-floor/test/cialerts.py	maintain
 fleet-floor/server/floor/fleet.py	floor-no-browser,bus,ghread
 fleet-floor/test/stub-box	floor-no-browser,cli-world
 fleet-floor/server/floor/queue.py	floor-no-browser,cli-world,maintain,cli-host
+fleet-floor/server/floor/fleetrepo.py	floor-no-browser,cli-world,maintain,engine
 fleet-floor/*	floor-no-browser
-examples/*	cli-config,conf,cli-lifecycle,cli-reset
+examples/*	cli-config,conf,cli-lifecycle,cli-reset,cli-host,cli-fleets
