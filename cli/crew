@@ -442,7 +442,16 @@ fleet_repo() {
 # each repository once, in file order.
 fleet_legacy_entries() { # FILE
   [ -f "$1" ] || return 0
-  { LC_ALL=C sed -e 's/#.*$//' -e 's/[[:space:]]//g' -e '/^$/d' "$1" 2>/dev/null || true; } | awk '!seen[$0]++'
+  # A NUL read as \001, as fleet_repo_in reads it (the floor too): a command
+  # substitution would drop it.
+  { tr '\000' '\001' <"$1" 2>/dev/null | LC_ALL=C sed -e 's/#.*$//' -e 's/[[:space:]]//g' -e '/^$/d' || true; } | awk '!seen[$0]++'
+}
+# fleet_repo_in_managed CONF — rc 0 when a FLEET_REPO line sits below crew
+# config's managed-block mark: there it is crew config's, not the fleet's.
+fleet_repo_in_managed() { # CONF
+  [ -f "$1" ] || return 1
+  LC_ALL=C awk -v mark="$FLEETCONF_MARK" '$0 == mark { below = 1; next }
+    below && /^[ \t]*(export[ \t]+)?FLEET_REPO=/ { f = 1 } END { exit !f }' "$1" 2>/dev/null
 }
 # fleet_flag DIR — ` --fleet <id>` for a fleet in the index, for messages.
 fleet_flag() { # DIR
@@ -462,6 +471,10 @@ fleet_flag() { # DIR
 # floor/fleetrepo.py problem() says the same sentences.
 fleet_repo_problem() { # DIR CONF
   local raw legacy n flag scope
+  if fleet_repo_in_managed "$2"; then
+    printf 'FLEET_REPO in %s is inside the managed block — move it above the marker (%s); one fleet, one repository (#1014)\n' "$2" "$FLEETCONF_MARK"
+    return 0
+  fi
   raw="$(fleet_repo_raw "$2")"
   if [ -n "$raw" ] && ! fleet_repo_valid "$raw"; then
     printf 'FLEET_REPO=%s in %s is not one owner/name repository — one fleet, one repository (#1014)\n' "$raw" "$2"
@@ -8954,26 +8967,35 @@ fleet_repo_hold() { # PROBLEM
 # on duty again (the tick wakes them when their board has work), and the
 # alert clears. Run by a tick that passes the gate and by migrate-repo.
 fleet_repo_hold_lift() {
-  local name _rest stamp id lifted=""
+  local name _rest stamp id lifted="" kept="" running
   stamp="$(fleet_repo_hold_stamp)"
   while read -r name _rest; do
     [ -n "$name" ] || continue
     [ "$(intent_of "$name")" = stopped ] || continue
     [ "$(intent_line "$name" | awk '{print $3}')" = "$FLEET_REPO_HOLD_ACTOR" ] || continue
+    # A box the hold commented but never stopped (its run had not ended) is
+    # still up. Before its crontab is live again it is re-staged, as crew
+    # start and the wake do: its ~/duty/repos.txt still names what the fleet
+    # worked before. A box that cannot be re-staged stays held, commented.
+    running=0; [ "$(box_state "$name")" != running ] || running=1
+    if [ "$running" -eq 1 ] && ! tick_restage "$name"; then
+      echo "  $name: still held — it could not be re-staged with the fleet's repository, so its crontab stays commented; the next tick tries again"
+      kept="$kept $name"
+      continue
+    fi
     intent_clear "$name" || continue
     lifted="$lifted $name"
-    # A box the hold commented but never stopped (its run had not ended) is
-    # still up: its crontab is made live again, as crew start would.
-    case "$(box_state "$name")" in
-      running)
-        if bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1; then
-          echo "  $name: its crontab is live again"
-        else
-          echo "  $name: on duty again, but its crontab could not be made live — crew start $name"
-        fi ;;
-    esac
+    if [ "$running" -eq 1 ]; then
+      if bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1; then
+        echo "  $name: re-staged, and its crontab is live again"
+      else
+        echo "  $name: on duty again, but its crontab could not be made live — crew start $name"
+      fi
+    fi
   done < <(read_roster 2>/dev/null)
   [ -z "$lifted" ] || echo "  on duty again, the host's hold lifted:$lifted"
+  # The hold stands, and its alert with it, while any member is still held.
+  [ -z "$kept" ] || return 0
   [ -e "$stamp" ] || return 0
   id="$(this_fleet_id)"
   rm -f -- "$stamp"
@@ -9246,6 +9268,7 @@ fleet_migrate_repo() {
 # MIG_DROPPED MIG_WIDEN MIG_MOVING for fleet_migrate_apply.
 fleet_migrate_plan() { # KEEP WIDEN_OK
   local keep="$1" widen_ok="$2" legacy n raw kept dropped="" d f sel nsel nfleet widen="" moving=""
+  ! fleet_repo_in_managed "$FLEET_CONF" || die "$(fleet_repo_problem "$CONFIG_DIR" "$FLEET_CONF")"
   legacy="$(fleet_legacy_entries "$CONFIG_DIR/repos.txt")"
   n=0; [ -z "$legacy" ] || n="$(wc -l <<<"$legacy" | tr -d ' ')"
   raw="$(fleet_repo_raw "$FLEET_CONF")"

@@ -245,14 +245,24 @@ t "registry: problem — several legacy entries" "$FF_REG_PB works 2 repositorie
 rm -f "$FF_REG_PB/repos.txt"; mkdir "$FF_REG_PB/notify-repos.d"
 t "registry: problem — per-member scope left behind" "$FF_REG_PB still holds per-member scope (notify-repos.d), which is no longer read: every member works the fleet's one repository (#1014) — put it aside with: crew fleet migrate-repo" "$(ff_reg_problem)"
 # ...and the CLI says each of them word for word.
-FF_REG_CLIP="$(bash -c '
-  for fn in fleet_repo_valid fleet_repo_value fleet_repo_raw fleet_legacy_entries fleet_flag fleet_repo_problem registry_scope_leftovers; do
+ff_reg_cli_problem() {
+  bash -c '
+  for fn in fleet_repo_valid fleet_repo_value fleet_repo_raw fleet_legacy_entries fleet_flag fleet_repo_in_managed fleet_repo_problem registry_scope_leftovers; do
     eval "$(sed -n "/^$fn() {/,/^}/p" "$1")"
   done
   eval "$(grep "^FLEET_REPO_RE=" "$1")"
+  eval "$(grep "^FLEETCONF_MARK=" "$3")"
   fleet_dirs() { :; }
-  fleet_repo_problem "$2" "$2/fleet.conf"' _ "$FLOOR/../cli/crew" "$FF_REG_PB")"
+  fleet_repo_problem "$2" "$2/fleet.conf"' _ "$FLOOR/../cli/crew" "$FF_REG_PB" "$FLOOR/../shared/lib/host/fleetconf.sh"
+}
+FF_REG_CLIP="$(ff_reg_cli_problem)"
 t "registry: problem — the CLI's sentence is the floor's" "$(ff_reg_problem)" "$FF_REG_CLIP"
+# A FLEET_REPO below crew config's managed-block mark is named, on both sides
+# (#1028 review r3): migrate cannot take it, nor crew config refuse it later.
+rm -rf "$FF_REG_PB/notify-repos.d"
+printf 'FLEET_BENCH=x\n# --- managed by crew config (do not edit below) ---\nFLEET_REPO=o/r\n' >"$FF_REG_PB/fleet.conf"
+t "registry: problem — FLEET_REPO inside the managed block" "FLEET_REPO in $FF_REG_PB/fleet.conf is inside the managed block — move it above the marker (# --- managed by crew config (do not edit below) ---); one fleet, one repository (#1014)" "$(ff_reg_problem)"
+t "registry: problem — ...the CLI's sentence too" "$(ff_reg_problem)" "$(ff_reg_cli_problem)"
 rm -rf "$FF_REG_PB"
 # The floor's write: every FLEET_REPO line, an export one too, becomes one;
 # and it waits for the fleet's .config.lock, the CLI's, refusing when held.

@@ -339,6 +339,10 @@ fleet_repo=o/r\n|
 FLEET_REPO = o/r\n|
 ROWS
 
+# A NUL in a legacy list is read alike by both (#1028 review r3).
+printf 'o/a\000b\no/c\n' >"$cf_dir/repos.txt"
+t legacy-reader-nul-agrees "$(PYTHONPATH="$ROOT/fleet-floor/server" python3 -c 'import sys; from floor import fleetrepo as F; print("|".join(F.legacy_entries(sys.argv[1])))' "$cf_dir/repos.txt")" \
+  "$(bash -c "$(sed -n '/^fleet_legacy_entries() {/,/^}/p' "$CLI")"'; fleet_legacy_entries "$1"' _ "$cf_dir/repos.txt" | paste -sd'|' -)"
 # A legacy fleet listing several repositories: the repos.txt read as the box
 # read it (read_repo_list: an inline comment off, each once).
 export CF_EXTRA_BOXES="mr-tri mr-op"
@@ -387,13 +391,17 @@ t legacy-tick-alerts-once 1 "$(grep -c . "$TMP/alerts")"
 t legacy-tick-again-keeps-it-held "stopped host(#1014)" "$(awk '{print $1, $3}' "$FLEETS/mr/store/intent/mr-tri")"
 # An unhire under way is finished by the held tick, as by any (#1028 review
 # L-e): idle, the member is stopped and off duty.
-export CF_EXTRA_BOXES="mr-tri mr-op mr-un"
-printf 'mr-un claude builder\n' >>"$FLEETS/mr/fleet.roster"
+export CF_EXTRA_BOXES="mr-tri mr-op mr-un mr-ds"
+printf 'mr-un claude builder\nmr-ds claude builder\n' >>"$FLEETS/mr/fleet.roster"
 printf 'off-duty 2026-12-01T00:00:00Z dan stopping\n' >"$FLEETS/mr/store/intent/mr-un"
+# ...and an operator's stop under way is finished as the operator's (#1028
+# review r3): the host's lift never takes it back.
+printf 'stopped 2026-12-01T00:00:00Z dan stopping\n' >"$FLEETS/mr/store/intent/mr-ds"
 : >"$STATE/calls"
 CF_EXEC_OK=1 capture --fleet mr tick
 t legacy-tick-finishes-an-unhire "1 off-duty -" "$RC $(awk '{print $1, ($4 == "" ? "-" : $4)}' "$FLEETS/mr/store/intent/mr-un")"
 t legacy-tick-unhire-stops-the-box 1 "$(grep -cx 'down mr-un' "$STATE/calls")"
+t legacy-tick-finishes-the-operators-stop-as-theirs "1 stopped dan" "$(grep -cx 'down mr-ds' "$STATE/calls") $(awk '{print $1, $3}' "$FLEETS/mr/store/intent/mr-ds")"
 # Migrating: refused without --keep, and --keep must be one of them.
 capture --fleet mr fleet migrate-repo
 t migrate-several-refused-without-keep 1 "$RC"
@@ -435,8 +443,12 @@ t migrate-widening-is-journalled 1 "$(grep -c 'registry migrate-repo:accept-wide
 t migrate-lifts-the-hosts-hold no "$([ -e "$FLEETS/mr/store/intent/mr-tri" ] && echo yes || echo no)"
 # ...and the running box the hold commented has its crontab live again
 # (#1028 review M-a): the resume script run in it, and said.
-t migrate-lift-resumes-the-crontab "1 1" "$(grep -c -- '---RESUME_SH---' "$STATE/exec") $(grep -cx '  mr-tri: its crontab is live again' <<<"$OUT")"
+t migrate-lift-resumes-the-crontab "1 1" "$(grep -c -- '---RESUME_SH---' "$STATE/exec") $(grep -cx '  mr-tri: re-staged, and its crontab is live again' <<<"$OUT")"
+# ...re-staged first (#1028 review r3): its box's repos.txt is the fleet's
+# one repository before it claims again.
+t migrate-lift-restages-before-the-resume "registry-sync RESUME_SH" "$(grep -o 'registry-sync\|---RESUME_SH---' "$STATE/exec" | sed 's/---//g' | uniq | paste -sd' ' -)"
 t migrate-keeps-the-operators-stop "stopped dan" "$(awk '{print $1, $3}' "$FLEETS/mr/store/intent/mr-op")"
+t migrate-keeps-the-operators-finished-stop "stopped dan" "$(awk '{print $1, $3}' "$FLEETS/mr/store/intent/mr-ds")"
 t migrate-clears-the-alert 1 "$(grep -c 'fleet mr: its repository is settled' "$TMP/alerts")"
 capture --fleet mr up --dry-run
 t migrated-fleet-runs 0 "$RC"
@@ -509,6 +521,31 @@ capture fleet migrate-repo --keep o/b
 t migrate-keep-needs-a-fleet 2 "$RC"
 capture --fleet ml status
 t migrated-one-repo-warns-nothing 0 "$(grep -c 'repos.txt\|repos.d\|names no repository' <<<"$OUT")"
+# A running member that cannot be re-staged stays held, its crontab
+# commented, and the hold's alert stands; the next passing tick lifts it
+# (#1028 review r3).
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES rs-1"
+capture init --fleet rs
+printf 'rs-1 claude builder\n' >>"$FLEETS/rs/fleet.roster"
+printf 'o/r\no/s\n' >"$FLEETS/rs/repos.txt"
+printf 'FLEET_FLOOR_ALERT_CHANNEL="%s"\n' "$TMP/alert.sh" >>"$FLEETS/rs/fleet.conf"
+capture --fleet rs tick
+: >"$STATE/exec"
+capture --fleet rs fleet migrate-repo --keep o/r
+t restage-failed-keeps-the-hold "0 stopped host(#1014) 1 0" "$RC $(awk '{print $1, $3}' "$FLEETS/rs/store/intent/rs-1") $(grep -c '^  rs-1: still held — it could not be re-staged' <<<"$OUT") $(grep -c -- '---RESUME_SH---' "$STATE/exec")"
+t restage-failed-keeps-the-alert 0 "$(grep -c 'fleet rs: its repository is settled' "$TMP/alerts")"
+CF_EXEC_OK=1 capture --fleet rs tick
+t restage-next-tick-lifts-the-hold "no 1 1" "$([ -e "$FLEETS/rs/store/intent/rs-1" ] && echo yes || echo no) $(grep -c -- '---RESUME_SH---' "$STATE/exec") $(grep -c 'fleet rs: its repository is settled' "$TMP/alerts")"
+rm -rf "$FLEETS/rs"
+# A FLEET_REPO inside crew config's managed block is named, and migrate
+# does not take it (#1028 review r3).
+capture init --fleet mb
+printf '# --- managed by crew config (do not edit below) ---\nFLEET_REPO=o/m\n' >>"$FLEETS/mb/fleet.conf"
+capture --fleet mb up
+t managed-fleet-repo-refused "1 1" "$RC $(grep -cxF "crew: up refuses: FLEET_REPO in $FLEETS/mb/fleet.conf is inside the managed block — move it above the marker (# --- managed by crew config (do not edit below) ---); one fleet, one repository (#1014)" <<<"$OUT")"
+capture --fleet mb fleet migrate-repo
+t managed-fleet-repo-migrate-refused "1 1" "$RC $(grep -c 'is inside the managed block — move it above the marker' <<<"$OUT")"
+rm -rf "$FLEETS/mb"
 # The migration's checks are made again under the lock (#1028 review L-b):
 # a repos.txt changed while it waited is what it reads.
 capture init --fleet lb

@@ -163,12 +163,31 @@ def _flag(config_dir):
     return ""
 
 
+def in_managed(conf):
+    """Whether a FLEET_REPO line sits below the managed block's mark: there it
+    is crew config's, not the fleet's. The CLI's fleet_repo_in_managed."""
+    try:
+        lines = _lines(conf)
+    except OSError:
+        return False
+    below = False
+    for line in lines:
+        if line == MANAGED_MARK:
+            below = True
+        elif below and _ASSIGN.match(line):
+            return True
+    return False
+
+
 def problem(config_dir, flag=None):
     """Why this definition does not run under #1014, or "". FLAG is the
     ` --fleet <id>` the CLI's sentence carries (looked up when not given)."""
     if flag is None:
         flag = _flag(config_dir)
     conf = os.path.join(config_dir, "fleet.conf")
+    if in_managed(conf):
+        return ("FLEET_REPO in %s is inside the managed block — move it above the marker (%s); "
+                "one fleet, one repository (#1014)" % (conf, MANAGED_MARK))
     v = raw(conf)
     if v and not valid(v):
         return ("FLEET_REPO=%s in %s is not one owner/name repository — one fleet, "
