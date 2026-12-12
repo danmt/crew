@@ -79,6 +79,10 @@ source "$CREW_ROOT/shared/lib/host/sched.sh"
 source "$CREW_ROOT/shared/lib/host/rolesvc.sh"
 # shellcheck source=shared/lib/host/mechsvc.sh
 source "$CREW_ROOT/shared/lib/host/mechsvc.sh"
+# The suite's fixture role (shared/test/mechanic-service.sh): a descriptor and
+# hooks the role-agnostic layer is driven with beside the mechanic.
+# shellcheck disable=SC1090
+[ -z "${CREW_SVC_FIXTURE:-}" ] || source "$CREW_SVC_FIXTURE"
 # The floor's operator logins, one per person (#923).
 # shellcheck source=shared/lib/host/operators.sh
 source "$CREW_ROOT/shared/lib/host/operators.sh"
