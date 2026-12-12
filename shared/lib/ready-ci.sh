@@ -77,10 +77,11 @@ _ready_ci_now() { printf '%s' "${READY_CI_NOW:-$(date +%s)}"; }
 # ready_for_review (a labeler on `opened` only never runs on a ready
 # moment). Types are read as a one-line [list], a scalar, `- items` under
 # the key (at its indent or deeper), or a one-line {types: ...} map as the
-# trigger's value; an alias, a block scalar or a multi-line or unbalanced
+# trigger's value, in a block `on:` or an inline `on: {...}` alike; an alias, a block scalar or a multi-line or unbalanced
 # flow is unread, and unread types cover. Empty types are the default.
-# Kept verbatim from ceremony (heavy-duty/ceremony#659, lib/ready-ci.sh), so
-# the engine's panel request and ceremony's merge gate read a workflow alike.
+# Kept verbatim from ceremony (heavy-duty/ceremony#659, lib/ready-ci.sh at
+# d0b9110), so the engine's panel request and ceremony's merge gate read a
+# workflow alike.
 ready_ci_workflow_facts() {
   # Bytes, not characters: the byte-order mark is three bytes in any locale
   # (gawk under a UTF-8 locale would read it as one character).
@@ -129,7 +130,7 @@ ready_ci_workflow_facts() {
       n = items(v, arr)
       if (n < 0) { unknown = 1; return }
       for (j = 1; j <= n; j++) {
-        if (kind == "{") { k = keyof(arr[j]); add(k); if (valof(arr[j]) != "") unread[k] = 1 }
+        if (kind == "{") { k = keyof(arr[j]); add(k); childval(k, valof(arr[j])) }
         else if (arr[j] ~ /^[*&[{]/) unknown = 1
         else add(arr[j])
       }
@@ -370,15 +371,45 @@ _ready_ci_alert_no_ci() {
   _ready_ci_put "$(_ready_ci_dir)/.ci-alerts" "\$1 == \"no-ci\" && \$2 == \"$1\"" "no-ci $1 $now" || :
 }
 
-# _ready_ci_prune — on every signal: an alert lifts itself once nothing
-# refreshes it for a day (its PR merged, closed or moved on; its repository
-# gained PR CI, which also lifts it at once below), and a first-seen line
-# nothing has touched for a week goes.
+# _ready_ci_prune — on every signal. A no-ci alert lifts itself once nothing
+# refreshes it for a day (its repository gained PR CI, which also lifts it at
+# once below). A PR's lines go by the PR's state, not their age: a stuck line
+# unrefreshed for a day, or a first-seen line for a week, is checked against
+# GitHub — kept, its last-seen renewed, while the PR is open at that head
+# (still held, so its finding, its dismissal and its hold cap stand); dropped
+# once the PR is closed, merged or at another head. A check that fails keeps
+# and renews them too, so an unreadable PR costs one read a day, not one a
+# signal.
 _ready_ci_prune() {
-  local now; now="$(_ready_ci_now)"
-  _ready_ci_put "$(_ready_ci_dir)/.ci-alerts" \
-    "(\$1 == \"no-ci\" && $now - \$3 >= 86400) || (\$1 == \"stuck\" && $now - \$6 >= 86400)" || :
-  _ready_ci_put "$(_ready_ci_dir)/.ready-ci-seen" "$now - \$6 >= 604800" || :
+  local now d key head st
+  now="$(_ready_ci_now)"; d="$(_ready_ci_dir)"
+  _ready_ci_put "$d/.ci-alerts" "\$1 == \"no-ci\" && $now - \$3 >= 86400" || :
+  while read -r key head; do
+    [ -n "$key" ] || continue
+    st="$(_ready_ci_pr_state "$key")" || st=unread
+    if [ "$st" = "OPEN $head" ] || [ "$st" = unread ]; then
+      _ready_ci_renew "$d/.ci-alerts" "\$1 == \"stuck\" && \$2 == \"$key\" && \$3 == \"$head\"" "$now"
+      _ready_ci_renew "$d/.ready-ci-seen" "\$1 == \"$key\" && \$2 == \"$head\"" "$now"
+    else
+      _ready_ci_put "$d/.ci-alerts" "\$1 == \"stuck\" && \$2 == \"$key\" && \$3 == \"$head\"" || :
+      _ready_ci_put "$d/.ready-ci-seen" "\$1 == \"$key\" && \$2 == \"$head\"" || :
+    fi
+  done <<<"$( { awk -v n="$now" '$1 == "stuck" && n - $6 >= 86400 { print $2, $3 }' "$d/.ci-alerts"
+               awk -v n="$now" 'NF >= 6 && n - $6 >= 604800 { print $1, $2 }' "$d/.ready-ci-seen"; } 2>/dev/null | sort -u)"
+}
+
+# _ready_ci_pr_state REPO#NUM — "<STATE> <head>" of the pull request (OPEN,
+# CLOSED or MERGED); rc 1 when it cannot be read.
+_ready_ci_pr_state() {
+  local repo="${1%#*}" num="${1##*#}" out
+  out="$(gh pr view "$num" -R "$repo" --json state,headRefOid 2>/dev/null </dev/null)" || return 1
+  jq -er '"\(.state | strings) \(.headRefOid | strings)"' 2>/dev/null <<<"$out"
+}
+
+# _ready_ci_renew FILE MATCH NOW — set the last-seen (sixth) field of the
+# lines MATCH selects to NOW.
+_ready_ci_renew() {
+  { awk -v n="$3" "{ if ($2) \$6 = n; print }" "$1" >"$1.tmp" && mv "$1.tmp" "$1"; } 2>/dev/null || :
 }
 
 # ready_ci_signal REPO NUM HEAD [review] — set READY_CI_WORD for HEAD
@@ -464,7 +495,7 @@ ready_ci_signal() {
 }
 
 # ready_ci_note_hold REPO NUM HEAD — the gate held a request to wait for CI
-# (READY_CI_WORD pending or awaiting). Marks the tick busy, so the host does
+# (READY_CI_WORD pending, awaiting, missing, notrun or unknown). Marks the tick busy, so the host does
 # not stop a box that owes a request the moment CI settles
 # (idle_ticks_account, shared/lib/common/session.sh) — for at most
 # READY_CI_HOLD_HOURS on the same PR, head and word. Past that the wait is a
@@ -473,7 +504,9 @@ ready_ci_signal() {
 # word changing, re-arms it. duty.sh clears the mark every tick.
 ready_ci_note_hold() {
   local repo="$1" num="$2" head="$3" key now f cap held
-  case "$READY_CI_WORD" in pending|awaiting|missing|notrun) ;; *) return 0 ;; esac
+  # unknown — the workflows or the head's CI could not be read — holds as
+  # missing does: busy, then raised past the cap, never a silent idle.
+  case "$READY_CI_WORD" in pending|awaiting|missing|notrun|unknown) ;; *) return 0 ;; esac
   key="$repo#$num"; now="$(_ready_ci_now)"; f="$(_ready_ci_dir)/.ci-alerts"
   # The clock is this PR's own (READY_CI_SINCE may be another PR's): a
   # repeat of the signal's own record changes nothing.

@@ -24,7 +24,7 @@ wake_store() { store_py "$@"; }
 # and 1 when any read failed (an unreadable board is "no change": the next
 # tick reads again, and nothing starts on a guess).
 #   I <num> <updatedAt> <labels,csv|-> <assignees,csv|->
-#   P <num> <updatedAt> <author> <draft 0|1> <requested,csv|-> <conflict|ok|unknown> <red|ok> <labels,csv|-> <closes|-> <review-ci|->
+#   P <num> <updatedAt> <author> <draft 0|1> <requested,csv|-> <conflict|ok|unknown> <red|ok> <labels,csv|-> <closes|-> <review-ci|-> <head|->
 # The PR's own labels and the first issue its body closes ride last (#936):
 # the scheduler reads a PR's priority off them at no extra call.
 # A PR's merge state and whether its checks are red ride its row (#763
@@ -45,6 +45,10 @@ wake_store() { store_py "$@"; }
 # out, change no `updatedAt`: this is what wakes a builder or a reviewer
 # that stopped while its gate held a request for CI.
 #   D <num> <updatedAt>
+# The head rides after it (#981): the host's merge cache keeps it, so the
+# sentinel can tell a CI gate's stuck alert from a PR whose head moved on.
+# The pull-request read takes at most WAKE_PR_LIMIT open PRs.
+WAKE_PR_LIMIT="${WAKE_PR_LIMIT:-100}"
 wake_board_rows() {
   local repo="$1" owner name issues prs discs err
   owner="${repo%%/*}"; name="${repo#*/}"
@@ -55,9 +59,9 @@ wake_board_rows() {
     --json number,updatedAt,labels,assignees \
     --jq '.[] | "I \(.number) \(.updatedAt) \(([.labels[].name] | join(",")) | if . == "" then "-" else . end) \(([.assignees[].login] | join(",")) | if . == "" then "-" else . end)"' 2>"$err")" \
     || { wake_read_failed issues "$err"; return 1; }
-  prs="$(wake_gh pr list -R "$repo" --state open --limit 100 \
-    --json number,updatedAt,author,isDraft,reviewRequests,mergeable,statusCheckRollup,labels,body \
-    --jq '.[] | "P \(.number) \(.updatedAt) \(.author.login // "-") \(if .isDraft then 1 else 0 end) \(([.reviewRequests[]?.login // .reviewRequests[]?.name // empty] | join(",")) | if . == "" then "-" else . end) \(if .mergeable == "CONFLICTING" then "conflict" elif .mergeable == "MERGEABLE" then "ok" else "unknown" end) \([.statusCheckRollup[]? | ((.conclusion // .state // "") | ascii_upcase)] as $c | if any($c[]; . == "FAILURE" or . == "ERROR" or . == "CANCELLED" or . == "TIMED_OUT" or . == "ACTION_REQUIRED" or . == "STARTUP_FAILURE") then "red" else "ok" end) \(([.labels[]?.name] | join(",")) | if . == "" then "-" else . end) \((.body // "") | (first(capture("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#(?<n>[0-9]+)")) | .n) // "-") \(if .isDraft then "-" else ([.statusCheckRollup[]? | select((.workflowName // "") != "housekeeping") | {k: ((.workflowName // "") + "/" + (.name // .context // "")), s: ((.status // "") | ascii_upcase), c: ((.conclusion // .state // "") | ascii_upcase), t: (.startedAt // "~")}] | group_by(.k) | map((map(select(.c != "CANCELLED")) | if length > 0 then . else null end) as $nc | ($nc // .) | max_by(.t) | if (.c == "" and .s != "COMPLETED") or .c == "PENDING" or .c == "EXPECTED" then "pending" elif .c == "SUCCESS" then "green" elif .c == "SKIPPED" or .c == "NEUTRAL" then "notrun" else "red" end) | if index("red") != null then "red" elif index("pending") != null then "pending" elif index("green") != null then "green" else "notrun" end) as $g | if $g == "notrun" and (now - (.updatedAt | try fromdateiso8601 catch now)) >= '"${READY_CI_GRACE_SECONDS:-900}"' then "none" else $g end end)"' 2>"$err")" \
+  prs="$(wake_gh pr list -R "$repo" --state open --limit "$WAKE_PR_LIMIT" \
+    --json number,updatedAt,author,isDraft,reviewRequests,mergeable,statusCheckRollup,labels,body,headRefOid \
+    --jq '.[] | "P \(.number) \(.updatedAt) \(.author.login // "-") \(if .isDraft then 1 else 0 end) \(([.reviewRequests[]?.login // .reviewRequests[]?.name // empty] | join(",")) | if . == "" then "-" else . end) \(if .mergeable == "CONFLICTING" then "conflict" elif .mergeable == "MERGEABLE" then "ok" else "unknown" end) \([.statusCheckRollup[]? | ((.conclusion // .state // "") | ascii_upcase)] as $c | if any($c[]; . == "FAILURE" or . == "ERROR" or . == "CANCELLED" or . == "TIMED_OUT" or . == "ACTION_REQUIRED" or . == "STARTUP_FAILURE") then "red" else "ok" end) \(([.labels[]?.name] | join(",")) | if . == "" then "-" else . end) \((.body // "") | (first(capture("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#(?<n>[0-9]+)")) | .n) // "-") \(if .isDraft then "-" else ([.statusCheckRollup[]? | select((.workflowName // "") != "housekeeping") | {k: ((.workflowName // "") + "/" + (.name // .context // "")), s: ((.status // "") | ascii_upcase), c: ((.conclusion // .state // "") | ascii_upcase), t: (.startedAt // "~")}] | group_by(.k) | map((map(select(.c != "CANCELLED")) | if length > 0 then . else null end) as $nc | ($nc // .) | max_by(.t) | if (.c == "" and .s != "COMPLETED") or .c == "PENDING" or .c == "EXPECTED" then "pending" elif .c == "SUCCESS" then "green" elif .c == "SKIPPED" or .c == "NEUTRAL" then "notrun" else "red" end) | if index("red") != null then "red" elif index("pending") != null then "pending" elif index("green") != null then "green" else "notrun" end) as $g | if $g == "notrun" and (now - (.updatedAt | try fromdateiso8601 catch now)) >= '"${READY_CI_GRACE_SECONDS:-900}"' then "none" else $g end end) \(.headRefOid // "-")"' 2>"$err")" \
     || { wake_read_failed "pull requests" "$err"; return 1; }
   discs="$(wake_gh api graphql -f owner="$owner" -f name="$name" -f query='
     query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){

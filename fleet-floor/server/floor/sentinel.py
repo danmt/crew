@@ -300,17 +300,26 @@ CI_ALERT_STALE_S = 2 * 86400
 
 
 def _open_prs(wake_dir, repo):
-    """The PR numbers the host's last board read saw open in REPO: its
-    tick_merge_settle cache (`<owner>_<name>.merge`, one `<num> <state>` line
-    per open PR, rewritten on every board read). None when the host has no
-    such reading (it never read the board, or there is no wake directory)."""
+    """The host's last board reading of REPO, off its tick_merge_settle cache
+    (`<owner>_<name>.merge`, rewritten on every board read): ({num: head or
+    None}, truncated) — truncated when the read hit its PR limit, so a PR not
+    listed may still be open. None when the host has no such reading."""
     if not wake_dir:
         return None
+    prs, truncated = {}, False
     try:
         with open(os.path.join(wake_dir, repo.replace("/", "_") + ".merge"), encoding="utf-8") as f:
-            return {ln.split()[0] for ln in f if ln.split()}
+            for ln in f:
+                p = ln.split()
+                if not p:
+                    continue
+                if p[0] == "#":
+                    truncated = truncated or p[1:2] == ["truncated"]
+                    continue
+                prs[p[0]] = p[2] if len(p) >= 3 and p[2] != "-" else None
     except OSError:
         return None
+    return prs, truncated
 
 
 def ci_alerts(conn, now, wake_dir=None):
@@ -319,22 +328,29 @@ def ci_alerts(conn, now, wake_dir=None):
     no-pr-ci and per PR and head for ci-stuck, so boxes that saw the same
     thing raise it once.
 
-    A ci-stuck line stays raised while its PR is open, however long the box
-    has been stopped: it is resolved when the box drops it (a new head or a
+    A ci-stuck line stays raised while its PR is open at its head, however
+    long the box has been stopped: it is resolved when the box drops it (a
     new word moves the board row, which wakes the box), when the operator
-    dismisses it, or when the PR is gone — closed or merged, read off the
-    host's last board reading in WAKE_DIR. Only where the host has no reading
-    of that board does a line age out, two days after its box last saw it.
+    dismisses it, when the PR is gone — closed or merged — or when its head
+    moved, both read off the host's last board reading in WAKE_DIR. A PR not
+    listed on a reading that hit the PR limit is kept. Only where the host
+    has no reading of that board does a line age out, two days after its box
+    last saw it.
     A no-ci line ages out so, always."""
     out = []
 
     def fresh(seen):
         return seen.isdigit() and now - int(seen) < CI_ALERT_STALE_S
 
-    def live(key, seen):
+    def live(key, head, seen):
         repo, _, num = key.rpartition("#")
-        open_prs = _open_prs(wake_dir, repo) if repo else None
-        return fresh(seen) if open_prs is None else num in open_prs
+        board = _open_prs(wake_dir, repo) if repo else None
+        if board is None:
+            return fresh(seen)
+        prs, truncated = board
+        if num not in prs:
+            return truncated
+        return prs[num] is None or prs[num] == head
 
     for box, content in conn.execute(
             "SELECT box, content FROM state_files WHERE name='.ci-alerts' ORDER BY box").fetchall():
@@ -344,7 +360,7 @@ def ci_alerts(conn, now, wake_dir=None):
                 out.append((box, {"kind": "no-pr-ci", "subject": p[1],
                                   "what": "%s has no PR CI (ceremony workflows missing?)" % p[1],
                                   "evidence": {"seen": _iso(int(p[2]))}}))
-            elif len(p) >= 6 and p[0] == "stuck" and p[4].isdigit() and live(p[1], p[5]):
+            elif len(p) >= 6 and p[0] == "stuck" and p[4].isdigit() and live(p[1], p[2], p[5]):
                 hours = max(0, int(now - int(p[4])) // 3600)
                 out.append((box, {"kind": "ci-stuck", "subject": "%s@%s" % (p[1], p[2][:12]),
                                   "what": "CI for %s at %s has been %s for %dh" % (p[1], p[2][:12], p[3], hours),

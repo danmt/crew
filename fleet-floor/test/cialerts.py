@@ -108,6 +108,26 @@ with open(os.path.join(WAKE, "acme_site.merge"), "w") as fh:
 f = found()
 t("a closed or merged PR's hold clears", [],
   sorted(k for k in f if k.startswith("ci-stuck:acme/site")))
+# The cache carries each PR's head: a hold at another head is over (the
+# head moved on), one at the listed head stands; an old two-field line is
+# read as before. A reading that hit the PR limit drops no PR it did not list.
+record("alpha", ["stuck acme/site#8 %s pending %d %d" % ("b" * 40, LONG - 3600, LONG),
+                 "stuck acme/site#12 %s pending %d %d" % ("c" * 40, LONG - 3600, LONG),
+                 "stuck acme/site#13 %s pending %d %d" % ("e" * 40, LONG - 3600, LONG),
+                 "stuck acme/site#14 %s pending %d %d" % ("a" * 40, LONG - 3600, LONG)])
+with open(os.path.join(WAKE, "acme_site.merge"), "w") as fh:
+    fh.write("8 ok %s\n12 ok %s\n13 conflict\n" % ("b" * 40, "9" * 40))
+f = found()
+t("a hold whose head moved on clears, one at its head or an old line stands",
+  ["ci-stuck:acme/site#13@" + "e" * 12, "ci-stuck:acme/site#8@" + "b" * 12],
+  sorted(k for k in f if k.startswith("ci-stuck")))
+with open(os.path.join(WAKE, "acme_site.merge"), "a") as fh:
+    fh.write("# truncated\n")
+f = found()
+t("a truncated reading keeps a PR it did not list",
+  ["ci-stuck:acme/site#13@" + "e" * 12, "ci-stuck:acme/site#14@" + "a" * 12, "ci-stuck:acme/site#8@" + "b" * 12],
+  sorted(k for k in f if k.startswith("ci-stuck")))
+record("alpha", ["stuck acme/site#8 %s pending %d %d" % ("b" * 40, LONG - 3600, LONG)])
 # The operator dismisses it: Needs you skips a finding whose ack names its
 # `since`, and `since` holds while the finding stands — three days on, with
 # its box still stopped, it is the same finding, so the dismissal holds.

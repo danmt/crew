@@ -392,6 +392,10 @@ t ready-ci-a-pull-request-target-suite-supersedes-a-pr-cancel green \
   "$(d981_g "[$D981_GUARDS,$D981_READY_CXL,$(d981_suite ci 2026-12-01T10:00:05Z "$(d981_runs SUCCESS)" | jq -c '.workflowRun.event = "pull_request_target"')]")"
 t ready-ci-a-push-cancel-is-superseded-by-a-push-run green \
   "$(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_push 2026-12-01T10:00:09Z "$(d981_runs CANCELLED)" COMPLETED CANCELLED),$(d981_push 2026-12-01T10:00:09Z "$(d981_runs SUCCESS)")]")"
+# Only a suite that was not cancelled supersedes: two PR cancels at one
+# instant do not supersede each other, and a newer push pass is no PR word.
+t ready-ci-a-cancel-does-not-supersede-a-cancel red \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_CXL,$D981_READY_CXL,$(d981_push 2026-12-01T10:00:09Z "$(d981_runs SUCCESS)")]")"
 t ready-ci-a-pr-pass-does-not-supersede-a-push-cancel red \
   "$(d981_g "[$D981_GUARDS,$(d981_push 2026-12-01T10:00:05Z "$(d981_runs CANCELLED)" COMPLETED CANCELLED),$D981_READY_OK]")"
 t ready-ci-every-other-event-is-its-own-family "red red" \
@@ -605,7 +609,10 @@ d981_cover() { d981_wf_payload "$(d981_wf_text "$1" "$2")" | _ready_ci_files | j
 t ready-ci-a-block-scalar-on-is-unknown unknown/false "$(d981_cover $'on: >-\n  pull_request\n' 20)"
 t ready-ci-an-alias-on-is-unknown unknown/false "$(d981_cover $'x: &t [push]\non: *t\n' 21)"
 t ready-ci-an-unbalanced-flow-is-unknown unknown/false "$(d981_cover $'on: [push, pull_request\n' 22)"
-t ready-ci-a-flow-map-reads-as-the-block-form "yes/true no/false" \
+# ceremony d0b9110: an inline map's trigger types are read too.
+t ready-ci-inline-map-types-are-read "no/false yes/true" \
+  "$(d981_cover $'on: {pull_request_target: {types: [opened]}}\n' 58) $(d981_cover $'on: {pull_request: {types: [opened, ready_for_review]}}\n' 59)"
+t ready-ci-a-flow-map-reads-as-the-block-form "yes/false no/false" \
   "$(d981_cover $'on: {pull_request: {types: [opened]}, push: {}}\n' 23) $(d981_cover $'on: {push: {branches: [pull_request]}}\n' 24)"
 t ready-ci-a-block-map-with-ready-types "yes/true yes/false" \
   "$(d981_cover $'on:\n  pull_request:\n    types: [opened, ready_for_review]\n' 25) $(d981_cover $'on:\n  pull_request:\n    types: [opened]\n' 26)"
@@ -673,7 +680,13 @@ D981_CI_NONE="$(d981_ci "[$D981_HK]")"
 # shellcheck disable=SC2317  # the stub is reached only through the library
 d981_gh() { # the gate's reads; the duty_review fixture adds its own first
   case "$1 $2" in
-    "pr view") [ "$D981_SNAP" != ERR ] || return 1; printf '%s\n' "$D981_SNAP" ;;
+    "pr view")
+      if [[ "$*" == *'state,headRefOid'* ]]; then   # the prune's PR-state read
+        local st; st="$(awk -v k="$5#$3" '$1 == k { print $2, $3 }' <<<"${D981_PRSTATE:-}")"
+        [ -n "$st" ] && [ "$st" != "ERR -" ] || return 1
+        jq -cn --arg s "${st% *}" --arg h "${st#* }" '{state:$s, headRefOid:$h}'; return 0
+      fi
+      [ "$D981_SNAP" != ERR ] || return 1; printf '%s\n' "$D981_SNAP" ;;
     "api graphql")
       if [[ "$*" == *'HEAD:.github/workflows'* ]]; then
         [ "${D981_WFP:-}" != ERR ] || return 1; printf '%s\n' "${D981_WFP:-$D981_WFP_CREW}"
@@ -812,16 +825,43 @@ done
 t review-981-two-capped-prs-stay-raised "1 1" "$(d981_alerts 'stuck fx/repo#9 ') $(d981_alerts 'stuck fx/repo#10 ')"
 t review-981-two-capped-prs-said-once-each "1 1" \
   "$(grep -c 'fx/repo#9: CI at .* has been pending' "$TMP/review-981-log") $(grep -c 'fx/repo#10: CI at .* has been pending' "$TMP/review-981-log")"
-# F8: every signal ages the lines — an alert no tick has refreshed for a
-# day, a first-seen line untouched for a week — whatever it reads.
+# F8: every signal ages a no-ci alert no tick has refreshed for a day; a
+# PR's lines go by its state (item 5, round 6): checked once unrefreshed for
+# a day (stuck) or a week (first-seen), dropped when the PR is gone.
 d981_fresh
 printf 'no-ci gone/repo %s\nno-ci live/repo %s\nstuck gone/repo#1 %s pending 1 %s\n' \
   "$((D981_T0 - 86400))" "$((D981_T0 - 60))" "$D981_OLD" "$((D981_T0 - 86400))" >"$READY_CI_STATE_DIR/.ci-alerts"
 printf 'gone/repo#1 %s 1 green 1 %s\nlive/repo#1 %s 1 green 1 %s\n' \
   "$D981_OLD" "$((D981_T0 - 604800))" "$D981_OLD" "$((D981_T0 - 600000))" >"$READY_CI_STATE_DIR/.ready-ci-seen"
-d981_pickup "$D981_SN" "$D981_CI_GREEN" >/dev/null
+D981_PRSTATE="gone/repo#1 MERGED $D981_OLD" d981_pickup "$D981_SN" "$D981_CI_GREEN" >/dev/null
 t review-981-every-signal-ages-the-lines "no-ci live/repo stuck=0 live/repo#1,fx/repo#9" \
   "$(awk '{print $1, $2}' "$READY_CI_STATE_DIR/.ci-alerts" | tr '\n' ' ' | sed 's/ $//') stuck=$(grep -c '^stuck' "$READY_CI_STATE_DIR/.ci-alerts") $(awk '{print $1}' "$READY_CI_STATE_DIR/.ready-ci-seen" | paste -sd,)"
+# Round 6 item 6: workflows or CI that cannot be read hold as missing does —
+# the tick is busy, and past the cap the hold is raised, never a silent idle.
+d981_fresh
+d981_unk() { d981_pickup "$D981_SN" "$1" "$2" "$3" >/dev/null; printf '%s/%s' "$(d981_busy)" "$(d981_alerts 'stuck fx/repo#9 ')"; rm -f "$READY_CI_STATE_DIR/.tick-held-ci"; }
+t review-981-unreadable-workflows-hold-then-raise "busy/0 idle/1" \
+  "$(d981_unk "$D981_CI_GREEN" ERR 0) $(d981_unk "$D981_CI_GREEN" ERR 14400)"
+d981_fresh
+t review-981-unreadable-ci-holds-then-raises "busy/0 idle/1" \
+  "$(d981_unk ERR '' 0) $(d981_unk ERR '' 14400)"
+t review-981-it-is-said-as-unknown 1 "$(grep -c 'has been unknown for 4h' "$TMP/review-981-log")"
+# Round 6 item 5: a PR still open at the line's head keeps both its lines,
+# renewed, however old (its finding, dismissal and hold cap stand); one at
+# another head, or closed, loses them; a read that fails keeps and renews.
+d981_prune_case() { # PR-state-line -> what is left of a long-held hold, then its last-seen
+  d981_fresh
+  printf 'stuck held/repo#3 %s pending 1 %s\n' "$D981_OLD" "$((D981_T0 - 9 * 86400))" >"$READY_CI_STATE_DIR/.ci-alerts"
+  printf 'held/repo#3 %s 1 pending 1 %s\n' "$D981_OLD" "$((D981_T0 - 9 * 86400))" >"$READY_CI_STATE_DIR/.ready-ci-seen"
+  D981_PRSTATE="$1" d981_pickup "$D981_SN" "$D981_CI_GREEN" >/dev/null
+  printf '%s %s %s' "$(grep -c '^stuck held/repo#3 ' "$READY_CI_STATE_DIR/.ci-alerts")" \
+    "$(grep -c '^held/repo#3 ' "$READY_CI_STATE_DIR/.ready-ci-seen")" \
+    "$(awk '$2 == "held/repo#3" { print ($6 >= '"$D981_T0"') ? "renewed" : "old" }' "$READY_CI_STATE_DIR/.ci-alerts")"
+}
+t review-981-a-held-pr-keeps-its-lines "1 1 renewed" "$(d981_prune_case "held/repo#3 OPEN $D981_OLD")"
+t review-981-a-moved-head-drops-them "0 0 " "$(d981_prune_case "held/repo#3 OPEN $D981_HEAD")"
+t review-981-a-closed-pr-drops-them "0 0 " "$(d981_prune_case "held/repo#3 CLOSED $D981_OLD")"
+t review-981-an-unread-pr-keeps-them "1 1 renewed" "$(d981_prune_case "held/repo#3 ERR -")"
 # The state cannot be written: said once, and kept in memory for the tick,
 # so the grace still runs within it.
 # shellcheck disable=SC2317  # the stubs are reached only through the library

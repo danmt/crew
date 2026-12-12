@@ -202,6 +202,10 @@ HT981_FAIL="$(ht981_run ci ci-shell COMPLETED FAILURE 2026-12-01T10:00:00Z)"
 HT981_HKX="$(ht981_run housekeeping labels COMPLETED CANCELLED 2026-12-01T10:00:00Z)"
 HT981_HKRUN="$(ht981_run housekeeping labels IN_PROGRESS '' 2026-12-01T10:00:00Z)"
 ht981_rv() { ht981_col 11 "$(ht981_pr "${2:-false}" "${3:-$HT981_Q}" "$1")"; }
+# The head rides last, for the host's merge cache (the sentinel's open PRs).
+t board-981-the-head-rides-last "abc123 - abc123" \
+  "$(ht981_col 12 "$(ht981_pr false '[]' '[]' | jq -c '.headRefOid = "abc123"')") $(ht981_col 12 "$(ht981_pr false '[]' '[]')") $(ht981_col 12 "$(ht981_pr true '[]' '[]' | jq -c '.headRefOid = "abc123"')")"
+t board-981-the-read-asks-for-the-head 1 "$(grep -c 'body,headRefOid' "$ROOT/shared/lib/host/wake.sh")"
 t board-981-queued-run-is-pending pending "$(ht981_rv "[$HT981_SKIP,$HT981_GUARD,$HT981_QUEUED]")"
 t board-981-passed-run-is-green green "$(ht981_rv "[$HT981_SKIP,$HT981_GUARD,$HT981_PASS]")"
 t board-981-failed-run-is-red red "$(ht981_rv "[$HT981_GUARD,$HT981_FAIL]")"
@@ -954,6 +958,16 @@ ht_board $'I 18 2026-10-23T19:00:00Z lista -\nI 31 2026-10-23T19:40:00Z blocked 
 capture tick
 t settle-an-unknown-merge-state-is-the-last-known 0 "$(calls 'start alpha')"
 t settle-the-cache-remembers-the-conflict 1 "$(grep -c '^32 conflict$' "$CONF/store/wake/o_r.merge")"
+# #981: the cache is the sentinel's list of open PRs — each with its head
+# when the row carries one, and a `# truncated` line when the read hit the
+# PR limit, so a PR past it is never read as closed.
+ht_board $'I 18 2026-10-23T19:00:00Z lista -' $'P 32 2026-10-23T21:00:00Z dan-claude-bot 0 - conflict ok - - - 0123abcd\nP 33 2026-10-23T21:00:00Z au 0 - ok ok - - - -' ''
+capture tick
+t settle-981-the-cache-keeps-the-head "32 conflict 0123abcd|33 ok" "$(sort "$CONF/store/wake/o_r.merge" | paste -sd'|' -)"
+WAKE_PR_LIMIT=2 capture tick
+t settle-981-a-read-at-the-limit-is-marked 1 "$(grep -c '^# truncated$' "$CONF/store/wake/o_r.merge")"
+capture tick
+t settle-981-below-the-limit-no-mark 0 "$(grep -c '^# truncated$' "$CONF/store/wake/o_r.merge")"
 # A member whose memory the store holds is said on the tick, and a stopped
 # one's frozen waits are not read (#763 round 7).
 CREW_CONFIG_DIR="$CONF" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-hold --box alpha
