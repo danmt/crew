@@ -63,11 +63,16 @@ while [ $# -gt 0 ]; do
         msg="$(jq --arg k "$key" --arg v "${2#*=}" '.[$k] = $v' <<<"$msg")"
       else
         val="${2#*=}"
-        if [ "${#val}" -gt "$JSON_MAX_BYTES" ]; then
-          echo "crew-post.sh: --json $key is ${#val} characters; at most $JSON_MAX_BYTES" >&2; exit 2
+        vbytes="$(printf '%s' "$val" | wc -c)"
+        if [ "$vbytes" -gt "$JSON_MAX_BYTES" ]; then
+          echo "crew-post.sh: --json $key is $vbytes bytes; at most $JSON_MAX_BYTES" >&2; exit 2
         fi
-        # One JSON value, whole: jq reads it as a stream, so `1 2` is two.
-        if ! jq -e -n --arg v "$val" '[$v | fromjson] | length == 1' >/dev/null 2>&1; then
+        # One JSON value, whole (jq reads a stream, so `1 2` is two), and no
+        # number JSON cannot carry: jq reads `nan` and `Infinity`, the host
+        # (Python's json) must never be handed one.
+        if ! jq -e -n --arg v "$val" '[$v | fromjson] as $a | ($a | length) == 1
+             and ([$a[] | .. | numbers | select(isnan or isinfinite or . > 1.7e308 or . < -1.7e308)] | length) == 0' \
+             >/dev/null 2>&1; then
           echo "crew-post.sh: --json $key is not one JSON value ('$val')" >&2; exit 2
         fi
         msg="$(jq --arg k "$key" --arg v "$val" '.[$k] = ($v | fromjson)' <<<"$msg")" || exit 2

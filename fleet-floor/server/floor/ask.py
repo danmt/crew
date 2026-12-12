@@ -15,11 +15,13 @@ The bus takes it from a box stream or a role service's own stream (bus.py
 `via`), from those roles only, and checks it whole (`check`, run inside the
 bus's judge): every field bounded and one line (the context two), no control
 or format character, 2-3 options with distinct ids, `recommended` and
-`default` among them, `expires` a time within the next MAX_EXPIRY_S, a
+`default` among them, `expires` a time within MAX_EXPIRY_S of the member's `posted_at`, a
 `default` only with an `expires`, and no field the type does not name. A
 refusal is stored and replied as every bus refusal is. An accepted ask is
-answered at once with `<id>.reply` `{"outcome": "open"}`, so a member that
-waits for its reply learns the ask stands.
+answered at once (`admit`, one transaction) with `<id>.reply` `{"outcome":
+"open"}`, so a member that waits for its reply learns the ask stands, or
+`refused` when that member already holds OPEN_MAX open asks. A host that died
+before admitting one admits it at the floor's next start (`recover`).
 
 THE STORE. The event log is the store: an open ask is a `bus-message` row of
 type `ask`, accepted, with no `ask-answer` row for the same (box, id). Needs
@@ -79,7 +81,15 @@ LIMITS = {"context": (400, 2), "question": (200, 1), "why": (200, 1), "ref": (12
           "label": (60, 1), "consequence": (160, 1)}
 OPTIONS_MIN, OPTIONS_MAX = 2, 3
 MAX_EXPIRY_S = 30 * 86400
+# How far a box's clock may run ahead of the host's: a `posted_at` further
+# in the future than this is not believed.
+SKEW_S = 600
+POSTED_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+# The operator's words: at most this many characters, and the whole answer
+# must fit the bus's reply cap (bus.REPLY_MAX_BYTES, UTF-8 bytes).
 TEXT_MAX = 1000
+# Open asks one member may hold at once; one past it is refused with a reply.
+OPEN_MAX = 5
 # What a message may carry: the ask's own fields, crew post's stamps, the
 # bus's repo, and the sender-like fields the bus ignores (never read here).
 ALLOWED = set(REQUIRED) | {"type", "id", "posted_at", "repo", "ref", "expires", "default"} | set(bus.SENDER_FIELDS)
@@ -121,6 +131,20 @@ def _when(v):
         return None
 
 
+def _posted(v, now):
+    """The epoch the member posted at: its `posted_at`, or NOW when it
+    carries none; None when it is malformed or past NOW + SKEW_S."""
+    if v is None:
+        return now
+    if not isinstance(v, str) or not POSTED_RE.match(v):
+        return None
+    try:
+        at = datetime.datetime.strptime(v, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+    return at if at <= now + SKEW_S else None
+
+
 def check(msg, now=None):
     """None when MSG is a well-formed ask, else the reason it is refused."""
     now = time.time() if now is None else now
@@ -159,8 +183,15 @@ def check(msg, now=None):
         at = _when(msg["expires"])
         if at is None:
             return "expires must be a time, YYYY-MM-DDTHH:MMZ"
-        if not now < at <= now + MAX_EXPIRY_S:
-            return "expires must be within the next %d days" % (MAX_EXPIRY_S // 86400)
+        # Measured from when the member posted it (crew post's posted_at),
+        # not from when the host read it: a box that slept with the ask in
+        # its outbox still gets the window it asked for (its default lands
+        # on the next tick if that has passed).
+        base = _posted(msg.get("posted_at"), now)
+        if base is None:
+            return "posted_at must be a time, YYYY-MM-DDTHH:MM:SSZ, not ahead of the host's clock"
+        if not base < at <= base + MAX_EXPIRY_S:
+            return "expires must be within %d days after the ask was posted" % (MAX_EXPIRY_S // 86400)
     if "default" in msg:
         if "expires" not in msg:
             return "a default needs an expires: it is what happens when the ask expires"
@@ -257,6 +288,7 @@ def needs_items(paths=None, now=None):
         items.append({"source": "ask", "kind": "ask", "ref": "%s:%s" % (a["box"], a["id"]), "repo": q.get("repo", ""),
                       "title": q.get("question", ""), "url": "", "at": a["at"], "actions": ["answer"],
                       "from": a["box"], "fleet": a["fleet"], "roles": a["roles"], "ask": q, "untrusted": True,
+                      "untrusted_fields": ["title", "ask", "markdown"],
                       "expired": exp is not None and exp <= now, "markdown": render(a)})
     return items
 
@@ -273,7 +305,7 @@ def answer_body(mid, choice, text, by, at, how, label=None):
     body = {"re": mid, "type": ANSWER, "option": choice, "text": text, "by": by, "at": at, "how": how}
     if label is not None:
         body["label"] = label
-    return json.dumps(body, sort_keys=True)
+    return json.dumps(body, sort_keys=True, ensure_ascii=False)
 
 
 class Answered(Exception):
@@ -307,8 +339,8 @@ def _resolve(path, box, mid, choice, text, by, how, now=None):
                 label = labels[choice]
             body = answer_body(mid, choice, text, by, at, how, label)
             if not bus.reply_fits(body):
-                raise ValueError("the answer is too long for the member's inbox (%d bytes at most)"
-                                 % bus.REPLY_MAX_BYTES)
+                raise ValueError("the answer is too long for the member's inbox: %d bytes of UTF-8 with its "
+                                 "envelope, at most %d" % (len(body.encode("utf-8")), bus.REPLY_MAX_BYTES))
             ans = {"option": choice, "text": text, "by": by, "at": at, "how": how}
             cur = conn.execute("INSERT OR IGNORE INTO events(at, kind, box, roles, msg_id, type, verdict, reason,"
                                " payload) VALUES(?, ?, ?, NULL, ?, ?, ?, NULL, ?)",
@@ -339,10 +371,12 @@ def _find(box, mid, paths):
     return None
 
 
-def answer(ref, actor, option=None, text=None, paths=None, now=None):
+def answer(ref, actor, option=None, text=None, paths=None, now=None, fleet=None):
     """(status, body): the operator's answer to the open ask REF
-    (`<box>:<id>`), `option` (an id it offers) or `text` (their own words),
-    never both."""
+    (`<box>:<id>`), `option` (an id it offers) or `text` (their own words,
+    at most TEXT_MAX characters and the bus's reply cap in UTF-8 bytes),
+    never both. FLEET (the Needs-you item's `fleet`) names the store it is
+    in; without it, the first store holding that box's ask."""
     parsed = parse_ref(ref)
     if parsed is None:
         return 400, {"ok": False, "error": "an ask's ref is <box>:<message id>"}
@@ -357,7 +391,10 @@ def answer(ref, actor, option=None, text=None, paths=None, now=None):
         if len(text) > TEXT_MAX:
             return 400, {"ok": False, "error": "text is %d characters; at most %d" % (len(text), TEXT_MAX)}
     box, mid = parsed
-    path = _find(box, mid, paths if paths is not None else stores())
+    paths = paths if paths is not None else stores()
+    if fleet:
+        paths = [(f, p) for f, p in paths if f == fleet]
+    path = _find(box, mid, paths)
     if path is None:
         return 404, {"ok": False, "error": "no ask %s" % ref}
     try:
@@ -409,14 +446,70 @@ def expire(paths=None, now=None, dry=False):
 # the bus's accept hook
 # --------------------------------------------------------------------------
 
+def admit(box, msg_id, path=None, now=None):
+    """An accepted ask's first answer, once, in one transaction: `open`
+    (`<id>.reply`), or `refused` when its member already holds OPEN_MAX open
+    asks (recorded as its `ask-answer`, so it is never listed or defaulted).
+    Returns the outcome, or None when it was already given."""
+    at = fleet_store.now_iso(now)
+    conn = fleet_store.connect(path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if conn.execute("SELECT 1 FROM bus_replies WHERE box=? AND name=?", (box, msg_id + ".reply")).fetchone():
+                conn.execute("COMMIT")
+                return None
+            held = conn.execute(OPEN_SQL.replace("SELECT e.at, e.box, e.roles, e.msg_id, e.payload", "SELECT COUNT(*)")
+                                + " AND e.box=? AND e.msg_id<>? AND e.seq<(SELECT seq FROM events WHERE kind='bus-message'"
+                                " AND box=? AND msg_id=?)", (TYPE, ANSWER, box, msg_id, box, msg_id)).fetchone()[0]
+            if held >= OPEN_MAX:
+                outcome, reason = "refused", "you already hold %d open asks; wait for an answer first" % held
+                conn.execute("INSERT OR IGNORE INTO events(at, kind, box, roles, msg_id, type, verdict, reason, payload)"
+                             " VALUES(?, ?, ?, NULL, ?, ?, 'refused', ?, NULL)", (at, ANSWER, box, msg_id, TYPE, reason))
+            else:
+                outcome, reason = "open", ""
+            body = {"re": msg_id, "type": TYPE, "outcome": outcome, "at": at}
+            if reason:
+                body["reason"] = reason
+            conn.execute("INSERT OR IGNORE INTO bus_replies(box, name, body, created_at) VALUES(?,?,?,?)",
+                         (box, msg_id + ".reply", json.dumps(body, sort_keys=True), at))
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+    return outcome
+
+
 def on_message(box, mtype, msg, msg_id=None, path=None):
-    """An accepted ask: tell the member it stands (`<id>.reply`, outcome
-    `open`). Anything else is not ours."""
+    """The bus's accept hook: an accepted ask is admitted (`admit`).
+    Anything else is not ours."""
     if mtype != TYPE or not msg_id:
         return False
-    bus.reply(box, msg_id + ".reply", json.dumps({"re": msg_id, "type": TYPE, "outcome": "open",
-                                                  "at": fleet_store.now_iso()}, sort_keys=True), path=path)
+    admit(box, msg_id, path=path)
     return True
+
+
+def recover(paths=None):
+    """At the floor's start: every accepted ask the host stored but never
+    admitted (it died between the commit and the hook) is admitted now.
+    Returns how many."""
+    n = 0
+    for _fid, p in (paths if paths is not None else stores()):
+        if not os.path.exists(p):
+            continue
+        conn = fleet_store.connect(p, readonly=True)
+        try:
+            rows = conn.execute("SELECT e.box, e.msg_id FROM events e WHERE e.kind='bus-message' AND e.type=?"
+                                " AND e.verdict='accepted' AND NOT EXISTS (SELECT 1 FROM bus_replies r WHERE"
+                                " r.box=e.box AND r.name=e.msg_id || '.reply') ORDER BY e.seq", (TYPE,)).fetchall()
+        finally:
+            conn.close()
+        for r in rows:
+            if admit(r["box"], r["msg_id"], path=p):
+                n += 1
+    return n
 
 
 def main(argv):

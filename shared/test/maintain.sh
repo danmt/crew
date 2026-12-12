@@ -142,6 +142,8 @@ t ask-pass-dry-changes-nothing "  ask m1:old1: would default to b" "$(ask_pass 1
 t ask-pass-applies-the-default "  ask m1:old1: defaulted to b" "$(ask_pass 0)"
 t ask-pass-applies-it-once "" "$(ask_pass 0)"
 t ask-pass-with-no-store-is-silent "" "$(AF="$TMP/none" ask_pass 0)"
+t floor-admits-asks-it-never-admitted-at-start 1 \
+  "$(grep -cF 'ask.recover([("", fleet_store.store_path())])' "$ROOT/fleet-floor/server/floor/server.py")"
 t ask-pass-runs-on-the-walk-and-the-fleet-tick 2 "$(grep -cF -e 'remedy_pass "${2:-0}"; ask_pass "${2:-0}"; }' -e '    ask_pass "$dry"' "$ROOT/cli/crew")"
 t floor-registers-the-ask-type-and-its-hook "2 1" \
   "$(grep -c '^ *ask.register()$\|^ *ask.on_message\]).start().poke)$' "$ROOT/fleet-floor/server/floor/server.py") $(grep -c 'services.bus(\[remedy.on_message, ask.on_message\])' "$ROOT/fleet-floor/server/floor/server.py")"

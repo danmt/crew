@@ -132,8 +132,9 @@ def register_type(name, roles, required=(), via="box", check=None):
     VIA "service": taken only from a role service's own outbox (#994); a
     tuple of both ("box", "service"): from either stream (#1016, `ask`).
     CHECK(msg): the type's own validation, run after the required fields:
-    a reason (str) or False rejects the message, None or True passes it, and
-    an exception it raises is a rejection too, never a judge that crashes."""
+    None or True passes the message; anything else rejects it (a str is the
+    reason), and an exception it raises is a rejection too, never a judge
+    that crashes."""
     vias = (via,) if isinstance(via, str) else tuple(via)
     if not vias or any(v not in VIAS for v in vias):
         raise ValueError("via must be one of %s" % ", ".join(VIAS))
@@ -216,10 +217,8 @@ def judge(raw, roles, big_size=None, via="box"):
             why = check(msg)
         except Exception as e:                          # noqa: BLE001
             why = "%a could not be checked: %s" % (mtype, type(e).__name__)
-        if why is False:
-            why = "%a failed its check" % mtype
-        if isinstance(why, str) and why:
-            return mtype, "rejected", why
+        if why is not None and why is not True:
+            return mtype, "rejected", why if isinstance(why, str) and why else "%a failed its check" % mtype
     return mtype, "accepted", ""
 
 

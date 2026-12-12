@@ -291,12 +291,16 @@ A judgment role's open question (#1016, floor/ask.py) is an item of
 `expired` (past its `expires` with no default, so still open) and `ask`:
 `{context, question, options: [{id, label, consequence}], recommended, why,
 ref?, repo?, expires?, default?}`. Everything under `ask`, and `title`, is the
-member's text: `untrusted: true` says so, and whatever draws it escapes it
-(`markdown` is the same ask already fenced for a comment or a thread).
+member's text: `untrusted: true` says so, `untrusted_fields` names them, and
+whatever draws them escapes them (`markdown` is the same ask already fenced
+for a comment or a thread). A member holds at most 5 open asks; one more is
+refused with a reply and never listed. `POST /api/queue/dismiss` on an ask's
+ref is `400` (it is answered, not dismissed).
 
-`{"ref", "option": "<id>"}` or `{"ref", "text": "<the operator's words, at
-most 1000 characters>"}` → `200 {"ok": true, "answer": {option, text, by, at,
-how}}`; the answer is appended to the event log and delivered to the member's
+`{"ref", "fleet"?, "option": "<id>"}` or `{"ref", "fleet"?, "text": "<the
+operator's words, at most 1000 characters, and the whole answer at most 2048
+bytes of UTF-8>"}` → `200 {"ok": true, "answer": {option, text, by, at,
+how}}`; `fleet` is the item's, naming the store the ask is in; the answer is appended to the event log and delivered to the member's
 `inbox/new/<id>.answer`. `409` when it was answered first (by a person, or by
 its default at expiry: `answer` says which), `404` for no such ask, `400` for
 an option it does not offer, both or neither of option and text, or text too

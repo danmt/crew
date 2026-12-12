@@ -450,6 +450,9 @@ t "ask: Needs you lists it, to answer" "alpha-tri:q1016 answer Which keeps it? T
   "$(wdbody GET /api/queue | jqf "' '.join([(i['ref'] + ' ' + i['actions'][0] + ' ' + i['title'] + ' ' + str(i['untrusted'])) for i in d['items'] if i['source'] == 'ask'])")"
 t "ask: the answer needs the floor's header" 403 \
   "$(curl -s -o /dev/null -w '%{http_code}' -u "$USER:$PASSWD" -X POST -H 'Content-Type: application/json' -d '{"ref":"alpha-tri:q1016","option":"a"}' "http://127.0.0.1:$WD_PORT/api/queue/answer")"
+t "ask: Dismiss (today's page draws it) is a clear 400, never a 404" "400 1" \
+  "$(wdapi POST /api/queue/dismiss '{"ref":"alpha-tri:q1016"}' | { read -r body; read -r st; printf '%s %s' "$st" "$(grep -c 'crew queue answer alpha-tri:q1016' <<<"$body")"; })"
+t "ask: the answer names its fleet's store" 404 "$(wdstatus POST /api/queue/answer '{"ref":"alpha-tri:q1016","option":"a","fleet":"legacy"}')"
 t "ask: an option it does not offer is refused" 400 "$(wdstatus POST /api/queue/answer '{"ref":"alpha-tri:q1016","option":"z"}')"
 t "ask: an unknown ask is 404" 404 "$(wdstatus POST /api/queue/answer '{"ref":"alpha-tri:nope","option":"a"}')"
 t "ask: answered by the login" "200 $USER b" \

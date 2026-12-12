@@ -68,7 +68,8 @@ OPTS = [{"id": "a", "label": "Slice 3", "consequence": "slice 5 waits a week"},
 
 
 def msg(**kw):
-    m = {"type": "ask", "id": "x", "posted_at": "2026-12-12T00:00:00Z", "repo": "acme/site", "ref": "issue/12",
+    m = {"type": "ask", "id": "x", "posted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW)),
+         "repo": "acme/site", "ref": "issue/12",
          "context": "Two slices both claim the auth refactor.", "question": "Which slice keeps it?",
          "options": OPTS, "recommended": "a", "why": "Slice 3 is already half built."}
     m.update(kw)
@@ -110,6 +111,14 @@ bus.register_type("checked-raises", ["maintainer"], check=boom)
 bus.register_type("checked-false", ["maintainer"], check=lambda m: False)
 bus.register_type("checked-why", ["maintainer"], check=lambda m: "no good")
 bus.register_type("checked-ok", ["maintainer"], check=lambda m: None)
+bus.register_type("checked-true", ["maintainer"], check=lambda m: True)
+bus.register_type("checked-empty", ["maintainer"], check=lambda m: "")
+bus.register_type("checked-zero", ["maintainer"], check=lambda m: 0)
+t("a check that answers True passes", "accepted", bus.judge(b'{"type":"checked-true"}', ["maintainer"])[1])
+t("a check that answers an empty reason rejects", ("rejected", "'checked-empty' failed its check"),
+  bus.judge(b'{"type":"checked-empty"}', ["maintainer"])[1:])
+t("a check that answers 0 rejects", ("rejected", "'checked-zero' failed its check"),
+  bus.judge(b'{"type":"checked-zero"}', ["maintainer"])[1:])
 t("a check that raises is a rejection, never a crash",
   ("rejected", "'checked-raises' could not be checked: RuntimeError"),
   bus.judge(b'{"type":"checked-raises"}', ["maintainer"])[1:])
@@ -155,9 +164,9 @@ t("default must be an option", "default must be one of the option ids (a, b)", r
 t("a default needs an expires", True, reason(default="a").startswith("a default needs an expires"))
 t("an expires alone is fine (no default: it stays open)", "", reason(expires=SOON))
 t("expires is a time", "expires must be a time, YYYY-MM-DDTHH:MMZ", reason(expires="tomorrow"))
-t("expires is not in the past", "expires must be within the next 30 days",
+t("expires is not before the ask was posted", "expires must be within 30 days after the ask was posted",
   reason(expires=time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(NOW - 60))))
-t("expires is not past the window", "expires must be within the next 30 days",
+t("expires is not past the window", "expires must be within 30 days after the ask was posted",
   reason(expires=time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(NOW + 31 * 86400))))
 t("the question is bounded", "question is 201 characters; at most 200", reason(question="q" * 201))
 t("the question is one line", "question is at most 1 line", reason(question="a\nb"))
@@ -175,6 +184,27 @@ t("an odd key is quoted safely in the reason", "ask takes no '\\x1b'", reason(**
 t("a sender-like field is ignored, not refused", "", reason(sender="r1", role="mechanic"))
 t("a ref is one line", "ref is at most 1 line", reason(ref="issue/1\nfoo"))
 t("a repo is owner/name", "repo must be owner/name", reason(repo="not a repo"))
+# expires is measured from the member's posted_at, with the box's clock
+# allowed SKEW_S ahead of the host's.
+def iso_s(at):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+
+def iso_m(at):
+    return time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(at))
+
+
+t("an ask that slept in its outbox keeps the window it was posted with", "",
+  reason(posted_at=iso_s(NOW - 40 * 86400), expires=iso_m(NOW - 35 * 86400), default="a"))
+t("...measured from posted_at, not from when the host read it", "expires must be within 30 days after the ask was posted",
+  reason(posted_at=iso_s(NOW - 40 * 86400), expires=iso_m(NOW + 3600)))
+t("a posted_at a little ahead (clock skew) is believed", "",
+  reason(posted_at=iso_s(NOW + 300), expires=iso_m(NOW + 3600)))
+t("a posted_at far ahead of the host is not", True,
+  reason(posted_at=iso_s(NOW + 3 * 3600), expires=iso_m(NOW + 4 * 3600)).startswith("posted_at must be a time"))
+t("a malformed posted_at is refused with an expires", True,
+  reason(posted_at="yesterday", expires=SOON).startswith("posted_at must be a time"))
+t("no posted_at reads as now", "", reason(posted_at=None, expires=SOON))
 
 # --- collected: stored, open, and told so ------------------------------------------
 def post(box, mid, roles=("maintainer",), **kw):
@@ -191,6 +221,30 @@ t("a refused ask is told why", "rejected",
   (post("b1", "q-builder", roles=("builder",)), json.loads(dict(bus.owed_replies("b1"))["q-builder.reply"])["outcome"])[1])
 t("on_message is not every type's", False, ask.on_message("m1", "rerun", {}, "zz"))
 t("maintain does not run a pass for an ask", True, "ask" in maintain.OWN_SERVICE)
+# The host died between storing the ask and admitting it: no `open` reply.
+bus.collect("m9", "lost1", raw(msg(id="lost1")), roles=["maintainer"])
+t("an ask stored but never admitted owes nothing yet", None, dict(bus.owed_replies("m9")).get("lost1.reply"))
+t("recover admits it at the floor's start", 1, ask.recover())
+t("...with its open reply", "open", json.loads(dict(bus.owed_replies("m9"))["lost1.reply"])["outcome"])
+t("recover admits nothing twice", 0, ask.recover())
+t("admit is once", None, ask.admit("m9", "lost1"))
+
+# At most OPEN_MAX open asks per member: one more is refused, with a reply.
+for n in range(ask.OPEN_MAX):
+    post("cap", "c%d" % n)
+post("cap", "c-over")
+over = json.loads(dict(bus.owed_replies("cap"))["c-over.reply"])
+t("one ask past the cap is refused with a reply saying why", ("refused", True),
+  (over["outcome"], "%d open asks" % ask.OPEN_MAX in over["reason"]))
+t("a refused-for-the-cap ask is not in Needs you", False, any(i["ref"] == "cap:c-over" for i in ask.needs_items()))
+t("...and is never defaulted or answered", 409, ask.answer("cap:c-over", "dan", option="a")[0])
+t("the cap counts only that member's asks", "open",
+  (post("cap-other", "o1"), json.loads(dict(bus.owed_replies("cap-other"))["o1.reply"])["outcome"])[1])
+ask.answer("cap:c0", "dan", option="a")
+post("cap", "c-after")
+t("an answered ask frees a place", "open", json.loads(dict(bus.owed_replies("cap"))["c-after.reply"])["outcome"])
+for r in [x["ref"] for x in ask.needs_items() if x["from"] in ("cap", "cap-other", "m9")]:
+    ask.answer(r, "dan", option="a")
 
 # --- Needs you ---------------------------------------------------------------------
 tricky = [dict(OPTS[0], label="```</details>@everyone"), OPTS[1]]
@@ -205,6 +259,7 @@ t("an item says who asked", ("m1", "maintainer"), (i["from"], i["roles"]))
 t("an item carries the ask, marked untrusted", (True, "```</details>@everyone", "b", SOON),
   (i["untrusted"], i["ask"]["options"][0]["label"], i["ask"]["default"], i["ask"]["expires"]))
 t("an item not yet expired says so", False, i["expired"])
+t("the member's text is named untrusted, the title with it", ["title", "ask", "markdown"], i["untrusted_fields"])
 md = i["markdown"]
 fence_line = md.split("\n")[2]
 t("markdown fences the member's words longer than any backtick run in them", "````text", fence_line)
@@ -245,6 +300,68 @@ t("the operator's own words answer it", (200, None, "Neither: fold both into sli
   (st, body["answer"]["option"], body["answer"]["text"]))
 t("the words reach the member as written", "Neither: fold both into slice 6.",
   json.loads(dict(bus.owed_replies("m1"))["q3.answer"])["text"])
+
+# The reply cap is in UTF-8 bytes, not JSON escapes: 600 snowmen (1800 bytes)
+# fit; escaped as \uXXXX they would not.
+post("m1", "q5")
+st, body = ask.answer("m1:q5", "dan", text="\u2603" * 600)
+t("non-ASCII words up to the byte cap are answered", 200, st)
+raw5 = dict(bus.owed_replies("m1"))["q5.answer"]
+t("...and travel as UTF-8, within the reply cap", (True, True), ("\u2603" in raw5, bus.reply_fits(raw5)))
+post("m1", "q6")
+st, body = ask.answer("m1:q6", "dan", text="\u2603" * 700)
+t("words past the byte cap are refused, naming the real limit", (400, True),
+  (st, "at most %d" % bus.REPLY_MAX_BYTES in body["error"]))
+# An item's fleet names the store it is in.
+t("an answer for another fleet's store finds no ask", 404, ask.answer("m1:q6", "dan", option="a",
+                                                                     paths=[("site", STORE)], fleet="other")[0])
+t("an answer for its own fleet finds it", 200, ask.answer("m1:q6", "dan", option="a", paths=[("site", STORE)],
+                                                          fleet="site")[0])
+# Dismiss is not an ask's: today's page draws it for any action it does not know.
+post("m1", "q7")
+st, body = queue.dismiss("m1:q7", "dan")
+t("dismissing an ask is a clear 400 pointing at the answer", (400, True),
+  (st, "crew queue answer m1:q7" in body["error"]))
+t("...and nothing was answered", True, any(x["ref"] == "m1:q7" for x in ask.needs_items()))
+ask.answer("m1:q7", "dan", option="a")
+
+# Needs you survives a store it cannot read (a store newer than this crew).
+saved = (queue.host_planner.snapshot, queue._chair_home, queue._state_dir, queue._cli_json, ask.needs_items)
+queue.host_planner.snapshot = lambda *a, **k: {}
+queue._chair_home = lambda c: None
+queue._state_dir = lambda: ""
+queue._cli_json = lambda a: None
+
+
+def newer(*a, **k):
+    raise SystemExit("store.py: the store is schema 9; this crew reads up to 2 — upgrade crew")
+
+
+ask.needs_items = newer
+try:
+    snap = queue.snapshot()
+    t("a store newer than this crew is an error line, never a dead Needs you", True,
+      any(e.startswith("ask: SystemExit") for e in snap["errors"]))
+except SystemExit:
+    t("a store newer than this crew is an error line, never a dead Needs you", True, False)
+ask.needs_items = saved[4]
+queue.host_planner.snapshot, queue._chair_home, queue._state_dir, queue._cli_json = saved[:4]
+
+# crew queue's text shows an ask's option ids, the recommended one marked.
+import contextlib  # noqa: E402
+import io  # noqa: E402
+post("m1", "q8")
+queue.host_planner.snapshot = lambda *a, **k: {}
+queue._chair_home = lambda c: None
+queue._state_dir = lambda: ""
+queue._cli_json = lambda a: None
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    queue.main([])
+queue.host_planner.snapshot, queue._chair_home, queue._state_dir, queue._cli_json = saved[:4]
+t("crew queue lists an ask's options, the recommended one marked", True,
+  "options: a (recommended), b" in buf.getvalue())
+ask.answer("m1:q8", "dan", option="a")
 
 # crew queue answer: the CLI's face.
 post("m1", "q4")

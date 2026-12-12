@@ -152,7 +152,8 @@ class Handler(BaseHTTPRequestHandler):
                     status, result = 403, {"ok": False, "error": why}
                 else:
                     status, result = host_queue.answer(str(req.get("ref", "")), self.actor(),
-                                                       option=req.get("option"), text=req.get("text"))
+                                                       option=req.get("option"), text=req.get("text"),
+                                                       fleet=str(req.get("fleet") or ""))
             else:
                 status, result = 405, {"ok": False, "error": "method not allowed"}
             self.send_json(status, result)
@@ -787,7 +788,13 @@ def serve(bind, port, user, password, interval):
                                                       rerun.on_message,
                                                       merge.on_message,
                                                       ask.on_message]).start().poke)
-            # Asks accepted before a restart and not yet answered.
+            # Asks accepted before a restart and not yet answered; and
+            # bus asks (#1016) stored but never admitted (no `open` reply).
+            try:
+                from floor import store as fleet_store
+                ask.recover([("", fleet_store.store_path())])
+            except (Exception, SystemExit) as e:            # noqa: BLE001
+                print("floor: asks could not be admitted: %s: %s" % (type(e).__name__, e), file=sys.stderr)
             for kind in (rerun, merge):
                 try:
                     kind.recover()

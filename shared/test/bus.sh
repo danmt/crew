@@ -109,6 +109,10 @@ t post-json-refuses-two-values 2 "$(post_as b1 test-ping --json options='1 2' >/
 t post-json-refuses-an-empty-value 2 "$(post_as b1 test-ping --json options= >/dev/null 2>&1; echo $?)"
 t post-json-refuses-a-value-past-its-bound 2 \
   "$(post_as b1 test-ping --json options="\"$(head -c 16400 /dev/zero | tr '\0' a)\"" >/dev/null 2>&1; echo $?)"
+# The bound is in bytes: 6000 snowmen are 6000 characters but 18000 bytes.
+t post-json-bound-counts-bytes 2 \
+  "$(post_as b1 test-ping --json options="\"$(for _ in $(seq 6000); do printf '\342\230\203'; done)\"" >/dev/null 2>&1; echo $?)"
+t post-json-refuses-nan "2 2 2" "$(for v in nan '[1,NaN]' '{"a":Infinity}'; do post_as b1 test-ping --json options="$v" >/dev/null 2>&1; printf '%s ' $?; done | xargs)"
 t post-json-refuses-to-set-its-own-type 2 "$(post_as b1 test-ping --json type='"x"' >/dev/null 2>&1; echo $?)"
 t post-json-refusals-reach-nothing "$before" "$(files_in "$D/outbox/new")"
 rm -f "$D/outbox/new/"*

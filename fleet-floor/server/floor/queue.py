@@ -160,7 +160,8 @@ def snapshot():
     try:
         from floor import ask
         items.extend(ask.needs_items())
-    except Exception as e:                                  # noqa: BLE001
+    except (Exception, SystemExit) as e:                    # noqa: BLE001
+        # SystemExit: a fleet's store newer than this crew (store.connect).
         errors.append("ask: %s: %s" % (type(e).__name__, e))
     try:
         from floor import world
@@ -185,6 +186,9 @@ def approve(source, ref, actor):
 def dismiss(ref, actor):
     if ref == "service-gave-up":
         return retry_service(actor)
+    if _is_ask(ref):
+        return 400, {"ok": False, "error": "%s is an ask: it is answered, not dismissed — answer it in crew-world, "
+                                           "or with: crew queue answer %s --option <id> | --text <words>" % (ref, ref)}
     state = _state_dir()
     if not state:
         return 500, {"ok": False, "error": "the host's state directory is unreadable"}
@@ -284,10 +288,23 @@ def _journal_reject(actor, source, ref, ok, reason):
         pass
 
 
-def answer(ref, actor, option=None, text=None):
+def answer(ref, actor, option=None, text=None, fleet=None):
     """(status, body): the operator's answer to an open ask (floor/ask.py)."""
     from floor import ask
-    return ask.answer(ref, actor, option=option, text=text)
+    return ask.answer(ref, actor, option=option, text=text, fleet=fleet or None)
+
+
+def _is_ask(ref):
+    """REF names an open ask (an ask's item has no Dismiss: today's page
+    draws one for any action it does not know)."""
+    from floor import ask
+    parsed = ask.parse_ref(ref)
+    if parsed is None:
+        return False
+    try:
+        return any((a["box"], a["id"]) == parsed for a in ask.open_asks())
+    except (Exception, SystemExit):                         # noqa: BLE001
+        return False
 
 
 def pressure(hours=24):
@@ -350,6 +367,11 @@ def main(argv):
         print("Needs you: %d" % len(snap["items"]))
         for it in snap["items"]:
             print("  %-9s %-10s %-24s %s" % (it["source"], it.get("kind", ""), it.get("ref", ""), it.get("title", "")[:100]))
+            if it.get("source") == "ask":
+                q = it.get("ask") or {}
+                ids = [o.get("id") for o in q.get("options") or [] if isinstance(o, dict)]
+                print("            options: %s" % ", ".join(
+                    "%s%s" % (i, " (recommended)" if i == q.get("recommended") else "") for i in ids))
             if it.get("url"):
                 print("            %s" % it["url"])
     for e in snap["errors"]:
