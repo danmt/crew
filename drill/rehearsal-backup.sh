@@ -33,23 +33,25 @@
 #   /etc/crew/backup.drill  root's, writable by root alone, whose one line is
 #                           exactly that RESTIC_REPOSITORY: the operator's
 #                           positive statement that it is a drill repository.
+#                           crew itself checks it (backup_drill_check): drill
+#                           mode is refused without it.
 # and the repository's bucket (s3) or directory (local) must have `drill` as
 # a word of its name (crew-drill-backups, drill.crew; not nodrill-prod, not
-# an endpoint host or a path below the bucket). Without one of them the
-# leg's reading is a `skip` naming it, and the round reads INCOMPLETE. The
+# an endpoint host or a path below the bucket). The host must run no crew
+# service (no service.conf beside backup.env): its timers would back up to
+# the same bucket while the drill prunes it. Without one of them the leg's
+# reading is a `skip` naming it, and the round reads INCOMPLETE. The
 # repository URL is never printed: every line the leg prints or records has
-# it, its host-and-path and its bucket masked as <repository>. Verdicts go to
-# REHEARSAL_BACKUP_STATUS.
+# it, its host-and-path, its bucket and its endpoint host masked as
+# <repository>. Verdicts go to REHEARSAL_BACKUP_STATUS.
 #
-# REHEARSAL_BACKUP_ENV, REHEARSAL_BACKUP_MARKER, REHEARSAL_BACKUP_TMPDIR and
-# REHEARSAL_BACKUP_CLI (default /etc/crew/backup.env, /etc/crew/backup.drill,
-# /var/tmp and the tree's cli/crew) are the offline suite's knobs
-# (shared/test/drill-backup.sh).
+# REHEARSAL_BACKUP_ENV, REHEARSAL_BACKUP_TMPDIR and REHEARSAL_BACKUP_CLI
+# (default /etc/crew/backup.env, /var/tmp and the tree's cli/crew) are the
+# offline suite's knobs (shared/test/drill-backup.sh).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLI="${REHEARSAL_BACKUP_CLI:-$ROOT/cli/crew}"
 ENV_FILE="${REHEARSAL_BACKUP_ENV:-/etc/crew/backup.env}"
-MARKER="${REHEARSAL_BACKUP_MARKER:-/etc/crew/backup.drill}"
 TMPBASE="${REHEARSAL_BACKUP_TMPDIR:-/var/tmp}"
 VERDICTS=""
 # The strings no printed or recorded line may carry (filled once the
@@ -114,27 +116,27 @@ fi
 if ! sudo -n sh -c 'command -v restic' >/dev/null 2>&1; then
   skip "backup: the leg ran" "needs restic on the drill host (apt-get install restic)"; exit 0
 fi
-# The repository exactly as crew reads it: crew's own parser, as root.
-if ! REPO="$(sudo -n env CREW_BACKUP_ENV="$ENV_FILE" bash -c \
+# A crew service here would back up to this bucket on its own timers while the
+# drill prunes it: the drill host runs none.
+if sudo -n test -e "$(dirname -- "$ENV_FILE")/service.conf"; then
+  skip "backup: the leg ran" "this host runs a crew service ($(dirname -- "$ENV_FILE")/service.conf): its backups use this backup.env; drill on a host without one"; exit 0
+fi
+# The repository exactly as crew reads it, in drill mode: crew's own parser
+# and crew's own check of the backup.drill marker, as root.
+if ! REPO="$(sudo -n env CREW_BACKUP_ENV="$ENV_FILE" CREW_BACKUP_DRILL=1 bash -c \
     '. "$1" || exit 1; why="$(backup_load_env)" || { printf "%s\n" "$why"; exit 1; }; backup_load_env >/dev/null; printf "%s\n" "${BACKUP_ENV[RESTIC_REPOSITORY]}"' \
     _ "$ROOT/shared/lib/host/backup.sh" 2>&1)"; then
-  skip "backup: the leg ran" "crew refuses $ENV_FILE: $(tail -n 1 <<<"$REPO")"; exit 0
+  skip "backup: the leg ran" "crew refuses the drill configuration: $(tail -n 1 <<<"$REPO")"; exit 0
 fi
 BUCKET="$(repo_bucket "$REPO")"
+# Longest first, so a URL is masked whole before its parts are.
 MASKS=("$REPO" "${REPO#*:}")
 case "$REPO" in s3:http*://*) MASKS+=("${REPO#*://}") ;; esac
 [ -z "$BUCKET" ] || MASKS+=("$BUCKET")
-if ! sudo -n test -f "$MARKER"; then
-  skip "backup: the leg ran" "needs $MARKER naming the drill repository, root's and writable by root alone (the PR's operator steps)"; exit 0
-fi
-read -r m_owner m_mode <<<"$(sudo -n stat -c '%u %a' "$MARKER" 2>/dev/null)"
-if [ "${m_owner:-x}" != "$(sudo -n id -u)" ] || [ $(( 8#${m_mode:-777} & 8#022 )) -ne 0 ]; then
-  skip "backup: the leg ran" "$MARKER must be root's and writable by root alone (owner uid ${m_owner:-?}, mode ${m_mode:-?})"; exit 0
-fi
-named="$(sudo -n sed -n '/[^[:space:]]/{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q;}' "$MARKER")"
-if [ "$named" != "$REPO" ]; then
-  skip "backup: the leg ran" "$MARKER does not name the repository $ENV_FILE sets: it is not marked as a drill repository"; exit 0
-fi
+case "$REPO" in
+  s3:*) endpoint="${REPO#s3:}"; endpoint="${endpoint#https://}"; endpoint="${endpoint#http://}"; endpoint="${endpoint%%/*}"
+        [ "${#endpoint}" -lt 4 ] || MASKS+=("$endpoint") ;;
+esac
 if ! [[ "$BUCKET" =~ (^|[-_.])drill([-_.]|$) ]]; then
   skip "backup: the leg ran" "the repository's bucket has no 'drill' in its name (an s3 bucket or a local directory, e.g. crew-drill-backups): a real repository is never drilled"; exit 0
 fi

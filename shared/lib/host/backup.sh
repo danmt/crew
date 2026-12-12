@@ -42,6 +42,10 @@ BACKUP_TAG=crew
 # carry the tag crew-drill and the host crew-drill-<hostname>. Every real
 # verb selects --tag crew, so no real forget, restore or listing ever picks a
 # drill snapshot, and the drill's own forget touches only drill snapshots.
+# Drill mode is refused unless backup.drill, beside backup.env, names the very
+# repository backup.env sets (backup_drill_check): a stale export in a root
+# shell cannot turn a real backup into a drill one. Every drill op says DRILL
+# MODE, and its status record carries the tag.
 [ "${CREW_BACKUP_DRILL:-}" != 1 ] || BACKUP_TAG=crew-drill
 backup_host() { # the host name snapshots are taken and restored under
   if [ "${CREW_BACKUP_DRILL:-}" = 1 ]; then printf 'crew-drill-%s\n' "$(hostname)"; else hostname; fi
@@ -58,7 +62,7 @@ backup_log() { # MESSAGE — one line in the backup log; never a secret
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >>"$(backup_dir)/backup.log" 2>/dev/null || true
 }
 backup_record() { # OP OK [ERROR] [SNAPSHOT]
-  backup_py record --state "$HOST_STATE_DIR" --op "$1" --ok "$2" --error "${3:-}" --snapshot "${4:-}" || true
+  backup_py record --state "$HOST_STATE_DIR" --op "$1" --ok "$2" --error "${3:-}" --snapshot "${4:-}" --tag "$BACKUP_TAG" || true
 }
 
 # backup_private FILE — closed to everyone but its owner, who is the caller.
@@ -68,6 +72,23 @@ backup_private() {
   mode="$(stat -c %a "$1" 2>/dev/null)" || return 1
   [ "$owner" = "$(id -u)" ] || { echo "$1 belongs to uid $owner, not to $(id -un)"; return 1; }
   [ $(( 8#$mode & 8#077 )) -eq 0 ] || { echo "$1 is mode $mode: group and others must have no access (chmod 600)"; return 1; }
+}
+
+# backup_drill_check — in drill mode, the marker beside backup.env: the
+# caller's, writable by its owner alone, naming exactly the repository.
+backup_drill_marker() { printf '%s/backup.drill\n' "$(dirname -- "$(backup_env_file)")"; }
+backup_drill_check() {
+  [ "${CREW_BACKUP_DRILL:-}" = 1 ] || return 0
+  local m owner mode named
+  m="$(backup_drill_marker)"
+  [ -f "$m" ] || { echo "refused: drill mode (CREW_BACKUP_DRILL=1) needs $m naming the drill repository; unset CREW_BACKUP_DRILL for a real backup"; return 1; }
+  owner="$(stat -c %u "$m" 2>/dev/null)" || owner="?"
+  mode="$(stat -c %a "$m" 2>/dev/null)" || mode=777
+  [ "$owner" = "$(id -u)" ] || { echo "refused: drill mode: $m belongs to uid $owner, not to $(id -un)"; return 1; }
+  [ $(( 8#$mode & 8#022 )) -eq 0 ] || { echo "refused: drill mode: $m is mode $mode: only its owner may write it"; return 1; }
+  named="$(sed -n '/[^[:space:]]/{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q;}' "$m")"
+  [ "$named" = "${BACKUP_ENV[RESTIC_REPOSITORY]}" ] ||
+    { echo "refused: drill mode: $m does not name the repository $(backup_env_file) sets"; return 1; }
 }
 
 # backup_load_env — read the configuration into BACKUP_ENV, or say why not.
@@ -95,6 +116,7 @@ backup_load_env() {
   [ -f "${BACKUP_ENV[RESTIC_PASSWORD_FILE]}" ] ||
     { echo "not configured: the password file ${BACKUP_ENV[RESTIC_PASSWORD_FILE]} is missing"; return 1; }
   why="$(backup_private "${BACKUP_ENV[RESTIC_PASSWORD_FILE]}")" || { echo "refused: $why"; return 1; }
+  backup_drill_check || return 1
   command -v restic >/dev/null 2>&1 || { echo "restic is not installed (apt-get install restic)"; return 1; }
   return 0
 }
@@ -157,6 +179,7 @@ backup_begin() {
   fi
   # backup_load_env ran in a subshell for its message; load it here for real.
   backup_load_env >/dev/null
+  [ "${CREW_BACKUP_DRILL:-}" != 1 ] || echo "backup: DRILL MODE — snapshots tagged $BACKUP_TAG under the host $(backup_host) ($(backup_drill_marker))"
 }
 
 backup_fail() { # OP WHY — record, log, say, exit 1

@@ -1356,6 +1356,10 @@ restore, `prune` and `check` against a real drill bucket and records the
 outcome in the drill record. Its snapshots are tagged `crew-drill` under the
 host `crew-drill-<hostname>` (`CREW_BACKUP_DRILL=1`), so this host's `prune`,
 `restore` and `snapshots`, which all select `--tag crew`, never touch one.
+Drill mode is refused unless `backup.drill`, beside `backup.env`, is the
+caller's, writable by its owner alone, and names exactly the repository
+`backup.env` sets. Every drill op prints `DRILL MODE`, and `status.json`
+records each op's tag.
 
 **Restoring a host for real.** Set up `/etc/crew/backup.env` and the password
 file on the new host as above. Stop the service: `systemctl stop 'crew-*.timer' crew-floor.service`. A replacement

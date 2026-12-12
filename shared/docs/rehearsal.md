@@ -1038,10 +1038,12 @@ drill snapshot, and the leg's `prune` forgets only drill snapshots.
   `/etc/crew/backup.drill`, root's and writable by root alone, whose one line
   is exactly the `RESTIC_REPOSITORY` crew reads from `backup.env` (by crew's
   own parser, so `export`, quotes and a later line count as crew counts
-  them). The repository's bucket (s3) or directory (local) must also have
+  them). crew checks the marker itself: drill mode is refused without it. The repository's bucket (s3) or directory (local) must also have
   `drill` as a word of its name (`crew-drill-backups`; not `nodrill-prod`, not
   the endpoint host, not a path below the bucket); other backends are not
-  drilled. Without one of them its reading is a skip naming it and the row is
+  drilled. The host must run no crew service (no `service.conf` beside
+  `backup.env`): its timers would back up to the same bucket while the drill
+  prunes it. Without one of them its reading is a skip naming it and the row is
   INCOMPLETE. `--fast` keeps it.
 - **Reads**, in order: `sudo crew backup run` exits 0 and names a snapshot;
   `sudo crew backup restore --to "$(sudo mktemp -d /var/tmp/crew-restore.XXXXXX)" --snapshot <it>`
@@ -1056,8 +1058,9 @@ drill snapshot, and the leg's `prune` forgets only drill snapshots.
 - **Produces** the `backup` row: `ok (a snapshot to the drill bucket, restored
   and verified …)`, `FAIL (…)`, `INCOMPLETE (leg skipped a reading: …)`, or
   `skip (--no-backup-drill)`. The row is the outcome in the drill record. The
-  repository URL, its host-and-path and its bucket are masked as
-  `<repository>` in every line the leg prints or records.
+  repository URL, its host-and-path, its bucket and its endpoint host (when
+  four characters or more) are masked as `<repository>` in every line the leg
+  prints or records.
 - **Teardown:** the scratch host and the restore dir are always removed. The
   snapshot stays in the drill bucket. Each round's `prune` (`forget --tag
   crew-drill --group-by host,tags`) keeps 7 daily, 4 weekly and 6 monthly of

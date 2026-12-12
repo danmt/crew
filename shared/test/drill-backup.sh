@@ -4,8 +4,11 @@
 # drill/rehearsal-backup.sh is driven with the real cli/crew against stubs that
 # log every call: sudo (passwordless unless SUDO_RC says otherwise; runs the
 # command as this user, so crew's ownership checks hold for the fixture's
-# backup.env and the leg's for its backup.drill marker) and restic (snapshots
-# as directory copies under a local "bucket", told to fail or damage by env).
+# backup.env and its backup.drill marker) and restic (snapshots as directory
+# copies under a local "bucket" or under STUB_S3_ROOT for an s3 one, told to
+# fail or damage by env; any other repository it refuses, so a guard that
+# lets one through fails here and never writes into the checkout). The leg
+# runs from $TMP for the same reason.
 # The grading cases swap cli/crew for a fake that prints the lines a case
 # needs. No real host, no real bucket, no root. Each case reads the leg's
 # verdict lines, what it asked restic for, and what it left behind.
@@ -44,10 +47,27 @@ cat >"$BIN/restic" <<'EOF'
 # A stub restic: snapshots are directory copies under $RESTIC_REPOSITORY's path.
 set -u
 echo "restic $*" >>"$LOG"
-repo="${RESTIC_REPOSITORY#*:}"
+# Only an absolute local path, or an s3 URL kept under STUB_S3_ROOT: never a
+# path relative to wherever the stub happens to run.
+case "$RESTIC_REPOSITORY" in
+  local:/*) repo="${RESTIC_REPOSITORY#local:}" ;;
+  s3:https://*) [ -n "${STUB_S3_ROOT:-}" ] || { echo "stub restic: no STUB_S3_ROOT" >&2; exit 1; }
+                repo="$STUB_S3_ROOT/${RESTIC_REPOSITORY#s3:https://}" ;;
+  *) echo "stub restic: refuses repository $RESTIC_REPOSITORY: not an absolute local path" >&2; exit 1 ;;
+esac
+case "$repo" in /*) ;; *) echo "stub restic: refuses a relative repository" >&2; exit 1 ;; esac
 [ -r "${RESTIC_PASSWORD_FILE:-/nonexistent}" ] || { echo "Fatal: no password" >&2; exit 1; }
 sub="$1"; shift
-case " ${STUB_FAIL:-} " in *" $sub "*) echo "Fatal: $sub refused at $RESTIC_REPOSITORY for key ${AWS_SECRET_ACCESS_KEY:-}" >&2; exit 1 ;; esac
+# A refusal names the repository the ways restic and S3 do: the URL, the
+# https URL of an object, the host-and-path, and the virtual-hosted bucket.
+case " ${STUB_FAIL:-} " in *" $sub "*)
+  hp="${RESTIC_REPOSITORY#s3:https://}"; h="${hp%%/*}"; b="${hp#*/}"; b="${b%%/*}"
+  case "$RESTIC_REPOSITORY" in
+    s3:*) echo "Fatal: $sub refused at $RESTIC_REPOSITORY: Head \"https://$hp/config\": 403 Forbidden; via $hp; bucket $b.$h; key ${AWS_SECRET_ACCESS_KEY:-}" >&2 ;;
+    *) echo "Fatal: $sub refused at $RESTIC_REPOSITORY for key ${AWS_SECRET_ACCESS_KEY:-}" >&2 ;;
+  esac
+  exit 1 ;;
+esac
 case "$sub" in
   cat) [ -f "$repo/config" ] || { echo "Fatal: repository does not exist" >&2; exit 10; } ;;
   init) mkdir -p "$repo/snapshots" && echo stub >"$repo/config" && echo "created restic repository" ;;
@@ -71,7 +91,15 @@ case "$sub" in
   *) echo "stub restic: unknown $sub" >&2; exit 1 ;;
 esac
 EOF
-chmod +x "$BIN/sudo" "$BIN/restic"
+# stat: FAKE_MARKER_UID answers another owner for the backup.drill marker.
+REAL_STAT="$(command -v stat)"; export REAL_STAT
+cat >"$BIN/stat" <<'EOF'
+#!/usr/bin/env bash
+if [ -n "${FAKE_MARKER_UID:-}" ] && [ "$1 $2" = "-c %u" ] && [ "${3##*/}" = backup.drill ]; then echo "$FAKE_MARKER_UID"; exit 0; fi
+exec "$REAL_STAT" "$@"
+EOF
+chmod +x "$BIN/sudo" "$BIN/restic" "$BIN/stat"
+export STUB_S3_ROOT="$TMP/s3"
 
 # The operator's configuration, as the PR's operator steps write it (here the
 # caller's own, mode 600, as crew requires of root's on the real host).
@@ -94,8 +122,8 @@ writemarker() { printf '%s\n' "$1" >"$ETCF/backup.drill"; chmod 644 "$ETCF/backu
 leg() {
   : >"$LOG"; STATUS="$TMP/status"; : >"$STATUS"
   rm -rf "$TMP/scratch"; mkdir -p "$TMP/scratch"
-  OUT="$(PATH="$BIN:$PATH" REHEARSAL_BACKUP_ENV="$ETCF/backup.env" REHEARSAL_BACKUP_TMPDIR="$TMP/scratch" \
-    REHEARSAL_BACKUP_MARKER="$ETCF/backup.drill" REHEARSAL_BACKUP_STATUS="$STATUS" bash "$LEG" 2>&1)"
+  OUT="$(cd "$TMP" && PATH="$BIN:$PATH" REHEARSAL_BACKUP_ENV="$ETCF/backup.env" REHEARSAL_BACKUP_TMPDIR="$TMP/scratch" \
+    REHEARSAL_BACKUP_STATUS="$STATUS" bash "$LEG" 2>&1)"
   RC=$?
 }
 restic_subs() { sed -n 's/^restic \([a-z]*\).*/\1/p' "$LOG" | paste -sd' ' -; }
@@ -223,7 +251,7 @@ t backup-leg-reads-the-repository-as-crew-does 1 "$(grep -c "^$NOT_DRILL" "$STAT
 t backup-leg-reads-the-repository-as-crew-does-runs-nothing "" "$(restic_subs)"
 writeenv "local:$BUCKET" "  export RESTIC_REPOSITORY='s3:https://fsn1.your-objectstorage.com/crew-prod/crew'"
 leg
-t backup-leg-a-marker-naming-the-shadowed-line-is-refused 1 "$(grep -c "^skip backup: the leg ran — $ETCF/backup.drill does not name the repository" "$STATUS")"
+t backup-leg-a-marker-naming-the-shadowed-line-is-refused 1 "$(grep -c "^skip backup: the leg ran — crew refuses the drill configuration: refused: drill mode: $ETCF/backup.drill does not name the repository" "$STATUS")"
 t backup-leg-...prints-no-repository 0 "$(grep -cE 'crew-prod|bucket-drill' <<<"$OUT"; true)"
 # ...and crew's quoting and `export ` are read, not refused: the same drill repository, spelled so.
 writeenv "local:$TMP/elsewhere" "  export RESTIC_REPOSITORY=\"local:$BUCKET\""
@@ -234,14 +262,41 @@ t backup-leg-a-quoted-exported-drill-line-runs 0 "$(grep -c '^skip\|^FAIL' "$STA
 writeenv "local:$BUCKET"
 rm -f "$ETCF/backup.drill"
 leg
-t backup-leg-no-marker-skips 1 "$(grep -c "^skip backup: the leg ran — needs $ETCF/backup.drill naming the drill repository" "$STATUS")"
+t backup-leg-no-marker-skips 1 "$(grep -c "^skip backup: the leg ran — crew refuses the drill configuration: refused: drill mode (CREW_BACKUP_DRILL=1) needs $ETCF/backup.drill naming the drill repository" "$STATUS")"
 t backup-leg-no-marker-calls-no-restic "" "$(restic_subs)"
 writemarker "local:$TMP/another-drill"
 leg
-t backup-leg-a-marker-for-another-repository-skips 1 "$(grep -c "^skip backup: the leg ran — $ETCF/backup.drill does not name the repository" "$STATUS")"
+t backup-leg-a-marker-for-another-repository-skips 1 "$(grep -c "^skip backup: the leg ran — crew refuses the drill configuration: refused: drill mode: $ETCF/backup.drill does not name the repository" "$STATUS")"
 writemarker "local:$BUCKET"; chmod 666 "$ETCF/backup.drill"
 leg
-t backup-leg-a-marker-others-can-write-skips 1 "$(grep -c "^skip backup: the leg ran — $ETCF/backup.drill must be root's and writable by root alone" "$STATUS")"
+t backup-leg-a-marker-others-can-write-skips 1 "$(grep -c "^skip backup: the leg ran — crew refuses the drill configuration: refused: drill mode: $ETCF/backup.drill is mode 666: only its owner may write it" "$STATUS")"
+writeenv "local:$BUCKET"
+FAKE_MARKER_UID=4242 leg
+t backup-leg-a-marker-another-user-owns-skips 1 "$(grep -c "^skip backup: the leg ran — crew refuses the drill configuration: refused: drill mode: $ETCF/backup.drill belongs to uid 4242, not to $(id -un)" "$STATUS")"
+t backup-leg-a-marker-another-user-owns-calls-no-restic "" "$(restic_subs)"
+# A host that runs a crew service: its timers would back up to the same bucket.
+: >"$ETCF/service.conf"
+leg
+t backup-leg-a-crew-service-host-skips 1 "$(grep -c "^skip backup: the leg ran — this host runs a crew service ($ETCF/service.conf)" "$STATUS")"
+t backup-leg-a-crew-service-host-calls-no-restic "" "$(restic_subs)"
+rm -f "$ETCF/service.conf"
+
+# --- an s3 drill bucket: the branch a real drill takes ----------------------------------
+S3H="objects.example.test"; S3B="crew-drill-backups"
+writeenv "s3:https://$S3H/$S3B/crew"
+leg
+t backup-leg-s3-green 0 "$(grep -c '^FAIL\|^skip' "$STATUS"; true)"
+t backup-leg-s3-every-reading-ok 15 "$(grep -c '^ok ' "$STATUS")"
+t backup-leg-s3-snapshot-reached-the-bucket 1 "$(find "$STUB_S3_ROOT/$S3H/$S3B/crew/snapshots" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
+STUB_FAIL=backup leg
+t backup-leg-s3-failed-run-is-red 1 "$(grep -c '^FAIL backup: run snapshots the scratch host to the drill bucket' "$STATUS")"
+# Each way restic names it is masked whole: the URL, an object's https URL, the
+# host-and-path, the bucket and the endpoint host.
+S3_MASKED='Fatal: backup refused at <repository>: Head "<repository>/config": 403 Forbidden; via <repository>; bucket <repository>.<repository>; key ***'
+t backup-leg-s3-failure-printed-masked-in-the-dump-and-the-fail-line 2 "$(grep -cF "$S3_MASKED" <<<"$OUT")"
+t backup-leg-s3-failure-recorded-masked 1 "$(grep -cF "$S3_MASKED" "$STATUS")"
+t backup-leg-s3-no-bucket-host-or-url-printed 0 "$(grep -cE "$S3B|$S3H|https://" <<<"$OUT"; true)"
+t backup-leg-s3-no-bucket-host-or-url-recorded 0 "$(grep -cE "$S3B|$S3H|https://" "$STATUS"; true)"
 writeenv "local:$BUCKET"
 NO_RESTIC=1 leg
 t backup-leg-no-restic-skips 1 "$(grep -c '^skip backup: the leg ran — needs restic on the drill host' "$STATUS")"

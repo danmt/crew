@@ -431,9 +431,31 @@ t backup-restore-host-flag-verifies 1 "$(grep -c '^backup: verified' <<<"$OUT")"
 # picks one, and the drill's forget touches only its own. Its own state dir,
 # as the drill leg's scratch host has.
 DSTATE="$TMP/drill-state"
+# Drill mode on its own is refused: backup.drill, beside backup.env, must name
+# its repository, so a stale CREW_BACKUP_DRILL in a root shell cannot turn the
+# host's real backup into a drill one (#991 review).
+: >"$TMP/restic-argv"
+CREW_BACKUP_DRILL=1 capture backup run
+t backup-drill-without-a-marker-is-1 1 "$RC"
+t backup-drill-without-a-marker-says-so 1 "$(grep -c "refused: drill mode (CREW_BACKUP_DRILL=1) needs $ETC/backup.drill naming the drill repository; unset CREW_BACKUP_DRILL for a real backup" <<<"$OUT")"
+t backup-drill-without-a-marker-calls-no-restic 0 "$(grep -c . "$TMP/restic-argv" || true)"
+t backup-drill-without-a-marker-records-the-failure false "$(status_field .run.ok)"
+printf 'local:/elsewhere-drill\n' >"$ETC/backup.drill"; chmod 644 "$ETC/backup.drill"
+CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$DSTATE" capture backup run
+t backup-drill-marker-for-another-repository-is-refused 1 "$(grep -c "refused: drill mode: $ETC/backup.drill does not name the repository $ETC/backup.env sets" <<<"$OUT")"
+printf '  %s  \n' "$TMP/repo" >"$ETC/backup.drill"; chmod 664 "$ETC/backup.drill"
+CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$DSTATE" capture backup run
+t backup-drill-marker-others-can-write-is-refused 1 "$(grep -c "refused: drill mode: $ETC/backup.drill is mode 664: only its owner may write it" <<<"$OUT")"
+t backup-drill-refusals-call-no-restic 0 "$(grep -c . "$TMP/restic-argv" || true)"
+chmod 644 "$ETC/backup.drill"
+# The real run after the refusals, so the host's status reads as it did.
+capture backup run
+t backup-run-records-its-tag crew "$(status_field .run.tag)"
 : >"$TMP/restic-argv"
 CREW_BACKUP_DRILL=1 CREW_HOST_STATE_DIR="$DSTATE" capture backup run
 t backup-drill-run-is-0 0 "$RC"
+t backup-drill-run-says-drill-mode 1 "$(grep -c "^backup: DRILL MODE — snapshots tagged crew-drill under the host crew-drill-$(hostname) ($ETC/backup.drill)$" <<<"$OUT")"
+t backup-drill-run-records-its-tag crew-drill "$(jq -r .run.tag "$DSTATE/backup/status.json")"
 t backup-drill-run-tags-crew-drill-under-its-own-host 1 \
   "$(grep -c "^backup --tag crew-drill --host crew-drill-$(hostname) --json \.$" "$TMP/restic-argv")"
 DRILL_SNAP="$(sed -nE 's/^backup: snapshot ([0-9a-f]{8}) — .*/\1/p' <<<"$OUT")"

@@ -6,7 +6,7 @@ it needs around restic, stdlib only:
 
     backup.py stage   --stage <dir> --tree fleets=<dir> --tree state=<dir> [--file host/<name>=<path> ...]
     backup.py verify  --root <dir> [--live fleets=<dir> --live state=<dir>]
-    backup.py record  --state <dir> --op run|prune|check|restore --ok 0|1 [--error <text>] [--snapshot <id>]
+    backup.py record  --state <dir> --op run|prune|check|restore --ok 0|1 [--error <text>] [--snapshot <id>] [--tag <tag>]
     backup.py status  --state <dir> [--json]
 
 STAGE builds the tree restic snapshots. Every SQLite database (found by its
@@ -250,12 +250,16 @@ def load_status(state_dir):
         return None
 
 
-def record(state_dir, op, ok, error="", snapshot="", now=None):
+def record(state_dir, op, ok, error="", snapshot="", now=None, tag=""):
     now = now or time.time()
     st = load_status(state_dir) or {}
     entry = {"at": _iso(now), "ok": bool(ok), "error": "" if ok else (error or "failed")[:300]}
     if snapshot:
         entry["snapshot"] = snapshot
+    # The snapshot tag the op ran under: crew, or crew-drill for the release
+    # drill's (#991), so a record says which kind of backup it was.
+    if tag:
+        entry["tag"] = tag
     st[op] = entry
     if op == "run" and ok:
         st.setdefault("first_success", entry["at"])
@@ -392,7 +396,8 @@ def main(argv):
         state, op = _opt(rest, "--state"), _opt(rest, "--op")
         if not state or op not in OPS:
             raise SystemExit("backup.py record: --state and --op run|prune|check|restore are required")
-        record(state, op, _opt(rest, "--ok") == "1", _opt(rest, "--error"), _opt(rest, "--snapshot"))
+        record(state, op, _opt(rest, "--ok") == "1", _opt(rest, "--error"), _opt(rest, "--snapshot"),
+               tag=_opt(rest, "--tag"))
         return 0
     if verb == "status":
         state = _opt(rest, "--state")
