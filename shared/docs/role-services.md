@@ -358,9 +358,206 @@ how each is met:
 **It is off until a host opts in.** The service streams run only in the floor
 of the fleet whose `fleet.conf` sets `MECHANIC_SERVICE_BOX=<box>` (the
 mechanic's chair fleet). Unset, nothing in this section runs, and the
-mechanic box answers diagnoses as before. Waking the service from the host
-tick, staging into it, installing `/opt/crew` in the box, and setting the
-switch (`crew mechanic init --service`) are part 2's PR B.
+mechanic box answers diagnoses as before.
+
+## Running the mechanic as a service (part 2, PR B)
+
+The host's half lives in `shared/lib/host/mechsvc.sh`, and the operator's
+steps are three `crew mechanic` verbs. It stays opt-in per host. The default
+flips only once the drill's numbers are recorded on #994.
+
+**`crew mechanic init --service [--box <b>]`** (default box `crew-host`)
+sets the service up on a host whose mechanic chair exists. A chair that does
+not exist yet is made first, with the same options as a plain `init`. In
+order:
+
+1. **It refuses before anything runs in a box** when any of these holds:
+   - the member's agent has no verified restricted call (only claude has
+     one today);
+   - box is older than 0.11.0 (`box exec --user`);
+   - `--box` names a box on any fleet's roster (the mechanic's own, a
+     project member, another chair);
+   - `--box` names a box that exists but that crew did not mint for the
+     service. Root installs into the box and the service's login lives
+     there, so only a box crew made for this is used;
+   - the tick's systemd unit (`<prefix>-tick.service`) is loaded and is
+     not `KillMode=process`. Under a oneshot's default kill mode, systemd
+     kills everything the tick started when it ends, the wake included.
+     The refusal names the fix: `sudo crew service setup`. A host with no
+     such unit (ticks from cron) kills nothing and passes.
+2. **It mints the box when it is absent.** The box gets the agent's tenant,
+   2 CPU, 4 GiB of memory and 20 GiB of disk (`box_mint_fresh`, as the drill
+   does). The mint is recorded in `<mechanic fleet>/service/minted`, and a
+   later run (an upgrade) uses only a box recorded there. A stopped box is
+   started.
+3. **It installs crew's files at `/opt/crew` through the root door**
+   (`box root`, the script on stdin).
+   - Every folder above the tree (`/`, `/usr`, `/usr/local`,
+     `/usr/local/bin`) must be root's and not group- or other-writable;
+     otherwise nothing is installed.
+   - The files ship as a tar: the wake, the role's server, the floor's
+     watcher, the root helper, `services.sh`, the agent profiles, the
+     prompt and `VERSION`. Nothing else of crew's is copied.
+   - The tar is extracted into `/opt/crew.new` with no owner or mode of its
+     own, then made `root:root` and `go-w`. Two renames swap it in: the
+     old tree moves to `/opt/crew.old`, then the new one to `/opt/crew`.
+     Between them there is a moment with no `/opt/crew`; a wake that starts
+     then fails and is woken again on the next pass.
+4. **It puts the agent's CLI on the system PATH.** The tenant's
+   `~/.local/bin/claude` becomes `/usr/local/bin/claude`, root's, mode
+   0755. Two safeguards apply:
+   - It is used only if it resolves to a regular file inside the tenant's
+     home that the tenant owns and that has no other name (no hard link).
+     A link that leads anywhere else refuses the install.
+   - It is read as the tenant (`runuser -u claude -- cat`), never as root.
+     A link swapped in after the checks can only read what the tenant
+     could already read.
+5. **It provisions the service user and folder and stages the agent's
+   name.** It uses `shared/bin/crew-service-root.sh`, root's helper in the
+   box, which does only `provision` and `stage` (both from `services.sh`).
+6. **It sends the login.** The mechanic member's own `agent:` pool entry
+   goes over stdin into the folder's `credential`. Its kind must be the one
+   the wake exports: claude's `oauth-token`. If the mechanic box exists, it
+   answers diagnoses today. Without a login that is assigned, of that kind
+   and staged, init stops here, the switch stays unset, and the box keeps
+   answering. (A chair made by this same command has no box yet. It gets
+   the switch, and the tick sends the login once one is assigned.)
+7. **Only then does it set the switch,** `MECHANIC_SERVICE_BOX=<box>` in the
+   mechanic fleet's `fleet.conf`. An install that fails leaves the switch as
+   it was.
+8. **It stands the mechanic box down.** A running box is staged its fleet
+   definition, which now carries the switch. Its own `duty_mechanic` stands
+   down while that is set (no session). The box is then drained to the
+   store and stopped. A box in the middle of a run is left to finish, and
+   the tick stops it once it is idle.
+
+**Restart the floor afterwards** (`systemctl restart crew-floor.service`).
+The mechanic fleet's floor reads the switch when it starts, and only then
+collects the service's outbox.
+
+**Each tick, while the switch is set:**
+
+- **The mechanic box is never woken and never a candidate.** A mechanic box
+  found up (started by hand) is staged the switch, then drained and stopped
+  once no duty holds its lock. A chair's box is otherwise never stopped for
+  idleness.
+- **When both mechanics answered one diagnosis,** with an App remedy line
+  and a mechanic box's line both present, `remedy_pass` decides like this:
+  - **A person approved after the newest answer:** that answer runs.
+    The issue must still carry `approved`, and its last `approved` label
+    event must be newer than the newest of the two lines. Each side's line
+    is its last in the thread; editing an older comment never makes its
+    line the action. The time compared with the approval is the newest
+    creation or edit of any answer comment, so an edit after the approval
+    makes it stale. A line holding a tab or another control character is
+    never an action. If the label
+    events cannot be read, the issue is left as it is for that tick and
+    nothing is written.
+  - **Otherwise, an issue already labelled `ambiguous` waits for a
+    person.** Only an approval as above, with both answers read, releases
+    it. The switch coming on later does not. Neither does an approval when
+    one of the two answers is no longer read (the App unconfigured, a
+    login unread, a comment deleted): what the person approved (the newest
+    of two) cannot be told, so it waits, whatever the approval. A person
+    who removes the `ambiguous` label has the usual rules apply. If it still carries `approved` (taking it off failed, or an
+    answer came after the approval), the host takes `approved` off again.
+  - **Otherwise, the switch is set and the App's line is the newer:** the
+    App's line runs, and the outcome says the box's line was set aside.
+  - **Otherwise the issue is ambiguous**, because the box's line is the
+    newer or the service is off. The host says so once on the issue,
+    naming the newest answer, labels it `ambiguous` and takes `approved`
+    off. Needs you then lists it under propose and ring1 alike
+    (`floor/queue.py`). Approving it there runs the newest answer;
+    rejecting it closes it.
+
+  This rule keeps an App remedy that a person rejected before turning the
+  service off from running later, after the box answers.
+- **The host pass (`mechsvc_pass`, after the sentinel's pass and before
+  `remedy_pass`) does the rest:**
+  - It reads the home's open diagnoses: labelled `needs-action`, not
+    `remedied`.
+  - It writes the host's own copy (`<mechanic fleet>/service/mechanic-staged.json`,
+    0600) first, then stages the same JSON into the folder through the root
+    helper. The JSON holds the home, the project boxes (never the chairs)
+    and each diagnosis's number, title and body.
+  - It sends the login again only when the box does not hold its current
+    value. The digest is kept per box and forgotten at each install.
+  - It wakes the mechanic in the background, run directly, as root in the
+    box, into the role's user, from a clean environment:
+
+    ```
+    box exec <box> -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+      /usr/sbin/runuser -u crew-svc-mechanic-host -- \
+      /opt/crew/shared/bin/crew-service-wake.sh mechanic host --autonomy <propose|ring1>
+    ```
+
+    The background wake closes every descriptor the tick holds (the host
+    maintenance lock among them) before it starts. It runs under a watcher
+    whose pid the tick records before it goes on. The tick's unit is
+    `KillMode=process`, so the wake outlives the tick that started it.
+- **It wakes once per set of diagnoses** (their numbers and `updatedAt`),
+  never while a wake runs, and never on a home it could not read. A set
+  counts as handed only when its wake ends 0: the watcher writes
+  `woken.digest` and `last-wake.rc`.
+- **A wake that fails is retried with backoff.** A failed wake can cost a
+  whole session on the subscription (a timeout is 15 minutes), so it is
+  never retried every tick or forever:
+  - Failures are counted **in a row, for the service**
+    (`service/wake.failures`), whatever diagnoses each wake was handed. The
+    sentinel updates its diagnoses in place, so a count per set would buy
+    every update a fresh run of sessions.
+  - The waits after the 1st to 4th failure are 5 minutes, 15 minutes, 1
+    hour and 4 hours. After the 5th failure the host gives up: NO MECHANIC
+    ANSWERS.
+  - The give-up shows in the tick, in `crew mechanic service` and in Needs
+    you (`service/gave-up`). Dismissing it there runs
+    `crew mechanic service retry`.
+  - Only a wake that ends 0 clears the count (and a give-up) on its own.
+    A person clears it with `crew mechanic service retry`,
+    `crew mechanic init --service` or `crew mechanic service off`. If the
+    lock cannot be had, these say so, naming it, and fail.
+  - Every write of the count and the give-up holds
+    `service/.failures.lock`. The tick writes a give-up only if the count
+    still calls for one under that lock, so a retry that lands while a
+    tick decides is not undone.
+- **While the tick's unit has the wrong kill mode, the mechanic box
+  answers.** Each tick checks `KillMode` again. While it is not `process`,
+  the service is not woken and the tick says what to run.
+  - The box path resumes as if the switch were unset: the box is woken and
+    is a candidate, and a stopped box is started on a diagnosis.
+  - Every staging of the box (its start, its wake, and at once when it is
+    up) ends its `fleet.conf` with `MECHANIC_SERVICE_BOX=`, so its own
+    duty answers rather than standing down.
+  - An up box is re-staged once, and only while on duty. The tick marks it
+    with `service/restaged.<box>`, and the marks go once the kill mode is
+    right again or the service is off.
+  - `retire` is refused.
+- **The service's box is started when it is down,** like any member.
+- **The remedies come back through PR A:** the floor posts them as the App,
+  and `remedy_pass` runs them once approved.
+
+**`crew mechanic retire`** drains each mechanic box to the store and stops
+it (init has usually done so already), then records the box as retired. It
+is refused unless the switch is set, so the host never ends up with no
+mechanic. If a box cannot be stopped (mid-run, a failed drain or stop), it
+says NOT retired, records nothing and exits 1; re-run it. Nothing is
+removed: the roster line, the store and the box stay.
+
+**The way back is `crew mechanic service off`.** It unsets the switch.
+From the next tick the mechanic box is a chair candidate again, started on
+the next diagnosis, a retired box included. Restart the floor so the
+mechanic fleet stops collecting the service. The service's box, tree and
+user stay, and `crew mechanic init --service` turns the service back on.
+`crew mechanic service` says where it stands, and `crew mechanic service
+retry` clears failed wakes and a give-up.
+
+**Upgrades are manual** while upgrade convergence is off (crew#1001). After
+crew is upgraded on the host, re-run `crew mechanic init --service`. It
+installs the tree again, whole (built beside the old one, then swapped in
+by two renames), refreshes the system CLI from the tenant's copy, and sends
+the login again. The service runs from
+`/opt/crew`, never from the host's crew, so until that re-run it runs the
+version it was installed with.
 
 ## Measured: before and after
 

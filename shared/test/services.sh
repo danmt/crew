@@ -499,6 +499,28 @@ else
   echo "SKIP services: staging refuses a folder that is not root's — no user and mount namespace here"
 fi
 
+# The root helper the host runs in the box (crew-service-root.sh): root only,
+# and only the two things it does, each services.sh's own checks. Its PATH is
+# its own (no stub reaches it), so what runs as root here is a user
+# namespace's root, and only the refusals are driven.
+ROOTH="$SHARED/bin/crew-service-root.sh"
+OUT="$("$ROOTH" stage mechanic host agent </dev/null 2>&1)"; RC=$?
+t "root helper: refuses anyone but root" "1 crew-service-root: runs as root only (the host's root door into the box)" "$RC $OUT"
+if unshare -r true 2>/dev/null; then
+  rh() { unshare -r env CREW_SERVICES_DIR="$TMP/rh" "$ROOTH" "$@" </dev/null >/dev/null 2>&1; echo $?; }
+  t "root helper: no command is usage" 2 "$(rh)"
+  t "root helper: an unknown command is usage" 2 "$(rh wake mechanic host)"
+  t "root helper: provision takes a role and a fleet" 2 "$(rh provision mechanic)"
+  t "root helper: stage takes a role, a fleet and a file" 2 "$(rh stage mechanic host)"
+  t "root helper: stages only the engine's own files" 2 "$(rh stage mechanic host ../../etc/passwd)"
+  t "root helper: a fleet that is no name is refused" 2 "$(rh provision mechanic ../etc)"
+  t "root helper: a role that is no service is refused" 2 "$(rh stage triage host agent)"
+else
+  echo "SKIP root helper: usage as root — no user namespace here"
+fi
+t "root helper: runs as bash -p, not through a shell's environment" '#!/bin/bash -p' "$(head -1 "$ROOTH")"
+t "root helper: sets its own PATH" 1 "$(grep -cx 'PATH=/usr/sbin:/usr/bin:/sbin:/bin' "$ROOTH")"
+
 # --- 4. the drill removes only a box it made ----------------------------------------
 # drill/mechanic-service.sh against a stub `box`, as uid 0 in a user namespace
 # (the drill refuses anyone but root). The stub answers `list --json` from

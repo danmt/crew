@@ -37,9 +37,9 @@ mkdir -p "$XDG_CONFIG_HOME"
   # remedy_line keeps its own pipefail: called from a shell without it, a
   # comment it cannot decode still fails the read. What it printed is only
   # the older action (which remedy_pass then drops, the read having failed).
-  remedy_gh() { printf 'mech-bot\tUser\t%s\n' "$(printf 'crew-action: drain b1' | base64 -w0)"
-                printf 'mech-bot\tUser\t!!not-base64!!\n'; }
-  t remedy-line-fails-on-an-undecodable-comment-without-a-callers-pipefail "1 [crew-action: drain b1]" \
+  remedy_gh() { printf 'mech-bot\tUser\t2026-12-04T09:00:00Z\t%s\n' "$(printf 'crew-action: drain b1' | base64 -w0)"
+                printf 'mech-bot\tUser\t2026-12-04T09:01:00Z\t!!not-base64!!\n'; }
+  t remedy-line-fails-on-an-undecodable-comment-without-a-callers-pipefail "1 [one	box	crew-action: drain b1	2026-12-04T09:00:00Z]" \
     "$(set +o pipefail; out="$(remedy_line o/m 1 "box mech-bot")"; echo "$? [$out]")"
   unset -f remedy_gh
 
@@ -183,24 +183,41 @@ EOF
 chmod +x "$SHIM/box"
 cat >"$SHIM/gh" <<'EOF'
 #!/usr/bin/env bash
-repo=""; prev=""; for a in "$@"; do [ "$prev" = -R ] && repo="$a"; prev="$a"; done
+repo=""; jqx=""; prev=""; for a in "$@"; do [ "$prev" = -R ] && repo="$a"; [ "$prev" = --jq ] && jqx="$a"; prev="$a"; done
 f="$HS_STATE/board.$(printf '%s' "$repo" | tr '/' '_')"
 case "$*" in
   *"issue list -R o/mech"*"--label remedied"*) printf '%s\n' "${HS_REMEDY_ROWS:-}"; exit 0 ;;
-  # Every page, as login<TAB>base64(body): the sentinel's diagnosis, the
-  # mechanic's (or the App's) action, then whatever a stranger wrote last.
-  # Every page, as login<TAB>type<TAB>base64(body): the sentinel's diagnosis,
-  # the mechanic's (or the App's) action, then whatever a stranger wrote last.
-  # HS_REMEDY_READ_FAIL: the second page fails after the first was printed.
+  # The issue's comments, as GitHub gives them, through the host's own --jq.
+  # Each comment with its time: 10:00 (the sentinel's diagnosis), :01
+  # (BEFORE), :02 (the main one), :03 (STRANGER), :04 (ALSO). A comment's
+  # updated_at is its created_at unless edited: HS_REMEDY_BEFORE_EDITED,
+  # HS_REMEDY_ALSO_EDITED.
+  # HS_REMEDY_READ_FAIL: the second page fails after the first was printed;
+  # HS_REMEDY_B64_BAD: a body that does not decode (raw, past the --jq).
   "api --paginate repos/o/mech/issues/"*"/comments"*"--jq"*)
-    printf 'sent-bot\tUser\t%s\n' "$(printf 'diagnosis follows' | base64 -w0)"
-    [ -z "${HS_REMEDY_B64_BAD:-}" ] || { printf 'mech-bot\tUser\t!!not-base64!!\n'; exit 0; }
-    [ -z "${HS_REMEDY_READ_FAIL:-}" ] || { printf 'mech-bot\tUser\t%s\n' "$(printf 'crew-action: drain b-build' | base64 -w0)"; exit 1; }
-    printf '%s\t%s\t%s\n' "${HS_REMEDY_AUTHOR:-mech-bot}" "${HS_REMEDY_TYPE:-User}" \
-      "$(printf '%s' "${HS_REMEDY_BODY:-$(printf 'the reason\n%s' "${HS_REMEDY_ACTION:-}")}" | base64 -w0)"
-    [ -z "${HS_REMEDY_STRANGER:-}" ] || printf 'stranger\tUser\t%s\n' "$(printf '%s' "$HS_REMEDY_STRANGER" | base64 -w0)"
+    c() { jq -nc --arg l "$1" --arg ty "$2" --arg c "$3" --arg u "${5:-$3}" --arg b "$4" \
+            '{user: {login: $l, type: $ty}, created_at: $c, updated_at: $u, body: $b}'; }
+    page() { jq -r "$jqx" <<<"[$(paste -sd, -)]"; }
+    c sent-bot User 2026-12-04T10:00:00Z 'diagnosis follows' | page
+    [ -z "${HS_REMEDY_B64_BAD:-}" ] || { printf 'mech-bot\tUser\t2026-12-04T10:01:00Z\t!!not-base64!!\n'; exit 0; }
+    [ -z "${HS_REMEDY_READ_FAIL:-}" ] || { c mech-bot User 2026-12-04T10:01:00Z 'crew-action: drain b-build' | page; exit 1; }
+    {
+      [ -z "${HS_REMEDY_BEFORE:-}" ] || c mech-bot User 2026-12-04T10:01:00Z "$HS_REMEDY_BEFORE" "${HS_REMEDY_BEFORE_EDITED:-}"
+      c "${HS_REMEDY_AUTHOR:-mech-bot}" "${HS_REMEDY_TYPE:-User}" 2026-12-04T10:02:00Z "${HS_REMEDY_BODY:-$(printf 'the reason\n%s' "${HS_REMEDY_ACTION:-}")}"
+      [ -z "${HS_REMEDY_STRANGER:-}" ] || c stranger User 2026-12-04T10:03:00Z "$HS_REMEDY_STRANGER"
+      [ -z "${HS_REMEDY_ALSO:-}" ] || c mech-bot User 2026-12-04T10:04:00Z "$HS_REMEDY_ALSO" "${HS_REMEDY_ALSO_EDITED:-}"
+    } | page
     exit 0 ;;
-  "api -X POST repos/o/mech/"*|"api -X PATCH repos/o/mech/"*) echo "gh $*" >>"$HS_STATE/ghwrites"; exit 0 ;;
+  # The issue's events, as GitHub gives them, through the host's own --jq:
+  # another label added later (10:09), `approved` taken off (10:08), an event
+  # with no label (10:07) — none an approval — and `approved` added at
+  # HS_APPROVED_AT, when set. HS_EVENTS_FAIL: the read fails.
+  "api --paginate repos/o/mech/issues/"*"/events"*"--jq"*)
+    [ -z "${HS_EVENTS_FAIL:-}" ] || { echo "HTTP 502" >&2; exit 1; }
+    ev='[{"event":"labeled","label":{"name":"remedied"},"created_at":"2026-12-04T10:09:00Z"},{"event":"unlabeled","label":{"name":"approved"},"created_at":"2026-12-04T10:08:00Z"},{"event":"commented","created_at":"2026-12-04T10:07:00Z"}'
+    [ -z "${HS_APPROVED_AT:-}" ] || ev="$ev"',{"event":"labeled","label":{"name":"approved"},"created_at":"'"$HS_APPROVED_AT"'"}'
+    jq -r "$jqx" <<<"$ev]"; exit ;;
+  "api -X POST repos/o/mech/"*|"api -X PATCH repos/o/mech/"*|"api -X DELETE repos/o/mech/"*) echo "gh $*" >>"$HS_STATE/ghwrites"; exit 0 ;;
 esac
 case "$1 $2" in
   "auth status") exit 0 ;;
@@ -568,6 +585,150 @@ export HS_REMEDY_ROWS="14 needs-action,remedied,approved" HS_REMEDY_TYPE=User
 export HS_REMEDY_BODY=$'<!-- crew-remedy m1 -->\ncrew-action: drain b-build'
 capture tick
 t remedy-a-user-with-the-apps-name-is-not-the-app 1 "$(grep -c "^  mechanic: #14 names no action" <<<"$OUT")"
+# The service (the App) and a mechanic box both answered (#994). The App
+# posted `restart b-rev`, a person rejected it and turned the service off;
+# the box then answered `hold`, approved: the App's older line must not run.
+# The box's line the newest: ambiguous, left for a person — switch or not.
+export HS_REMEDY_ROWS="18 needs-action,remedied,approved" HS_REMEDY_TYPE=Bot HS_REMEDY_ALSO="crew-action: hold b-build build until $when"
+export HS_REMEDY_BODY=$'<!-- crew-remedy m2 -->\ncrew-action: restart b-rev'
+: >"$STATE/calls"; : >"$STATE/ghwrites"
+capture tick
+t remedy-both-answered-off-the-apps-older-line-never-runs 0 "$(grep -c "^  mechanic: ran " <<<"$OUT")"
+t remedy-both-answered-off-left-for-a-person 1 "$(grep -c "^  mechanic: #18 — the service (the engine's App) and a mechanic box both answered (the box's line is the newest) — ambiguous, left for a person (Needs you)$" <<<"$OUT")"
+# Said on the issue, not only in the tick's log: commented once, labelled
+# `ambiguous`, `approved` taken off — so Needs you lists it.
+t remedy-ambiguous-commented-on-the-issue 1 "$(grep -c "api -X POST repos/o/mech/issues/18/comments -f body=Two mechanics answered this diagnosis: the service (the engine's App) with .restart b-rev. and a mechanic box with .hold b-build build until" "$STATE/ghwrites")"
+t remedy-ambiguous-the-comment-names-the-newest 1 "$(grep -c "The newest is the box's, .hold b-build build until [^.]*.: approving it again runs that one" "$STATE/ghwrites")"
+t remedy-ambiguous-labelled 1 "$(grep -c 'api -X POST repos/o/mech/issues/18/labels -f labels\[\]=ambiguous' "$STATE/ghwrites")"
+t remedy-ambiguous-unapproved 1 "$(grep -c 'api -X DELETE repos/o/mech/issues/18/labels/approved' "$STATE/ghwrites")"
+t remedy-ambiguous-not-done 0 "$(grep -c 'labels\[\]=done' "$STATE/ghwrites")"
+# Under ring1 (no approval needed), labelled ambiguous already: said once, not again.
+: >"$STATE/ghwrites"
+export HS_REMEDY_ROWS="18 needs-action,remedied,ambiguous"
+bash "$CLI" policy set MECHANIC_AUTONOMY=ring1 >/dev/null
+capture tick
+t remedy-ambiguous-ring1-waits-for-a-person "1 0 0" "$(grep -c "^  mechanic: #18 — still ambiguous (two mechanics answered) — waits for a person (Needs you)$" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT") $(grep -c 'issues/18' "$STATE/ghwrites")"
+# Approved after the newest answer once, the approval since taken off: it
+# chooses nothing — only `approved` still on the issue does.
+export HS_APPROVED_AT=2026-12-04T10:05:00Z
+capture tick
+t remedy-an-approval-taken-off-chooses-nothing "1 0" "$(grep -c "^  mechanic: #18 — still ambiguous (two mechanics answered) — waits for a person (Needs you)$" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+# The person approves after the newest answer: that answer runs (the box's
+# hold here), and the App's older restart never does.
+export HS_REMEDY_ROWS="18 needs-action,remedied,ambiguous,approved"
+capture tick
+t remedy-approved-after-the-newest-runs-it "1 0" "$(grep -c "^  mechanic: ran 'hold b-build' for #18" <<<"$OUT") $(grep -c "ran 'restart" <<<"$OUT")"
+t remedy-approved-after-the-newest-says-so 1 "$(grep -c "^  mechanic: #18 — both mechanics answered; approved at 2026-12-04T10:05:00Z, after the newest answer (2026-12-04T10:04:00Z): it runs$" <<<"$OUT")"
+bash "$CLI" policy set MECHANIC_AUTONOMY=propose >/dev/null
+# An approval older than the newest answer chooses nothing.
+export HS_REMEDY_ROWS="18 needs-action,remedied,approved" HS_APPROVED_AT=2026-12-04T10:03:00Z
+: >"$STATE/ghwrites"
+capture tick
+t remedy-approved-before-the-newest-chooses-nothing "1 0" "$(grep -c "^  mechanic: #18 — .* ambiguous, left for a person (Needs you)$" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+# Labelled ambiguous and still approved (taking `approved` off failed, or an
+# answer came after the approval): Needs you would not list it — taken off
+# again, nothing else written.
+export HS_REMEDY_ROWS="18 needs-action,remedied,ambiguous,approved"
+: >"$STATE/ghwrites"
+capture tick
+t remedy-ambiguous-still-approved-unapproved-again "1 1 1 0" "$(grep -c "^  mechanic: #18 — still ambiguous" <<<"$OUT") $(grep -c 'issues/18' "$STATE/ghwrites") $(grep -c 'api -X DELETE repos/o/mech/issues/18/labels/approved' "$STATE/ghwrites") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+# Its label events unreadable: never read as "not approved" — left as it is,
+# nothing written (a person's approval is not taken off on a failed read).
+export HS_REMEDY_ROWS="18 needs-action,remedied,approved" HS_EVENTS_FAIL=1
+: >"$STATE/ghwrites"
+capture tick
+t remedy-events-unread-left-as-it-is "1 0 0" "$(grep -c "^  mechanic: #18 — its label events could not be read — left as it is this tick$" <<<"$OUT") $(grep -c 'issues/18' "$STATE/ghwrites") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+unset HS_REMEDY_ALSO HS_APPROVED_AT HS_EVENTS_FAIL
+# The App's line the newest, the service off: still a person's call.
+export HS_REMEDY_ROWS="19 needs-action,remedied,approved" HS_REMEDY_BEFORE="crew-action: drain b-build"
+export HS_REMEDY_BODY=$'<!-- crew-remedy m3 -->\ncrew-action: restage b-build'
+capture tick
+t remedy-app-newest-service-off-left-for-a-person "1 0" "$(grep -c "^  mechanic: #19 — .* both answered (the service is off) — ambiguous, left for a person (Needs you)$" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+t remedy-app-newest-the-comment-names-the-newest 1 "$(grep -c "The newest is the service's, .restage b-build.: approving it again runs that one" "$STATE/ghwrites")"
+# Labelled ambiguous under ring1, then the service turned on, the App's line
+# still the newest: still a person's — the switch does not release it.
+export HS_REMEDY_ROWS="19 needs-action,remedied,ambiguous"
+bash "$CLI" policy set MECHANIC_AUTONOMY=ring1 >/dev/null
+printf 'MECHANIC_SERVICE_BOX=crew-host\n' >>"$FLEETS/mechanic/fleet.conf"
+capture tick
+t remedy-ambiguous-then-service-on-still-waits "1 0" "$(grep -c "^  mechanic: #19 — still ambiguous (two mechanics answered) — waits for a person (Needs you)$" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+sed -i '/^MECHANIC_SERVICE_BOX=/d' "$FLEETS/mechanic/fleet.conf"
+bash "$CLI" policy set MECHANIC_AUTONOMY=propose >/dev/null
+# Approved after the App's newest line, the service off: the App's line runs,
+# the box's set aside — said on the issue.
+export HS_REMEDY_ROWS="19 needs-action,remedied,ambiguous,approved" HS_APPROVED_AT=2026-12-04T10:05:00Z
+: >"$STATE/ghwrites"
+capture tick
+t remedy-approved-after-the-apps-newest-runs-it "1 0" "$(grep -c "^  mechanic: ran 'restage b-build' for #19" <<<"$OUT") $(grep -c "ran 'drain" <<<"$OUT")"
+# shellcheck disable=SC2016  # literal backticks, as the comment writes them
+t remedy-approved-after-the-apps-newest-the-comment-says-so 1 "$(grep -c 'the line of the engine App ran, and a mechanic box line (`crew-action: drain b-build`) was set aside' "$STATE/ghwrites")"
+unset HS_APPROVED_AT
+export HS_REMEDY_ROWS="19 needs-action,remedied,approved"
+# ...and with the service on, the App's newest line is the action, said so.
+printf 'MECHANIC_SERVICE_BOX=crew-host\n' >>"$FLEETS/mechanic/fleet.conf"
+: >"$STATE/ghwrites"
+capture tick
+t remedy-app-newest-service-on-runs "1 0" "$(grep -c "^  mechanic: ran 'restage b-build' for #19" <<<"$OUT") $(grep -c "ran 'drain" <<<"$OUT")"
+t remedy-app-newest-service-on-says-so 1 "$(grep -c "^  mechanic: #19 — .* the service is on and its line is the newest: the App's line is the action, the box's (crew-action: drain b-build) is set aside$" <<<"$OUT")"
+# shellcheck disable=SC2016  # literal backticks, as the comment writes them
+t remedy-app-newest-service-on-the-comment-says-so 1 "$(grep -c 'the line of the engine App ran, and a mechanic box line (`crew-action: drain b-build`) was set aside' "$STATE/ghwrites")"
+# The box's line the newest though the service is on (the box answered
+# despite standing down): ambiguous, left for a person.
+unset HS_REMEDY_BEFORE
+export HS_REMEDY_ROWS="20 needs-action,remedied,approved" HS_REMEDY_ALSO="crew-action: drain b-build"
+capture tick
+t remedy-box-newest-service-on-left-for-a-person "1 0" "$(grep -c "^  mechanic: #20 — .* both answered (the box's line is the newest) — ambiguous, left for a person (Needs you)$" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+unset HS_REMEDY_ALSO
+sed -i '/^MECHANIC_SERVICE_BOX=/d' "$FLEETS/mechanic/fleet.conf"
+unset HS_REMEDY_BODY HS_REMEDY_TYPE
+# Ambiguous holds whatever is read later: one of the two answers no longer
+# read (the App unconfigured, a login unread, a comment deleted) does not
+# make the other the action. Only the App's line read, under ring1: waits.
+export HS_REMEDY_ROWS="21 needs-action,remedied,ambiguous" HS_REMEDY_AUTHOR="crew-engine[bot]" HS_REMEDY_TYPE=Bot
+export HS_REMEDY_BODY=$'<!-- crew-remedy m4 -->\ncrew-action: restage b-build'
+bash "$CLI" policy set MECHANIC_AUTONOMY=ring1 >/dev/null
+: >"$STATE/ghwrites"
+capture tick
+t remedy-ambiguous-one-answer-left-ring1-waits "1 0" "$(grep -c "^  mechanic: #21 — still ambiguous, and only one of the two answers is read now — waits for a person (Needs you; removing the ambiguous label lets the usual rules run it)$" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+bash "$CLI" policy set MECHANIC_AUTONOMY=propose >/dev/null
+# Only the box's line read, `approved` from before that line: waits, and
+# `approved` is taken off again.
+export HS_REMEDY_ROWS="21 needs-action,remedied,ambiguous,approved" HS_REMEDY_AUTHOR=mech-bot HS_REMEDY_TYPE=User HS_APPROVED_AT=2026-12-04T10:01:00Z
+export HS_REMEDY_BODY=$'the reason\ncrew-action: drain b-build'
+: >"$STATE/ghwrites"
+capture tick
+t remedy-ambiguous-one-answer-stale-approval-waits "1 0 1" "$(grep -c "^  mechanic: #21 — still ambiguous" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT") $(grep -c 'api -X DELETE repos/o/mech/issues/21/labels/approved' "$STATE/ghwrites")"
+# Approved after it, still only one side read: the approval was for the
+# newest of two answers, which cannot be told now — waits, runs nothing.
+export HS_APPROVED_AT=2026-12-04T10:05:00Z
+: >"$STATE/ghwrites"
+capture tick
+t remedy-ambiguous-one-answer-fresh-approval-still-waits "1 0" "$(grep -c "^  mechanic: #21 — still ambiguous, and only one of the two answers is read now" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+# A line edited after the approval is newer than it (updated_at): the
+# approval no longer chooses — both answered, the box's edited the newest.
+export HS_REMEDY_ROWS="22 needs-action,remedied,ambiguous,approved" HS_REMEDY_AUTHOR="crew-engine[bot]" HS_REMEDY_TYPE=Bot
+export HS_REMEDY_BODY=$'<!-- crew-remedy m5 -->\ncrew-action: restage b-build' HS_REMEDY_ALSO="crew-action: drain b-build" HS_REMEDY_ALSO_EDITED=2026-12-04T10:06:00Z
+: >"$STATE/ghwrites"
+capture tick
+t remedy-edited-after-the-approval-waits "1 0 1" "$(grep -c "^  mechanic: #22 — still ambiguous" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT") $(grep -c 'api -X DELETE repos/o/mech/issues/22/labels/approved' "$STATE/ghwrites")"
+unset HS_REMEDY_ALSO HS_REMEDY_ALSO_EDITED HS_APPROVED_AT HS_REMEDY_BODY HS_REMEDY_TYPE
+# An older comment edited later never makes its line the action: the last
+# line in the thread is (an edit only dates the answers, for an approval).
+export HS_REMEDY_ROWS="23 needs-action,remedied,approved" HS_REMEDY_AUTHOR=mech-bot HS_REMEDY_TYPE=User
+export HS_REMEDY_BEFORE="crew-action: drain b-build" HS_REMEDY_BEFORE_EDITED=2026-12-04T10:06:00Z HS_REMEDY_BODY=$'the reason\ncrew-action: restage b-build'
+capture tick
+t remedy-an-edited-older-line-does-not-win "1 0" "$(grep -c "^  mechanic: ran 'restage b-build' for #23" <<<"$OUT") $(grep -c "ran 'drain" <<<"$OUT")"
+unset HS_REMEDY_BEFORE HS_REMEDY_BEFORE_EDITED
+# A line holding a tab (or any control character) is no action: a tab would
+# forge the record's time field.
+export HS_REMEDY_ROWS="24 needs-action,remedied,approved" HS_REMEDY_BODY=$'the reason\ncrew-action: drain b-build\t2000-01-01T00:00:00Z'
+capture tick
+t remedy-a-line-with-a-tab-is-no-action "1 0" "$(grep -c "^  mechanic: #24 names no action" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+export HS_REMEDY_ROWS="25 needs-action,remedied,approved" HS_REMEDY_AUTHOR="crew-engine[bot]" HS_REMEDY_TYPE=Bot
+export HS_REMEDY_BODY=$'<!-- crew-remedy m6 -->\ncrew-action: drain b-build\t2000-01-01T00:00:00Z'
+capture tick
+t remedy-an-app-line-with-a-tab-is-no-action "1 0" "$(grep -c "^  mechanic: #25 names no action" <<<"$OUT") $(grep -c "^  mechanic: ran " <<<"$OUT")"
+export HS_REMEDY_AUTHOR=mech-bot
 unset HS_REMEDY_BODY HS_REMEDY_TYPE
 # A thread that could not be read whole runs nothing (a partial read could
 # hold only an older action).
@@ -628,6 +789,14 @@ unset HS_REMEDY_ROWS HS_REMEDY_ACTION HS_REMEDY_AUTHOR
   # shellcheck disable=SC2016  # literal backticks, as the prompt writes them
   t mechanic-duty-proposes-by-default 1 "$(grep -c 'remedied` and `proposal`' "$DUTY_DIR/prompt.mechanic")"
   t mechanic-duty-no-slot-left 0 "$(grep -c '{{' "$DUTY_DIR/prompt.mechanic")"
+  # The mechanic as a service (#994): the switch staged into the box's conf
+  # stands its duty down — no session, said — and only while it is set.
+  : >"$DUTY_DIR/sessions"; rm -f "$DUTY_DIR/.seen-mechanic"
+  OUTD="$(MECHANIC_SERVICE_BOX=crew-host duty_mechanic)"
+  t mechanic-duty-stands-down-while-the-service-answers "" "$(cat "$DUTY_DIR/sessions")"
+  t mechanic-duty-says-it-stands-down 1 "$(grep -c '^LOG mechanic: the mechanic runs as a service in crew-host — this box stands down (no session)$' <<<"$OUTD")"
+  duty_mechanic >/dev/null
+  t mechanic-duty-answers-again-once-it-is-unset "SESSION mechanic o/mech" "$(cat "$DUTY_DIR/sessions")"
   suite_finish >"$TMP/chair.result"
 )
 CHAIR_RESULT="$(cat "$TMP/chair.result" 2>/dev/null)"

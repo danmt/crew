@@ -126,6 +126,18 @@ jobs:
         suite: ${{ fromJSON(needs.plan.outputs.suites) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # The namespace checks (services, bus, mechanic-service) run as a user
+      # namespace's root. ubuntu-latest's AppArmor refuses unprivileged user
+      # namespaces, and they SKIPPED on every run before this step (#1012).
+      # A throwaway runner VM: lifting the restriction touches nothing else.
+      - name: allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          # Fails rather than warns: the namespace checks must not silently stop running.
+          if unshare -r -m true; then echo "user and mount namespaces: available"
+          else echo "::error title=user namespaces::still unavailable after the sysctl — the namespace checks would skip"; exit 1; fi
       - run: .github/ci/run-suite.sh "${{ matrix.suite }}"
 
   ci-shell:

@@ -1361,6 +1361,14 @@ ci_if="$(awk '$0 == "  ci-floor:" {p=1; next} p && /^  [a-z-]+:$/ {exit} p && /^
 case "$ci_if" in *"needs.plan.result != 'success' || needs.plan.outputs.floor == 'true'"*) r1=fail-closed ;; *) r1=OPEN ;; esac
 t ci-floor-verdict-runs-when-plan-failed fail-closed "$r1"
 
+# The suite job's namespace checks (services, bus, mechanic-service, #1012)
+# run, never silently skip: the runner's AppArmor restriction is lifted, and
+# namespaces still unavailable after it fail the job.
+ci_suite="$(awk '$0 == "  suite:" {p=1; next} p && /^  [a-z-]+:$/ {exit} p' "$CI_YML")"
+t ci-suite-lifts-the-userns-restriction 1 "$(grep -c 'sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0' <<<"$ci_suite")"
+t ci-suite-fails-without-namespaces 1 "$(grep -cE '^ *else echo "::error title=user namespaces::.*"; exit 1; fi$' <<<"$ci_suite")"
+t ci-suite-namespaces-before-the-suite 1 "$(awk '/apparmor_restrict_unprivileged_userns=0/ {a=NR} /run-suite.sh/ {r=NR} END {print (a && r && a < r) ? 1 : 0}' <<<"$ci_suite")"
+
 # The workflow keeps the draft wake/gate, per-ref cancellation and the
 # push-to-main post-merge run. A missing half is a checkless current head.
 ci_yml="$CI_YML"
