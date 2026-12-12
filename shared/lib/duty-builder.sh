@@ -1206,15 +1206,23 @@ WT_SCAN_GIT=(env GIT_NO_REPLACE_OBJECTS=1 git
   -c diff.relative=false -c diff.renames=false -c color.ui=never -c color.diff=never
   -c i18n.logOutputEncoding=UTF-8 -c advice.graftFileDeprecated=false)
 
-# _wt_tag_commit SHORT — stdin is a commit object as git stores it (`git
-# cat-file commit`); prints its lines tagged for _wt_scan_tagged: the author
-# and committer idents, every other header (an extra header, a signature),
-# and the message, whatever encoding the object claims (#1006 r5).
-_wt_tag_commit() {
-  LC_ALL=C awk -v s="$1" 'h == 0 && /^$/ { h = 1; next }
-    h { print "commit message " s "\t" $0; next }
-    /^(author|committer) / { print "author or committer " s "\t" $0; next }
-    { print "commit header " s "\t" $0 }'
+# _wt_tag_commits GIT… — stdin is commit ids, one per line; prints each
+# commit object as git stores it, its lines tagged for _wt_scan_tagged: the
+# author and committer idents, every other header (an extra header, a
+# signature, the encoding), and the message, whatever encoding the object
+# claims (#1006 r5). One `cat-file --batch` pass for them all (#1006 r6):
+# each object is `<id> <type> <size>`, then size bytes, then a newline.
+_wt_tag_commits() {
+  "$@" cat-file --batch 2>/dev/null | LC_ALL=C awk '
+    need <= 0 && NF == 3 && $1 ~ /^[0-9a-f]+$/ && $3 ~ /^[0-9]+$/ {
+      s = substr($1, 1, 12); need = $3 + 0; h = 0; isc = ($2 == "commit"); next }
+    need <= 0 { next }
+    { need -= length($0) + 1
+      if (!isc) next
+      if (h == 0 && $0 == "") { h = 1; next }
+      if (h) print "commit message " s "\t" $0
+      else if ($0 ~ /^(author|committer) /) print "author or committer " s "\t" $0
+      else print "commit header " s "\t" $0 }'
 }
 
 # _wt_secret_path PATH — 0 when PATH (repo-relative) is a place secrets live.
@@ -1371,12 +1379,7 @@ _wt_secret_hits() {
     # stores it — every header and ident with it, in no output encoding
     # (#1006 r5).
     if [ "${#msgs[@]}" -gt 0 ]; then
-      local sha
-      : >"$tagged"
-      while IFS= read -r sha; do
-        [ -n "$sha" ] || continue
-        "${g[@]}" cat-file commit "$sha" 2>/dev/null | _wt_tag_commit "${sha:0:12}" >>"$tagged"
-      done < <("${g[@]}" "${msgs[@]}" 2>/dev/null <"$revin")
+      "${g[@]}" "${msgs[@]}" 2>/dev/null <"$revin" | _wt_tag_commits "${g[@]}" >"$tagged"
       while IFS= read -r f; do
         [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
       done < <(_wt_scan_tagged "$tagged")
@@ -1442,16 +1445,28 @@ _wt_secret_hits() {
 # nothing pushed.
 _wt_shown_url() { sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#' <<<"$1"; }
 
-# _wt_name_value_real VALUE — 0 when a value in a NAME looks like a secret,
-# not words: 8 or more characters, with a digit, an upper- and a lower-case
-# letter. Its own shopt: the caller may have nocasematch on.
-_wt_name_value_real() {
+# _wt_name_value_mixed VALUE — 0 when VALUE has 8 or more characters, with
+# a digit, an upper- and a lower-case letter. Its own shopt: the caller may
+# have nocasematch on.
+_wt_name_value_mixed() {
   local v="$1" r=1 had_nocase=0
   shopt -q nocasematch && had_nocase=1
   shopt -u nocasematch
   if [ "${#v}" -ge 8 ] && [[ "$v" =~ [0-9] ]] && [[ "$v" =~ [A-Z] ]] && [[ "$v" =~ [a-z] ]]; then r=0; fi
   [ "$had_nocase" -eq 0 ] || shopt -s nocasematch
   return "$r"
+}
+
+# _wt_name_value_real VALUE — 0 when a keyed value in a NAME looks like a
+# secret, not words: mixed (_wt_name_value_mixed), or a machine shape a
+# real one takes in one case only (#1006 r6) — 32 or more hex or base64
+# characters with a digit among them (a 40-character AWS secret), or a
+# UUID (an npm token). `reset-flow`, `redacted` are words.
+_wt_name_value_real() {
+  local v="$1"
+  _wt_name_value_mixed "$v" && return 0
+  [[ "$v" =~ ^[A-Za-z0-9+/]{32,}={0,2}$ && "$v" =~ [0-9] ]] && return 0
+  [[ "$v" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]
 }
 
 # _wt_name_secret NAME — 0 when a ref or file NAME holds a token. As
@@ -1464,7 +1479,7 @@ _wt_name_secret() {
     [ -n "$m" ] || continue
     if [[ "$m" =~ ^[^A-Za-z0-9_-]?sk-([A-Za-z0-9_-]+)$ ]]; then
       body="${BASH_REMATCH[1]}"
-      if [ "${#body}" -lt 32 ] || ! _wt_name_value_real "$body"; then continue; fi
+      if [ "${#body}" -lt 32 ] || ! _wt_name_value_mixed "$body"; then continue; fi
     fi
     _wt_token_fake "$m" || return 0
   done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$1")
@@ -1496,7 +1511,7 @@ _wt_high_risk_name() {
 
 # _wt_gate_allow_globs — PUSH_GATE_ALLOW_NAMES' globs, one per line, blank
 # space trimmed. rc 1 (and nothing printed) when one of them matches every
-# path (`*`, `**`, `/*`, …): such a list is ignored whole, not trusted.
+# path: such a list is ignored whole, not trusted.
 _wt_gate_allow_globs() {
   local gl out=""
   local -a globs=()
@@ -1504,7 +1519,10 @@ _wt_gate_allow_globs() {
   for gl in ${globs[@]+"${globs[@]}"}; do
     gl="${gl#"${gl%%[![:space:]]*}"}"; gl="${gl%"${gl##*[![:space:]]}"}"
     [ -n "$gl" ] || continue
-    [[ "$gl" =~ ^[*/]+$ ]] && return 1
+    # A glob that matches a path made up on the spot is a match-everything
+    # glob, however it is spelled (`*`, `?*`, `[!x]*`, `+(*)`, …; #1006 r6).
+    # shellcheck disable=SC2053 # the glob is the point
+    if [[ "crew-probe-$RANDOM/x.y" == ${gl,,} || ".crew-probe-$RANDOM" == ${gl,,} ]]; then return 1; fi
     out="${out}${gl}"$'\n'
   done
   printf '%s' "$out"
@@ -1577,8 +1595,8 @@ _wt_gate_sweep() {
 }
 
 _wt_push_gate_hits() {
-  local path="$1" url="$2" lref lsha rref up sha typ revs raw hits="" tagged f p ns_t ns_u="" shown shallow obj graft enc
-  local -a pushed=() refnames=()
+  local path="$1" url="$2" lref lsha rref up sha typ revs raw hits="" tagged f p ns_t ns_u="" shown shallow obj graft enc n
+  local -a pushed=() refnames=() nonc=()
   local -a g=("${WT_SCAN_GIT[@]}" -C "$path" -c gc.auto=0 -c maintenance.auto=false)
   shown="$(_wt_shown_url "$url")"
   while read -r lref lsha rref _; do
@@ -1601,7 +1619,17 @@ _wt_push_gate_hits() {
       || hits="unknown: could not establish what upstream $up already has (its fetch failed)"
   fi
   if [ -z "$hits" ]; then
-    printf '%s\n' "${pushed[@]}" >"$revs"
+    # Each pushed object, peeled: one that ends at a commit is read as
+    # history; one that ends at a blob or a tree (a tag can name either) is
+    # read as objects, below.
+    : >"$revs"
+    for sha in "${pushed[@]}"; do
+      typ="$("${g[@]}" cat-file -t "$sha^{}" 2>/dev/null)" || typ=""
+      case "$typ" in
+        commit|"") printf '%s\n' "$sha" >>"$revs" ;;
+        *) nonc+=("$("${g[@]}" rev-parse --verify -q "$sha^{}" 2>/dev/null)") ;;
+      esac
+    done
     "${g[@]}" for-each-ref --format='^%(objectname)' "$ns_t/" ${ns_u:+"$ns_u/"} >>"$revs" 2>/dev/null
     # A shallow clone's boundary hides its parents: what lies below it is unknown.
     shallow="$("${g[@]}" rev-parse --git-path shallow 2>/dev/null)"
@@ -1642,18 +1670,44 @@ _wt_push_gate_hits() {
       [ -n "$f" ] && _wt_name_secret "$f" && { hits="${hits:+$hits$'\n'}token-shaped file name"; break; }
     done < <("${g[@]}" log --stdin --no-renames --diff-merges=combined --format= --name-only -z <"$revs" 2>/dev/null)
     # Who made every commit, and its message, are read as git stores them
-    # (_wt_secret_hits, _wt_tag_commit). A commit that declares a message
+    # (_wt_secret_hits, _wt_tag_commits). A commit that declares a message
     # encoding other than UTF-8 is blocked: its bytes are not what a reader
     # of it sees, and not what this gate can match a token in (#1006 r5).
     : >"$tagged"
-    while IFS= read -r sha; do
-      [ -n "$sha" ] || continue
-      enc="$("${g[@]}" cat-file commit "$sha" 2>/dev/null | LC_ALL=C sed -n '/^$/q; s/^encoding //p' | head -1)"
+    while IFS=$'\t' read -r sha enc; do
       case "${enc,,}" in
         ""|utf-8|utf8) ;;
-        *) hits="${hits:+$hits$'\n'}encoding: commit ${sha:0:12} declares its message in ${enc//[^A-Za-z0-9_.:-]/?}, not UTF-8" ;;
+        *) hits="${hits:+$hits$'\n'}encoding: commit $sha declares its message in ${enc//[^A-Za-z0-9_.:-]/?}, not UTF-8" ;;
       esac
-    done < <("${g[@]}" rev-list --stdin <"$revs" 2>/dev/null)
+    done < <("${g[@]}" rev-list --stdin <"$revs" 2>/dev/null | _wt_tag_commits "${g[@]}" \
+      | LC_ALL=C awk -F'\t' '$1 ~ /^commit header / && $2 ~ /^encoding / {
+          sub(/^commit header /, "", $1); sub(/^encoding /, "", $2); print $1 "\t" $2 }')
+    # A tag, annotated or not, may name a blob or a tree rather than a
+    # commit. What it publishes is read by the same rules (#1006 r6): every
+    # blob's content, every name in the tree, less what the remotes hold.
+    if [ "${#nonc[@]}" -gt 0 ]; then
+      while read -r typ obj p; do
+        [ -n "$obj" ] || continue
+        if [ "$typ" = blob ]; then
+          # The label goes through the environment: awk -v would read a
+          # backslash in a name as an escape.
+          "${g[@]}" cat-file blob "$obj" 2>/dev/null \
+            | WT_T="tagged object $(_wt_shown_path "${p:-${obj:0:12}}")" LC_ALL=C awk '{ print ENVIRON["WT_T"] "\t" $0 }' >>"$tagged"
+        fi
+        [ "$typ" = tree ] || continue
+        # A new tree publishes every name in it, whether or not the remote
+        # already has the blob behind the name: read them from the tree.
+        while IFS=$'\t' read -r -d '' f n; do
+          n="${p:+$p/}$n"
+          _wt_name_secret "$n" && hits="${hits:+$hits$'\n'}token-shaped file name"
+          if [ "${f#* }" != "${f#* blob }" ] && _wt_high_risk_name "$n" && ! _wt_gate_allowed "$n"; then
+            hits="${hits:+$hits$'\n'}blocked: a file that is a secret by its name, with no token in it: $(_wt_shown_path "$n")"
+          fi
+        done < <("${g[@]}" ls-tree -z "$obj" 2>/dev/null)
+      done < <({ printf '%s\n' "${nonc[@]}"; grep '^\^' "$revs"; } \
+        | "${g[@]}" rev-list --objects --stdin 2>/dev/null \
+        | "${g[@]}" cat-file --batch-check='%(objecttype) %(objectname) %(rest)' 2>/dev/null)
+    fi
     # Every annotated tag's whole object, down the chain.
     for sha in "${pushed[@]}"; do
       obj="$sha"

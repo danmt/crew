@@ -444,6 +444,12 @@ pg_commit "$R" .env.development 'API_URL=http://localhost'
 pg_push "$R" fork allow-all
 t allow-list-match-all-ignored 1 "$(grep -c 'blocked: .*: \.env\.development$' <<<"$PG_ERR")"
 t allow-list-match-all-said 1 "$(grep -c 'PUSH_GATE_ALLOW_NAMES in fleet.conf has a glob that matches every path' <<<"$PG_ERR")"
+# However the match-everything glob is spelled (#1006 r6).
+for pg_g in '?*' '*?' '[!x]*' '*[!/]' '+(*)' '@(*|x)'; do
+  printf '%s\n' "PUSH_GATE_ALLOW_NAMES='.env.development, $pg_g'" >"$DUTY_DIR/conf/fleet.conf"
+  pg_push "$R" fork allow-all
+  t "allow-list-match-all-spelled:$pg_g" "1 1" "$(grep -c 'blocked: .*: \.env\.development$' <<<"$PG_ERR") $(grep -c 'has a glob that matches every path' <<<"$PG_ERR")"
+done
 rm -f "$DUTY_DIR/conf/fleet.conf"
 git -C "$R" checkout -q -B allow-env main
 pg_commit "$R" .env.development 'API_URL=http://localhost'
@@ -462,6 +468,16 @@ for pg_n in 'fix/user_password=reset-flow' 'data/user_password=redacted'; do
   pg_push "$R" fork "HEAD:refs/heads/$pg_n"
   t "keyed-ref-name-words-go:$pg_n" "0 yes" "$PG_RC $(pg_has "$R.git" "$pg_n")"
 done
+# A machine-shaped value counts in one case only too (#1006 r6): an npm
+# UUID, a 40-character lower-case AWS secret.
+pg_hex="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+pg_uuid="${pg_hex:0:8}-${pg_hex:8:4}-${pg_hex:12:4}-${pg_hex:16:4}-${pg_hex:20:12}"
+pg_aws="$(pg_rand 36 | tr '[:upper:]' '[:lower:]')7k3q"
+for pg_n in "npm/_authToken=$pg_uuid" "aws/aws_secret_access_key=$pg_aws"; do
+  pg_push "$R" fork "HEAD:refs/heads/$pg_n"
+  t "keyed-ref-name-machine-refused:${pg_n%%/*}" "1 no" "$(grep -c 'push REFUSED by check_secrets — token-shaped ref name' <<<"$PG_ERR") $(pg_has "$R.git" "$pg_n")"
+done
+t keyed-ref-name-machine-redacted 0 "$(grep -cF -e "$pg_uuid" -e "$pg_aws" "$DUTY_DIR/duty.log")"
 # A ref name cannot hold `:`; a file name can.
 git -C "$R" checkout -q -B keyed-file main
 mkdir -p "$R/docs"; pg_commit "$R" 'docs/_auth:loginFlowWorks.md' 'how login works' 'add a doc'
@@ -521,6 +537,13 @@ git -C "$R" update-ref refs/heads/enc8 "$(pg_raw 'encoding UTF-8
 ' 'plain message')"
 pg_push "$R" fork enc8
 t encoding-utf8-goes 0 "$PG_RC"
+# Read in one batch, every commit is read whole, not only the first: an
+# encoded commit under a plain one is still found.
+pg_par="$(git -C "$R" rev-parse refs/heads/enc)"
+git -C "$R" update-ref refs/heads/enc-deep "$(pg_raw '' 'a plain child')"
+pg_push "$R" fork enc-deep
+t encoding-below-a-plain-commit-blocked 1 "$(grep -c 'encoding: commit .* declares its message in IBM037' <<<"$PG_ERR")"
+pg_par="$(git -C "$R" rev-parse main)"
 git -C "$R" update-ref refs/heads/xhdr "$(pg_raw "x-note $PG_TOKEN
 " 'plain message')"
 pg_push "$R" fork xhdr
@@ -551,6 +574,31 @@ git -C "$R" add new.bin; git -C "$R" commit -qm 'merge main'
 pg_push "$R" fork evil-lfs
 t evil-merge-lfs-blocked 1 "$(grep -c 'lfs: a Git LFS pointer in new.bin' <<<"$PG_ERR")"
 t evil-merge-lfs-only-its-own 0 "$(grep -c 'lfs: a Git LFS pointer in big.bin' <<<"$PG_ERR")"
+
+# --- a tag that names a blob or a tree is read too (#1006 r6) ---------------------
+R="$(pg_repo tagobj)"
+pg_tag_has() { git -C "$1" rev-parse -q --verify "refs/tags/$2" >/dev/null && echo yes || echo no; }
+pg_blob="$(printf 'k=%s\n' "$PG_TOKEN" | git -C "$R" hash-object -w --stdin)"
+pg_clean="$(printf 'plain\n' | git -C "$R" hash-object -w --stdin)"
+pg_tree="$(printf '100644 blob %s\tsecret.txt\n' "$pg_blob" | git -C "$R" mktree)"
+git -C "$R" tag -a -m ok tb-annotated "$pg_blob"
+git -C "$R" tag tb-light "$pg_blob"
+git -C "$R" tag -a -m ok tt-annotated "$pg_tree"
+git -C "$R" tag tt-light "$pg_tree"
+for pg_n in tb-annotated tb-light tt-annotated tt-light; do
+  pg_push "$R" fork "refs/tags/$pg_n:refs/tags/$pg_n"
+  t "tag-to-object-refused:$pg_n" "1 no" "$(grep -c 'push REFUSED by check_secrets — token-shaped content in: tagged object' <<<"$PG_ERR") $(pg_tag_has "$R.git" "$pg_n")"
+done
+git -C "$R" tag tb-clean "$pg_clean"
+pg_push "$R" fork refs/tags/tb-clean:refs/tags/tb-clean
+t tag-to-clean-blob-goes "0 yes" "$PG_RC $(pg_tag_has "$R.git" tb-clean)"
+# A tree's own names are read: a token-shaped one, a high-risk one.
+pg_tree2="$(printf '100644 blob %s\t%s.txt\n100644 blob %s\t.env\n' "$pg_clean" "$PG_TOKEN" "$pg_clean" | git -C "$R" mktree)"
+git -C "$R" tag tt-names "$pg_tree2"
+pg_push "$R" fork refs/tags/tt-names:refs/tags/tt-names
+t tag-to-tree-name-refused 1 "$(grep -c 'token-shaped file name' <<<"$PG_ERR")"
+t tag-to-tree-high-risk-named 1 "$(grep -c 'blocked: [^;]*: \.env\(;\|$\)' <<<"$PG_ERR")"
+t tag-to-tree-name-not-pushed no "$(pg_tag_has "$R.git" tt-names)"
 
 # --- an evil merge's own file names are read (#1006 r4) ---------------------------
 R="$(pg_repo evilmerge)"

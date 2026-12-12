@@ -459,8 +459,10 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
   hold, not only the tip: every added line against the `wip/` gate's token
   shapes (#993), and beside the diff the ref names, every commit's author,
   committer and message, every file name a commit touches, and each
-  annotated tag's whole object down a chain of tags. A Git LFS pointer is
-  blocked: git-lfs uploads its content outside the gate.
+  annotated tag's whole object down a chain of tags. A tag, annotated or
+  not, that names a blob or a tree is read by the same rules: the blob's
+  content, every name in a new tree. A Git LFS pointer is blocked: git-lfs
+  uploads its content outside the gate.
 - **Content decides, not names.** A token in content refuses the push as a
   secret. A secret-shaped path (`.npmrc`, `*credentials*.sh`, a `*.pem`
   certificate) whose content holds no token passes, except the names that
@@ -506,8 +508,8 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
   (`.env.development`, `locales/*.key`) is let through by
   `PUSH_GATE_ALLOW_NAMES` in the fleet's `fleet.conf`: comma-separated globs
   over the repo-relative path (`*` crosses `/`, case ignored; a glob that
-  matches every path, `*` or `**`, makes the gate ignore the whole list and
-  say so). It lifts the name block only; the content is still read. The
+  matches a made-up path, however it is spelled — `*`, `?*`, `+(*)` — makes
+  the gate ignore the whole list and say so). It lifts the name block only; the content is still read. The
   gate reads it from the box's conf, not from a variable the session sets;
   the conf's location follows `DUTY_DIR`/`HOME`, which a session can change
   (unenforceable, see #1024). The BLOCKED message names the key.
