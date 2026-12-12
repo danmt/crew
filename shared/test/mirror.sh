@@ -296,7 +296,7 @@ printf '#!/usr/bin/env bash\nexec sleep 317\n' >"$STUB_BOXES/h1.recv"
 printf '#!/usr/bin/env bash\nexec yes tips\n' >"$STUB_BOXES/h2.recv"
 cat >"$STUB_BOXES/h3.recv" <<H3
 #!/usr/bin/env bash
-cat >/dev/null
+cat >"\$HOME/got.\$(date +%s%N)"
 [ "\${1:-}" != --tips ] || { echo "$(git -C "$COPY" rev-parse main~2) refs/heads/main"; exit 0; }
 exit 3
 H3
@@ -320,7 +320,8 @@ out="$(mirror_feed h3 acme/app 2>&1)"; rc=$?
 t hostile-exit3-fails 1 "$rc"
 t hostile-exit3-tips-delta-seed 3 "$(execs h3)"
 t hostile-exit3-seed-not-rebuilt "$seed_at" "$(stat -c %Y "$COPY.seed.bundle")"
-t hostile-exit3-no-full-bundle 0 "$(find "${TMPDIR:-/tmp}" -maxdepth 2 -name full.bundle -newer "$COPY.seed.bundle" 2>/dev/null | wc -l)"
+last="$(find "$STUB_BOXES/h3" -maxdepth 1 -name 'got.*' | sort | tail -n1)"
+t hostile-exit3-sent-the-cached-seed same "$(tail -c "$(stat -c %s "$COPY.seed.bundle")" "$last" | cmp -s - "$COPY.seed.bundle" && echo same || echo differs)"
 out="$(mirror_feed h3 acme/app 2>&1)"; rc=$?
 t hostile-backoff-skips 3 "$(execs h3)"
 t hostile-backoff-said yes "$(grep -q 'waits [0-9]*s more' <<<"$out" && echo yes || echo "no: $out")"
