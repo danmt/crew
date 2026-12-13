@@ -249,7 +249,7 @@ case "$cmd" in
     name="$1"; shift; [ "${1:-}" = -- ] && shift
     [ "$(state_of "$name")" = running ] || exit 1
     case "$*" in
-      *"crew-service-root.sh unit "*|*" systemctl "*|*" journalctl "*)
+      *"crew-service-root.sh unit "*|*"crew-service-root.sh result "*|*" systemctl "*|*" journalctl "*)
         printf '%s\n' "exec $name -- $*" >>"$SS_STATE/exec.log"
         [ "${SS_WAKE_RC:-0}" = 0 ] || export SU_RESULT="${SU_RESULT:-exit-code}" SU_STATUS="${SU_STATUS:-$SS_WAKE_RC}"
         su_exec "$name" "$@"; rc=$?

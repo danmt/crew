@@ -86,7 +86,7 @@ case "$cmd" in
     name="$1"; shift; [ "${1:-}" = -- ] && shift
     [ "$(state_of "$name")" = running ] || exit 1
     case "$*" in
-      *"crew-service-root.sh unit "*|*" systemctl "*|*" journalctl "*)
+      *"crew-service-root.sh unit "*|*"crew-service-root.sh result "*|*" systemctl "*|*" journalctl "*)
         printf '%s\n' "exec $name -- $*" >>"$MS_STATE/exec.log"
         [ "${MS_WAKE_RC:-0}" = 0 ] || export SU_RESULT="${SU_RESULT:-exit-code}" SU_STATUS="${SU_STATUS:-$MS_WAKE_RC}"
         [ -z "${MS_WAKE_HOLD:-}" ] || export SU_HOLD=1
@@ -287,6 +287,49 @@ t inflight-one-wake 1 "$(grep -c 'crew-service-wake.sh' "$STATE/exec.log")"
 t inflight-not-ended-while-held 0 "$([ -e "$SVC/last-wake.rc" ] && echo 1 || echo 0)"
 touch "$STATE/wake.release"; wait_asleep; rm -f "$STATE/wake.release"
 t inflight-the-watcher-says-how-it-ended 0 "$(cat "$SVC/last-wake.rc")"
+
+# A run cut off before it ended (#1040, review): never a success, whatever an
+# unloaded unit's `systemctl show` says (inactive, Result=success). The run's
+# own record of its end (ExecStopPost=, root's, in the box's /run) is the
+# word: a box that restarted under it (another boot), or no record at all,
+# is an interrupted wake — counted, said in the tick, the status and Needs
+# you (service/interrupted), and what it was handed never marked.
+cut_reboot() { bash -c '. "$1"; su_reboot crew-host' _ "$SU_HELPER"; }
+D7x="${D7/10:00:00Z/12:10:00Z}"; diags "[$D5,$D7x]"
+cp "$SVC/woken.digest" "$TMP/digest.cut"
+reset; rm -f "$STATE/wake.release"
+MS_WAKE_HOLD=1 bash "$CLI" tick >/dev/null 2>&1
+wait_wake
+cut_reboot
+reset; capture tick
+t cutoff-a-restart-is-an-interrupted-wake "1 interrupted 1 1 same" \
+  "$(grep -c "^  mechanic service: its last wake failed — crew-host restarted while it ran (its boot is not the run's) — it never ended on its own (its output: $SVC/last-wake.log)$" <<<"$OUT") $(cat "$SVC/last-wake.result") $(cut -d' ' -f1 "$SVC/wake.failures") $(grep -c ' crew-host crew-host restarted while it ran' "$SVC/interrupted") $(cmp -s "$TMP/digest.cut" "$SVC/woken.digest" && echo same || echo marked)"
+t cutoff-...said-in-the-tick 1 "$(grep -cE "^  mechanic service: a wake was cut off in crew-host at [0-9T:-]+Z: crew-host restarted while it ran \(its boot is not the run's\) — it never ended on its own — counted as a failed wake \(Needs you; crew mechanic service retry clears it\)$" <<<"$OUT")"
+t cutoff-...no-journal-read 0 "$(grep -c ' journalctl ' "$STATE/exec.log")"
+capture mechanic service
+t cutoff-...and-the-status 1 "$(grep -c '^  a wake was cut off in crew-host at ' <<<"$OUT")"
+capture mechanic service retry
+t cutoff-...a-retry-clears-it absent "$([ -e "$SVC/interrupted" ] && echo left || echo absent)"
+# Its systemd lost the run (the instance unloaded, the same boot): no record
+# of how it ended, so it never ran to its end.
+reset; rm -f "$STATE/wake.release"
+MS_WAKE_HOLD=1 bash "$CLI" tick >/dev/null 2>&1
+wait_wake
+rm -f "$STATE/box.crew-host/run.mechanic" "$STATE/box.crew-host/ended.mechanic"
+reset; capture tick
+t cutoff-no-record-is-an-interrupted-wake "1 interrupted 1 unmarked" \
+  "$(grep -c "^  mechanic service: its last wake failed — it left no record of how it ended in crew-host (its systemd or the box restarted, or it never ran) (its output: " <<<"$OUT") $(cat "$SVC/last-wake.result") $(cut -d' ' -f1 "$SVC/wake.failures") $([ -e "$SVC/woken.digest" ] && echo marked || echo unmarked)"
+capture mechanic service retry
+# A start job still queued (Job= on record, the unit not yet activating) is a
+# wake in flight; the run is settled once it has ended, by its own record.
+reset; SU_QUEUED=1 bash "$CLI" tick >/dev/null 2>&1
+wait_wake
+reset; capture tick
+t queued-a-start-job-on-record-is-in-flight "1 0" \
+  "$(grep -c '^  mechanic service: awake in crew-host — nothing staged while its wake runs$' <<<"$OUT") $(grep -c 'crew-service-root.sh result ' "$STATE/exec.log")"
+wait_asleep
+t queued-...then-settled-from-its-record "0 success" "$(cat "$SVC/last-wake.rc") $(cat "$SVC/last-wake.result")"
+t queued-...its-journal-is-its-own-invocation 1 "$(grep -c "^crew-service-wake: mechanic (host) on claude — exited 0, 0 message(s) for the engine (invocation [0-9a-f]\{32\})$" "$SVC/last-wake.log")"
 
 # A wake that fails is not marked handed: the next pass wakes it again (the
 # same diagnoses), and only a wake that ends 0 marks them.
@@ -845,18 +888,35 @@ fi
 # change, resets a failed run; refuses a value outside its alphabet (2), and a
 # template not installed or not this tree's (4) — an older tree has no `unit`
 # step at all (its usage: 2). Both are what the tick reads as "re-run init".
-NU="$TMP/nsunit"; mkdir -p "$NU/etcsd"
+NU="$TMP/nsunit"; mkdir -p "$NU/etcsd" "$NU/run/systemd/system"
 { cat /etc/passwd; echo 'crew-svc-mechanic-host:x:990:990::/nonexistent:/usr/sbin/nologin'; } >"$NU/passwd"
-printf '#!/bin/sh\necho "$*" >>%s/systemctl.log\n' "$NU" >"$NU/systemctl"; chmod +x "$NU/systemctl"
+# The systemctl logs, and says NeedDaemonReload=yes while $NU/needreload is.
+printf '#!/bin/sh\necho "$*" >>%s/systemctl.log\ncase "$*" in *NeedDaemonReload*) cat %s/needreload 2>/dev/null ;; esac\n' "$NU" "$NU" >"$NU/systemctl"
+chmod +x "$NU/systemctl"
 if unshare -r -m true 2>/dev/null && [ -d /etc/systemd/system ] && [ -e /usr/bin/systemctl ]; then
   # shellcheck disable=SC2016  # expands in the namespace's shell
   NU_OUT="$(unshare -r -m bash -c '
     N=$1 H=$2/shared/bin/crew-service-root.sh
-    mount --bind "$N/etcsd" /etc/systemd/system && mount --bind "$N/systemctl" /usr/bin/systemctl && mount --bind "$N/passwd" /etc/passwd || exit 9
+    mount --bind "$N/etcsd" /etc/systemd/system && mount --bind "$N/systemctl" /usr/bin/systemctl && mount --bind "$N/passwd" /etc/passwd \
+      && mount --bind "$N/run" /run || exit 9
     "$H" install-unit >/dev/null; echo "install=$?"
     "$H" unit mechanic host 50% 60% 100 1800 --autonomy propose >/dev/null; echo "unit=$?"
     "$H" unit mechanic host 50% 60% 100 1800 --autonomy propose >/dev/null; echo "again=$?"
     "$H" unit mechanic host 40% 2G 200 1800 --autonomy propose >/dev/null; echo "changed=$?"
+    echo yes >"$N/needreload"
+    echo "stale=$("$H" unit mechanic host 40% 2G 200 1800 --autonomy propose | sed -n "s/.* boot=//p")"; rm -f "$N/needreload"
+    echo "kernel=$(cat /proc/sys/kernel/random/boot_id)"
+    # How a run ended: kept by `ended` (the unit ExecStopPost=, root, with
+    # systemd'"'"'s environment), each word to its alphabet; read by `result`;
+    # cleared by the next `unit`.
+    SERVICE_RESULT="exit-code;x" EXIT_CODE=exited EXIT_STATUS=3 INVOCATION_ID=0123abcd "$H" ended mechanic; echo "ended=$?"
+    "$H" result mechanic | sed "s/^/res1 /"
+    stat -c "rundir=%a %U" /run/crew-svc
+    "$H" unit mechanic host 40% 2G 200 1800 --autonomy propose >/dev/null
+    "$H" result mechanic | sed "s/^/res2 /"
+    "$H" ended planner 2>/dev/null; echo "notarole=$?"
+    "$H" frobnicate 2>/dev/null; echo "nostep=$?"
+    "$H" unit mechanic host 2>/dev/null; echo "fewargs=$?"
     "$H" unit mechanic host "50%;x" 60% 100 1800 2>/dev/null; echo "badmem=$?"
     "$H" unit mechanic host 50% 60% 100 1800 "a b" 2>/dev/null; echo "badarg=$?"
     cat /etc/systemd/system/crew-svc@mechanic.service.d/limits.conf /etc/systemd/system/crew-svc@mechanic.service.d/wake.conf | sed "s/^/dropin /"
@@ -869,9 +929,15 @@ if unshare -r -m true 2>/dev/null && [ -d /etc/systemd/system ] && [ -e /usr/bin
   t nsunit-the-template-is-the-tree-s template=same "$(grep '^template=' <<<"$NU_OUT")"
   t nsunit-the-drop-ins "MemoryHigh=40%|MemoryMax=2G|CPUWeight=200|TimeoutStartSec=1800|Environment=\"CREW_SVC_WAKE_ARGS=--autonomy propose\"" \
     "$(sed -n 's/^dropin \([A-Z]\)/\1/p' <<<"$NU_OUT" | paste -sd'|' -)"
-  t nsunit-reloads-only-on-a-change 3 "$(grep -cx 'daemon-reload' "$NU/systemctl.log")"
-  t nsunit-resets-a-failed-run-each-time 3 "$(grep -cx 'reset-failed crew-svc@mechanic.service' "$NU/systemctl.log")"
-  t nsunit-refuses-outside-its-alphabet "badmem=2 badarg=2" "$(grep -E '^bad(mem|arg)=' <<<"$NU_OUT" | paste -sd' ' -)"
+  t nsunit-reloads-on-a-change-or-when-systemd-asks 4 "$(grep -cx 'daemon-reload' "$NU/systemctl.log")"
+  t nsunit-resets-a-failed-run-each-time 5 "$(grep -cx 'reset-failed crew-svc@mechanic.service' "$NU/systemctl.log")"
+  t nsunit-says-the-box-s-boot 1 "$([ -n "$(sed -n 's/^stale=//p' <<<"$NU_OUT")" ] && [ "$(sed -n 's/^stale=//p' <<<"$NU_OUT")" = "$(sed -n 's/^kernel=//p' <<<"$NU_OUT")" ] && echo 1 || echo 0)"
+  t nsunit-ended-keeps-systemd-s-words "ended=0|res1 ended=exit-codex exited 3 0123abcd|rundir=700 root" \
+    "$(grep -E '^(ended=|res1 ended=|rundir=)' <<<"$NU_OUT" | paste -sd'|' -)"
+  t nsunit-result-says-the-boot 1 "$(grep -c "^res1 boot=$(sed -n 's/^kernel=//p' <<<"$NU_OUT")$" <<<"$NU_OUT")"
+  t nsunit-unit-forgets-the-last-ending "res2 ended=" "$(grep '^res2 ended=' <<<"$NU_OUT")"
+  t nsunit-refuses-outside-its-alphabet "badmem=3 badarg=3" "$(grep -E '^bad(mem|arg)=' <<<"$NU_OUT" | paste -sd' ' -)"
+  t nsunit-rc-2-is-no-such-step-alone "notarole=3 nostep=2 fewargs=3" "$(grep -E '^(notarole|nostep|fewargs)=' <<<"$NU_OUT" | paste -sd' ' -)"
   t nsunit-a-template-not-the-tree-s-is-4 "foreign=4 absent=4" "$(grep -E '^(foreign|absent)=' <<<"$NU_OUT" | paste -sd' ' -)"
 else
   echo "SKIP nsunit: no user and mount namespace (or no /etc/systemd/system, /usr/bin/systemctl) here — the root helper's unit steps are NOT run"
@@ -1075,7 +1141,7 @@ accepted y5 >/dev/null
 asks y2
 reset; SU_RESULT=timeout SU_STATUS=15 fx tick; wait_wake; wait_asleep_p
 t layer-a-timeout-is-the-deadline "1 1 124 timeout" \
-  "$(grep -c '^crew-service-settle: crew-svc@planner.service in crew-host ended: Result=timeout ExecMainStatus=15 (rc 124) — it ran past its deadline (1800s), and systemd stopped it$' "$PSVC/last-wake.log") $(grep -cE '^[0-9]+ 1800 crew-host$' "$PSVC/timed-out" 2>/dev/null) $(cat "$PSVC/last-wake.rc") $(cat "$PSVC/last-wake.result")"
+  "$(grep -c '^crew-service-settle: crew-svc@planner.service in crew-host ended: Result=timeout EXIT_CODE=killed EXIT_STATUS=TERM (rc 124) — it ran past its deadline (1800s), and systemd stopped it$' "$PSVC/last-wake.log") $(grep -cE '^[0-9]+ 1800 crew-host$' "$PSVC/timed-out" 2>/dev/null) $(cat "$PSVC/last-wake.rc") $(cat "$PSVC/last-wake.result")"
 t layer-...counted-and-nothing-killed-by-hand "1 0" "$(pfails) $(grep -c 'pkill' "$STATE/exec.log")"
 reset; CREW_PLANNER_WAKE_BACKOFF="0 0 0" fx tick; wait_asleep_p
 t layer-...said-in-the-tick 1 "$(grep -cE '^  planner service: a wake ran past its deadline \(1800s\) in crew-host at [0-9T:-]+Z and was stopped — counted as a failed wake \(Needs you; crew planner service retry clears it\)$' <<<"$OUT")"
@@ -1132,10 +1198,15 @@ t layer-an-unreadable-run-is-in-flight "1 0" \
   "$(grep -c "^  planner service: awake in crew-host (its unit's state could not be read) — nothing staged while its wake runs$" <<<"$OUT") $(grep -c ' systemctl start ' "$STATE/exec.log")"
 read -r wb un mx _at dg mm <"$PSVC/wake.run"
 printf '%s %s %s %s %s %s\n' "$wb" "$un" "$mx" "$(( $(date +%s) - mx - 301 ))" "$dg" "$mm" >"$PSVC/wake.run"
+n0="$(wc -l <"$STATE/box.crew-host/starts")"
 reset; SU_SHOW_FAIL=1 CREW_PLANNER_WAKE_BACKOFF="0 0 0" fx tick
+t layer-a-start-on-a-run-in-flight-joins-it "$n0 1" "$(wc -l <"$STATE/box.crew-host/starts") $(grep -c ' systemctl start ' "$STATE/exec.log")"
 t layer-...until-long-past-its-deadline "1 1 1 unreachable" \
   "$(grep -c "^  planner service: its last wake failed — crew-host did not answer for 300s past its deadline (1800s) — the box may be wedged" <<<"$OUT") $(grep -cE '^[0-9]+ 1800 crew-host$' "$PSVC/timed-out" 2>/dev/null) $(pfails) $(cat "$PSVC/last-wake.result")"
-rm -f "$STATE/wake.release"; wait_asleep_p
+# The run itself still went on in the box: that pass's start (its backoff
+# 0) joined it (systemd runs one at a time), nothing new ran beside it.
+# Released, it ends, and the next start runs anew.
+touch "$STATE/wake.release"; wait_asleep_p
 fx planner service retry
 
 # CREW_SVC_WAKE_MAX_S is checked: no whole number, or under the wake's own
@@ -1150,6 +1221,7 @@ for v in abc 0 959 2000; do
   wait_asleep_p
   fx planner service retry
 done
+rm -f "$STATE/wake.release"
 t layer-the-host-deadline-is-checked " abc:1:1800:1800 0:1:1800:1800 959:1:1800:1800 2000:0:2000:2000" "$GOT"
 t layer-the-deadline-floor-is-fixed 0 "$(grep -c 'CREW_SVC_WAKE_MIN_S' "$ROOT/shared/lib/host/rolesvc.sh")"
 
@@ -1174,6 +1246,25 @@ t layer-init-refuses-under-its-own-wake-after-off "1 0 1 kept" \
 touch "$STATE/wake.release"; wait_asleep_p; rm -f "$STATE/wake.release"
 fx planner init --service
 t layer-...and-installs-once-it-ends "0 1" "$RC $(grep -c '^PLANNER_SERVICE_BOX=crew-host$' "$FLEETS/planner/fleet.conf")"
+fx planner service retry
+# A box stopped under a run (#1040, review): the run went with it. Init after
+# `service off` is not held by it (no wake runs in a box that is down), and a
+# tick settles it as an interrupted wake, never one in flight for good.
+asks y3; reset; rm -f "$STATE/wake.release"
+MS_WAKE_HOLD=1 fx tick; wait_wake
+fx planner service off
+echo stopped >"$STATE/crew-host.state"; bash -c '. "$1"; su_reboot crew-host' _ "$SU_HELPER"
+fx planner init --service
+t layer-a-stopped-box-holds-no-wake-for-init "0 0 1" \
+  "$RC $(grep -c 'wake is still running' <<<"$OUT") $(grep -c '^PLANNER_SERVICE_BOX=crew-host$' "$FLEETS/planner/fleet.conf")"
+fx planner service retry
+reset; rm -f "$STATE/wake.release"
+MS_WAKE_HOLD=1 fx tick; wait_wake
+echo stopped >"$STATE/crew-host.state"; bash -c '. "$1"; su_reboot crew-host' _ "$SU_HELPER"
+reset; fx tick
+t layer-a-run-in-a-stopped-box-is-cut-off "1 interrupted 1 absent" \
+  "$(grep -cE '^  planner service: its last wake failed — crew-host (is stopped — the run ended with it|restarted while it ran)' <<<"$OUT") $(cat "$PSVC/last-wake.result") $(pfails) $([ -e "$PSVC/wake.run" ] && echo left || echo absent)"
+echo running >"$STATE/crew-host.state"
 fx planner service retry
 
 # A switch write another writer holds the lock against: `service off` says

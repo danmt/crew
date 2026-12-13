@@ -47,11 +47,17 @@
 #     `box exec`, and records the run in service/wake.run. Nothing of the
 #     wake is the tick's: the tick returns, the run goes on in the box's
 #     systemd, and no host process waits for it;
-#   - reads it on every later pass (svc_settle, `systemctl show`): a start job
-#     still queued, or ActiveState activating, is a wake in flight; anything
-#     else is how it ended, systemd's own word for it — Result= (success,
-#     exit-code, signal, timeout, oom-kill…) and ExecMainStatus=. One at a
-#     time per role, and one per BOX across the roles that share it
+#   - reads it on every later pass (svc_settle): `systemctl show` says only
+#     whether it runs — a start job on record, or ActiveState activating, is
+#     a wake in flight. How it ended is the run's own record, made as root
+#     by its ExecStopPost= once it ended, whatever ended it (systemd's
+#     $SERVICE_RESULT: success, exit-code, signal, timeout, oom-kill…, with
+#     $EXIT_CODE, $EXIT_STATUS and $INVOCATION_ID), read back with the box's
+#     boot (crew-service-root.sh result). Never `show`'s Result=: an unloaded
+#     or never-run instance reads `Result=success` too. A run with no record,
+#     or whose box booted again since it started, or whose box is stopped or
+#     gone, was cut off: an interrupted wake (service/interrupted), counted.
+#     One at a time per role, and one per BOX across the roles that share it
 #     (svc_box_busy): the host box is 2 CPU and 4GiB.
 # For a role without a ledger, only a run that ended in success marks what it
 # was handed (woken.digest, written when the run is settled): a wake that failed
@@ -126,13 +132,18 @@
 #   credential.<box>.digest  the login's digest that box holds (forgotten at
 #                          each install: a new folder holds none)
 #   wake.run               the run in flight: its box, deadline, start, items'
-#                          digest and MemoryMax, until it is settled
+#                          digest, MemoryMax and the box's boot, until it is
+#                          settled
 #   wake.box               the box the last run started in (its mtime: when)
-#   last-wake.log, last-wake.rc, last-wake.result  the run's journal, and how
-#                          it ended: an rc, and systemd's Result=
+#   last-wake.log, last-wake.rc, last-wake.result  the run's journal (its own
+#                          invocation's lines), and how it ended: an rc, and
+#                          systemd's $SERVICE_RESULT as the run itself recorded
+#                          it (or interrupted, or unreachable)
 #   unit.<box>             init installed the unit in that box (#1040)
-#   wake.failures, gave-up, timed-out, oom-killed, .failures.lock  the backoff
-#                          and its reasons (below)
+#   no-unit                the switch is set and no unit is on record: what
+#                          to run, for Needs you (written by each such pass)
+#   wake.failures, gave-up, timed-out, oom-killed, interrupted, .failures.lock
+#                          the backoff and its reasons (below)
 #
 # A ROLE plugs in with (see mechsvc.sh):
 #   svc_role_<role>                 sets the descriptor: SVC_IN (what it
@@ -417,30 +428,46 @@ svc_awake_watcher() {
 }
 
 # svc_run_state BOX UNIT — the unit's run, by `systemctl show` in BOX:
-# `running` (a start job queued, or the oneshot still activating), else
-# `ended <Result> <ExecMainStatus>`. A unit not loaded ended `not-<LoadState>`
-# (its template gone: nothing ran). 1 when BOX did not answer.
+# `running` (a start job on record — queued or running — or the oneshot
+# still activating), else `stopped <LoadState>`. Never how a run ended: an
+# unloaded or never-run instance reads `inactive`, `Result=success` too, so
+# that is the run's own record's (svc_ended). 1 when BOX did not answer.
 svc_run_state() {
-  local out load active job result status
-  out="$(svc_systemctl "$1" show -p LoadState -p ActiveState -p Job -p Result -p ExecMainStatus "$2" 2>/dev/null)" || return 1
+  local out load active job
+  out="$(svc_systemctl "$1" show -p LoadState -p ActiveState -p Job "$2" 2>/dev/null)" || return 1
   load="$(sed -n 's/^LoadState=//p' <<<"$out")"; active="$(sed -n 's/^ActiveState=//p' <<<"$out")"
-  job="$(sed -n 's/^Job=//p' <<<"$out")"; result="$(sed -n 's/^Result=//p' <<<"$out")"
-  status="$(sed -n 's/^ExecMainStatus=//p' <<<"$out")"
+  job="$(sed -n 's/^Job=//p' <<<"$out")"
   [ -n "$load" ] && [ -n "$active" ] || return 1
   case "$active" in activating|deactivating|reloading) echo running; return 0 ;; esac
   [ -z "$job" ] || { echo running; return 0; }
-  [ "$load" = loaded ] || result="not-$load"
-  [[ "$status" =~ ^[0-9]+$ ]] || status=0
-  echo "ended ${result:-unknown} $status"
+  echo "stopped $load"
+}
+
+# svc_ended BOX ROLE — the last run's own record of how it ended, and the
+# box's boot, by the root helper in BOX (`result`, bounded): two lines,
+# `boot=<id>` and `ended=<SERVICE_RESULT> <EXIT_CODE> <EXIT_STATUS>
+# <INVOCATION_ID>` (empty: none). 1 when BOX did not answer.
+svc_ended() {
+  timeout -k 5 "${SVC_BOX_CALL_S:-60}" box exec "$1" -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+    "$SVC_TREE/shared/bin/crew-service-root.sh" result "$2" </dev/null 2>/dev/null
+}
+
+# svc_box_gone BOX — BOX is stopped, or there is no such box: nothing of a
+# run in it is still going (box_state; 1 when that cannot be told).
+svc_box_gone() {
+  declare -F box_state >/dev/null || return 1
+  case "$(box_state "$1")" in stopped|"?") return 0 ;; *) return 1 ;; esac
 }
 
 # svc_awake SD — a wake in flight: the run service/wake.run records has not
-# ended in its box (or a run whose box does not answer: nothing is started
-# beside a run nobody can see), or a watcher from before #1040 still runs.
+# ended in its box (or a run whose box does not answer, unless the box is
+# stopped or gone: nothing is started beside a run nobody can see), or a
+# watcher from before #1040 still runs.
 svc_awake() {
-  local wbox unit _r
+  local wbox unit _r st
   if [ -f "$1/wake.run" ] && read -r wbox unit _r 2>/dev/null <"$1/wake.run"; then
-    [ "$(svc_run_state "$wbox" "$unit" || echo running)" = running ]; return
+    if st="$(svc_run_state "$wbox" "$unit")"; then [ "$st" = running ]; return; fi
+    ! svc_box_gone "$wbox"; return
   fi
   svc_awake_watcher "$1"
 }
@@ -509,7 +536,14 @@ svc_limits() {
     done
     printf -v "SVC_LIM_$name" '%s' "$got"
   done
+  # A MemoryHigh above the MemoryMax (written by hand: crew config refuses
+  # it): said, and the shipped pair used.
+  if ! fleetconf_services service_mem_pair "$SVC_LIM_MEMORY_HIGH" "$SVC_LIM_MEMORY_MAX"; then
+    echo "  $role service: MemoryHigh=$SVC_LIM_MEMORY_HIGH is above MemoryMax=$SVC_LIM_MEMORY_MAX — passed over for the shipped $(svc_limit_default MEMORY_HIGH) and $(svc_limit_default MEMORY_MAX)"
+    SVC_LIM_MEMORY_HIGH="$(svc_limit_default MEMORY_HIGH)"; SVC_LIM_MEMORY_MAX="$(svc_limit_default MEMORY_MAX)"
+  fi
 }
+svc_limit_default() { local p; for p in $SVC_LIMIT_DEFAULTS; do [ "${p%%=*}" != "$1" ] || echo "${p#*=}"; done; }
 
 # How long past its deadline a run whose box does not answer still counts as
 # in flight. Then it is settled as one that ran past it: the box is wedged.
@@ -527,20 +561,45 @@ SVC_UNREACHABLE_GRACE_S=300
 # (any that ended is recorded), 2 while one runs, 3 while one runs whose box
 # does not answer. Says (stdout, the tick's) how a failed run ended.
 svc_settle() {
-  local role="$1" sd="$2" wbox unit max at digest memmax st result status rc why
+  local role="$1" sd="$2" wbox unit max at digest memmax boot st load out nboot ended result code status inv rc why
   if [ ! -f "$sd/wake.run" ]; then
     if svc_awake_watcher "$sd"; then return 2; fi
     return 0
   fi
-  read -r wbox unit max at digest memmax 2>/dev/null <"$sd/wake.run"
+  read -r wbox unit max at digest memmax boot 2>/dev/null <"$sd/wake.run"
   [[ "$max" =~ ^[0-9]+$ ]] || max="$SVC_WAKE_MAX_DEFAULT"
   [[ "$at" =~ ^[0-9]+$ ]] || at=0
-  if ! st="$(svc_run_state "$wbox" "$unit")"; then
+  result=""
+  if st="$(svc_run_state "$wbox" "$unit")"; then
+    [ "$st" != running ] || return 2
+    load="${st#stopped }"
+    if ! out="$(svc_ended "$wbox" "$role")" || ! grep -q '^boot=' <<<"$out"; then
+      # It ran, the box answers systemctl, but not the helper: said once it
+      # is past its deadline's grace as the box answering nothing would be.
+      [ $(( $(date +%s) - at )) -ge $(( max + SVC_UNREACHABLE_GRACE_S )) ] || return 3
+      result=unreachable
+    fi
+  elif svc_box_gone "$wbox"; then
+    result=interrupted; why="$wbox is $(box_state "$wbox" | sed 's/^?$/gone/') — the run ended with it"
+  else
     [ $(( $(date +%s) - at )) -ge $(( max + SVC_UNREACHABLE_GRACE_S )) ] || return 3
-    st="ended unreachable 0"
+    result=unreachable
   fi
-  [ "$st" != running ] || return 2
-  read -r _ result status <<<"$st"
+  if [ -z "$result" ]; then
+    nboot="$(sed -n 's/^boot=//p' <<<"$out" | head -1)"
+    ended="$(sed -n 's/^ended=//p' <<<"$out" | head -1)"
+    read -r result code status inv <<<"$ended"
+    if [ -n "$boot" ] && [ "$nboot" != "$boot" ]; then
+      result=interrupted; why="$wbox restarted while it ran (its boot is not the run's) — it never ended on its own"
+    elif [ -z "$result" ]; then
+      result=interrupted
+      if [ "$load" != loaded ]; then why="its unit is $load in $wbox — nothing ran to its end"
+      else why="it left no record of how it ended in $wbox (its systemd or the box restarted, or it never ran)"; fi
+    fi
+  fi
+  local raw="${status:-}"
+  [[ "${status:-}" =~ ^[0-9]+$ ]] || status="$(kill -l "${status:-}" 2>/dev/null)" || status=""  # Decision-path empty fallback: neither a number nor a signal name, so read as 0 just below (the record is said whole in last-wake.log)
+  [[ "$status" =~ ^[0-9]+$ ]] || status=0
   case "$result" in
     success) rc=0; why="" ;;
     exit-code) rc="$status"; [ "$rc" -ne 0 ] || rc=1; why="it exited $status" ;;
@@ -548,12 +607,18 @@ svc_settle() {
     timeout) rc=124; why="it ran past its deadline (${max}s), and systemd stopped it" ;;
     oom-kill) rc=137; why="it was killed for memory (MemoryMax=${memmax:-?})" ;;
     unreachable) rc=124; why="$wbox did not answer for ${SVC_UNREACHABLE_GRACE_S}s past its deadline (${max}s) — the box may be wedged" ;;
+    interrupted) rc=1 ;;
     *) rc=1; why="systemd says $result" ;;
   esac
   {
-    [ "$result" = unreachable ] || timeout -k 5 "${SVC_BOX_CALL_S:-60}" box exec "$wbox" -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-      journalctl -u "$unit" -n 60 -o cat --no-pager </dev/null 2>/dev/null
-    echo "crew-service-settle: $unit in $wbox ended: Result=$result ExecMainStatus=$status (rc $rc)${why:+ — $why}"
+    case "$result" in
+      unreachable|interrupted) ;;
+      *) # Its own journal: this run's lines (its invocation), else the unit's since it started.
+         if [[ "${inv:-}" =~ ^[0-9a-f]{32}$ ]]; then set -- "_SYSTEMD_INVOCATION_ID=$inv"; else set -- -u "$unit" --since "@$at"; fi
+         timeout -k 5 "${SVC_BOX_CALL_S:-60}" box exec "$wbox" -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+           journalctl "$@" -n 60 -o cat --no-pager </dev/null 2>/dev/null ;;
+    esac
+    echo "crew-service-settle: $unit in $wbox ended: Result=$result${code:+ EXIT_CODE=$code EXIT_STATUS=$raw} (rc $rc)${why:+ — $why}"
   } >"$sd/last-wake.log"
   {
     flock -w "${CREW_SVC_SETTLE_LOCK_S:-30}" 9 \
@@ -563,11 +628,12 @@ svc_settle() {
     case "$result" in
       timeout|unreachable) printf '%s %s %s\n' "$(date +%s)" "$max" "$wbox" >"$sd/timed-out" ;;
       oom-kill) printf '%s %s %s\n' "$(date +%s)" "${memmax:-?}" "$wbox" >"$sd/oom-killed" ;;
+      interrupted) printf '%s %s %s\n' "$(date +%s)" "$wbox" "$why" >"$sd/interrupted" ;;
     esac
     if [ "$rc" -eq 0 ] && [ "$SVC_LEDGER" = 1 ]; then
       :
     elif [ "$rc" -eq 0 ]; then
-      printf '%s\n' "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures" "$sd/gave-up" "$sd/timed-out" "$sd/oom-killed"
+      printf '%s\n' "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures" "$sd/gave-up" "$sd/timed-out" "$sd/oom-killed" "$sd/interrupted"
     else
       local n=0 c
       read -r c _ 2>/dev/null <"$sd/wake.failures" && [[ "$c" =~ ^[0-9]+$ ]] && n=$c
@@ -609,6 +675,16 @@ svc_oom_line() {
   echo "${3}a wake was killed for memory (MemoryMax=${mx:-?}) in ${wbox:-its box} at $(date -u -d "@$at" +%Y-%m-%dT%H:%MZ) — counted as a failed wake (Needs you; crew config set $1 ${1^^}_SVC_MEMORY_MAX=… raises it, crew $1 service retry clears it)"
 }
 
+# svc_interrupted_line ROLE SD PREFIX — the last wake cut off before it ended
+# on its own (service/interrupted, svc_settle's: no record of its end, a
+# restarted or stopped box).
+svc_interrupted_line() {
+  local at wbox why
+  read -r at wbox why 2>/dev/null <"$2/interrupted" || return 0
+  [[ "$at" =~ ^[0-9]+$ ]] || return 0
+  echo "${3}a wake was cut off in ${wbox:-its box} at $(date -u -d "@$at" +%Y-%m-%dT%H:%MZ): ${why:-it never ended on its own} — counted as a failed wake (Needs you; crew $1 service retry clears it)"
+}
+
 svc_backoff_waits() { # ROLE — the waits, as words
   local v="CREW_${1^^}_WAKE_BACKOFF"
   printf '%s\n' "${!v:-$SVC_BACKOFF_DEFAULT}"
@@ -632,7 +708,7 @@ svc_failures() {
 svc_clear_failures() {
   # The ledger too: a person asked for a fresh start, so every open item is
   # staged again.
-  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/timed-out" "$2/oom-killed" "$2/blocked" "$2/woken.digest" "$2/handed" "$2/handing"; } 9>>"$2/.failures.lock" 2>/dev/null; then
+  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/timed-out" "$2/oom-killed" "$2/interrupted" "$2/blocked" "$2/no-unit" "$2/woken.digest" "$2/handed" "$2/handing"; } 9>>"$2/.failures.lock" 2>/dev/null; then
     echo "$1 service: could not take $2/.failures.lock (not writable, or held over 30s) — the failed wakes are NOT cleared; run it again" >&2
     return 1
   fi
@@ -736,7 +812,7 @@ svc_ledger() {
           # rc (an answer sent, then a crash on the way out): its count,
           # give-up and deadline cleared, and an rc not 0 said.
           [ "$rc" = 0 ] || [ "$c" -eq 0 ] || echo "  $role service: its last wake ended $rc but answered all it was handed — its failed wakes are cleared (its output: $sd/last-wake.log)"
-          rm -f "$sd/wake.failures" "$sd/gave-up" "$sd/timed-out" "$sd/oom-killed"
+          rm -f "$sd/wake.failures" "$sd/gave-up" "$sd/timed-out" "$sd/oom-killed" "$sd/interrupted"
         elif [ "$age" -lt "$SVC_SETTLE_GRACE_S" ]; then
           echo "  $role service: its last wake ended ${age}s ago with $n of what it was handed not yet answered — the floor may still be taking its answers; settled ${SVC_SETTLE_GRACE_S}s after it ended, nothing staged meanwhile"
           echo settling; exit 0
@@ -772,7 +848,13 @@ svc_pass() {
   sd="$(svc_state_dir "$dir")" || { echo "  $role service: cannot write $dir/service — not woken"; return 0; }
   local nounit
   nounit="$(svc_unit_why "$role" "$dir")"
-  [ -z "$nounit" ] || { echo "  $role service: NOT WOKEN — $nounit; the $role box answers meanwhile"; return 0; }
+  if [ -n "$nounit" ]; then
+    # For Needs you too (service/no-unit): an operator who never read the
+    # changelog sees what to run.
+    [ "$dry" -eq 1 ] || printf '%s %s %s\n' "$(date +%s)" "$box" "$nounit" >"$sd/no-unit"
+    echo "  $role service: NOT WOKEN — $nounit; the $role box answers meanwhile"; return 0
+  fi
+  [ "$dry" -eq 1 ] || rm -f "$sd/no-unit"
   # The last run: still going, or settled now (how it ended, recorded). A dry
   # run only looks.
   local src=0 wbox
@@ -786,6 +868,7 @@ svc_pass() {
   fi
   svc_timed_out_line "$role" "$sd" "  $role service: "
   svc_oom_line "$role" "$sd" "  $role service: "
+  svc_interrupted_line "$role" "$sd" "  $role service: "
   local other
   if other="$(svc_box_busy "$box" "$role")"; then
     echo "  $role service: the $other service's wake is running in $box (one wake a box) — woken once it ends"; return 0
@@ -886,7 +969,10 @@ svc_pass() {
   # its deadline and the wake's own args in the instance's drop-ins. A box
   # whose unit is not this tree's (rc 4), or whose tree has no such step (an
   # older one: rc 2), is one init has not set up since #1040: its record goes,
-  # so the role's box answers from the next tick until init is re-run.
+  # so the role's box answers from the next tick until init is re-run. A
+  # value it refused (rc 3) is said, and nothing else changes. It says the
+  # box's boot, kept with the run: a run whose box restarted never ended on
+  # its own (svc_settle).
   svc_wake_max "$role"
   svc_limits "$role" "$dir"
   SVC_WAKE_EXTRA=(); SVC_WAKE_NOTE=""
@@ -929,8 +1015,9 @@ svc_pass() {
   # of it the tick's. Recorded before the tick goes on, so the next pass —
   # however soon — reads it (svc_settle). A start systemd refused ran nothing
   # and is a failed wake, counted as any other.
-  local unit sout
+  local unit sout boot
   unit="$(svc_unit "$role")"
+  boot="$(sed -n 's/.* boot=\([0-9a-f-]*\)$/\1/p' <<<"$uout" | tail -1)"
   if ! sout="$(svc_systemctl "$box" start --no-block "$unit" 2>&1)"; then
     rm -f "$sd/handing"
     { flock -w 30 9 || true
@@ -940,7 +1027,7 @@ svc_pass() {
     } 9>>"$sd/.failures.lock"
     echo "  $role service: $unit did not start in $box ($(tail -1 <<<"$sout" | cut -c1-200)) — counted as a failed wake"; return 0
   fi
-  printf '%s %s %s %s %s %s\n' "$box" "$unit" "$SVC_WAKE_MAX_S" "$(date +%s)" "$digest" "$SVC_LIM_MEMORY_MAX" >"$sd/wake.run"
+  printf '%s %s %s %s %s %s %s\n' "$box" "$unit" "$SVC_WAKE_MAX_S" "$(date +%s)" "$digest" "$SVC_LIM_MEMORY_MAX" "$boot" >"$sd/wake.run"
   # The box it runs in, whatever the switch says later (svc_box_busy); its
   # mtime is when the role last woke (svc_order).
   printf '%s\n' "$box" >"$sd/wake.box"
@@ -1207,6 +1294,7 @@ svc_status() {
   [ ! -f "$sd/box-retired" ] || echo "  the $role box was retired $(cat "$sd/box-retired")"
   svc_timed_out_line "$role" "$sd" "  "
   svc_oom_line "$role" "$sd" "  "
+  svc_interrupted_line "$role" "$sd" "  "
   # Nothing it answers could land (<role>svc_blocked): said, and why.
   local blocked
   if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$(fleet_repo_of "$dir")")"; then

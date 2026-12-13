@@ -704,6 +704,33 @@ try:
        "killed for memory (MemoryMax=60%) in crew-host" in g.get("title", ""),
        "MECHANIC_SVC_MEMORY_MAX" in g.get("title", "")))
     os.remove(os.path.join(mdir, "service", "oom-killed"))
+    # A wake cut off before it ended (#1040: no record of its end, its box
+    # restarted or stopped) is its own item, with the reason the host gave.
+    with open(os.path.join(mdir, "service", "interrupted"), "w") as f:
+        f.write("1765447200 crew-host crew-host restarted while it ran\n")
+    g = queue.service_gave_up(mdir) or {}
+    t("needs-you-lists-a-wake-cut-off", ("service-gave-up", "2025-12-11T10:00:00Z", ["dismiss"], True),
+      (g.get("ref"), g.get("at"), g.get("actions"),
+       "was cut off in crew-host: crew-host restarted while it ran" in g.get("title", "")))
+    os.remove(os.path.join(mdir, "service", "interrupted"))
+    # On with no unit on record (#1040: set up before it): what to run, only
+    # while the switch is set.
+    conf = os.path.join(mdir, "fleet.conf")
+    with open(conf, encoding="utf-8") as f:
+        conf_was = f.read()
+    with open(os.path.join(mdir, "service", "no-unit"), "w") as f:
+        f.write("1765447200 crew-host the mechanic service in crew-host has no systemd unit yet\n")
+    with open(conf, "w") as f:
+        f.write('MECHANIC_SERVICE_BOX="crew-host"\n')
+    g = queue.service_gave_up(mdir) or {}
+    t("needs-you-lists-a-service-with-no-unit", ("service-gave-up", True),
+      (g.get("ref"), "no systemd unit yet" in g.get("title", "") and "crew mechanic init --service" in g.get("title", "")))
+    with open(conf, "w") as f:
+        f.write("")
+    t("needs-you-no-unit-switched-off-is-no-item", None, queue.service_gave_up(mdir))
+    with open(conf, "w") as f:
+        f.write(conf_was)
+    os.remove(os.path.join(mdir, "service", "no-unit"))
     with open(os.path.join(mdir, "service", "gave-up"), "w") as f:
         f.write("5 2026-12-11T10:00:00Z\n")
     g = queue.service_gave_up(mdir) or {}

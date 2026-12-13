@@ -100,14 +100,17 @@ SERVICE_ROLES = {"mechanic": ("diagnoses", "service-gave-up"),
 
 def service_gave_up(mdir, role="mechanic"):
     """A role service's give-up (#994), as a Needs you item, or None.
-    Short of a give-up, a wake stopped at its deadline (a wedged box,
-    service/timed-out), else one killed for memory (service/oom-killed,
-    #1040), is the item: Dismiss retries it the same way."""
+    Short of a give-up, a service that can answer nothing (service/blocked),
+    one on with no unit on record (service/no-unit, #1040), a wake stopped at
+    its deadline (a wedged box, service/timed-out), one killed for memory
+    (service/oom-killed) or one cut off before it ended (service/interrupted,
+    #1040) is the item, in that order: Dismiss retries it the same way."""
     try:
         with open(os.path.join(mdir, "service", "gave-up"), encoding="utf-8") as f:
             words = f.read().split()
     except OSError:
-        return service_blocked(mdir, role) or service_timed_out(mdir, role) or service_oom_killed(mdir, role)
+        return (service_blocked(mdir, role) or service_no_unit(mdir, role) or service_timed_out(mdir, role)
+                or service_oom_killed(mdir, role) or service_interrupted(mdir, role))
     n = words[0] if words and words[0].isdigit() else "?"
     at = words[1] if len(words) > 1 else ""
     what, ref = SERVICE_ROLES[role]
@@ -171,6 +174,46 @@ def service_oom_killed(mdir, role="mechanic"):
             "title": "a %s service wake was killed for memory (MemoryMax=%s) in %s — counted as a failed wake; "
                      "%s_SVC_MEMORY_MAX (crew config) raises the limit. Dismiss tries again (crew %s service "
                      "retry; its output: service/last-wake.log)" % (role, limit, box, role.upper(), role),
+            "url": "", "at": at, "actions": ["dismiss"]}
+
+
+def service_no_unit(mdir, role="mechanic"):
+    """A role service that is on but has no unit on record (#1040: a host set
+    up before it; service/no-unit, written by each such tick), as a Needs you
+    item, or None. Its box answers meanwhile; the fix is a re-run of init.
+    Only while the service is on (its switch in MDIR's fleet.conf)."""
+    from floor import services
+    if not services.conf_value(services.SWITCH.get(role, ""), mdir):
+        return None
+    try:
+        with open(os.path.join(mdir, "service", "no-unit"), encoding="utf-8") as f:
+            words = f.read().split()
+    except OSError:
+        return None
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(words[0]))) if words and words[0].isdigit() else ""
+    box = words[1] if len(words) > 1 else "its box"
+    return {"source": role, "kind": "service", "ref": SERVICE_ROLES[role][1], "repo": "",
+            "title": "the %s service in %s is on but has no systemd unit yet (set up before #1040) — it is not "
+                     "woken, and the %s box answers meanwhile; run: crew %s init --service"
+                     % (role, box, role, role),
+            "url": "", "at": at, "actions": ["dismiss"]}
+
+
+def service_interrupted(mdir, role="mechanic"):
+    """A role service's last wake cut off before it ended on its own (#1040:
+    no record of its end, a box that restarted or was stopped;
+    service/interrupted, rolesvc.sh svc_settle), as a Needs you item, or None."""
+    try:
+        with open(os.path.join(mdir, "service", "interrupted"), encoding="utf-8") as f:
+            at_s, _sp, rest = f.read().strip().partition(" ")
+    except OSError:
+        return None
+    box, _sp, why = rest.partition(" ")
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(at_s))) if at_s.isdigit() else ""
+    return {"source": role, "kind": "service", "ref": SERVICE_ROLES[role][1], "repo": "",
+            "title": "a %s service wake was cut off in %s: %s — counted as a failed wake. Dismiss tries again "
+                     "(crew %s service retry; its output: service/last-wake.log)"
+                     % (role, box or "its box", why.strip() or "it never ended on its own", role),
             "url": "", "at": at, "actions": ["dismiss"]}
 
 

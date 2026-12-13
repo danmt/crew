@@ -46,8 +46,11 @@
 #    $CREW_SVC_WAKE_ARGS no argument; while it runs a start job is on record
 #    (Job=) and it is activating; a good run reads back inactive/success, a
 #    failed one keeps Result=exit-code and its status until the next start;
-#    TimeoutStartSec= ends the run's every process with Result=timeout; and
-#    MemoryMax= ends it with Result=oom-kill. --print-unit prints that script.
+#    TimeoutStartSec= ends the run's every process with Result=timeout;
+#    MemoryMax= ends it with Result=oom-kill; and ExecStopPost=+ records each
+#    end as root (systemd's $SERVICE_RESULT, $EXIT_CODE, $EXIT_STATUS,
+#    $INVOCATION_ID), the record the host reads. --print-unit prints that
+#    script.
 #
 # Every check prints PASS or FAIL and every measure a MEASURE line; the exit
 # status is the count of FAILs. The output is what the #994 record quotes. The
@@ -69,7 +72,7 @@ while [ "$#" -gt 0 ]; do
     --print-inbox) PRINT=1; shift ;;
     --role) case "${2:-}" in mechanic|sentinel) ROLE="$2" ;; *) echo "mechanic-service drill: --role is mechanic or sentinel" >&2; exit 2 ;; esac; shift 2 ;;
     --print-unit) PRINT=2; shift ;;
-    -h|--help) sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "mechanic-service drill: unknown argument '$1'" >&2; exit 2 ;;
   esac
 done
@@ -156,10 +159,11 @@ echo "CGROUP=$(stat -fc %T /sys/fs/cgroup)"
 echo "UNIT_VERIFY=$(systemd-analyze verify "$U" 2>&1 | grep -v 'crew-service-wake.sh' | grep -c . || true)"
 echo "MEMTOTAL=$(awk '/^MemTotal:/ {print $2 * 1024}' /proc/meminfo)"
 echo "UNIT_LIMITS=$(systemctl show -p Type -p User -p MemoryHigh -p MemoryMax -p CPUWeight -p TimeoutStartUSec -p KillMode -p OOMPolicy "$U" | paste -sd' ')"
-# probe NAME — one run under the stand-in in $D/zz-drill.conf (stdin): its
-# state a second in, then once it has ended (bounded), then 5s later.
+# probe NAME — one run under the stand-in in $D/zz-drill.conf (stdin; its
+# ExecStopPost= the drill tree's `ended`): its state a second in, then once it
+# has ended (bounded) with the run's own record of its end, then 5s later.
 probe() {
-  { echo '[Service]'; cat; } >"$D/zz-drill.conf"
+  { echo '[Service]'; echo 'ExecStopPost='; echo "ExecStopPost=+$H ended $ROLE"; cat; } >"$D/zz-drill.conf"
   systemctl daemon-reload; systemctl reset-failed "$U" 2>/dev/null
   systemctl start --no-block "$U"; echo "PROBE_$1_START=$?"
   sleep 1
@@ -170,6 +174,7 @@ probe() {
   done
   echo "PROBE_$1_AFTER=$(systemctl show -p LoadState -p ActiveState -p Job -p Result -p ExecMainStatus "$U" | paste -sd' ')"
   echo "PROBE_$1_LEFT=$(pgrep -u "crew-svc-$ROLE-host" | grep -c . || true)"
+  echo "PROBE_$1_ENDED=$("$H" result "$ROLE" | sed -n 's/^ended=//p')"
   sleep 5
   echo "PROBE_$1_LATER=$(systemctl show -p ActiveState -p Result -p ExecMainStatus "$U" | paste -sd' ')"
 }
@@ -345,6 +350,12 @@ said="$(uval PROBE_OK_SAID)"
   || fail "it runs as crew-svc-$ROLE-host from env -i, an empty CREW_SVC_WAKE_ARGS no argument" "$(uval PROBE_OK_SAID)"
 has PROBE_OK_AFTER ActiveState=inactive && has PROBE_OK_AFTER Result=success && has PROBE_OK_LATER Result=success \
   && pass "a good run reads back inactive, Result=success (collected or not)" || fail "a good run reads back inactive, Result=success" "$(uval PROBE_OK_AFTER) / $(uval PROBE_OK_LATER)"
+# The run's own record (ExecStopPost=+ … ended), what the host reads.
+for pr in "OK:success exited 0 " "EXIT:exit-code exited 3 " "TIMEOUT:timeout " "OOM:oom-kill "; do
+  [[ "$(uval "PROBE_${pr%%:*}_ENDED")" == "${pr#*:}"* ]] && [[ "$(uval "PROBE_${pr%%:*}_ENDED")" =~ \ [0-9a-f]{32}$ ]] \
+    && pass "ExecStopPost= records how the ${pr%%:*} probe ended: ${pr#*:}…, its invocation" \
+    || fail "ExecStopPost= records how the ${pr%%:*} probe ended: ${pr#*:}…, its invocation" "$(uval "PROBE_${pr%%:*}_ENDED")"
+done
 has PROBE_EXIT_AFTER Result=exit-code && has PROBE_EXIT_AFTER ExecMainStatus=3 && has PROBE_EXIT_LATER ActiveState=failed && has PROBE_EXIT_LATER ExecMainStatus=3 \
   && pass "a failed run keeps Result=exit-code and its status" || fail "a failed run keeps Result=exit-code and its status" "$(uval PROBE_EXIT_AFTER) / $(uval PROBE_EXIT_LATER)"
 has PROBE_TIMEOUT_AFTER Result=timeout && [ "$(uval PROBE_TIMEOUT_LEFT)" = 0 ] \

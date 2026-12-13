@@ -642,18 +642,26 @@ starts a run.
 - **The template**, root's at `/etc/systemd/system`: `Type=oneshot`,
   `User=`/`Group=` `crew-svc-%i-host`, the wake from `env -i` (above),
   `KillMode=control-group` (every process of the run is in its cgroup and
-  ends with it), `OOMPolicy=stop`, `TimeoutStopSec=30`, the journal for
-  its output.
+  ends with it), `OOMPolicy=stop`, `MemorySwapMax=0` (past `MemoryMax` a run
+  is killed, never slowed on swap until its deadline), `TimeoutStopSec=30`,
+  the journal for its output, and `ExecStopPost=+crew-service-root.sh ended
+  %i` (below: how the run ended).
 - **Two drop-ins per instance**, written by `crew-service-root.sh unit`
-  before every run, only when they change (systemd is reloaded only then),
-  so a changed limit never rewrites the template:
+  before every run, only when they change (systemd is reloaded then, or when
+  it says `NeedDaemonReload=yes`), so a changed limit never rewrites the
+  template:
   - `crew-svc@<role>.service.d/limits.conf`: `MemoryHigh=`, `MemoryMax=`,
     `CPUWeight=` and the deadline, `TimeoutStartSec=`;
   - `crew-svc@<role>.service.d/wake.conf`: the wake's own arguments
     (`CREW_SVC_WAKE_ARGS`, the mechanic's `--autonomy`).
-  The helper checks every value against a narrow alphabet first
-  (`services.sh` `service_unit_limits`, `service_unit_wake`), and resets a
-  failed last run, so what `systemctl show` says next is the next run's.
+  The helper checks every value first (`services.sh` `service_unit_limits`,
+  `service_unit_wake`: a narrow alphabet, the memory bounds below), resets a
+  failed last run, forgets the last run's ending, and prints the box's boot
+  id, which the host keeps with the run. Its exits: 2 is "no such step" only
+  (an older tree: the host drops its unit record, and the box answers until
+  init is re-run); 3 is a value or arguments refused (said; nothing else
+  changes); 4 is "the template is not installed, or not this tree's" (the
+  record dropped, as for 2).
 - **The deadline is `TimeoutStartSec=`, not `RuntimeMaxSec=`.** A oneshot's
   run is its start; systemd documents that `RuntimeMaxSec=` has no effect
   on `Type=oneshot` (systemd.service(5)). It is `CREW_SVC_WAKE_MAX_S`,
@@ -669,39 +677,62 @@ starts a run.
 
   `<ROLE>_SVC_MEMORY_HIGH`, `_MEMORY_MAX` and `_CPU_WEIGHT`
   (`MECHANIC_SVC_MEMORY_MAX=…`) override them for one role; empty, the
-  fleet's `SVC_*` holds. Memory is a share of the box's memory, bytes
-  (`2G`) or `infinity`. There is no `CPUQuota`: a cap would waste the box's
-  idle cores. A hand-written value `crew config` would refuse is said in the
-  tick and passed over (the fleet's, then the default).
-- **How a run ended is systemd's word.** The host starts a run with
-  `systemctl start --no-block` and returns; every later pass reads
-  `systemctl show` (`LoadState`, `ActiveState`, `Job`, `Result`,
-  `ExecMainStatus`). A start job on record or `ActiveState=activating` is a
-  wake in flight; anything else is how it ended:
+  fleet's `SVC_*` holds. Memory is a share of the box's memory from 10% to
+  100%, bytes from 256M to 64T (`2G`), or `infinity`; below that floor no
+  wake runs at all. A role's `MemoryHigh` above its `MemoryMax` (both shares,
+  or both sizes) is refused too: the run would be killed before it is ever
+  throttled. There is no `CPUQuota`: a cap would waste the box's idle cores.
+  A hand-written value `crew config` would refuse is said in the tick and
+  passed over (the fleet's, then the default; a pair, for the shipped pair).
+- **How a run ended is the run's own record, systemd's words.** The host
+  starts a run with `systemctl start --no-block` and returns. Every later
+  pass asks `systemctl show` only whether it runs: a start job on record
+  (`Job=`, queued or running) or `ActiveState=activating` is a wake in
+  flight. Once it is not, the host reads how it ended from the record the
+  run left as it stopped, whatever stopped it: the template's
+  `ExecStopPost=+` runs `crew-service-root.sh ended <role>` as root, which
+  keeps systemd's `$SERVICE_RESULT`, `$EXIT_CODE`, `$EXIT_STATUS` and
+  `$INVOCATION_ID` in `/run/crew-svc/<role>.ended` (root's, 0700; the role
+  cannot write or fake it). `crew-service-root.sh result <role>` reads it
+  back with the box's boot id. `show`'s own `Result=` is never the word: an
+  instance that was unloaded, or never ran, reads `inactive`,
+  `Result=success` as well.
 
-  | `Result=` | What the host does | `last-wake.rc` |
+  | `$SERVICE_RESULT` | What the host does | `last-wake.rc` |
   |---|---|---|
   | `success` | a good wake | 0 |
-  | `exit-code` | an ordinary failed wake (the wake's own 900 s timeout among them) | `ExecMainStatus` |
+  | `exit-code` | an ordinary failed wake (the wake's own 900 s timeout among them) | its status |
   | `signal`, `core-dump` | an ordinary failed wake | 128 + the signal |
   | `timeout` | ran past its deadline: `service/timed-out`, Needs you | 124 |
   | `oom-kill` | killed for memory: `service/oom-killed`, said in the tick, the status and Needs you, naming `MemoryMax` | 137 |
+  | none recorded, or a new boot | **cut off** (below): `service/interrupted`, said in the tick, the status and Needs you | 1 |
   | anything else | a failed wake, said | 1 |
 
-  A start systemd refuses is a failed wake. A box that does not answer
-  `show` keeps the run in flight (nothing starts beside a run nobody can
-  see) until 300 s past its deadline; then it is settled as one that ran
-  past it (`service/timed-out`): the box may be wedged.
+  **A run cut off is never a success.** A run whose box booted again since
+  it started (the boot id kept with the run is not the box's), one that left
+  no record of its end (its systemd lost it, or it never ran), and one whose
+  box is stopped or gone (`box info`) never ended on its own: an interrupted
+  wake, counted as a failed one, and what it was handed is never marked. A
+  start systemd refuses is a failed wake. A box that does not answer keeps
+  the run in flight (nothing starts beside a run nobody can see) until 300 s
+  past its deadline; then it is settled as one that ran past it
+  (`service/timed-out`): the box may be wedged. `last-wake.log` is the run's
+  own journal: its invocation's lines (`journalctl
+  _SYSTEMD_INVOCATION_ID=…`), else the unit's since it started.
+- **A service that is on with no unit on record** (set up before #1040) is
+  said in the tick and `crew <role> service`, and is in Needs you
+  (`service/no-unit`) with what to run: `crew <role> init --service`.
 - **Assumed, checked by the drill on a real host** (`drill/mechanic-service.sh`
   section 5): a cgroup v2 box with systemd as PID 1; `Job=` is shown while
   a start job is queued or running and the oneshot is `activating`
-  meanwhile; a successful run, garbage-collected, reads back
-  `ActiveState=inactive Result=success`; a failed one stays loaded with its
-  `Result=` until the next start; `TimeoutStartSec=` gives
-  `Result=timeout` and ends the whole cgroup; `MemoryMax=` gives
-  `Result=oom-kill` under `OOMPolicy=stop`; `$CREW_SVC_WAKE_ARGS` empty
-  expands to no argument; and percentages in `MemoryHigh=`/`MemoryMax=` are
-  of the box's memory.
+  meanwhile; `ExecStopPost=+` runs as root after every end (an exit, a
+  signal, the deadline, the OOM killer) with `$SERVICE_RESULT`,
+  `$EXIT_CODE`, `$EXIT_STATUS` and `$INVOCATION_ID` set, and its record is
+  what each probe reads back; `TimeoutStartSec=` gives `timeout` and ends
+  the whole cgroup; `MemoryMax=` (with `MemorySwapMax=0`) gives `oom-kill`
+  under `OOMPolicy=stop`; `$CREW_SVC_WAKE_ARGS` empty expands to no
+  argument; and percentages in `MemoryHigh=`/`MemoryMax=` are of the box's
+  memory.
 
 ## Running the sentinel as a service
 

@@ -5,8 +5,9 @@
 # Installed, root's, by `crew <role> init --service` (crew-service-root.sh
 # install-unit, from /opt/crew/shared/conf/systemd). Nothing enables it and it
 # has no [Install]: only the host starts a run (`systemctl start --no-block
-# crew-svc@<role>.service`, through `box exec`) and reads how it ended
-# (`systemctl show`: Result=, ExecMainStatus=). Its limits, its deadline and
+# crew-svc@<role>.service`, through `box exec`), watches it run (`systemctl
+# show`) and reads how it ended from the run's own record (ExecStopPost=,
+# below). Its limits, its deadline and
 # the wake's own arguments are the instance's drop-ins, written by
 # crew-service-root.sh unit before every run:
 #   crew-svc@<role>.service.d/limits.conf   MemoryHigh=, MemoryMax=, CPUWeight=,
@@ -36,6 +37,9 @@ OOMPolicy=stop
 # The defaults every role starts on; limits.conf sets the host's settings.
 MemoryHigh=50%
 MemoryMax=60%
+# Never swapped: past MemoryMax the run is killed (Result=oom-kill), not
+# slowed to a crawl on swap until its deadline.
+MemorySwapMax=0
 CPUWeight=100
 WorkingDirectory=/
 StandardInput=null
@@ -46,3 +50,10 @@ SyslogIdentifier=crew-svc-%i
 # everything systemd set (HOME, USER, INVOCATION_ID…), the PATH is the wake's
 # own allow-list, and no shell runs anywhere in it.
 ExecStart=/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 /opt/crew/shared/bin/crew-service-wake.sh %i host $CREW_SVC_WAKE_ARGS
+# How the run ended, kept by root once it has ended, whatever ended it (an
+# exit, a signal, the deadline, the OOM killer): systemd's own $SERVICE_RESULT,
+# $EXIT_CODE, $EXIT_STATUS and $INVOCATION_ID, in /run/crew-svc/%i.ended
+# (crew-service-root.sh ended). `+`: as root, not the role's user, which can
+# neither write nor fake it. /run goes with the box's boot: a run a restart
+# cut off leaves none, and the host counts it as interrupted.
+ExecStopPost=+/opt/crew/shared/bin/crew-service-root.sh ended %i
