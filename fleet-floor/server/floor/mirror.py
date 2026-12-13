@@ -6,7 +6,8 @@ removed on a feed that lands. A box's checkouts read only its replica while
 its fleet reads through the host (HOST_MIRROR=1) and never fall back to
 GitHub, so a box the host cannot feed waits — UNFED_TRIES failed feeds in a
 row is a finding that needs a human (`mirror-unfed:<box>`), in Needs you.
-So, at once, is `<copy>.overbudget/<box>` (`<epoch> <bytes sent> <cap>`):
+So, at once, is `<copy>.overbudget/<box>` (`<epoch> <bytes sent> <cap> <n>`,
+read only within BYTES_WINDOW_S of its epoch):
 the box was sent all the bytes it may be sent of the copy in a day, and is
 not fed again until that passes or `crew mirror feed --force <box>`.
 
@@ -18,6 +19,8 @@ import os
 import time
 
 UNFED_TRIES = 6
+# mirror.sh's MIRROR_BYTES_WINDOW_S: an over-budget reason older is stale.
+BYTES_WINDOW_S = 86400
 
 
 def findings(state_dir, fleets, now=None):
@@ -36,6 +39,8 @@ def findings(state_dir, fleets, now=None):
                 at, sent, cap = int(words[0]), int(words[1]), int(words[2])
             except (OSError, ValueError, IndexError):
                 continue
+            if now - at > BYTES_WINDOW_S:
+                continue            # past the window it was refused in: stale
             box = os.path.basename(f)
             copy = os.path.dirname(f)[:-len(".git.overbudget")]
             repo = "%s/%s" % (os.path.basename(os.path.dirname(copy)), os.path.basename(copy))

@@ -688,13 +688,81 @@ MIRROR_FED=()
 out="$(MIRROR_BOX_BUDGET_S=5 MIRROR_TIPS_S=30 within 60 mirror_feed_member w2 2>&1)"; rc=$?
 t r4-4-not-slow-against-own-deadline 0 "$rc"
 t r4-4-no-wait yes "$([ "$(mirror_backoff_left "$COPY" w2)" -eq 0 ] && echo yes || echo "no: $out")"
-echo 5 >"$STUB_BOXES/w2.sleep"
-MIRROR_FED=()
-out="$(MIRROR_BOX_BUDGET_S=1 within 60 mirror_feed_member w2 2>&1)"; rc=$?
-t r4-4-budget-out-not-fed 1 "$rc"
-t r4-4-budget-out-said yes "$(grep -q 'w2: its 1s for this tick ran out; the rest waits for the next' <<<"$out" && echo yes || echo "no: $out")"
-t r4-4-budget-out-not-unfed absent "$([ -e "$COPY.unfed/w2" ] || [ -e "$COPY.backoff/w2" ] && echo present || echo absent)"
 rm -f "$STUB_BOXES/w2.recv"
+
+# Round 5: put off only when the box's earlier execs this tick used its
+# budget up. Its tips take 3 s of a 4 s budget, so its send has 1 s left of
+# the 30 s it would have had: that is put off — no wait, no unfed count — and
+# the fourth time in a row (MIRROR_DEFER_MAX) is a failure.
+prev="$(git -C "$COPY" rev-parse main~1)"
+cat >"$STUB_BOXES/w3.recv" <<R
+#!/usr/bin/env bash
+if [ "\$1" = --tips ]; then sleep 3; echo "$prev refs/heads/main"; exit 0; fi
+cat >/dev/null; sleep 60
+R
+chmod +x "$STUB_BOXES/w3.recv"
+for i in 1 2 3 4; do
+  MIRROR_FED=()
+  MIRROR_BOX_BUDGET_S=4 MIRROR_SEND_S=30 MIRROR_EXEC_S=30 within 60 mirror_feed_member w3 >"$TMP/w3.$i" 2>&1
+  echo "rc=$?" >>"$TMP/w3.$i"
+  [ "$i" -ne 1 ] || w3_first="$([ -e "$COPY.unfed/w3" ] || [ -e "$COPY.backoff/w3" ] && echo present || echo absent)"
+done
+t r4-4-budget-out-said yes "$(grep -q 'w3: its 4s for this tick ran out; the rest waits for the next' "$TMP/w3.1" && echo yes || echo "no: $(cat "$TMP/w3.1")")"
+t r4-4-budget-out-not-unfed absent "$w3_first"
+t r5-1-deferrals-add-up yes "$(grep -q 'w3: acme/app was put off 3 times in a row; this one is counted a failed feed' "$TMP/w3.4" && echo yes || echo "no: $(cat "$TMP/w3.4")")"
+t r5-1-fourth-deferral-unfed 1 "$(awk '{print $1}' "$COPY.unfed/w3" 2>/dev/null)"
+t r5-1-fourth-deferral-waits yes "$([ "$(mirror_backoff_left "$COPY" w3)" -gt 0 ] && echo yes || echo no)"
+rm -f "$STUB_BOXES/w3.recv"
+# (sc_stall) A box that names HEAD~1 and stalls every send on its own
+# deadline: a failure each time — a wait, the slow mark, an unfed count —
+# never a free deferral.
+cat >"$STUB_BOXES/w4.recv" <<R
+#!/usr/bin/env bash
+if [ "\$1" = --tips ]; then echo "$prev refs/heads/main"; exit 0; fi
+cat >/dev/null; sleep 60
+R
+chmod +x "$STUB_BOXES/w4.recv"
+for i in 1 2 3; do
+  MIRROR_FED=()
+  start="$(date +%s)"
+  MIRROR_SEND_S=2 within 60 mirror_feed_member w4 >"$TMP/w4.$i" 2>&1
+  echo "rc=$? took=$(( $(date +%s) - start ))" >>"$TMP/w4.$i"
+  [ "$i" -eq 3 ] || rm -f "$COPY.backoff/w4"
+done
+t r5-1-stall-fails yes "$(grep -q 'w4 did not answer within 2s' "$TMP/w4.1" && grep -q '^rc=1 ' "$TMP/w4.1" && echo yes || echo "no: $(cat "$TMP/w4.1")")"
+t r5-1-stall-bounded yes "$(awk -F'took=' '/^rc=/ { if ($2 > 15) bad = 1 } END { print bad ? "no" : "yes" }' "$TMP"/w4.[12])"
+t r5-1-stall-slow-said yes "$(grep -q 'w4: answered slowly' "$TMP/w4.1" && echo yes || echo "no: $(cat "$TMP/w4.1")")"
+t r5-1-stall-unfed-counts 3 "$(awk '{print $1}' "$COPY.unfed/w4" 2>/dev/null)"
+t r5-1-stall-never-deferred absent "$([ -e "$COPY.deferred/w4" ] && echo present || echo absent)"
+t r5-1-stall-waits yes "$([ "$(mirror_backoff_left "$COPY" w4)" -gt 0 ] && echo yes || echo no)"
+# The defaults keep a delta's send inside the box's budget.
+t r5-1-default-send-within-budget yes "$(env -u CREW_MIRROR_SEND_S -u CREW_MIRROR_BOX_BUDGET_S bash -c 'source "$1"; [ "$MIRROR_SEND_S" -lt "$MIRROR_BOX_BUDGET_S" ] && echo yes || echo "no: $MIRROR_SEND_S / $MIRROR_BOX_BUDGET_S"' _ "$SHARED/lib/host/mirror.sh")"
+rm -f "$STUB_BOXES/w4.recv"
+
+# Round 5 (2): a delta's bytes count too.
+fake_recv k1 "$(git -C "$COPY" rev-parse main~1)"
+within 60 mirror_feed k1 acme/app >/dev/null 2>&1
+t r5-2-delta-bytes-counted yes "$(awk -v got="$(cat "$STUB_BOXES/k1.bytes" 2>/dev/null)" 'END { print (NR == 1 && $2 > 0 && $2 + 4096 >= got) ? "yes" : "no: " NR " lines, " $2 " of " got }' "$COPY.bytes/k1" 2>/dev/null)"
+rm -f "$STUB_BOXES/k1.recv"
+# Round 5 (3): the ledger is written beside and renamed, under its lock.
+t r5-3-ledger-lock present "$([ -e "$COPY.bytes/k1.lock" ] && echo present || echo absent)"
+t r5-3-no-temp-left 0 "$(find "$COPY.bytes" -name 'k1.??????' | wc -l)"
+# Round 5 (4): the over-budget reason goes once the refused send fits again,
+# looked at even when the box waits and nothing is sent; the floor ignores
+# one older than the window.
+now="$(date +%s)"
+printf '%s 999999999 1 100\n' "$((now - 90000))" >"$COPY.bytes/k2"
+mkdir -p "$COPY.overbudget" && printf '%s 999999999 1048576 100\n' "$((now - 90000))" >"$COPY.overbudget/k2"
+_mirror_backoff_set "$COPY" k2
+within 60 mirror_feed k2 acme/app >/dev/null 2>&1
+t r5-4-overbudget-cleared-while-waiting absent "$([ -e "$COPY.overbudget/k2" ] && echo present || echo absent)"
+printf '%s 5 1 100\n' "$((now - 90000))" >"$COPY.overbudget/k2"
+find_out="$(cd "$ROOT/fleet-floor/server" && python3 -c '
+import sys
+from floor import mirror
+print(len([f for f in mirror.findings(sys.argv[1], {"fleet-a": "x"}) if f["subject"] == "k2/acme/app"]))' "$HOST_STATE_DIR")"
+t r5-4-floor-ignores-stale-overbudget 0 "$find_out"
+rm -f "$COPY.overbudget/k2" "$COPY.backoff/k2"
 
 # R4-5: in a pass, a seed runs on its own deadline, inside the pass's time
 # and past the box's budget for the tick.
