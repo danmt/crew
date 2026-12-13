@@ -5435,8 +5435,10 @@ restore_box() { # NAME
   # crontab (#1013): the host's orders go in FIRST, through the one crontab
   # resume, which keeps it paused while an order or a failed staging holds
   # the member — a stale copy would resume a parked claim, or claim under a
-  # no-new-claims hold.
-  task_cron_arm "$name" || true
+  # no-new-claims hold. One that owes a re-stage (#1014) is left to the gate
+  # below: it pauses the crontab, re-stages, and arms through the same resume
+  # only once that is done — a veto is never resumed.
+  restage_owed "$name" || task_cron_arm "$name" || true
   if [ "$creds_read" -eq 1 ] && [ -n "$creds" ]; then
     local carried
     if carried="$(bxpipe "$name" "$(host_credentials_import_sh)" "$creds" 2>/dev/null | tr -d '\r' | tail -1)" \
