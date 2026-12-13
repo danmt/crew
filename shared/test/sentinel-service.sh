@@ -310,7 +310,7 @@ SVC="$FLEETS/sentinel/service"
 
 bash "$CLI" init --fleet b >/dev/null 2>&1
 printf 'b-build claude builder\nb-rev claude reviewer\n' >>"$FLEETS/b/fleet.roster"
-echo o/b >"$FLEETS/b/repos.txt"
+echo FLEET_REPO=o/b >>"$FLEETS/b/fleet.conf"
 capture sentinel init --repo o/sent --name sent-1
 t "host: fixture, the sentinel chair" 0 "$RC"
 capture mechanic init --repo o/mech --name mech-1
@@ -608,6 +608,14 @@ t "host: init sets the switch" 1 "$(grep -cx 'SENTINEL_SERVICE_BOX=crew-host' "$
 t "host: init says so" 1 "$(grep -c '^sentinel: SENTINEL_SERVICE_BOX=crew-host — the sentinel now runs as a service in crew-host; its box is no longer woken$' <<<"$OUT")"
 t "host: init leaves the mechanic's switch alone" 0 "$(grep -c 'MECHANIC_SERVICE_BOX' "$FLEETS/mechanic/fleet.conf")"
 t "host: init says the floor collects its diagnoses" 1 "$(grep -c "the sentinel fleet's floor reads the switch at its start, and only then collects the service's diagnoses" <<<"$OUT")"
+
+# A sentinel fleet whose repository is not settled (#1014): the host holds
+# it, and its service is not woken for it either (rolesvc.sh svc_pass).
+printf 'o/other\n' >"$FLEETS/sentinel/repos.txt"
+reset
+capture tick
+t "host: a disagreeing repos.txt, not woken" 1 "$(grep -c '^  sentinel service: .* works o/sent (FLEET_REPO), but its repos.txt still names o/other .* — not woken$' <<<"$OUT")"
+rm -f "$FLEETS/sentinel/repos.txt"
 
 # The drill takes the sentinel too (operator-run; only its arguments here).
 t "drill: --role sentinel is named in its help" 1 "$(bash "$ROOT/drill/mechanic-service.sh" --help | grep -c -- '--role mechanic|sentinel')"

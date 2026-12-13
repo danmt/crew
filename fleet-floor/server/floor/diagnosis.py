@@ -19,8 +19,8 @@ from, never a box, so no box's agent and no other role sharing the host box
 WHAT THE ENGINE DOES, on the floor's one worker (maintain.Asks):
 
   1. Reads the message again, trusting none of the server's checks: the repo
-     is the sentinel's home (the first entry of this chair fleet's
-     repos.txt); the finding is one the host staged for the wake the
+     is the sentinel's home (this chair fleet's one repository, its
+     FLEET_REPO); the finding is one the host staged for the wake the
      message names (the host's own copy of THAT wake, service/staged.d/,
      never the box's: a retry or a floor restart after the next wake still
      checks against what its own wake was handed); the message id is one
@@ -128,7 +128,7 @@ def register():
 # --------------------------------------------------------------------------
 
 def home_repo():
-    """The sentinel's home: the first entry of this chair fleet's repos.txt."""
+    """The sentinel's home: this chair fleet's FLEET_REPO (#1014)."""
     repos = maintain.fleet_repos()
     return repos[0] if repos else None
 
@@ -188,7 +188,7 @@ def parse(msg, home, stage, members):
     target]]}, or Refused(kind=invalid). Every check the MCP server made is
     made again here, against the host's own facts."""
     if not home:
-        raise Refused("the sentinel has no home repository (its repos.txt is empty)", "invalid")
+        raise Refused("the sentinel has no home repository (its FLEET_REPO is unset)", "invalid")
     repo = msg.get("repo")
     if not isinstance(repo, str) or repo.lower() != home.lower():
         raise Refused("repo must be the sentinel's home, %s" % home, "invalid")

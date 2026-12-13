@@ -44,8 +44,9 @@ for fid, roster in (("mechanic", "m1 claude mechanic\n"), ("site", "b1 claude bu
         f.write(roster)
     open(os.path.join(d, "fleet.conf"), "w").close()
 SENT = os.environ["CREW_CONFIG_DIR"]
-with open(os.path.join(SENT, "repos.txt"), "w") as f:
-    f.write("acme/home\n")
+# The sentinel's home is its chair fleet's one repository (#1014).
+with open(os.path.join(SENT, "fleet.conf"), "w") as f:
+    f.write("FLEET_REPO=acme/home\n")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -185,7 +186,7 @@ try:
     # --- the switch and the role ------------------------------------------------
     t("no-switch-no-service", [], services.configured())
     with open(os.path.join(SENT, "fleet.conf"), "w") as f:
-        f.write("SENTINEL_SERVICE_BOX=hostbox\n")
+        f.write("FLEET_REPO=acme/home\nSENTINEL_SERVICE_BOX=hostbox\n")
     t("its-switch-in-its-chair-fleet", [("hostbox", "sentinel", "host")], services.configured())
     t("the-role-of-its-stream", ["sentinel"], services.roles_for(KEY))
     t("no-role-for-a-stream-in-another-box", [], services.roles_for("otherbox/crew-svc-sentinel-host"))
@@ -198,6 +199,8 @@ try:
     t("the-mechanic-floor-gives-no-sentinel-role", [],
       services.roles_for(KEY, os.path.join(FLEETS, "mechanic")))
     t("staged-path", os.path.join(SENT, "service", "sentinel-staged.json"), services.staged_path("sentinel"))
+
+    t("home-is-its-fleet-repo", "acme/home", diagnosis.home_repo())
 
     # --- the message read again -------------------------------------------------
     t("valid", "accepted", refusal(msg()))
