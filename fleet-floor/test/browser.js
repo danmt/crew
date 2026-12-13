@@ -1283,7 +1283,7 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
          vit.replace(/\s+/g, ' ').slice(-90));
       await cellTab('1', 'live');
       await page.click('#ac-reg');
-      await settle(async () => (await pageOpen()) && (await page.locator('#pagebody [data-pg="scope-save"]').count()) > 0, 8000);
+      await settle(async () => (await pageOpen()) && (await page.locator('#pagebody .regblk[data-kind="work"]').count()) > 0, 8000);
       const boxOpen = await pageOpen();
       ok('registry: the member page opens from the box console', boxOpen,
          (await page.locator('#livestat').textContent()).trim());
@@ -1291,28 +1291,19 @@ const eq = (name, want, got) => ok(name, String(want) === String(got), `expected
         // SCOPED TO THE OPEN BOX: the member page is the box on screen's.
         ok('registry: ...scoped to the box on screen',
            page.url().endsWith('#/member/' + encodeURIComponent(visible[0].expect)), page.url());
-        eq('registry: ...saying whether the box inherits or overrides', 2,
+        /* A MEMBER HAS NO SCOPE OF ITS OWN (#1014): the tab shows the fleet's
+           one repository (FLEET_REPO) and offers nothing to inherit, override
+           or select. */
+        eq('registry: ...saying the box works the fleet\'s lists', 2,
            await page.locator('#pagebody .regsrc').count());
-        eq('registry: ...and offering the inherit action', 2,
-           await page.locator('#pagebody [data-pg="scope-inherit"]').count());
-        /* THE PER-BOX SCOPE IS A SELECTION, NOT A FREE LIST (operator,
-           2026-08-29). A box can never name a repository the fleet's list does
-           not, so the legal values are finite and already on screen. */
-        eq('registry: ...as switches over the fleet\'s list, not a free field', 0,
-           await page.locator('#pagebody .regta, #pagebody [data-k="repo-new"]').count());
+        eq('registry: ...with no inherit, override or selection action', 0,
+           await page.locator('#pagebody [data-pg="scope-inherit"], #pagebody [data-pg="scope-save"], #pagebody .regblk .regopt, #pagebody .regblk input').count());
         const wsel = '#pagebody .regblk[data-kind="work"] ';
-        ok('registry: ...one switch per repository the fleet watches',
-           (await page.locator(`${wsel}.regopt`).count()) >= 1,
-           `switches: ${await page.locator(`${wsel}.regopt`).count()}`);
-        // An inheriting box shows every switch ON. Inheriting IS selecting all
-        // of them, and a page that drew them off would read as a narrowed box
-        // and invite an operator to "fix" one that is not.
-        const wsrc = (await page.locator(`${wsel}.regsrc`).textContent()).trim();
-        if (wsrc === 'inherited') {
-          eq('registry: ...every one of them on for an inheriting box',
-             await page.locator(`${wsel}.regopt input`).count(),
-             await page.locator(`${wsel}.regopt input:checked`).count());
-        }
+        const fleetWork = await page.evaluate(() => fetch('/api/registries').then((r) => r.json()).then((j) => j.fleet.work.entries));
+        const shown = await page.locator(`${wsel}.repo`).allTextContents();
+        eq('registry: ...the work block names the fleet\'s one FLEET_REPO', JSON.stringify(fleetWork),
+           JSON.stringify(shown.map((x) => x.trim())));
+        ok('registry: ...which is at most one repository', shown.length <= 1, `shown: ${shown.join(', ')}`);
         await shot('07-registries-box');
         await toFloor();
       }
