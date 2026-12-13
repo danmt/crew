@@ -342,11 +342,21 @@ def order_of(msg_id):
     return m.group(1) if m else None
 
 
-def _tail_of(item):
+def _tail_of(item, now=None):
     """The message id ITEM's body ends with, when it is one of the server's
-    ids (order_of); else None."""
+    ids (order_of) and not dated past now + FUTURE_S; else None. A tail from
+    the future is no newer diagnosis: anyone who can write the body (a box
+    that opened the issue, a person) could otherwise date one in 2999 and
+    have every App diagnosis after it superseded. Comments are read only
+    from the App itself (post); a body tail can be another's, so the date
+    is what bounds it."""
     tail = MARKER_TAIL_RE.search(((item or {}).get("body") or "").replace("\r\n", "\n").rstrip("\n"))
-    return tail.group(1) if tail and order_of(tail.group(1)) else None
+    o = order_of(tail.group(1)) if tail else None
+    if not o:
+        return None
+    if time.strftime("%Y%m%dT%H%M%S", time.gmtime((time.time() if now is None else now) + FUTURE_S)) < o[:15]:
+        return None
+    return tail.group(1)
 
 
 def post(ask, msg_id, gh=None, token_of=None, boxes=None):

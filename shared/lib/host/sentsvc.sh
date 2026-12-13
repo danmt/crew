@@ -71,5 +71,13 @@ sentinelsvc_staged() {
   jq -c --arg home "$1" --arg wake "$SVC_WAKE_ID" --argjson boxes "$2" '{home: $home, wake: $wake, boxes: $boxes, findings: [.[].evidence]}'
 }
 
+# sentinelsvc_blocked HOME — every diagnosis is posted as the engine's App
+# (floor/diagnosis.py): with no App configured, nothing a wake answers can
+# land, and the pass says that once rather than count each wake failed.
+sentinelsvc_blocked() {
+  engine_configured && return 1
+  echo "no engine App, nothing can be posted (the engine posts every diagnosis as its App: Credentials → Engine on the floor gives it one)"
+}
+
 # shellcheck disable=SC2034  # read by svc_pass
 sentinelsvc_wake_extra() { SVC_WAKE_EXTRA=(); SVC_WAKE_NOTE=""; }

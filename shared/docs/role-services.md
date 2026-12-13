@@ -663,6 +663,12 @@ tree, the login, the KillMode fallback, the backoff and give-up, `retire` and
 - **The wake** takes no `--autonomy` (the sentinel never acts), and the wake
   refuses one. The evidence goes into the prompt on stdin. The server has no
   read tool.
+- **No engine App, no service.** Every diagnosis is posted as the engine's
+  App. With no App configured, `crew sentinel init --service` refuses, and
+  each pass wakes nothing and says one line ("no engine App, nothing can be
+  posted"), recorded in `service/blocked` for Needs you. No wake is counted
+  as failed meanwhile: the wake is not what failed. The line goes once the
+  App is back.
 - **Its one tool**, `diagnose` (`shared/bin/crew-mcp-sentinel.py`):
   `{finding, verdict, summary, analysis, remedy?, target?}`.
   - `verdict` is one of `no-action`, `needs-action` or `needs-human`.

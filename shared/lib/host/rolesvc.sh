@@ -123,6 +123,13 @@
 #                                   a message names its wake, and is checked
 #                                   against what that wake was handed)
 #   <role>svc_prime HOME (optional) run first, in the tick's own shell
+#   <role>svc_blocked HOME (optional) prints why NOTHING the service could
+#                                   answer would land (the sentinel: no
+#                                   engine App to post as), rc 0; else rc 1.
+#                                   Blocked, the pass wakes nothing and
+#                                   counts nothing against the wake: it says
+#                                   so, and writes service/blocked for Needs
+#                                   you; `init --service` refuses
 #   <role>svc_items HOME SD         the items waiting, as a JSON array of
 #                                   {key, label, …}; 1 when unreadable. With a
 #                                   ledger: every OPEN item, handed or not —
@@ -636,6 +643,19 @@ svc_pass() {
   if other="$(svc_box_busy "$box" "$role")"; then
     echo "  $role service: the $other service's wake is running in $box (one wake a box) — woken once it ends"; return 0
   fi
+  # Nothing it answers could land: said once, where a person looks, and
+  # never counted against the wake (the wake is not what failed). A wake
+  # that ran meanwhile is not settled either: what it answered could not
+  # be posted.
+  local blocked
+  if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$home")"; then
+    if [ "$dry" -eq 0 ]; then
+      rm -f "$sd/handing"
+      printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$blocked" | svc_write_lines "$sd/blocked" || true
+    fi
+    echo "  $role service: NOT WOKEN — $blocked; nothing is counted against its wakes"; return 0
+  fi
+  [ "$dry" -eq 1 ] || rm -f "$sd/blocked"
   ! declare -F "${role}svc_prime" >/dev/null || "${role}svc_prime" "$home"
   if ! items="$("${role}svc_items" "$home" "$sd")" || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$items"; then
     echo "  $role service: $("${role}svc_unreadable" "$home") — nothing staged"; return 0
@@ -889,6 +909,10 @@ svc_init() {
   ( . "$CREW_ROOT/shared/conf/agents/$agent.conf" 2>/dev/null; declare -F bot_cli_service_cmd >/dev/null && bot_cli_service_cmd /dev/null x "" >/dev/null 2>&1 ) \
     || die "the $role runs on $agent, and $agent has no verified way to run with only an MCP server's tools — only claude does today"
   svc_cred_kind "$agent" >/dev/null || die "the $agent profile names no login that travels in the environment"
+  local blocked
+  if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$(registry_entries "$dir/repos.txt" | head -1)")"; then
+    die "the service would answer nothing: $blocked — nothing set up; re-run crew $role init --service once it can"
+  fi
   [ "$(box_entry_mode)" = user ] || die "a service needs box 0.11.0 or later (box exec --user) — upgrade box first"
   local km
   km="$(svc_killmode_why)"

@@ -202,6 +202,13 @@ export CREW_BOX_ENTRY_MODE=user
 # The floor's grace before a wake's unanswered findings count (60s): none
 # here, but where a check sets its own.
 export CREW_SVC_SETTLE_GRACE_S=0
+# The engine has an App (the sentinel posts as it; none, and the service is
+# blocked): configured, with a GitHub that never answers, so no token is
+# ever minted here.
+export CREW_GITHUB_API=http://127.0.0.1:9
+mkdir -p "$CREW_HOST_STATE_DIR/engine"
+printf '{"id": "4242", "slug": "crew-engine", "owner": "acme"}\n' >"$CREW_HOST_STATE_DIR/engine/app.json"
+echo "not a key" >"$CREW_HOST_STATE_DIR/engine/app.pem"
 FLEETS="$CREW_DATA_DIR/fleets"
 SECRET='sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789'
 # box: as mechanic-service.sh's shim, cut to what the sentinel's host pass
@@ -467,6 +474,25 @@ t "host: an unanswering wake is woken again until it gives up" " 1:0 1:1 1:2 1:3
 t "host: ...gave up, for Needs you" "1 4 0" \
   "$(grep -c '^  sentinel service: GAVE UP after 4 failed wakes in a row' <<<"$OUT") $(cut -d' ' -f1 "$SVC/gave-up" 2>/dev/null) $(grep -c 'already handed' <<<"$OUT")"
 capture sentinel service retry
+# No engine App: nothing a wake answers could be posted. Every pass says so
+# in one line and wakes nothing — no wake is blamed, nothing counted — and
+# Needs you has it (service/blocked) until the App is back.
+mv "$CREW_HOST_STATE_DIR/engine/app.json" "$TMP/app.json.away"
+GOT=""
+for _ in 1 2 3; do
+  reset
+  CREW_SENTINEL_WAKE_BACKOFF="0 0 0" capture tick
+  GOT="$GOT $(grep -c '^  sentinel service: NOT WOKEN — no engine App, nothing can be posted (the engine posts every diagnosis as its App: Credentials → Engine on the floor gives it one); nothing is counted against its wakes$' <<<"$OUT"):$(cat "$STATE/exec.log" 2>/dev/null | grep -c crew-service-wake):$(c="$(cat "$SVC/wake.failures" 2>/dev/null)"; echo "${c:-0}" | cut -d' ' -f1)"
+done
+t "host: no engine App is one line a pass, no wake, nothing counted" " 1:0:0 1:0:0 1:0:0" "$GOT"
+t "host: ...for Needs you" 1 "$(grep -c ' no engine App, nothing can be posted' "$SVC/blocked" 2>/dev/null)"
+mv "$TMP/app.json.away" "$CREW_HOST_STATE_DIR/engine/app.json"
+reset
+capture tick
+wait_asleep
+t "host: the App back, it wakes and the line is gone" "1 absent" \
+  "$(cat "$STATE/exec.log" 2>/dev/null | grep -c crew-service-wake) $([ -e "$SVC/blocked" ] && echo left || echo absent)"
+accept_staged
 # The floor reads a since that is no string as "" (diagnosis.staged): the
 # host's key for that opening is the same, so the floor's mark holds it.
 NUM="$(finding silent:b-num 2026-12-11T13:50:00Z | jq -c '.since = 5')"; findings "$NUM"
@@ -532,6 +558,15 @@ t "host: the planner has no service yet" 2 "$RC"
 # init --service: a box crew did not mint is refused; one minted for the
 # mechanic is shared; the switch set last, the mechanic's untouched.
 rm -f "$SVC/minted" "$SVC"/minted.*.id
+# With no engine App, nothing the service answers could be posted: init
+# refuses before it touches anything.
+mv "$CREW_HOST_STATE_DIR/engine/app.json" "$TMP/app.json.away"
+reset
+NROOT="$(find "$STATE" -maxdepth 1 -name 'root.*.sh' | wc -l)"
+capture sentinel init --service
+t "host: init refuses with no engine App" "1 1 $NROOT 0" \
+  "$RC $(grep -c 'the service would answer nothing: no engine App, nothing can be posted' <<<"$OUT") $(find "$STATE" -maxdepth 1 -name 'root.*.sh' | wc -l) $(calls 'new ')"
+mv "$TMP/app.json.away" "$CREW_HOST_STATE_DIR/engine/app.json"
 reset
 capture sentinel init --service
 t "host: init refuses a box crew did not mint" "1 0" "$RC $(grep -c 'SENTINEL_SERVICE_BOX' "$FLEETS/sentinel/fleet.conf")"

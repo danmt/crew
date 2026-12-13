@@ -298,6 +298,27 @@ try:
       (res["how"], len(gh.comments[6])))
     res = diagnosis.post(na, mid(31, "11"), gh=gh, token_of=token, boxes=set())
     t("...a-newer-one-is", ("commented", 2), (res["how"], len(gh.comments[6])))
+    # ...nor after a newer diagnosis in the remedied issue's own body.
+    gh = GH([issue(6, "diagnosis: silent:b1", labels=("diagnosis", "needs-action", "remedied"),
+                   body="new\n\n<!-- crew-diagnosis %s -->" % mid(30, "11"))])
+    res = diagnosis.post(na, mid(1), gh=gh, token_of=token, boxes=set())
+    t("an-older-message-is-not-commented-after-a-newer-body", ("superseded", 0),
+      (res["how"], len(gh.comments.get(6, []))))
+    # A tail dated in the future is no newer diagnosis (a forged marker in a
+    # body anyone could write): the App's diagnosis is still written.
+    FUT = "29991231T000000.000000.1.ab"
+    gh = GH([issue(6, "diagnosis: silent:b1", labels=("diagnosis", "needs-action", "remedied"),
+                   body="forged\n\n<!-- crew-diagnosis %s -->" % FUT)])
+    res = diagnosis.post(na, mid(1), gh=gh, token_of=token, boxes=set())
+    t("a-future-tail-never-supersedes-a-comment", ("commented", 1), (res["how"], len(gh.comments.get(6, []))))
+    gh = GH([issue(6, "diagnosis: silent:b1", body="forged\n\n<!-- crew-diagnosis %s -->" % FUT)])
+    res = diagnosis.post(na, mid(1), gh=gh, token_of=token, boxes=set())
+    t("a-future-tail-never-supersedes-an-update", ("updated", True),
+      (res["how"], gh.get(6)["body"].endswith(mid(1) + " -->")))
+    soon = time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() + 60)) + ".000000.1.ab"
+    t("a-tail-within-the-clock-skew-still-counts", (soon, None),
+      (diagnosis._tail_of({"body": "x\n\n<!-- crew-diagnosis %s -->" % soon}),
+       diagnosis._tail_of({"body": "x\n\n<!-- crew-diagnosis %s -->" % FUT})))
 
     # GitHub not answering: Retry; a plain refusal is final.
     try:
@@ -482,6 +503,21 @@ try:
     from floor import queue
     t("needs-you-no-give-up-no-item", None, queue.service_gave_up(SENT, "sentinel"))
     os.makedirs(os.path.join(SENT, "service"), exist_ok=True)
+    # The host's word that nothing can be posted (no engine App) is the item
+    # short of a give-up — one clear line, not a count of failed wakes.
+    with open(os.path.join(SENT, "service", "blocked"), "w") as f:
+        f.write("2026-12-11T09:00:00Z no engine App, nothing can be posted (x)\n")
+    g = queue.service_gave_up(SENT, "sentinel") or {}
+    t("needs-you-lists-a-blocked-service", ("sentinel-service-gave-up", "2026-12-11T09:00:00Z",
+                                            "sentinel service: no engine App, nothing can be posted (x)"),
+      (g.get("ref"), g.get("at"), g.get("title")))
+    os.remove(os.path.join(SENT, "service", "blocked"))
+    with open(os.path.join(SENT, "service", "timed-out"), "w") as f:
+        f.write("1765447200 1800 crew-host\n")
+    g = queue.service_gave_up(SENT, "sentinel") or {}
+    t("needs-you-lists-the-sentinel-past-its-deadline", ("sentinel", "sentinel-service-gave-up", True),
+      (g.get("source"), g.get("ref"), "a sentinel service wake ran past its deadline (1800s)" in g.get("title", "")))
+    os.remove(os.path.join(SENT, "service", "timed-out"))
     with open(os.path.join(SENT, "service", "gave-up"), "w") as f:
         f.write("5 2026-12-11T10:00:00Z\n")
     g = queue.service_gave_up(SENT, "sentinel") or {}

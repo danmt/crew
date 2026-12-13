@@ -112,7 +112,7 @@ def service_gave_up(mdir, role="mechanic"):
         with open(os.path.join(mdir, "service", "gave-up"), encoding="utf-8") as f:
             words = f.read().split()
     except OSError:
-        return service_timed_out(mdir, role)
+        return service_blocked(mdir, role) or service_timed_out(mdir, role)
     n = words[0] if words and words[0].isdigit() else "?"
     at = words[1] if len(words) > 1 else ""
     what, ref = SERVICE_ROLES[role]
@@ -120,6 +120,20 @@ def service_gave_up(mdir, role="mechanic"):
             "title": "the %s service gave up after %s failed wakes in a row — no %s answers %s; "
                      "Dismiss tries again (crew %s service retry; its output: service/last-wake.log)"
                      % (role, n, role, what, role),
+            "url": "", "at": at, "actions": ["dismiss"]}
+
+
+def service_blocked(mdir, role="mechanic"):
+    """A role service that can answer nothing at all (service/blocked, the
+    host's: the sentinel with no engine App to post as), as a Needs you
+    item, or None. Its wakes are not what failed, and are not counted."""
+    try:
+        with open(os.path.join(mdir, "service", "blocked"), encoding="utf-8") as f:
+            at, _sp, why = f.read().strip().partition(" ")
+    except OSError:
+        return None
+    return {"source": role, "kind": "service", "ref": SERVICE_ROLES[role][1], "repo": "",
+            "title": "%s service: %s" % (role, why.strip() or "blocked"),
             "url": "", "at": at, "actions": ["dismiss"]}
 
 
