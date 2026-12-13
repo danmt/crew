@@ -290,7 +290,11 @@ case "$cmd" in
       # The task orders (#1013): the staged file is kept, the member's claims
       # answered from <box>.claims, each order recorded with its arguments
       # and answered with <box>.order-rc; a hard stop frees the lock.
-      *'duty/task-orders.txt'*) cat >"$HT_STATE/$name.task-orders"; exit 0 ;;
+      # <box>.putfail makes the staging fail; every staging is a `stage` call.
+      *'duty/task-orders.txt'*)
+        echo "stage $name" >>"$HT_STATE/calls"
+        if [ -e "$HT_STATE/$name.putfail" ]; then cat >/dev/null; exit 1; fi
+        cat >"$HT_STATE/$name.task-orders"; exit 0 ;;
       *'task-order.sh claims'*)
         echo "claims $name" >>"$HT_STATE/calls"
         [ ! -e "$HT_STATE/$name.claims-rc" ] || exit "$(cat "$HT_STATE/$name.claims-rc")"
@@ -300,7 +304,7 @@ case "$cmd" in
       *'task-order.sh" version'*)
         echo "version $name" >>"$HT_STATE/calls"
         if [ -e "$HT_STATE/$name.noengine" ]; then echo absent; else echo "task-order 1"; fi; exit 0 ;;
-      *'.unparked-done'*) cat "$HT_STATE/$name.unparked-done" 2>/dev/null; exit 0 ;;
+      *'cat ~/duty/.unparked-done'*) cat "$HT_STATE/$name.unparked-done" 2>/dev/null; exit 0 ;;
       *'task-order.sh '*)
         args="${script#*task-order.sh }"; echo "order $name $args" >>"$HT_STATE/calls"
         set -- $args
@@ -791,7 +795,7 @@ t r1-no-session-is-started-for-it 0 "$(calls 'wake alpha')"
 printf 'park o/r#50 2026-10-23T12:00:00Z op 0\n' >"$CONF/store/tasks/alpha.order"
 echo stopped >"$STATE/alpha.state"; : >"$STATE/calls"
 capture start alpha
-t r1-a-start-keeps-an-orders-crontab-paused "cron-resume alpha|cron-pause alpha" "$(grep -E '^cron-(pause|resume) alpha' "$STATE/calls" | paste -sd'|' -)"
+t r1-a-start-keeps-an-orders-crontab-paused "cron-pause alpha" "$(grep -E '^cron-(pause|resume) alpha' "$STATE/calls" | paste -sd'|' -)"
 rm -f "$CONF/store/tasks/alpha.order"
 # Unparks the box dispatched leave the host's record.
 echo running >"$STATE/alpha.state"
@@ -809,12 +813,82 @@ t r1-and-said 1 "$(grep -c 'alpha: o/r#80 is no longer its claim (closed, or han
 capture unpark alpha o/r#80
 t r1-unparking-a-dropped-claim-is-refused 1 "$RC"
 # Staging that fails while the host holds orders holds the member.
-: >"$CONF/store/tasks/alpha.unstaged"; printf 'no-new-claims x op\n' >"$CONF/store/hold/alpha" 2>/dev/null || { mkdir -p "$CONF/store/hold"; printf 'no-new-claims x op\n' >"$CONF/store/hold/alpha"; }
+: >"$CONF/store/tasks/alpha.unstaged"; mkdir -p "$CONF/store/hold"; printf 'no-new-claims x op\n' >"$CONF/store/hold/alpha"
 capture tick
 t r1-a-restaging-clears-the-flag no "$([ -e "$CONF/store/tasks/alpha.unstaged" ] && echo yes || echo no)"
 t r1-and-is-said 1 "$(grep -c 'alpha: its task orders are staged again' <<<"$OUT")"
 capture status
 t r1-status-shows-the-hold-and-parked 1 "$(grep -c 'alpha .*no new claims since .* · parked: o/r#50' <<<"$OUT")"
+# --- review round 2 (#1013) -------------------------------------------------
+rm -rf "$CONF/store/tasks" "$CONF/store/hold"; rm -f "$STATE/alpha.lock" "$STATE/alpha.order-rc" "$STATE/alpha.order-out"
+mkdir -p "$CONF/store/tasks"
+echo running >"$STATE/alpha.state"; printf 'o/r#50\n' >"$STATE/alpha.claims"
+# P1: an order failed TASK_ORDER_MAX_FAILS times never ends a run: past its
+# deadline, a busy member is left to finish, and the order waits for idle.
+printf 'park o/r#50 2026-10-23T12:00:00Z op 1\n' >"$CONF/store/tasks/alpha.order"; echo 3 >"$CONF/store/tasks/alpha.fails"
+printf 'held 40\n' >"$STATE/alpha.lock"; : >"$STATE/calls"
+capture tick
+t r2-a-stuck-order-never-hard-stops 0 "$(calls 'stoprun alpha')"
+t r2-it-waits-for-idle 1 "$(grep -c 'alpha: the park of o/r#50 (in Needs you) is tried again once the member is idle (busy) — no hard stop' <<<"$OUT")"
+t r2-nor-pauses-the-crontab 0 "$(calls 'cron-pause alpha')"
+: >"$STATE/alpha.lock"; printf '1\n' >"$STATE/alpha.order-rc"; : >"$STATE/calls"
+capture tick
+t r2-idle-it-is-tried "1|0" "$(calls 'order alpha park o/r 50')|$(calls 'cron-pause alpha')"
+# ...and a start leaves its crontab live (only an order that holds pauses it).
+echo stopped >"$STATE/alpha.state"; : >"$STATE/calls"
+capture start alpha
+t r2-a-start-arms-a-stuck-orders-member "stage alpha|cron-resume alpha" "$(grep -E '^(cron-(pause|resume)|stage) alpha' "$STATE/calls" | head -2 | paste -sd'|' -)"
+rm -f "$STATE/alpha.order-rc" "$CONF/store/tasks/alpha.order" "$CONF/store/tasks/alpha.fails"
+# P2: started for an order AND other work: the order is finished first, and the
+# session only once it is; an order that did not finish starts no session.
+echo stopped >"$STATE/alpha.state"; echo stopped >"$STATE/beta.state"
+printf 'cancel o/r#50 2026-10-23T12:00:00Z op 0\n' >"$CONF/store/tasks/alpha.order"
+printf '1\n' >"$STATE/alpha.order-rc"; : >"$STATE/calls"
+ht_board 'I 23 2026-10-23T23:00:00Z ready -' '' ''
+capture tick
+t r2-started-for-an-order-and-work 1 "$(grep -c 'alpha: starting why=.*order#o/r#50' <<<"$OUT")"
+t r2-the-order-is-tried-first 1 "$(calls 'order alpha cancel o/r 50')"
+t r2-unfinished-it-starts-no-session "0|1" "$(calls 'wake alpha')|$(grep -c 'alpha: the cancel of o/r#50 is not finished — no session beside it' <<<"$OUT")"
+rm -f "$STATE/alpha.order-rc"
+echo stopped >"$STATE/alpha.state"; : >"$STATE/calls"
+ht_board 'I 24 2026-10-23T23:30:00Z ready -' '' ''
+capture tick
+t r2-finished-the-session-follows "order alpha cancel o/r 50|wake alpha" "$(grep -E '^(order alpha|wake alpha)' "$STATE/calls" | cut -d' ' -f1-5 | sed 's/^wake alpha.*/wake alpha/' | paste -sd'|' -)"
+echo running >"$STATE/beta.state"
+# M2: a cancel names its PR; for TASK_CANCEL_AVOID_DAYS its wakes go too.
+echo running >"$STATE/alpha.state"; printf 'o/r#60\n' >"$STATE/alpha.claims"
+printf 'cancelled o/r#60 — back to ready pr=61\n' >"$STATE/alpha.order-out"; : >"$STATE/calls"
+capture cancel alpha o/r#60
+t r2-a-cancel-keeps-its-prs "pr=61" "$(awk '$1 == "o/r#60" { print $3 }' "$CONF/store/tasks/alpha.cancelled")"
+t r2-a-cancelled-prs-wakes-go "ready#o/r#62 t" "$(printf 'pr#o/r#61 t\nwait#o/r#61 -\nreview#o/r#61 t\nready#o/r#62 t\n' | ht_filter alpha | paste -sd'|' -)"
+t r2-the-host-stages-its-avoid-days 1 "$(grep -cx 'avoid-days 7' "$STATE/alpha.task-orders")"
+rm -f "$STATE/alpha.order-out"
+# M3: a start stages the orders BEFORE its crontab is live; one whose orders
+# cannot be staged keeps it paused, flagged.
+echo stopped >"$STATE/alpha.state"; : >"$STATE/calls"
+capture start alpha
+t r2-a-start-stages-before-cron "stage alpha|cron-resume alpha" "$(grep -E '^(cron-(pause|resume)|stage) alpha' "$STATE/calls" | head -2 | paste -sd'|' -)"
+echo stopped >"$STATE/alpha.state"; : >"$STATE/alpha.putfail"; : >"$STATE/calls"
+capture start alpha
+t r2-unstaged-a-start-stays-paused "0|1" "$(calls 'cron-resume alpha')|$(calls 'cron-pause alpha')"
+t r2-and-flagged 0 "$(cat "$CONF/store/tasks/alpha.unstaged")"
+# L4: held that way for TASK_ORDER_MAX_FAILS ticks, the idle member is stopped
+# and in Needs you; stopped, it is not started for work until they stage.
+: >"$STATE/calls"
+capture tick
+capture tick
+t r2-held-ticks-are-counted 2 "$(cat "$CONF/store/tasks/alpha.unstaged")"
+t r2-not-stopped-before-the-cap 0 "$(calls 'down alpha')"
+capture tick
+t r2-at-the-cap-it-is-stopped 1 "$(calls 'down alpha')"
+t r2-and-said 1 "$(grep -c "alpha: its task orders could NOT be staged (3 ticks) — stopped, and in Needs you; 'crew start alpha' tries again" <<<"$OUT")"
+: >"$STATE/calls"
+ht_board 'I 25 2026-10-24T00:00:00Z ready -' '' ''
+capture tick
+t r2-stopped-unstaged-is-not-started 0 "$(calls 'start alpha')"
+rm -f "$STATE/alpha.putfail"
+capture start alpha
+t r2-a-start-that-stages-clears-it no "$([ -e "$CONF/store/tasks/alpha.unstaged" ] && echo yes || echo no)"
 rm -rf "$CONF/store/tasks" "$CONF/store/hold" "$CONF/store/intent"/* "$STATE/alpha.claims" "$STATE/alpha.lock" "$STATE/alpha.unparked-done"
 echo stopped >"$STATE/alpha.state"
 ht_board 'I 13 2026-10-23T13:00:00Z ready -' '' ''

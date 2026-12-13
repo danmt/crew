@@ -12,6 +12,7 @@
 #                             again for TASK_CANCEL_AVOID_DAYS, its draft PR
 #                             never resumed (the box keeps .cancelled too)
 #   hold no-new-claims        claim no ready issue; everything else goes on
+#   avoid-days <n>            the host's TASK_CANCEL_AVOID_DAYS (claim-issue.sh)
 #
 # The builder reads it every tick (duty-builder.sh); task-order.sh carries out
 # a park, a cancel or an unpark on the board, as this member, once the run the
@@ -65,9 +66,13 @@ _task_cancelled_rows() {
 
 # task_cancelled_recent REPO — the issue numbers of REPO this member had
 # cancelled within TASK_CANCEL_AVOID_DAYS (7): the operator handed them back
-# for ANOTHER member, so this one does not claim them again meanwhile.
+# for ANOTHER member, so this one does not claim them again meanwhile. The
+# host's value, as staged (`avoid-days N`), is the one; the box's own
+# setting only where none is staged.
 task_cancelled_recent() {
-  local cutoff days="${TASK_CANCEL_AVOID_DAYS:-7}"
+  local cutoff days
+  days="$(awk '$1 == "avoid-days" { print $2; exit }' "$(task_orders_file)" 2>/dev/null)"
+  case "$days" in ''|*[!0-9]*) days="${TASK_CANCEL_AVOID_DAYS:-7}" ;; esac
   case "$days" in ''|*[!0-9]*) days=7 ;; esac
   cutoff=$(( $(date +%s) - days * 86400 ))
   _task_cancelled_rows | awk -v r="$1" -v c="$cutoff" '
@@ -319,9 +324,16 @@ task_order_check() {
   if ! json="$(gh issue view "$num" -R "$repo" --json state,labels,assignees 2>/dev/null)"; then
     echo "  $repo#$num: could not be read — the order is retried"; return 1
   fi
-  if [ "$verb" = cancel ] && [ -e "$(_task_cancelling_mark "$repo" "$num")" ]; then return 0; fi
-  why="$(jq -r --arg me "$ME" --arg c "${LABEL_CLAIMED:-claimed}" '
+  # A hand-back this member began (the mark) has taken `claimed`, or the
+  # assignee, off already: its retry is still its own — but never on an issue
+  # closed since, or one someone else holds now.
+  local half=false
+  if [ "$verb" = cancel ] && [ -e "$(_task_cancelling_mark "$repo" "$num")" ]; then half=true; fi
+  why="$(jq -r --arg me "$ME" --arg c "${LABEL_CLAIMED:-claimed}" --argjson half "$half" '
     if .state != "OPEN" then "it is closed"
+    elif $half and (.assignees | length) > 0 and ([.assignees[]?.login] | index($me)) == null then
+      "it is assigned to " + ([.assignees[].login] | join(", ")) + " now"
+    elif $half then ""
     elif ([.assignees[]?.login] | index($me)) == null then
       "it is no longer assigned to @\($me)" + (if (.assignees | length) > 0 then " (now: " + ([.assignees[].login] | join(", ")) + ")" else "" end)
     elif ([.labels[]?.name] | index($c)) == null then "it is no longer labelled \($c)"
@@ -348,10 +360,10 @@ task_order_claims() {
 
 # task_order_park REPO NUM ACTOR BOX — set the claim aside on the board: its
 # work saved, its pull request back to draft (#1018: a ready PR is the panel's,
-# and nobody is building it now), the `parked` label where the repository
+# and nobody is building it now), the `set-aside` label where the repository
 # defines one, and one comment saying what was kept and how it comes back.
 task_order_park() {
-  local repo="$1" num="$2" actor="$3" box="$4" pr="" draft="" head="" saved body pr_line label="${LABEL_PARKED:-parked}" rc=0
+  local repo="$1" num="$2" actor="$3" box="$4" pr="" draft="" head="" saved body pr_line label="${LABEL_SET_ASIDE:-set-aside}" rc=0
   task_order_check "$repo" "$num" park || return
   read -r pr draft head <<<"$(_task_pr "$repo" "$num")"
   saved="$(_task_save_work "$repo" "$num")" || true
@@ -392,7 +404,7 @@ task_order_park() {
 # failure anywhere before it leaves the claim this member's and the order
 # standing; every write before it is idempotent, so the retry repeats nothing.
 task_order_cancel() {
-  local repo="$1" num="$2" actor="$3" pr="" draft="" head="" saved note body pr_line label="${LABEL_PARKED:-parked}" mark
+  local repo="$1" num="$2" actor="$3" pr="" draft="" head="" saved note body pr_line label="${LABEL_SET_ASIDE:-set-aside}" mark
   task_order_check "$repo" "$num" cancel || return
   mark="$(_task_cancelling_mark "$repo" "$num")"
   read -r pr draft head <<<"$(_task_pr "$repo" "$num")"
@@ -419,6 +431,9 @@ task_order_cancel() {
   fi
   "$BIN_DIR/post-once.sh" "$repo" "$num" "$body" >/dev/null 2>&1 \
     || { echo "  $repo#$num: the handoff note could not be posted — the claim stays @$ME's; the order is retried"; return 1; }
+  # Its waits go, as a park's do: this member never resumes the PR, so a
+  # concluded wait on it would wake the member every tick.
+  [ -z "$pr" ] || rm -f "$DUTY_DIR/.wait-${repo//\//_}-$pr"
   # The hand-back, one write at a time (`gh issue edit` is several API calls,
   # not one): the claim's labels off while it is still assigned to me, then
   # the assignee, and `ready` LAST — so no other member can claim it before
@@ -436,21 +451,26 @@ task_order_cancel() {
   fi
   rm -f "$mark"
   printf '%s#%s %s\n' "$repo" "$num" "$(date +%s)" >>"$DUTY_DIR/.cancelled"
-  echo "cancelled $repo#$num — back to ${LABEL_READY:-ready}"
+  echo "cancelled $repo#$num — back to ${LABEL_READY:-ready}${pr:+ pr=$pr}"
 }
 
-# task_order_unpark REPO NUM ACTOR BOX — the board half of an unpark: the
-# `parked` label off, and one comment. Best effort: the host's record is what
-# makes it the next work.
+# task_order_unpark REPO NUM ACTOR BOX — the board half of an unpark: one
+# comment, THEN the `set-aside` label off. The comment is the claim clock's
+# activity (ceremony's 48 h reclaim reads comments, not label removals), so it
+# comes first and is unique per unpark (its time), never skipped by post-once
+# as a repeat of an earlier unpark's; one that cannot be posted leaves the
+# label on — the claim stays exempt — and is said. Best effort: the host's
+# record is what makes it the next work.
 task_order_unpark() {
-  local repo="$1" num="$2" actor="$3" label="${LABEL_PARKED:-parked}"
+  local repo="$1" num="$2" actor="$3" label="${LABEL_SET_ASIDE:-set-aside}" at
   task_order_check "$repo" "$num" unpark || return
-  if _task_issue_has_label "$repo" "$num" "$label"; then
+  at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  if ! "$BIN_DIR/post-once.sh" "$repo" "$num" "▶️ Unparked by the operator ($actor) at $at: @$ME's next work." >/dev/null 2>&1; then
+    echo "  $repo#$num: the unpark comment could not be posted — the \`$label\` label stays on, so the claim clock stays paused"
+  elif _task_issue_has_label "$repo" "$num" "$label"; then
     gh issue edit "$num" -R "$repo" --remove-label "$label" >/dev/null 2>&1 \
       || echo "  $repo#$num: the \`$label\` label could not be removed"
   fi
-  "$BIN_DIR/post-once.sh" "$repo" "$num" "▶️ Unparked by the operator ($actor): @$ME's next work." >/dev/null 2>&1 \
-    || echo "  $repo#$num: the unpark comment could not be posted"
   echo "unparked $repo#$num"
 }
 

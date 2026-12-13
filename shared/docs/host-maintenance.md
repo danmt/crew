@@ -1169,14 +1169,19 @@ These act on **one claim** and leave the member on duty. A claim is still an
 issue labelled `claimed` and assigned to the member; what is parked, next and
 under way is kept on the host, `<config>/store/tasks/<box>.{parked,next,order,cancelled,fails}`
 (the hold in `store/hold/<box>`), and staged whole into the box as
-`~/duty/task-orders.txt`. A staging that fails while the host holds orders
-holds the member (crontab paused, no wake) until a staging lands.
+`~/duty/task-orders.txt` (with the host's `TASK_CANCEL_AVOID_DAYS`, which
+the claim gate reads), always before the member's crontab is made live —
+on a start, and on a deep sleeper's wake. A staging that fails while the
+host holds orders holds the member (crontab paused, no wake) until a
+staging lands; after `TASK_ORDER_MAX_FAILS` such ticks the idle box is
+stopped, is in Needs you, and is not started for work until `crew start`
+stages them.
 
 | verb | what happens |
 | --- | --- |
-| `crew park <box> [<owner/repo>#<n>] [--force\|--abort]` | The current claim is set aside. The run it is in ends at its next safe point — the end of the run, as a graceful stop's does — or, past `TASK_ORDER_GRACE_S` (900 s; `--force`: now), by a hard stop. Then, in the box as the member: leftover work goes to a `wip/<branch>` ref through the secrets gate, the PR goes back to draft, the issue gets the `parked` label (where the repository defines it) and one comment. It stays claimed and reserved to the member, which takes other work on its next tick. Any number of claims may be parked; none expires. |
-| `crew unpark <box> [<owner/repo>#<n>]` | The parked claim becomes the member's next work: the box is woken and resumes it from its handoff note. One claim is active at a time: an unpark beside a claim under way waits until that one ends. |
-| `crew cancel <box> [<owner/repo>#<n>] [--force\|--abort]` | The current claim (or a parked one, named) is handed back: its run ends as a park's does, its work is saved the same way, the handoff note goes on the issue, the PR is returned to draft and left open for whoever continues it (the member never resumes it; the engine closes no PR), and the issue goes back to `ready`, unassigned. The member stays on duty, claims something else, and does not take that issue again for `TASK_CANCEL_AVOID_DAYS` (7). |
+| `crew park <box> [<owner/repo>#<n>] [--force\|--abort]` | The current claim is set aside. The run it is in ends at its next safe point — the end of the run, as a graceful stop's does — or, past `TASK_ORDER_GRACE_S` (900 s; `--force`: now), by a hard stop. Then, in the box as the member: leftover work goes to a `wip/<branch>` ref through the secrets gate, the PR goes back to draft, the issue gets the `set-aside` label (`LABEL_SET_ASIDE`, where the repository defines it; ceremony#663) and one comment. It stays claimed and reserved to the member, which takes other work on its next tick. Any number of claims may be parked; none expires. |
+| `crew unpark <box> [<owner/repo>#<n>]` | The parked claim becomes the member's next work: the box is woken and resumes it from its handoff note. On the board it first posts a comment (timed, so each unpark's is its own), then takes the `set-aside` label off — a comment is claim-clock activity, a label removal is not; one not posted leaves the label on. One claim is active at a time: an unpark beside a claim under way waits until that one ends. |
+| `crew cancel <box> [<owner/repo>#<n>] [--force\|--abort]` | The current claim (or a parked one, named) is handed back: its run ends as a park's does, its work is saved the same way, the handoff note goes on the issue, the PR is returned to draft and left open for whoever continues it (the member never resumes it; the engine closes no PR), and the issue goes back to `ready`, unassigned. The member stays on duty, claims something else, and does not take that issue again for `TASK_CANCEL_AVOID_DAYS` (7); for as long, its PR's waits and wakes are dropped. |
 | `crew finish <box>` | No new claims ("off the job"): the box stays up, its current task finishes, and nothing new is claimed — the claim gate (`claim-issue.sh`) refuses — while the work it holds still wakes it. `crew start <box>` lifts it. |
 
 While a park or cancel is under way the member's crontab is paused, as a
@@ -1185,7 +1190,10 @@ finishes the order. A sleeping box is started for it through the tick's own
 admission. Every order first checks that the issue is open, `claimed` and
 the member's; one that is not is withdrawn, said. An order that fails
 `TASK_ORDER_MAX_FAILS` (3) times is in Needs you, and the member works on
-meanwhile; `--abort` on the verb that started it withdraws it. A parked claim
+meanwhile: its crontab stays live, it is never hard-stopped for the order,
+and the order is tried again only when it is idle; `--abort` on the verb
+that started it withdraws it. A box started for an order and other work
+finishes the order first, and its session starts only once no order holds it. A parked claim
 that is closed or handed on leaves the parked list at the tick's hourly check.
 `crew status` and the floor's member view say the hold, the parked claims and
 an order under way; an unhire or `crew box rm` forgets them. A parked PR is out of the build slot, rounds, red checks,

@@ -4823,7 +4823,7 @@ t fl1013-a-cancel-reads-cancelled cancelled "$(fleet_task_order_outcome cancel c
 t fl1013-an-unpark-reads-unparked unparked "$(fleet_task_order_outcome unpark crew-drill-builder <<<'  crew-drill-builder: unparked o/r#5 — its next work; woken for it now')"
 # shellcheck disable=SC2016  # the engine's source text, $ included
 t fl1013-the-verbs-words-are-the-clis 3 "$(grep -oE 'parked \$ref — set aside, still its own;|cancelled \$ref — handed back to the board;|unparked \$ref — its next work' "$ROOT/cli/crew" | sort -u | wc -l)"
-t fl1013-board-claimed claimed "$(fleet_claim_reading '{"state":"OPEN","labels":[{"name":"claimed"},{"name":"parked"}],"assignees":[{"login":"bot"}]}' bot)"
+t fl1013-board-claimed claimed "$(fleet_claim_reading '{"state":"OPEN","labels":[{"name":"claimed"},{"name":"set-aside"}],"assignees":[{"login":"bot"}]}' bot)"
 t fl1013-board-ready ready "$(fleet_claim_reading '{"state":"OPEN","labels":[{"name":"ready"}],"assignees":[]}' bot)"
 t fl1013-board-someone-elses claimed-by-other "$(fleet_claim_reading '{"state":"OPEN","labels":[{"name":"claimed"}],"assignees":[{"login":"other"}]}' bot)"
 t fl1013-board-closed closed "$(fleet_claim_reading '{"state":"CLOSED","labels":[],"assignees":[]}' bot)"

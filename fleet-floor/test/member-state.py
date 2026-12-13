@@ -125,7 +125,7 @@ try:
     t("...and names one failed 3 times, with its abort", ["mm-a:o/r#6"], [i["ref"] for i in oi])
     t("...its way out said", True, "crew cancel mm-a --abort" in oi[0]["title"])
     tk = intent.tasks("mm-a")
-    t("The member's orders are read", {"hold": False, "parked": ["o/r#5", "o/r#6"], "order": "cancel o/r#6", "fails": 3}, tk)
+    t("The member's orders are read", {"hold": False, "parked": ["o/r#5", "o/r#6"], "order": "cancel o/r#6", "fails": 3, "unstaged": False}, tk)
     t("...and said in one line", "cancelling o/r#6 — 3 failed attempt(s) · parked: o/r#5", intent.tasks_note(tk))
     os.makedirs(os.path.join(CONF, "store", "hold"), exist_ok=True)
     open(os.path.join(CONF, "store", "hold", "mm-a"), "w").close()
@@ -133,7 +133,26 @@ try:
                                  {"intent": "on-duty", "since": "", "actor": "", "stopping": False, "logout": False}, "running")
     t("...on the member's unit, after what else it says", True,
       u["note"].endswith(" · no new claims — it finishes what it holds; Start lifts it · cancelling o/r#6 — 3 failed attempt(s) · parked: o/r#5"))
-    for fn in ("mm-a.order", "mm-a.fails", "mm-a.parked"):
+    # Round 2: the cap is the fleet's TASK_ORDER_MAX_FAILS, and orders that
+    # could not be staged are said, and in Needs you at the cap.
+    with open(os.path.join(CONF, "fleet.conf"), "a") as f:
+        f.write("\nTASK_ORDER_MAX_FAILS=5\n")
+    t("Needs you reads the fleet's cap", [], fqueue.order_items(fleets=[("f1", CONF)]))
+    with open(os.path.join(tdir, "mm-a.fails"), "w") as f:
+        f.write("5\n")
+    t("...and names the order at it", ["mm-a:o/r#6"], [i["ref"] for i in fqueue.order_items(fleets=[("f1", CONF)])])
+    with open(os.path.join(tdir, "mm-a.unstaged"), "w") as f:
+        f.write("2\n")
+    t("An unstaged member under the cap is not in Needs you", ["mm-a:o/r#6"], [i["ref"] for i in fqueue.order_items(fleets=[("f1", CONF)])])
+    with open(os.path.join(tdir, "mm-a.unstaged"), "w") as f:
+        f.write("5\n")
+    t("...at it, it is", ["mm-a:o/r#6", "mm-a:unstaged"], sorted(i["ref"] for i in fqueue.order_items(fleets=[("f1", CONF)])))
+    t("...and its note says so", True, intent.tasks_note(intent.tasks("mm-a")).endswith("its task orders are NOT staged — held until they are"))
+    with open(os.path.join(CONF, "fleet.conf")) as f:
+        conf = f.read().replace("\nTASK_ORDER_MAX_FAILS=5\n", "")
+    with open(os.path.join(CONF, "fleet.conf"), "w") as f:
+        f.write(conf)
+    for fn in ("mm-a.order", "mm-a.fails", "mm-a.parked", "mm-a.unstaged"):
         os.remove(os.path.join(tdir, fn))
     os.remove(os.path.join(CONF, "store", "hold", "mm-a"))
 

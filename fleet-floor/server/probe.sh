@@ -407,7 +407,8 @@ if [ "${PROBE_FULL:-0}" = 1 ]; then
             "$DUTY_DIR"/.release-* "$DUTY_DIR"/.panel-sized-* \
             "$DUTY_DIR"/.memory-pending "$DUTY_DIR"/.mentions-since \
             "$DUTY_DIR"/.trim-owed "$DUTY_DIR"/.sleep-preserved \
-            "$DUTY_DIR"/.ready-ci-seen "$DUTY_DIR"/.ci-alerts; do
+            "$DUTY_DIR"/.ready-ci-seen "$DUTY_DIR"/.ci-alerts \
+            "$DUTY_DIR"/.cancelling-* "$DUTY_DIR"/.cancelled "$DUTY_DIR"/.unparked-done; do
     [ -f "$sf" ] || continue
     statefiles="$statefiles ${sf##*/}"
   done

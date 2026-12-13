@@ -136,10 +136,12 @@ def unstaged(box, config_dir=None):
 def tasks(box, config_dir=None):
     """The operator's orders on BOX's tasks (#1013), as the CLI keeps them
     (shared/lib/host/tasks.sh): {"hold": the no-new-claims hold stands,
-    "parked": [refs], "order": "park o/r#5" under way or "", "fails": n}."""
+    "parked": [refs], "order": "park o/r#5" under way or "", "fails": n,
+    "unstaged": the orders could not be staged (held until they are)}."""
     d = config_dir or _config_dir()
     tdir = os.path.join(d, "store", "tasks")
-    rec = {"hold": os.path.exists(os.path.join(d, "store", "hold", box)), "parked": [], "order": "", "fails": 0}
+    rec = {"hold": os.path.exists(os.path.join(d, "store", "hold", box)), "parked": [], "order": "", "fails": 0,
+           "unstaged": os.path.exists(os.path.join(tdir, box + ".unstaged"))}
     try:
         with open(os.path.join(tdir, box + ".parked"), encoding="utf-8") as f:
             rec["parked"] = [w[0] for w in (ln.split() for ln in f.read().splitlines()) if w and "#" in w[0]]
@@ -173,6 +175,8 @@ def tasks_note(t):
     parked = [r for r in t.get("parked") or [] if not order or r != order.split(" ", 1)[1]]
     if parked:
         parts.append("parked: " + " ".join(parked))
+    if t.get("unstaged"):
+        parts.append("its task orders are NOT staged — held until they are")
     return " · ".join(parts)
 
 

@@ -23,20 +23,24 @@
 #                                       run, as a graceful stop's does), or at
 #                                       the deadline by a hard stop; then the
 #                                       box finishes it (task-order.sh).
-#   <config>/store/tasks/<box>.cancelled `<repo>#<n> <epoch>`: the claims the
-#                                       operator cancelled on this member — it
-#                                       does not take one again for
-#                                       TASK_CANCEL_AVOID_DAYS, and never
-#                                       resumes the draft it left.
+#   <config>/store/tasks/<box>.cancelled `<repo>#<n> <epoch> [pr=<n>[,<n>…]]`:
+#                                       the claims the operator cancelled on
+#                                       this member — it does not take one
+#                                       again for TASK_CANCEL_AVOID_DAYS, and
+#                                       never resumes the draft it left; for
+#                                       that long its PRs wake nothing.
 #   <config>/store/tasks/<box>.fails    the count of failed attempts to finish
 #                                       the order under way; at
 #                                       TASK_ORDER_MAX_FAILS it is in Needs
 #                                       you and the member works on meanwhile.
-#   <config>/store/tasks/<box>.unstaged the orders could not be staged: the
+#   <config>/store/tasks/<box>.unstaged the orders could not be staged (its one
+#                                       line: the failed ticks so far): the
 #                                       member's crontab stays paused, and the
 #                                       tick wakes it for nothing, until they
 #                                       are (a box that cannot read them would
-#                                       resume a parked claim).
+#                                       resume a parked claim); past
+#                                       TASK_ORDER_MAX_FAILS ticks the idle box
+#                                       is stopped and it is in Needs you.
 #
 # The box reads all of it, with the no-new-claims hold, as ONE staged file,
 # `~/duty/task-orders.txt` (task_orders_text): the host writes it whole on
@@ -44,7 +48,7 @@
 # (shared/lib/duty-tasks.sh). A claim whose order is under way is staged as
 # parked, so no session is started on it while the order waits.
 #
-# The board half — the `parked` label where the repository has one, the
+# The board half — the `set-aside` label where the repository has one, the
 # comments, the draft, the hand-back — is the member's own act, run in the box
 # as its login (shared/bin/task-order.sh), like an unhire's release.
 #
@@ -179,12 +183,13 @@ task_avoid_days() {
 # task_cancelled_add BOX REF — remembered, with the hour, on the host (and
 # staged): the member keeps its own copy too, but a box re-minted from its
 # checkpoint must not forget a cancel. The last 200 are kept.
-task_cancelled_add() {
-  local box="$1" ref="$2" dir tmp
+task_cancelled_add() { # BOX REF [PRS] — PRS space- or comma-separated
+  local box="$1" ref="$2" prs="${3:-}" dir tmp
   dir="$(task_dir)"; mkdir -p "$dir" || return 1
   tmp="$(mktemp "$dir/.task.XXXXXX")" || return 1
   if { _task_list "$box" cancelled | awk -v r="$ref" 'NF && $1 != r'
-       printf '%s %s\n' "$ref" "$(date +%s)"; } | tail -200 >"$tmp" \
+       prs="$(printf '%s' "$prs" | tr ' ' ',' | sed 's/^,*//; s/,*$//')"
+       printf '%s %s%s\n' "$ref" "$(date +%s)" "${prs:+ pr=$prs}"; } | tail -200 >"$tmp" \
      && mv -f "$tmp" "$dir/$box.cancelled"; then
     return 0
   fi
@@ -249,6 +254,11 @@ task_wake_filter() {
   [ -z "$(claims_hold_of "$box")" ] || hold=1
   cut=$(( $(date +%s) - $(task_avoid_days) * 86400 ))
   cx="$(_task_list "$box" cancelled | awk -v c="$cut" 'NF && $2 + 0 >= c { print $1 }' | paste -sd' ' -)"
+  # A cancelled claim's PRs, while the member may not take it again: it never
+  # resumes that draft, so its activity is not the member's work either.
+  prs="$prs $(_task_list "$box" cancelled | awk -v c="$cut" 'NF && $2 + 0 >= c {
+      r = $1; sub(/#.*/, "", r)
+      for (i = 3; i <= NF; i++) if ($i ~ /^pr=/) { n = split(substr($i, 4), a, ","); for (j = 1; j <= n; j++) if (a[j] != "") printf "%s#%s ", r, a[j] } }')"
   awk -v prs=" $prs " -v cx=" $cx " -v hold="$hold" '
     NF == 0 { next }
     {
@@ -280,4 +290,5 @@ task_orders_text() {
     if [ -n "$ref" ]; then printf 'cancelled %s %s\n' "$ref" "$ts"; fi
   done < <(_task_list "$box" cancelled)
   [ -z "$(claims_hold_of "$box")" ] || printf 'hold no-new-claims\n'
+  printf 'avoid-days %s\n' "$(task_avoid_days)"
 }

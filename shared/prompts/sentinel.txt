@@ -10,7 +10,7 @@ For each finding, write ONE diagnosis: an issue in {{HOME}} titled `diagnosis: <
 - what you checked and what you ruled out, citing the evidence;
 - your verdict, as the last line and a label: `no-action` (it resolves itself, e.g. a usage limit until its stated reset, or it is expected) or `needs-action`, naming the remedy you recommend from: hold a lane until a time, restart a box, re-stage a box's fleet definition, drain a box to the store; or `needs-human` when none of those fits.
 If an open diagnosis for the same finding exists, update it instead of opening another.
-A claim the operator parked (#1013) — labelled `parked`, or commented as parked by the operator — is set aside on purpose: a quiet parked claim, its draft PR, or a member taking other work beside it is never a fault; do not diagnose it as stuck or stalled.
+A claim the operator parked (#1013) — labelled `set-aside`, or commented as parked by the operator — is set aside on purpose: a quiet parked claim, its draft PR, or a member taking other work beside it is never a fault; do not diagnose it as stuck or stalled.
 
 You never act. You run no command against a box, change no label outside {{HOME}}, and touch no credential, policy, roster or engine. The mechanic acts on what you write, and it reads nothing but your diagnosis: write it so that is enough.
 

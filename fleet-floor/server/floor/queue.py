@@ -235,7 +235,15 @@ def retry_service(actor, role="mechanic"):
 
 
 PARKED_DAYS = 3
-ORDER_MAX_FAILS = 3
+ORDER_MAX_FAILS = 3   # TASK_ORDER_MAX_FAILS's default (fleet.defaults.conf)
+
+
+def order_max_fails(config_dir):
+    """TASK_ORDER_MAX_FAILS as the fleet sets it (its fleet.conf), else the
+    default — the same count the CLI's tick holds an order to."""
+    from floor import services
+    v = services.conf_value("TASK_ORDER_MAX_FAILS", config_dir)
+    return int(v) if v.isdigit() and int(v) > 0 else ORDER_MAX_FAILS
 
 
 def parked_items(now=None, fleets=None):
@@ -287,15 +295,33 @@ def order_items(fleets=None):
     """Needs you's stuck task orders (#1013): a park or cancel whose finish has
     failed TASK_ORDER_MAX_FAILS (3) times — `store/tasks/<box>.order` with its
     `<box>.fails` count, written by the CLI. The member works on meanwhile;
-    the operator decides: look at it, or withdraw it with --abort."""
+    the operator decides: look at it, or withdraw it with --abort. And a
+    member whose orders could not be staged for as many ticks
+    (`<box>.unstaged`): held, stopped once idle, until they are."""
     out = []
     for fid, d in (list_fleets() if fleets is None else fleets):
         tdir = os.path.join(d, "store", "tasks")
+        cap = order_max_fails(d)
         try:
             names = sorted(os.listdir(tdir))
         except OSError:
             continue
         for fn in names:
+            if fn.endswith(".unstaged"):
+                box = fn[:-len(".unstaged")]
+                try:
+                    with open(os.path.join(tdir, fn), encoding="utf-8") as f:
+                        ticks = int((f.readline() or "0").strip() or 0)
+                    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(os.path.getmtime(os.path.join(tdir, fn))))
+                except (OSError, ValueError):
+                    continue
+                if ticks >= cap:
+                    out.append({"source": "order", "kind": "unstaged", "ref": "%s:unstaged" % box, "repo": "",
+                                "fleet": fid, "box": box, "claim": "",
+                                "title": "%s's task orders could not be staged for %d ticks — it is held (stopped once "
+                                         "idle); its tick log says why; crew start %s tries again" % (box, ticks, box),
+                                "url": "", "at": at, "actions": []})
+                continue
             if not fn.endswith(".order"):
                 continue
             box = fn[:-len(".order")]
@@ -306,7 +332,7 @@ def order_items(fleets=None):
                     fails = int((f.readline() or "0").strip() or 0)
             except (OSError, ValueError):
                 continue
-            if len(w) < 3 or w[0] not in ("park", "cancel") or "#" not in w[1] or fails < ORDER_MAX_FAILS:
+            if len(w) < 3 or w[0] not in ("park", "cancel") or "#" not in w[1] or fails < cap:
                 continue
             verb, ref, ts = w[0], w[1], w[2]
             repo, num = ref.rsplit("#", 1)
