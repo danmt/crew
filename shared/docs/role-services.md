@@ -621,6 +621,118 @@ the login again. The service runs from
 `/opt/crew`, never from the host's crew, so until that re-run it runs the
 version it was installed with.
 
+## Running the sentinel as a service
+
+The sentinel is the second host chair on the role-agnostic layer
+(`shared/lib/host/rolesvc.sh`); its descriptor and hooks are
+`shared/lib/host/sentsvc.sh`. Everything above for the mechanic holds for it,
+word for word, with `sentinel` for `mechanic`. The steps, the box rules, the
+tree, the login, the KillMode fallback, the backoff and give-up, `retire` and
+`service off` all work the same way. What differs:
+
+- **The switch** is `SENTINEL_SERVICE_BOX=<box>` in the sentinel chair
+  fleet's `fleet.conf`. It is unset by default, and its default flips only
+  after the drill's numbers are recorded on #994, as the mechanic's does.
+  The two switches are independent: either role can run as a service while
+  the other keeps its box.
+- **One host box for the chairs.** `crew sentinel init --service` accepts a
+  box crew minted for any host chair's service (`service/minted` of any of
+  them), so with the default `crew-host` the sentinel shares the mechanic's
+  box. Each role has its own user (`crew-svc-sentinel-host`) and folder. The
+  tree at `/opt/crew` holds every service role's files, so installing for
+  one role never removes another's.
+- **What it is handed:** the instruments' open findings
+  (`sentinel_pass`, run just before in the same host section) whose opening
+  (`<id> <since>`, the box's `.seen-sentinel` rule) no diagnosis has been
+  accepted for. The layer's ledger records an opening in `service/handed`
+  once the floor's diagnosis of it is on GitHub, never from a wake's exit
+  code. A `since` that is not a string is read as empty on both sides, so
+  the host's key and the floor's mark agree. A
+  finding a wake left unanswered is staged again, and that wake counts as
+  failed for the backoff. At most 8 findings go to one wake, and the rest
+  wait for the next. A finding whose id the service could never name (not
+  `kind:subject`) is left out and said in the tick; it never stops the
+  service.
+  Each finding's evidence is bounded: the last 40 duty-log lines, each cut
+  to 300 characters, at most 8 sessions, and the instrument's own evidence
+  to 2000 characters. It is staged as `findings.json`
+  (`{home, wake, boxes, findings}`). The host keeps its own copy as
+  `<sentinel fleet>/service/sentinel-staged.json`, and a copy for each of
+  the last 24 wakes in `service/staged.d/<wake>.json`, kept (and the
+  oldest pruned) only once the wake is staged.
+- **The wake** takes no `--autonomy` (the sentinel never acts), and the wake
+  refuses one. The evidence goes into the prompt on stdin. The server has no
+  read tool.
+- **No engine App, no service.** Every diagnosis is posted as the engine's
+  App. With no App configured, `crew sentinel init --service` refuses, and
+  each pass wakes nothing and says one line ("no engine App, nothing can be
+  posted"), recorded in `service/blocked` for Needs you. No wake is counted
+  as failed meanwhile: the wake is not what failed. The line goes once the
+  App is back. `crew sentinel service` says it too, with why. A retry
+  (Needs you's Dismiss) and `service off` clear the record; switched off,
+  Needs you never lists it.
+- **Its one tool**, `diagnose` (`shared/bin/crew-mcp-sentinel.py`):
+  `{finding, verdict, summary, analysis, remedy?, target?}`.
+  - `verdict` is one of `no-action`, `needs-action` or `needs-human`.
+  - `remedy` is one of `hold`, `restart`, `restage` or `drain`. It goes with
+    `needs-action` and with nothing else. It is the recommendation the
+    mechanic reads, not an action.
+  - `target` is optional, goes only with a remedy, and must be one of the
+    staged project boxes.
+  - The server refuses, writing nothing:
+    - a finding that is not staged, or a second diagnosis of one finding in
+      a wake;
+    - anything outside the vocabulary;
+    - a two-line summary;
+    - text with a `crew-action:` line, a `<!-- crew-` marker or a control
+      character;
+    - more calls than findings staged.
+- **The message** is
+  `{"type": "diagnosis", "repo", "wake", "finding", "verdict", "remedy"?, "target"?, "summary", "body"}`.
+  The bus takes it only from the sentinel's service stream. A stream's role
+  is the one *this floor* switched on for that box and user
+  (`services.roles_for`): the mechanic fleet's floor gives a sentinel stream
+  no role, and the reverse.
+- **The engine** (`fleet-floor/server/floor/diagnosis.py`) checks each
+  message again against the host's copy **of the wake the message names**
+  (so a retry, or a floor restart, after the next wake loses nothing) and
+  the rosters read now, then acts as its App. Only a diagnosis that reached
+  GitHub (posted, or superseded by a newer one there) marks the finding's
+  opening handed. A refusal, an engine with no App, more open diagnoses
+  than it reads, or GitHub not answering after every retry marks nothing:
+  the host stages the finding again.
+  - It opens `diagnosis: <finding>`, labelled `diagnosis` and the verdict.
+  - Or it updates the open one **the App itself opened** (its exact bot
+    login, a Bot) **or a sentinel box opened** as its own login (the
+    store's `.identity` of a box on the sentinel fleet's roster). So
+    switching the service on takes over the box's issue and never leaves a
+    second beside it: the mechanic sees one issue per finding. The body is
+    rewritten, because the mechanic reads the body, and the verdict label
+    is swapped. An issue anyone else opened under that title is never
+    touched, and the App opens its own.
+  - An older message never overwrites a newer one: the marker names the
+    message, and message ids carry the time they were written.
+  - A diagnosis labelled `remedied` gets the new diagnosis as a comment,
+    with its body and labels kept, unless an App comment there names a
+    newer message. A remedy approved on what it said is not changed under
+    it. It is not a new issue: the mechanic would read a second diagnosis
+    of the finding while a remedy approved on the first still waits, and
+    could remedy it twice. The comment is where the person deciding that
+    remedy looks. One that is `remedied` and `done` (the host ran or
+    refused its remedy) is finished: the next diagnosis is a new issue.
+  - The sentinel's words are fenced. The post ends with
+    `<!-- crew-diagnosis <id> -->`, never `crew-remedy`, so `remedy_pass`
+    never reads an action out of a diagnosis.
+  - The marker makes a retry finish its own post, never post twice.
+- **Needs you** lists its give-up as a `sentinel` item. Dismiss there runs
+  `crew sentinel service retry`.
+
+**What an injected sentinel can do:** write a wrong diagnosis for a finding
+the host staged. It cannot reach a credential, a shell or another role's
+folder. The mechanic still answers that diagnosis with its own two tools,
+and under `propose` a person approves the remedy. That is today's chain,
+minus the shell and the token.
+
 ## Measured: before and after
 
 `drill/mechanic-service.sh` is operator-run on a real host. It reports memory

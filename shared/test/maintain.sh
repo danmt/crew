@@ -38,6 +38,10 @@ t remedy-suite-ran-its-assertions 1 "$(grep -c '^remedy: passed [1-9][0-9]*, fai
 if out="$(python3 "$ROOT/fleet-floor/test/ask.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
 t ask-suite ok "$r"
 t ask-suite-ran-its-assertions 1 "$(grep -c '^ask: passed [1-9][0-9]*, failed 0$' <<<"$out")"
+# --- the bus type diagnosis: the sentinel as a service (floor/diagnosis.py) -------
+if out="$(python3 "$ROOT/fleet-floor/test/diagnosis.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
+t diagnosis-suite ok "$r"
+t diagnosis-suite-ran-its-assertions 1 "$(grep -c '^diagnosis: passed [1-9][0-9]*, failed 0$' <<<"$out")"
 
 # --- the bus type merge-approved (fleet-floor/server/floor/merge.py) ---------------
 if out="$(python3 "$ROOT/fleet-floor/test/merge.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
@@ -153,7 +157,7 @@ t floor-admits-asks-it-never-admitted-at-start 1 \
   "$(grep -cF 'ask.recover([("", fleet_store.store_path())])' "$ROOT/fleet-floor/server/floor/server.py")"
 t ask-pass-runs-on-the-walk-and-the-fleet-tick 2 "$(grep -cF -e 'remedy_pass "${2:-0}"; ask_pass "${2:-0}"; }' -e '    ask_pass "$dry"' "$ROOT/cli/crew")"
 t floor-registers-the-ask-type-and-its-hook "2 1" \
-  "$(grep -c '^ *ask.register()$\|^ *ask.on_message\]).start().poke)$' "$ROOT/fleet-floor/server/floor/server.py") $(grep -c 'services.bus(\[remedy.on_message, ask.on_message\])' "$ROOT/fleet-floor/server/floor/server.py")"
+  "$(grep -c '^ *ask.register()$\|^ *ask.on_message\]).start().poke)$' "$ROOT/fleet-floor/server/floor/server.py") $(grep -c 'services.bus(\[remedy.on_message, ask.on_message[],]' "$ROOT/fleet-floor/server/floor/server.py")"
 
 t floor-starts-the-release-guard-watch 1 "$(grep -c '^ *releaseguard.Watch().start()$' "$ROOT/fleet-floor/server/floor/server.py")"
 

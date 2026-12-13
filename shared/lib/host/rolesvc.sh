@@ -117,29 +117,44 @@
 #                                   SVC_ONE (one of SVC_IN), SVC_LIST_JQ
 #                                   (status: the staged items, by jq), and
 #                                   optionally SVC_LEDGER=1 (keep the ledger
-#                                   above) and SVC_MAX (items a wake, 0: all)
+#                                   above), SVC_MAX (items a wake, 0: all) and
+#                                   SVC_HISTORY (the host keeps that many
+#                                   wakes' copies, service/staged.d/<wake>.json:
+#                                   a message names its wake, and is checked
+#                                   against what that wake was handed)
 #   <role>svc_prime HOME (optional) run first, in the tick's own shell
+#   <role>svc_blocked HOME (optional) prints why NOTHING the service could
+#                                   answer would land (the sentinel: no
+#                                   engine App to post as), rc 0; else rc 1.
+#                                   Blocked, the pass wakes nothing and
+#                                   counts nothing against the wake: it says
+#                                   so, and writes service/blocked for Needs
+#                                   you; `init --service` refuses
 #   <role>svc_items HOME SD         the items waiting, as a JSON array of
 #                                   {key, label, …}; 1 when unreadable. With a
 #                                   ledger: every OPEN item, handed or not —
 #                                   the layer prunes and filters
 #   <role>svc_unreadable HOME       said when they could not be read
 #   <role>svc_none HOME             said when nothing waits
-#   <role>svc_staged HOME BOXES     stdin the items: the staged JSON
+#   <role>svc_staged HOME BOXES     stdin the items: the staged JSON (SVC_WAKE_ID
+#                                   names this wake, for a role that keeps
+#                                   a history)
 #   <role>svc_wake_extra            sets SVC_WAKE_EXTRA (the wake's own args)
 #                                   and SVC_WAKE_NOTE (said in parentheses)
 
 SVC_FLEET=host
 SVC_TREE=/opt/crew
 SVC_BOX_RE='^[a-z0-9][a-z0-9-]{0,62}$'
-# The roles that run as services from the host (each one's descriptor below
-# or beside it).
-SVC_ROLES="mechanic"
+# The roles that run as services from the host; the host section passes the
+# one whose wake started longest ago first (svc_order), ties in this order:
+# the sentinel first (its diagnoses are what the mechanic answers). Each one's descriptor and hooks: sentsvc.sh, mechsvc.sh.
+SVC_ROLES="sentinel mechanic"
 # What the services run from, and nothing else of crew's: the wake, each
 # role's MCP server and prompt, the floor's outbox watcher, the root helper,
 # the services library and the agent profiles.
 SVC_FILES="VERSION shared/bin/crew-service-wake.sh shared/bin/crew-service-root.sh shared/bin/crew-mcp-mechanic.py
-shared/bin/crew-service-outbox-watch.py shared/lib/services.sh shared/conf/agents shared/prompts/mechanic-service.txt"
+shared/bin/crew-mcp-sentinel.py shared/bin/crew-service-outbox-watch.py shared/lib/services.sh shared/conf/agents
+shared/prompts/mechanic-service.txt shared/prompts/sentinel-service.txt"
 # The wake's own PATH allow-list (crew-service-wake.sh WAKE_PATH).
 SVC_WAKE_PATH=/usr/local/bin:/usr/bin:/bin
 
@@ -157,7 +172,7 @@ svc_is_role() {
 svc_role() {
   svc_is_role "$1" || return 1
   SVC_UPPER="${1^^}"; SVC_USER="crew-svc-$1-$SVC_FLEET"; SVC_KEY="${SVC_UPPER}_SERVICE_BOX"
-  SVC_LEDGER=0; SVC_MAX=0
+  SVC_LEDGER=0; SVC_MAX=0; SVC_HISTORY=0
   "svc_role_$1"
 }
 
@@ -485,7 +500,7 @@ svc_failures() {
 svc_clear_failures() {
   # The ledger too: a person asked for a fresh start, so every open item is
   # staged again.
-  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/timed-out" "$2/woken.digest" "$2/handed" "$2/handing"; } 9>>"$2/.failures.lock" 2>/dev/null; then
+  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/timed-out" "$2/blocked" "$2/woken.digest" "$2/handed" "$2/handing"; } 9>>"$2/.failures.lock" 2>/dev/null; then
     echo "$1 service: could not take $2/.failures.lock (not writable, or held over 30s) — the failed wakes are NOT cleared; run it again" >&2
     return 1
   fi
@@ -628,6 +643,19 @@ svc_pass() {
   if other="$(svc_box_busy "$box" "$role")"; then
     echo "  $role service: the $other service's wake is running in $box (one wake a box) — woken once it ends"; return 0
   fi
+  # Nothing it answers could land: said once, where a person looks, and
+  # never counted against the wake (the wake is not what failed). A wake
+  # that ran meanwhile is not settled either: what it answered could not
+  # be posted.
+  local blocked
+  if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$home")"; then
+    if [ "$dry" -eq 0 ]; then
+      rm -f "$sd/handing"
+      printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$blocked" | svc_write_lines "$sd/blocked" || true
+    fi
+    echo "  $role service: NOT WOKEN — $blocked; nothing is counted against its wakes"; return 0
+  fi
+  [ "$dry" -eq 1 ] || rm -f "$sd/blocked"
   ! declare -F "${role}svc_prime" >/dev/null || "${role}svc_prime" "$home"
   if ! items="$("${role}svc_items" "$home" "$sd")" || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$items"; then
     echo "  $role service: $("${role}svc_unreadable" "$home") — nothing staged"; return 0
@@ -694,6 +722,7 @@ svc_pass() {
   [ "$state" = running ] || { echo "  $role service: $box is $state — not woken"; return 0; }
   why="$(svc_credential "$role" "$dir" "$box")" || { echo "  $role service: $why — not woken"; return 0; }
   boxes="$(svc_boxes)"
+  SVC_WAKE_ID="$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM$RANDOM"
   staged="$("${role}svc_staged" "$home" "${boxes:-[]}" <<<"$items")"
   # The host's own copy first: a message from this wake is checked against it.
   ( umask 077; printf '%s\n' "$staged" >"$sd/$role-staged.json.tmp" && mv -f "$sd/$role-staged.json.tmp" "$sd/$role-staged.json" ) \
@@ -710,6 +739,21 @@ svc_pass() {
     if ! { rm -f "$sd/last-wake.rc" && printf '%s\n' "$handing" | svc_write_lines "$sd/handing"; }; then
       echo "  $role service: cannot write $sd/handing — not woken"; return 0
     fi
+  fi
+  if [ "${SVC_HISTORY:-0}" -gt 0 ]; then
+    # This wake's copy, kept beside the last SVC_HISTORY: a message that lands
+    # (or is retried, or recovered at a floor restart) after the next wake
+    # is still checked against what its own wake was handed. Kept, and the
+    # oldest pruned, only once the wake is staged and its handing on record:
+    # a pass that wakes nothing never pushes a wake that ran out of the window.
+    if ! ( umask 077; mkdir -p "$sd/staged.d" && printf '%s\n' "$staged" | svc_write_lines "$sd/staged.d/$SVC_WAKE_ID.json" ); then
+      # Not woken: its handing comes off the record, so the next pass never
+      # settles a wake that never ran as a failed one.
+      rm -f "$sd/handing"
+      echo "  $role service: cannot keep this wake's copy of the staging — not woken"; return 0
+    fi
+    find "$sd/staged.d" -maxdepth 1 -name '*.json' -printf '%f\n' | sort | head -n "-$SVC_HISTORY" \
+      | while read -r f; do rm -f "$sd/staged.d/$f"; done
   fi
   svc_wake_max "$role"
   SVC_WAKE_EXTRA=(); SVC_WAKE_NOTE=""
@@ -865,6 +909,10 @@ svc_init() {
   ( . "$CREW_ROOT/shared/conf/agents/$agent.conf" 2>/dev/null; declare -F bot_cli_service_cmd >/dev/null && bot_cli_service_cmd /dev/null x "" >/dev/null 2>&1 ) \
     || die "the $role runs on $agent, and $agent has no verified way to run with only an MCP server's tools — only claude does today"
   svc_cred_kind "$agent" >/dev/null || die "the $agent profile names no login that travels in the environment"
+  local blocked
+  if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$(registry_entries "$dir/repos.txt" | head -1)")"; then
+    die "the service would answer nothing: $blocked — nothing set up; re-run crew $role init --service once it can"
+  fi
   [ "$(box_entry_mode)" = user ] || die "a service needs box 0.11.0 or later (box exec --user) — upgrade box first"
   local km
   km="$(svc_killmode_why)"
@@ -978,6 +1026,11 @@ svc_status() {
   if svc_awake "$sd"; then echo "  awake now"; else echo "  asleep; last wake: $(tail -1 "$sd/last-wake.log" 2>/dev/null || echo none)$([ ! -s "$sd/last-wake.rc" ] || echo " (rc $(cat "$sd/last-wake.rc"))")"; fi
   [ ! -f "$sd/box-retired" ] || echo "  the $role box was retired $(cat "$sd/box-retired")"
   svc_timed_out_line "$role" "$sd" "  "
+  # Nothing it answers could land (<role>svc_blocked): said, and why.
+  local blocked
+  if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$(registry_entries "$dir/repos.txt" | head -1)")"; then
+    echo "  BLOCKED: $blocked — nothing is woken, and nothing counted, until it can"
+  fi
   # Failed wakes in a row (only a wake that ends 0, or a person, clears them).
   local c at n waits
   read -r c at <<<"$(svc_failures "$sd")"

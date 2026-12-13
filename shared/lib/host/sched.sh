@@ -570,7 +570,11 @@ sched_start_note() {
 # what cleared, and sends each transition — never a tick's worth of repeats —
 # through the alert of the finding's fleet (its notifier or raw
 # FLEET_FLOOR_ALERT_CHANNEL, the floor's own), else the host's (#1015).
-sentinel_py() { python3 "$CREW_ROOT/fleet-floor/server/floor/sentinel.py" "$@"; }
+# CREW_SENTINEL_PY: the instruments, replaced (the sentinel-service suite).
+sentinel_py() {
+  if [ -n "${CREW_SENTINEL_PY:-}" ]; then "$CREW_SENTINEL_PY" "$@"; return; fi
+  python3 "$CREW_ROOT/fleet-floor/server/floor/sentinel.py" "$@"
+}
 sentinel_args() {
   local id dir
   printf '%s\n' --state "$HOST_STATE_DIR" --policy "TICK_BLIND_TICKS=${TICK_BLIND_TICKS:-3}"
