@@ -468,7 +468,7 @@ for _ in 1 2 3 4 5; do
   reset
   CREW_SENTINEL_WAKE_BACKOFF="0 0 0" capture tick
   wait_asleep
-  GOT="$GOT $(cat "$STATE/exec.log" 2>/dev/null | grep -c crew-service-wake):$(c="$(cat "$SVC/wake.failures" 2>/dev/null)"; echo "${c:-0}" | cut -d' ' -f1)"
+  GOT="$GOT $(touch "$STATE/exec.log"; grep -c crew-service-wake "$STATE/exec.log"):$(c="$(cat "$SVC/wake.failures" 2>/dev/null)"; echo "${c:-0}" | cut -d' ' -f1)"
 done
 t "host: an unanswering wake is woken again until it gives up" " 1:0 1:1 1:2 1:3 0:4" "$GOT"
 t "host: ...gave up, for Needs you" "1 4 0" \
@@ -482,7 +482,7 @@ GOT=""
 for _ in 1 2 3; do
   reset
   CREW_SENTINEL_WAKE_BACKOFF="0 0 0" capture tick
-  GOT="$GOT $(grep -c '^  sentinel service: NOT WOKEN — no engine App, nothing can be posted (the engine posts every diagnosis as its App: Credentials → Engine on the floor gives it one); nothing is counted against its wakes$' <<<"$OUT"):$(cat "$STATE/exec.log" 2>/dev/null | grep -c crew-service-wake):$(c="$(cat "$SVC/wake.failures" 2>/dev/null)"; echo "${c:-0}" | cut -d' ' -f1)"
+  GOT="$GOT $(grep -c '^  sentinel service: NOT WOKEN — no engine App, nothing can be posted (the engine posts every diagnosis as its App: Credentials → Engine on the floor gives it one); nothing is counted against its wakes$' <<<"$OUT"):$(touch "$STATE/exec.log"; grep -c crew-service-wake "$STATE/exec.log"):$(c="$(cat "$SVC/wake.failures" 2>/dev/null)"; echo "${c:-0}" | cut -d' ' -f1)"
 done
 t "host: no engine App is one line a pass, no wake, nothing counted" " 1:0:0 1:0:0 1:0:0" "$GOT"
 t "host: ...for Needs you" 1 "$(grep -c ' no engine App, nothing can be posted' "$SVC/blocked" 2>/dev/null)"
@@ -508,7 +508,7 @@ reset
 capture tick
 wait_asleep
 t "host: the App back, it wakes and the line is gone" "1 absent" \
-  "$(cat "$STATE/exec.log" 2>/dev/null | grep -c crew-service-wake) $([ -e "$SVC/blocked" ] && echo left || echo absent)"
+  "$(touch "$STATE/exec.log"; grep -c crew-service-wake "$STATE/exec.log") $([ -e "$SVC/blocked" ] && echo left || echo absent)"
 accept_staged
 # The floor reads a since that is no string as "" (diagnosis.staged): the
 # host's key for that opening is the same, so the floor's mark holds it.
