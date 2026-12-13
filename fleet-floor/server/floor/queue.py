@@ -126,7 +126,12 @@ def service_gave_up(mdir, role="mechanic"):
 def service_blocked(mdir, role="mechanic"):
     """A role service that can answer nothing at all (service/blocked, the
     host's: the sentinel with no engine App to post as), as a Needs you
-    item, or None. Its wakes are not what failed, and are not counted."""
+    item, or None. Its wakes are not what failed, and are not counted. Only
+    while the service is on (its switch in MDIR's fleet.conf): switched off,
+    nothing of it waits on a person."""
+    from floor import services
+    if not services.conf_value(services.SWITCH.get(role, ""), mdir):
+        return None
     try:
         with open(os.path.join(mdir, "service", "blocked"), encoding="utf-8") as f:
             at, _sp, why = f.read().strip().partition(" ")

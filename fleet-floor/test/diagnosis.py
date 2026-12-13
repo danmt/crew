@@ -511,6 +511,14 @@ try:
     t("needs-you-lists-a-blocked-service", ("sentinel-service-gave-up", "2026-12-11T09:00:00Z",
                                             "sentinel service: no engine App, nothing can be posted (x)"),
       (g.get("ref"), g.get("at"), g.get("title")))
+    # Switched off, nothing of the service waits on a person.
+    with open(os.path.join(SENT, "fleet.conf")) as f:
+        conf = f.read()
+    with open(os.path.join(SENT, "fleet.conf"), "w") as f:
+        f.write("A=1\n")
+    t("needs-you-a-blocked-service-switched-off-is-no-item", None, queue.service_gave_up(SENT, "sentinel"))
+    with open(os.path.join(SENT, "fleet.conf"), "w") as f:
+        f.write(conf)
     os.remove(os.path.join(SENT, "service", "blocked"))
     with open(os.path.join(SENT, "service", "timed-out"), "w") as f:
         f.write("1765447200 1800 crew-host\n")

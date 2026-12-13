@@ -668,7 +668,9 @@ tree, the login, the KillMode fallback, the backoff and give-up, `retire` and
   each pass wakes nothing and says one line ("no engine App, nothing can be
   posted"), recorded in `service/blocked` for Needs you. No wake is counted
   as failed meanwhile: the wake is not what failed. The line goes once the
-  App is back.
+  App is back. `crew sentinel service` says it too, with why. A retry
+  (Needs you's Dismiss) and `service off` clear the record; switched off,
+  Needs you never lists it.
 - **Its one tool**, `diagnose` (`shared/bin/crew-mcp-sentinel.py`):
   `{finding, verdict, summary, analysis, remedy?, target?}`.
   - `verdict` is one of `no-action`, `needs-action` or `needs-human`.

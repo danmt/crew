@@ -486,6 +486,23 @@ for _ in 1 2 3; do
 done
 t "host: no engine App is one line a pass, no wake, nothing counted" " 1:0:0 1:0:0 1:0:0" "$GOT"
 t "host: ...for Needs you" 1 "$(grep -c ' no engine App, nothing can be posted' "$SVC/blocked" 2>/dev/null)"
+# The status says it, and why. A retry (Needs you's Dismiss) clears the
+# record (the next pass writes it again while the App is missing); so does
+# `service off`, and a pass while off never writes it back.
+capture sentinel service
+t "host: the status says it is blocked, and why" 1 \
+  "$(grep -c '^  BLOCKED: no engine App, nothing can be posted (the engine posts every diagnosis as its App: Credentials → Engine on the floor gives it one) — nothing is woken, and nothing counted, until it can$' <<<"$OUT")"
+capture sentinel service retry
+t "host: a retry clears it" absent "$([ -e "$SVC/blocked" ] && echo left || echo absent)"
+reset; capture tick
+t "host: ...the next pass, still blocked, says it again" present "$([ -e "$SVC/blocked" ] && echo present || echo absent)"
+cp "$FLEETS/sentinel/fleet.conf" "$TMP/sent.conf.keep"
+capture sentinel service off
+t "host: off clears it" "0 absent" "$RC $([ -e "$SVC/blocked" ] && echo left || echo absent)"
+reset; capture tick
+t "host: ...and a pass while off never writes it back" "absent 0" \
+  "$([ -e "$SVC/blocked" ] && echo left || echo absent) $(grep -c '^  sentinel service:' <<<"$OUT")"
+cp "$TMP/sent.conf.keep" "$FLEETS/sentinel/fleet.conf"
 mv "$TMP/app.json.away" "$CREW_HOST_STATE_DIR/engine/app.json"
 reset
 capture tick

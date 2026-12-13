@@ -500,7 +500,7 @@ svc_failures() {
 svc_clear_failures() {
   # The ledger too: a person asked for a fresh start, so every open item is
   # staged again.
-  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/timed-out" "$2/woken.digest" "$2/handed" "$2/handing"; } 9>>"$2/.failures.lock" 2>/dev/null; then
+  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/timed-out" "$2/blocked" "$2/woken.digest" "$2/handed" "$2/handing"; } 9>>"$2/.failures.lock" 2>/dev/null; then
     echo "$1 service: could not take $2/.failures.lock (not writable, or held over 30s) — the failed wakes are NOT cleared; run it again" >&2
     return 1
   fi
@@ -1026,6 +1026,11 @@ svc_status() {
   if svc_awake "$sd"; then echo "  awake now"; else echo "  asleep; last wake: $(tail -1 "$sd/last-wake.log" 2>/dev/null || echo none)$([ ! -s "$sd/last-wake.rc" ] || echo " (rc $(cat "$sd/last-wake.rc"))")"; fi
   [ ! -f "$sd/box-retired" ] || echo "  the $role box was retired $(cat "$sd/box-retired")"
   svc_timed_out_line "$role" "$sd" "  "
+  # Nothing it answers could land (<role>svc_blocked): said, and why.
+  local blocked
+  if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$(registry_entries "$dir/repos.txt" | head -1)")"; then
+    echo "  BLOCKED: $blocked — nothing is woken, and nothing counted, until it can"
+  fi
   # Failed wakes in a row (only a wake that ends 0, or a person, clears them).
   local c at n waits
   read -r c at <<<"$(svc_failures "$sd")"
