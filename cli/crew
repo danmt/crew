@@ -5799,17 +5799,24 @@ tick_woken_file() { printf '%s/%s.woken' "$(TICK_DIGEST_DIR)" "$1"; }
 # UNKNOWN while it recomputes after main moves, so a conflicting PR would read
 # conflict, unknown, conflict — two context changes, two wakes or boots of a
 # builder that had passed, for one push to main (#763 round 7).
+# The cache is also the host's list of the board's open PRs, for the
+# sentinel (#981, floor/sentinel.py): `<num> <state> [<head>]` per PR, and a
+# `# truncated` line when the read hit WAKE_PR_LIMIT (more may be open).
 tick_merge_settle() {
   local f tmp
   f="$(TICK_DIGEST_DIR)/$(printf '%s' "$1" | tr '/' '_').merge"; tmp="$f.tmp"
-  awk -v cache="$f" -v out="$tmp" '
+  awk -v cache="$f" -v out="$tmp" -v limit="${WAKE_PR_LIMIT:-100}" '
     BEGIN { while ((getline line < cache) > 0) { split(line, p, " "); known[p[1]] = p[2] } }
     $1 == "P" && NF >= 7 {
       if ($7 == "unknown") $7 = (($2 in known) ? known[$2] : "ok")
-      seen[$2] = $7
+      seen[$2] = $7; if (NF >= 12 && $12 != "-") head[$2] = $12
+      prs++
     }
     { print }
-    END { for (n in seen) print n, seen[n] > out }
+    END {
+      for (n in seen) print n, seen[n] ((n in head) ? " " head[n] : "") > out
+      if (prs >= limit) print "# truncated" > out
+    }
   ' <<<"$2"
   if [ -f "$tmp" ]; then mv -f "$tmp" "$f"; else : >"$f"; fi
 }

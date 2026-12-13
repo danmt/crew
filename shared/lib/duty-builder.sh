@@ -921,15 +921,43 @@ _request_panel() {
   # pending both hold (wait, do not abandon — the next tick re-evaluates once the
   # check settles). The argued-exception (a red genuinely outside the PR) stays a
   # session judgement in fragment-round-rules.txt, never made here.
+  if ! declare -F ready_ci_signal >/dev/null; then
+    # shellcheck source=shared/lib/ready-ci.sh
+    source "$BUILDER_LIB_DIR/ready-ci.sh"
+  fi
   case "$check_state" in
     green|none) : ;;
-    *) log "$repo#$num: round answered but check at head is ${check_state:-unknown} — holding request (#45/#133)"; return 0 ;;
+    *) # A running check is a CI wait like the gate's below (#981): the tick
+       # is busy, so the box does not idle-stop while CI visibly runs. A red
+       # one ends the hold, and clears its alert, as the gate's red does. The
+       # payload carries the ready moment, so a PR back from draft re-arms.
+       case "$check_state" in pending|red)
+         ready_ci_note_ready "$repo" "$num" "$payload"
+         READY_CI_WORD="$check_state"; ready_ci_note_hold "$repo" "$num" "$gql_head" ;;
+       esac
+       log "$repo#$num: round answered but check at head is ${check_state:-unknown} — holding request (#45/#133)"; return 0 ;;
   esac
   # The green verdict must be ABOUT the head we would request on. head-checks.jq
   # read one gh-pr-list snapshot and this loop read a later GraphQL one; if a
   # push landed between them, defer a tick rather than request on a head whose
   # check nobody has seen settle.
   [ "$hc_head" = "$gql_head" ] || { log "$repo#$num: head moved mid-tick — deferring panel request"; return 0; }
+  # THE CI GATE (#981). The rollup reads green before CI has run on a
+  # just-readied head (the draft run's SKIPPED jobs beside the guards), while
+  # a queued run or a late `needs:` wave has not reported. Request only once
+  # CI has actually run at this ready head and passed (ready-ci.sh), or the
+  # repository has no PR CI and nothing reported within the grace — which
+  # ready_ci_signal logs and raises. A PR CI workflow that never reports
+  # (missing) or skipped everything (notrun) holds, as ceremony's merge gate
+  # does, and is raised for a person past the hold cap. A hold that only waits
+  # for CI marks the tick busy, so the host does not stop the box before CI
+  # settles, for at most READY_CI_HOLD_HOURS (ready_ci_note_hold).
+  ready_ci_signal "$repo" "$num" "$gql_head"
+  case "$READY_CI_WORD" in
+    green|expired|waived) : ;;
+    *) ready_ci_note_hold "$repo" "$num" "$gql_head"
+       log "$repo#$num: round answered but CI has not run and passed on ready head ${gql_head:0:12} yet (${READY_CI_WORD}) — holding request (#981)"; return 0 ;;
+  esac
   # The panel for THIS head (#761): risk-sized once per head, and the same
   # subset converged.jq counts against, so the request and the handoff agree.
   _panel_effective "$repo" "$num" "$gql_head" "$panel_json"
@@ -3289,6 +3317,21 @@ _builder_waits_clear() {
   for num in $2; do rm -f "$DUTY_DIR/.wait-${repo//\//_}-$num"; done
 }
 
+# _builder_forget_drafts REPO MINE_JSON — the CI gate's record of each of my
+# PRs that is a draft now (#981): its first-seen line, hold clock and stuck
+# alert go at once, so a builder's own return to draft clears Needs you
+# without waiting for the prune. Local files only, no GitHub call.
+_builder_forget_drafts() {
+  local n
+  declare -F _ready_ci_forget >/dev/null || {
+    # shellcheck source=shared/lib/ready-ci.sh
+    source "$BUILDER_LIB_DIR/ready-ci.sh"
+  }
+  for n in $(printf '%s' "$2" | jq -r '.[]? | select(.isDraft == true) | .number' 2>/dev/null); do
+    _ready_ci_forget "$1" "$n"
+  done
+}
+
 _builder_repo() {
   local R="$1"
   local slug="${R//\//__}" owner="${R%%/*}" name="${R##*/}"
@@ -3884,6 +3927,8 @@ _builder_repo() {
     # whose round was just evaluated.
     my_open="$(printf '%s' "$mine_json" \
       | jq -r '.[] | select(.isDraft | not) | .number')"
+    # A draft of mine is no ready head: its CI hold, clock and alert end now (#981).
+    _builder_forget_drafts "$R" "$mine_json"
     for N in $my_open; do
       # Round-log mirroring runs EVERY tick over my open PRs — not only at
       # handoff — so the body's Round log tracks each round as it is answered
@@ -3912,6 +3957,8 @@ _builder_repo() {
           comments(last:'"$OPERATING_LIMIT_GITHUB_CONNECTION_NODES"'){nodes{author{login} body createdAt}}
           reviewRequests(first:'"$OPERATING_LIMIT_GITHUB_PANEL_NODES"'){nodes{requestedReviewer{... on User{login}}}}
           latestOpinionatedReviews(first:'"$OPERATING_LIMIT_GITHUB_PANEL_NODES"'){nodes{author{login} state submittedAt commit{oid}}}
+          ready: timelineItems(last:20, itemTypes:[READY_FOR_REVIEW_EVENT, REOPENED_EVENT]){
+            nodes{ ... on ReadyForReviewEvent{createdAt} ... on ReopenedEvent{createdAt} }}
         } } }' -f owner="$owner" -f name="$name" -F num="$N" 2>/dev/null)"; then
         warn "$R#$N: PR state fetch failed; skipping request and handoff this tick"
         continue

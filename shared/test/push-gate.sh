@@ -831,7 +831,62 @@ printf 'e\n' >"$R/e"; git -C "$R" add e
 (cd "$R" && env "${PG_ENV[@]}" git commit -qm e)
 t chain-local-hookspath-pre-commit-ran ran "$(cat "$TMP/pre-commit.ran" 2>/dev/null)"
 
-# --- the checks contract: a second check, as ready-push-check.sh will be -----------
+# --- the ready check (#981): never a push to a READY pull request -------------------
+# The gate's last check runs ready-push-check.sh; a non-zero exit blocks the
+# push with its reason. GitHub here is a pair of remotes over a fake ssh (the
+# hook is given the remote's URL, which must name owner/repo) and a gh stub
+# answering the PR lookup: PG_RPC=ready|draft|none.
+mkdir -p "$TMP/ssh-root/up" "$TMP/ssh-root/me" "$TMP/rpc-bin"
+# shellcheck disable=SC2016  # the fake ssh script's own $1 and $(...), written literally
+printf '#!/bin/sh\nshift\nexec sh -c "$(printf %%s "$1" | sed "s#'"'"'/#'"'"'%s/#")"\n' "$TMP/ssh-root" >"$TMP/fake-ssh"
+cat >"$TMP/rpc-bin/gh" <<'GH'
+#!/bin/sh
+printf '%s\n' "$*" >>"$PG_RPC_CALLS"
+[ "$1 $2" = "pr list" ] || exit 1
+case "$PG_RPC" in
+  none) echo '[]' ;;
+  ready|draft) printf '[{"number":7,"isDraft":%s,"headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"me"}}]\n' \
+    "$([ "$PG_RPC" = draft ] && echo true || echo false)" ;;
+  *) exit 1 ;;
+esac
+GH
+chmod +x "$TMP/fake-ssh" "$TMP/rpc-bin/gh"
+export PG_RPC_CALLS="$TMP/rpc-calls"
+git init -q --bare "$TMP/ssh-root/up/repo.git"; git init -q --bare "$TMP/ssh-root/me/repo.git"
+R="$TMP/rpc"; git init -q "$R"; pg_commit "$R" README.md hello init
+git -C "$R" remote add origin ssh://gh.invalid/up/repo.git
+git -C "$R" remote add fork ssh://gh.invalid/me/repo.git
+git -C "$R" checkout -qb build/12-rpc; pg_commit "$R" a.sh a
+# pg_rpc_push STATE — push build/12-rpc to the fork with its PR in STATE.
+pg_rpc_push() {
+  : >"$PG_RPC_CALLS"
+  PG_RC=0
+  PG_ERR="$(cd "$R" && PATH="$TMP/rpc-bin:$PATH" PG_RPC="$1" READY_PUSH_RECHECK_SECONDS=0 \
+    GIT_SSH_COMMAND="$TMP/fake-ssh" GIT_SSH_VARIANT=simple \
+    env "${PG_ENV[@]}" git push fork build/12-rpc 2>&1 >/dev/null)" || PG_RC=$?
+}
+PG_BEFORE="$(pg_lines 'PUSH REFUSED')"
+pg_rpc_push ready
+t ready-pr-push-blocked "1 no" "$PG_RC $(pg_has "$TMP/ssh-root/me/repo.git" build/12-rpc)"
+t ready-pr-push-says-why 1 "$(grep -c '^crew push gate: push BLOCKED by check_ready_pr — up/repo#7 is READY for review; a ready PR is never pushed to (#981)\.$' <<<"$PG_ERR")"
+t ready-pr-push-names-the-undo 1 "$(grep -c '^    gh pr ready 7 -R up/repo --undo$' <<<"$PG_ERR")"
+t ready-pr-push-blocked-line 1 "$(grep -c 'PUSH BLOCKED check=check_ready_pr remote=fork url=ssh://gh.invalid/me/repo.git refs=refs/heads/build/12-rpc: up/repo#7 is READY' "$DUTY_DIR/duty.log")"
+t ready-pr-push-is-no-secret "$PG_BEFORE" "$(pg_lines 'PUSH REFUSED')"
+t ready-pr-looked-up-by-branch 2 "$(grep -c '^pr list -R up/repo --state open --head build/12-rpc ' "$PG_RPC_CALLS")"
+pg_rpc_push draft
+t draft-pr-push-goes "0 yes" "$PG_RC $(pg_has "$TMP/ssh-root/me/repo.git" build/12-rpc)"
+t draft-pr-push-says-nothing 0 "$(grep -c 'BLOCKED\|REFUSED\|ready-push-check' <<<"$PG_ERR")"
+pg_commit "$R" b.sh b
+pg_rpc_push none
+t no-pr-push-goes-and-warns "0 1" "$PG_RC $(grep -c '^ready-push-check: warning: no open pull request for me/repo:build/12-rpc in up/repo; not checked$' <<<"$PG_ERR")"
+# The order is kept: a secret on a ready PR is refused as a secret, before
+# GitHub is asked.
+pg_commit "$R" k "k=$PG_TOKEN"
+pg_rpc_push ready
+t ready-pr-secret-refused-first "1 1 0" "$PG_RC $(grep -c 'push REFUSED by check_secrets' <<<"$PG_ERR") $(wc -l <"$PG_RPC_CALLS")"
+unset PG_RPC_CALLS
+
+# --- the checks contract: a second check -----------------------------------------
 # An engine copy whose list carries two more checks: one that `exit`s 0 (it
 # must end only itself) and one that refuses for a reason that is not a secret.
 mkdir -p "$TMP/eng/bin"; ln -s "$SHARED/lib" "$TMP/eng/lib"
