@@ -76,9 +76,10 @@
 # its tips, its sends, its seed: the time inside mirror_box_in, never a
 # lock's wait, a fetch or the host building the cached seed — is counted in
 # <fleet>/boxes/<box>.time, and so is the host's work on what its tips chose
-# (the delta, and its size against the seed's). A seed is counted only past
-# the second per MIRROR_SEED_RATE bytes it is owed: an honest box unpacking
-# large repositories is not held back, a stalled one pays the rest. A box
+# (the delta, and its size against the seed's). A seed that lands is counted
+# only past the second per MIRROR_SEED_RATE bytes it is owed: an honest box
+# unpacking large repositories is not held back, a slow one pays the rest,
+# and one that fails (refused, or stalled to its deadline) pays it all. A box
 # is given MIRROR_BOX_TIME_S of it in MIRROR_TIME_WINDOW_S: an exec is cut to
 # what is left (and running out of that is put off, not failed), and past it
 # the box is not fed until the window frees. Over it in MIRROR_TIME_WINDOWS
@@ -86,7 +87,8 @@
 # <box>.overtime, gone with a turn that feeds every repository), and `crew
 # mirror feed --force <box>` starts its count over. THE BOUND: a seed is
 # never cut by it, so a window's time can pass MIRROR_BOX_TIME_S by one
-# seed's MIRROR_SEED_CEIL_S (and the host's few ms on a delta); and a box
+# seed's MIRROR_SEED_CEIL_S (and the host's few ms on a delta), counted in
+# full when it fails and past what it is owed when it lands; and a box
 # that stays just under it costs that much an hour — about 600 s — and is
 # never flagged. That is the accepted bound. Within a tick a box has
 # MIRROR_BOX_BUDGET_S of its own execs: an exec given less than its own
@@ -355,7 +357,8 @@ mirror_box_in() {
   # Its own time, in ms: the turn's, and the window's.
   dt=$(( (${EPOCHREALTIME/./} - t0) / 1000 ))
   [ -z "$MIRROR_TURN_FILE" ] || echo "$dt" >>"$MIRROR_TURN_FILE"
-  _mirror_time_charge "$1" $((dt - MIRROR_TIME_FREE_MS))
+  # A seed's owed time only when it lands: one stalled to its deadline pays it all.
+  if [ "$rc" -eq 0 ]; then _mirror_time_charge "$1" $((dt - MIRROR_TIME_FREE_MS)); else _mirror_time_charge "$1" "$dt"; fi
   [ "$dt" -le $((MIRROR_EXEC_S * 500)) ] || echo "mirror: $1: answered slowly ($((dt / 1000))s of its ${MIRROR_EXEC_S}s)" >&2
   if [ "${#out}" -gt "$MIRROR_TIPS_MAX" ]; then
     echo "mirror: $1 printed more than $MIRROR_TIPS_MAX bytes; not read" >&2

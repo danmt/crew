@@ -883,7 +883,7 @@ R
 chmod +x "$STUB_BOXES/a1.recv"
 MIRROR_FORCE=1 within 60 mirror_feed a1 acme/app >/dev/null 2>&1
 now="$(date +%s)"; printf '%s\n%s\n' "$now" "$now" >"$COPY.seeds-sent/a1"
-a1_age() { local u w; read -r u w <"$COPY.backoff/a1"; echo "$(( $(date +%s) - 1 )) $w" >"$COPY.backoff/a1"; }
+a1_age() { local u="" w=""; read -r u w 2>/dev/null <"$COPY.backoff/a1" || return 0; echo "$(( $(date +%s) - 1 )) ${w:-0}" >"$COPY.backoff/a1"; }
 a1_tick() { # N ROOT(1|0)
   if [ "$2" = 1 ]; then touch "$STUB_BOXES/a1.root"; else rm -f "$STUB_BOXES/a1.root"; fi
   MIRROR_DELTA_SEED_MIN=0 within 60 mirror_feed a1 acme/app >"$TMP/a1.$1" 2>&1
@@ -939,6 +939,18 @@ for b in s8 s9; do MIRROR_SEED_RATE="$s_rate" within 60 mirror_feed "$b" acme/ap
 t r8-3-honest-seed-fed "$(refs_of "$COPY")" "$(refs_of "$(replica s8 acme/app)")"
 t r8-3-honest-seed-not-counted 0 "$(mirror_time_used s8)"
 t r8-3-stalled-seed-pays-rest yes "$(u="$(mirror_time_used s9)"; [ "$u" -ge 1 ] && [ "$u" -le 3 ] && echo yes || echo "no: ${u}s")"
+# Round 9 (stall.sh): a seed that fails — taken, then stalled to its 2 s
+# deadline — is owed nothing: all of its time is counted.
+cat >"$STUB_BOXES/s10.recv" <<'R'
+#!/usr/bin/env bash
+[ "$1" = --tips ] && exit 0
+cat >/dev/null; sleep 30
+R
+chmod +x "$STUB_BOXES/s10.recv"
+MIRROR_SEED_RATE="$s_rate" MIRROR_SEED_EXEC_S=2 within 60 mirror_feed s10 acme/app >"$TMP/s10.1" 2>&1
+t r9-1-failed-seed-fails 1 "$(awk '{print $1}' "$COPY.unfed/s10" 2>/dev/null)"
+t r9-1-failed-seed-counted yes "$(u="$(mirror_time_used s10)"; [ "$u" -ge 2 ] && echo yes || echo "no: ${u}s")"
+rm -f "$STUB_BOXES/s10.recv"
 rm -f "$STUB_BOXES"/s[89].*
 
 # Round 6 (2): a seed put off after the box's own time use is not put first
