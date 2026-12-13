@@ -78,8 +78,8 @@ t box-rm-without-a-terminal-or-yes-is-2 2 "$RC"
 t box-rm-unconfirmed-deleted-nothing "" "$(rm_calls)"
 mkdir -p "$FLEETS/cw/store/logout"
 : >"$FLEETS/cw/store/logout/cw-build.gh"
-mkdir -p "$FLEETS/cw/store/restage-owed" "$FLEETS/cw/store/restage-epoch"
-echo owed >"$FLEETS/cw/store/restage-owed/cw-build"; echo 1 >"$FLEETS/cw/store/restage-epoch/cw-build"
+mkdir -p "$FLEETS/cw/store/restage-owed" "$CREW_HOST_STATE_DIR/restage-epoch"
+echo owed >"$FLEETS/cw/store/restage-owed/cw-build"; echo cw:1 >"$CREW_HOST_STATE_DIR/restage-epoch/cw-build"
 # Several fleets, none named: box rm finds the member's own fleet.
 capture box rm cw-build --yes
 t box-rm-exits-0 0 "$RC"
@@ -89,7 +89,7 @@ t box-rm-removes-the-roster-line 0 "$(grep -c '^cw-build ' "$FLEETS/cw/fleet.ros
 t box-rm-keeps-the-other-lines 1 "$(grep -c '^cw-rev ' "$FLEETS/cw/fleet.roster")"
 t box-rm-journals-it 1 "$(grep -c 'roster box-rm actor=cli:.* removed=cw-build' "$FLEETS/cw/.roster-journal.log")"
 t box-rm-clears-logouts "no" "$([ -e "$FLEETS/cw/store/logout/cw-build.gh" ] && echo yes || echo no)"
-t box-rm-clears-the-restage-debt-and-epoch "no no" "$([ -e "$FLEETS/cw/store/restage-owed/cw-build" ] && echo yes || echo no) $([ -e "$FLEETS/cw/store/restage-epoch/cw-build" ] && echo yes || echo no)"
+t box-rm-clears-the-restage-debt-and-epoch "no no" "$([ -e "$FLEETS/cw/store/restage-owed/cw-build" ] && echo yes || echo no) $([ -e "$CREW_HOST_STATE_DIR/restage-epoch/cw-build" ] && echo yes || echo no)"
 t box-rm-runs-under-the-host-lock 1 "$(grep -c 'box-rm run start' "$CREW_HOST_STATE_DIR/host-maintenance.log")"
 : >"$FLOOR_CALLS"
 capture --fleet cw box rm cw-rev --yes

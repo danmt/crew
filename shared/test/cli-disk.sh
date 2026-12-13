@@ -966,9 +966,9 @@ t sleep-wake-notes-the-wake 1 "$([ -s "$STATE/sleep/woke/a-tri" ] && echo 1 || e
 t sleep-wake-restages-strictly 1 "$(grep -c "^  a-tri: re-staged with its fleet's repository — the re-stage it owed is done$" <<<"$OUT")"
 t sleep-wake-restages-before-the-first-duty 1 "$(awk '/^registry-sync a-tri/{r=NR} /^wake a-tri/{k=NR} END{print (r && k && r < k) ? 1 : 0}' "$DS/calls")"
 t sleep-wake-restage-debt-cleared 0 "$([ -e "$FLEETS/a/store/restage-owed/a-tri" ] && echo 1 || echo 0)"
-t sleep-wake-records-the-epoch 1 "$(cat "$FLEETS/a/store/restage-epoch/a-tri" 2>/dev/null)"
+t sleep-wake-records-the-epoch a:1 "$(cat "$STATE/restage-epoch/a-tri" 2>/dev/null)"
 # A fleet that never migrated owes nothing on a restore (#1028 r7 F1).
-rm -f "$FLEETS/a/store/fleet-repo-epoch"; rm -rf "$FLEETS/a/store/restage-epoch"
+rm -f "$FLEETS/a/store/fleet-repo-epoch"; rm -rf "$STATE/restage-epoch"
 
 # A write-back that fails keeps it asleep, and stops the box again rather
 # than let its cron run a duty with none of its ledgers.
@@ -1385,7 +1385,7 @@ t sleep-superseded-diverged-copy-never-pruned 1 "$([ -d "$SL_KEEP" ] && echo 1 |
 echo 1 >"$FLEETS/a/store/fleet-repo-epoch"
 : >"$DS/calls"
 capture disk restore-superseded a-tri --yes
-rm -f "$FLEETS/a/store/fleet-repo-epoch"; rm -rf "$FLEETS/a/store/restage-epoch"
+rm -f "$FLEETS/a/store/fleet-repo-epoch"; rm -rf "$STATE/restage-epoch"
 t sleep-restore-superseded-restores "1" "$(calls 'restore a-tri armed')"
 t sleep-restore-superseded-writes-back 1 "$(calls 'writeback-guarded a-tri')"
 t sleep-restore-superseded-restore-before-start 1 "$(awk '/^restore a-tri/{r=NR} /^start a-tri/{s=NR} END{print (r && s && r < s) ? 1 : 0}' "$DS/calls")"

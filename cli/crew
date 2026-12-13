@@ -3212,6 +3212,15 @@ hire_box() {
     fi
     return 1
   fi
+  # Its fleet's repository (#1014): a re-stage it owes is made now, through
+  # the gate — the operator's when crew hire asked (HIRE_GATE_MODE) — since
+  # this install armed its crontab; on a fleet with an epoch, a strict stage
+  # that holds is recorded (#1028 r8 F), so its next cut carries it.
+  if restage_owed "$name"; then
+    member_restage_gate "$name" "${HIRE_GATE_MODE:-}" || return 1
+  elif [ -n "$(fleet_repo_epoch)" ] && tick_restage "$name" strict >/dev/null 2>&1; then
+    restage_done "$name"
+  fi
   # The pool's assigned credentials, carried at hire (#774): a member hired
   # with `creds=` on its roster line is logged in by the system, not by hand.
   pool_fanout "$name" all "hire" || true
@@ -3387,7 +3396,7 @@ cmd_hire() {
   local rc=0
   # The box is named, so a hired box found disarmed is armed rather than
   # skipped (#912); hire_box reads this through bash's dynamic scope.
-  local HIRE_ARMS_DISARMED=1
+  local HIRE_ARMS_DISARMED=1 HIRE_GATE_MODE=operator
   hire_box "$name" "$agent" "$role" "$ref" "$force" "$allow" || rc=$?
   # A hire is the operator's (#1028 F5): a re-stage it owes is made after the
   # install, and one that fails is said and goes ahead, as crew start does.
@@ -3806,7 +3815,11 @@ cycle_box() {
     return 1
   }
   # Owed a re-stage (#1014): made before it stays up on duty, or held.
-  member_restage_gate "$name" || { echo "  restart of $name: held, not left running — see above"; return 1; }
+  if ! member_restage_gate "$name"; then
+    if restage_owed_failed "$name"; then echo "  restart of $name: held, not left running — see above"
+    else echo "  restart of $name: not left running — its re-stage failed this time (above); its next start tries again"; fi
+    return 1
+  fi
   if [ "$initial_state" = stopped ]; then
     clear_stale_duty_snapshots "$name" || {
       echo "  restart FAILED on $name — started, but could not clear stale duty snapshots"
@@ -4900,8 +4913,9 @@ checkpoint_record() { # BOX VERSION — the cut's own write; clears any stale ma
     printf 'CHECKPOINT_VERSION=%s\n' "$2"
     printf 'CHECKPOINT_CUT_AT=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
     printf 'CHECKPOINT_STALE=\n'
-    # The fleet repository epoch its staging took (#1014), when it has one.
-    [ -z "$(restage_epoch_of "$1")" ] || printf 'CHECKPOINT_REPO_EPOCH=%s\n' "$(restage_epoch_of "$1")"
+    # The fleet repository epoch its staging took (#1014): "<fleet>:<epoch>",
+    # or empty when it has taken none.
+    printf 'CHECKPOINT_REPO_EPOCH=%s\n' "$(restage_epoch_of "$1")"
   } 2>/dev/null >"$f.tmp.$$" || { rm -f "$f.tmp.$$" 2>/dev/null; return 1; }
   mv -f "$f.tmp.$$" "$f" || { rm -f "$f.tmp.$$" 2>/dev/null; return 1; }
 }
@@ -5386,9 +5400,10 @@ restore_box() { # NAME
   # --force because there is no terminal here to confirm on: `box restore` is
   # a confirm row and refuses outright without one.
   if ! box restore "$name" "$RESET_LABEL" --force </dev/null; then
-    echo "  $name: FAILED — restore failed; the box is stopped and NOT started"
+    echo "  $name: FAILED — restore failed; the box is stopped and NOT started (its disk is as it was, and owes no re-stage for it)"
     # The disk did not go back: its files are still the truth.
     store_py memory-release --box "$name" >/dev/null 2>&1 || true
+    restage_putback "$name"
     return 1
   fi
   # What a failure from here on leaves behind (round 10): the credentials read
@@ -6105,105 +6120,217 @@ tick_restage() {
 # "failed" and the reason once a re-stage of it failed for good. Nothing puts
 # it on duty before member_restage_gate has re-staged it, strictly.
 restage_owed_file() { printf '%s/store/restage-owed/%s' "$CONFIG_DIR" "$1"; }
-restage_owed() { [ -f "$(restage_owed_file "$1")" ]; }
-restage_owed_set() { # MEMBER owed|failed [REASON [FAILS]]
+# restage_owed MEMBER — owes a re-stage: its marker, or (#1028 r8 J) a record
+# of the epoch it took that names another fleet — a member moved here by a
+# roster edit — when this fleet has an epoch; that one is marked here.
+restage_owed() {
+  [ ! -f "$(restage_owed_file "$1")" ] || return 0
+  local rec fe
+  rec="$(restage_epoch_of "$1")"
+  [ -n "$rec" ] || return 1
+  [ "${rec%:*}" != "$(fleet_id_cached)" ] || return 1
+  fe="$(fleet_repo_epoch)"
+  [ -n "$fe" ] || return 1
+  restage_owed_set "$1" owed
+}
+# Its lines: owed|failed · the last failure's reason · may-pass failures in a
+# row · when the last one was (epoch seconds).
+restage_owed_set() { # MEMBER owed|failed [REASON [FAILS [AT]]]
   mkdir -p "$CONFIG_DIR/store/restage-owed" && {
     printf '%s\n' "$2"
-    [ -z "${3:-}${4:-}" ] || printf '%s\n' "${3:-}"
-    [ -z "${4:-}" ] || printf '%s\n' "$4"
+    [ -z "${3:-}${4:-}${5:-}" ] || printf '%s\n' "${3:-}"
+    [ -z "${4:-}${5:-}" ] || printf '%s\n' "${4:-0}"
+    [ -z "${5:-}" ] || printf '%s\n' "$5"
   } >"$(restage_owed_file "$1")"
 }
-restage_owed_failed() { [ "$(head -1 "$(restage_owed_file "$1")" 2>/dev/null)" = failed ]; }
+restage_owed_state() { head -1 "$(restage_owed_file "$1")" 2>/dev/null; }
+restage_owed_failed() { [ "$(restage_owed_state "$1")" = failed ]; }
 restage_owed_reason() { sed -n '2p' "$(restage_owed_file "$1")" 2>/dev/null; }
-restage_owed_fails() {
-  local n; n="$(sed -n '3p' "$(restage_owed_file "$1")" 2>/dev/null)"
+restage_owed_num() { # MEMBER LINE — a count on that line, or 0
+  local n; n="$(sed -n "${2}p" "$(restage_owed_file "$1")" 2>/dev/null)"
   case "$n" in ''|*[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
 }
-restage_owed_clear() { rm -f "$(restage_owed_file "$1")"; }
-# May-pass failures in a row before the one alert that says so.
+restage_owed_fails() { restage_owed_num "$1" 3; }
+restage_owed_clear() { rm -f "$(restage_owed_file "$1")" "$CONFIG_DIR/store/restage-alerted/$1"; }
+# May-pass failures in a row before the alert that says so; repeated at most
+# once a day while it lasts (#1028 r8 C).
 RESTAGE_ALERT_AFTER="${CREW_RESTAGE_ALERT_AFTER:-3}"
-
-# THE FLEET'S REPOSITORY EPOCH (#1014). A count the migration raises each
-# time it sets the fleet's one repository, in store/fleet-repo-epoch; a fleet
-# that never migrated has none, and so owes nothing on a restore. A member's
-# strict re-stage records the epoch it took (store/restage-epoch/<member>),
-# and a cut copies that into its checkpoint (CHECKPOINT_REPO_EPOCH): a disk
-# put back to a checkpoint older than the fleet's epoch owes a re-stage.
+RESTAGE_ALERT_EVERY_S="${CREW_RESTAGE_ALERT_EVERY_S:-86400}"
+# The tick's period, and the cap of the admit's back-off after may-pass
+# failures: 1 tick, then 2, 4 … up to an hour (#1028 r8 C).
+RESTAGE_TICK_S="${CREW_RESTAGE_TICK_S:-300}"
+RESTAGE_BACKOFF_MAX_S="${CREW_RESTAGE_BACKOFF_MAX_S:-3600}"
+# restage_backoff MEMBER — rc 0 (and the time it waits until, said) while an
+# owed member's may-pass failures keep its admit back.
+restage_backoff() {
+  local n at wait now
+  [ "$(restage_owed_state "$1")" = owed ] || return 1
+  n="$(restage_owed_fails "$1")"; at="$(restage_owed_num "$1" 4)"
+  [ "$n" -gt 0 ] && [ "$at" -gt 0 ] || return 1
+  wait=$RESTAGE_TICK_S; while [ "$n" -gt 1 ] && [ "$wait" -lt "$RESTAGE_BACKOFF_MAX_S" ]; do wait=$((wait * 2)); n=$((n - 1)); done
+  [ "$wait" -le "$RESTAGE_BACKOFF_MAX_S" ] || wait=$RESTAGE_BACKOFF_MAX_S
+  now="$(date +%s)"
+  # Half a tick of slack: the tick that falls on the boundary waits too.
+  [ "$now" -lt $((at + wait + RESTAGE_TICK_S / 2)) ] || return 1
+  date -u -d "@$((at + wait + RESTAGE_TICK_S / 2))" +%H:%MZ 2>/dev/null || echo later
+}
+# THE FLEET'S REPOSITORY EPOCH (#1014). A count the migration raises when it
+# moves something (FLEET_REPO written, repos.txt or a scope set aside), in
+# store/fleet-repo-epoch, written whole and moved into place. A fleet that
+# never migrated has none, and so owes nothing on a restore. A member's
+# strict re-stage records "<fleet>:<epoch>" host-wide, so a record follows a
+# member moved to another fleet (restage_owed); a cut copies it into the
+# checkpoint (CHECKPOINT_REPO_EPOCH): a disk put back to a checkpoint of
+# another fleet, or older than the fleet's epoch, owes a re-stage. An epoch
+# that cannot be read — unreadable, not a count, or gone while a record or a
+# checkpoint names one — reads "corrupt", and a restore then owes (r8 G).
 fleet_repo_epoch_file() { printf '%s/store/fleet-repo-epoch' "$CONFIG_DIR"; }
-restage_epoch_file() { printf '%s/store/restage-epoch/%s' "$CONFIG_DIR" "$1"; }
-epoch_read() { # FILE — its count, or nothing
-  local v; v="$(head -1 "$1" 2>/dev/null)"
-  case "$v" in ''|*[!0-9]*) ;; *) printf '%s\n' "$v" ;; esac
+restage_epoch_file() { printf '%s/restage-epoch/%s' "$HOST_STATE_DIR" "$1"; }
+fleet_id_cached() {
+  [ "${FLEET_ID_CACHED_FOR:-}" = "$CONFIG_DIR" ] || { FLEET_ID_CACHED="$(this_fleet_id)"; FLEET_ID_CACHED_FOR="$CONFIG_DIR"; }
+  printf '%s\n' "$FLEET_ID_CACHED"
 }
-fleet_repo_epoch() { epoch_read "$(fleet_repo_epoch_file)"; }
+# fleet_repo_epoch_traces — the epochs this fleet's records and checkpoints
+# name, one a line.
+fleet_repo_epoch_traces() {
+  local id f v
+  id="$(fleet_id_cached)"
+  for f in "$HOST_STATE_DIR"/restage-epoch/* "$(checkpoint_dir)"/*.conf; do
+    [ -f "$f" ] || continue
+    case "$f" in *.conf) v="$(sed -n 's/^CHECKPOINT_REPO_EPOCH=//p' "$f" 2>/dev/null | tail -1)" ;; *) v="$(head -1 "$f" 2>/dev/null)" ;; esac
+    [ "${v%:*}" = "$id" ] || continue
+    case "${v##*:}" in ''|*[!0-9]*) ;; *) printf '%s\n' "${v##*:}" ;; esac
+  done
+}
+fleet_repo_epoch() {
+  local f v
+  f="$(fleet_repo_epoch_file)"
+  if [ -e "$f" ]; then
+    v="$(head -1 "$f" 2>/dev/null)"
+    case "$v" in ''|*[!0-9]*) echo corrupt ;; *) echo "$v" ;; esac
+    return 0
+  fi
+  [ -z "$(fleet_repo_epoch_traces | head -1)" ] || echo corrupt
+}
+# fleet_repo_epoch_bump — above every epoch the fleet ever had, whatever the
+# file says now: monotonic across a lost or corrupt file.
 fleet_repo_epoch_bump() {
-  local e; e="$(fleet_repo_epoch)"
-  mkdir -p "$CONFIG_DIR/store" && printf '%s\n' "$(( ${e:-0} + 1 ))" >"$(fleet_repo_epoch_file)"
+  local e max=0 f
+  e="$(fleet_repo_epoch)"
+  case "$e" in ''|corrupt) ;; *) max="$e" ;; esac
+  while read -r e; do [ -z "$e" ] || [ "$e" -le "$max" ] || max="$e"; done < <(fleet_repo_epoch_traces)
+  f="$(fleet_repo_epoch_file)"
+  if ! { mkdir -p "$CONFIG_DIR/store" && printf '%s\n' "$((max + 1))" >"$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"; }; then
+    rm -f "$f.tmp.$$"; return 1
+  fi
 }
-restage_epoch_of() { epoch_read "$(restage_epoch_file "$1")"; }
-restage_epoch_set() { # MEMBER EPOCH (empty: none)
+restage_epoch_of() { head -1 "$(restage_epoch_file "$1")" 2>/dev/null || true; }
+restage_epoch_set() { # MEMBER RECORD (empty: none)
   if [ -z "$2" ]; then rm -f "$(restage_epoch_file "$1")"; return 0; fi
-  mkdir -p "$CONFIG_DIR/store/restage-epoch" && printf '%s\n' "$2" >"$(restage_epoch_file "$1")"
+  mkdir -p "$HOST_STATE_DIR/restage-epoch" && printf '%s\n' "$2" >"$(restage_epoch_file "$1")"
 }
 # restage_done MEMBER — a strict re-stage made: the debt cleared, the epoch
-# it took recorded.
+# it took recorded, as this fleet's.
 restage_done() {
   restage_owed_clear "$1"
   local e; e="$(fleet_repo_epoch)"
-  [ -z "$e" ] || restage_epoch_set "$1" "$e"
+  case "$e" in ''|corrupt) ;; *) restage_epoch_set "$1" "$(fleet_id_cached):$e" ;; esac
+}
+# restage_save MEMBER / restage_putback MEMBER — the marker and the record as
+# they were, put back when the restore they were changed for did not happen
+# (#1028 r8 H).
+restage_save() {
+  RS_SAVED_MARK=""; RS_SAVED_HAD=0
+  if [ -f "$(restage_owed_file "$1")" ]; then RS_SAVED_HAD=1; RS_SAVED_MARK="$(cat "$(restage_owed_file "$1")"; printf x)"; fi
+  RS_SAVED_REC="$(restage_epoch_of "$1")"
+}
+restage_putback() {
+  if [ "$RS_SAVED_HAD" -eq 1 ]; then printf '%s' "${RS_SAVED_MARK%x}" >"$(restage_owed_file "$1")"
+  else rm -f "$(restage_owed_file "$1")"; fi
+  restage_epoch_set "$1" "$RS_SAVED_REC"
 }
 # restage_owed_after_restore MEMBER — its disk is going back to its
-# checkpoint: owed when that checkpoint was cut before the fleet's repository
-# last changed, and its record follows the disk. Nothing on a fleet that never
-# migrated.
+# checkpoint: owed when that checkpoint is another fleet's, older than the
+# fleet's epoch, or the epoch cannot be read; its record follows the disk.
+# Nothing on a fleet that never migrated. restage_save first, so a restore
+# that fails puts both back.
 restage_owed_after_restore() {
-  local fe ce
+  local fe ce n
+  restage_save "$1"
   fe="$(fleet_repo_epoch)"
   [ -n "$fe" ] || return 0
   ce="$(checkpoint_field CHECKPOINT_REPO_EPOCH "$1")"
-  case "$ce" in ''|*[!0-9]*) ce="" ;; esac
   restage_epoch_set "$1" "$ce"
-  [ "${ce:-0}" -lt "$fe" ] || return 0
-  restage_owed "$1" || restage_owed_set "$1" owed
+  n=""
+  if [ "${ce%:*}" = "$(fleet_id_cached)" ]; then
+    case "${ce##*:}" in ''|*[!0-9]*) ;; *) n="${ce##*:}" ;; esac
+  fi
+  if [ "$fe" != corrupt ] && [ -n "$n" ] && [ "$n" -ge "$fe" ]; then return 0; fi
+  [ -f "$(restage_owed_file "$1")" ] || restage_owed_set "$1" owed
+}
+
+# restage_alert MEMBER ID TEXT — the may-pass alert, at most once a day.
+restage_alert() {
+  local f last now
+  f="$CONFIG_DIR/store/restage-alerted/$1"; now="$(date +%s)"
+  last="$(head -1 "$f" 2>/dev/null)"; case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  [ $((now - last)) -ge "$RESTAGE_ALERT_EVERY_S" ] || return 0
+  mkdir -p "${f%/*}" && printf '%s\n' "$now" >"$f"
+  mkdir -p "$(dirname "$(fleet_repo_hold_stamp)")" && printf '%s\trestage %s\n' "$2" "$1" >"$(fleet_repo_hold_stamp)"
+  echo "ALERT: fleet $2: $1 could not be re-staged with its fleet's repository $(restage_owed_fails "$1") times in a row" >&2
+  sentinel_alert "$2" "⚠️ $(hostname): fleet $2: $3"
+}
+
+# restage_busy_said PSTATE — why a held box was not taken down at once.
+restage_busy_said() {
+  case "$1" in
+    busy) echo "a duty is running: it finishes" ;;
+    unreadable) echo "its duty lock could not be read, so it is not stopped under a run that may be going" ;;
+    *) echo "its stop did not take" ;;
+  esac
 }
 
 # restage_hold MEMBER REASON RC — a member its strict re-stage failed for.
 # Its crontab commented and its box taken down: at once when idle, and when a
 # duty may be running, drained first as crew stop would — a busy one is left
-# to finish, crontab commented, for the tick to stop (#1028 F6).
-#   RC 1 (may pass): not started this time and still owed; its next start
-#   tries again, and the RESTAGE_ALERT_AFTER-th failure in a row says so once.
+# to finish, crontab commented (#1028 F6).
+#   RC 1 (may pass): not started this time and still owed, the failures
+#   counted and timed; its next start tries again (the tick's after a
+#   back-off), and from the RESTAGE_ALERT_AFTER-th in a row it alerts, once a
+#   day at most.
 #   RC 2: held — "failed", the reason recorded, the alert raised. The
 #   operator's own intent (off duty, paused, stopped) is kept; only one on
-#   duty is stopped, by the host (#1028 F4).
+#   duty is stopped, by the host, and the tick stops a busy one once idle.
 restage_hold() { # MEMBER REASON RC
-  local name="$1" reason="$2" rc="${3:-2}" id intent pstate down=1 fails advice
+  local name="$1" reason="$2" rc="${3:-2}" id intent pstate="" down=1 fails advice
   id="$(this_fleet_id)"; intent="$(intent_of "$name")"
   bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
   if [ "$(box_state "$name")" != stopped ]; then
     read -r pstate _ <<<"$(drain_probe "$name")"
     if [ "$pstate" = idle ]; then member_stop_now "$name" >/dev/null || down=0
-    else down=0; echo "  $name: a duty is running ($pstate): it finishes, its crontab commented, and the host tick stops it once idle"; fi
+    else down=0; fi
   fi
   if [ "$rc" -ne 2 ]; then
     fails=$(( $(restage_owed_fails "$name") + 1 ))
-    restage_owed_set "$name" owed "$reason" "$fails"
+    restage_owed_set "$name" owed "$reason" "$fails" "$(date +%s)"
     echo "  $name: not started this time — it could not be re-staged with its fleet's repository ($reason); it still owes the re-stage, and its next start tries again"
-    if [ "$fails" -eq "$RESTAGE_ALERT_AFTER" ]; then
-      mkdir -p "$(dirname "$(fleet_repo_hold_stamp)")" && printf '%s\trestage %s\n' "$id" "$name" >"$(fleet_repo_hold_stamp)"
-      echo "ALERT: fleet $id: $name could not be re-staged with its fleet's repository $fails times in a row" >&2
-      sentinel_alert "$id" "⚠️ $(hostname): fleet $id: $name could not be re-staged with its fleet's repository $fails times in a row ($reason); it is not started until it is"
-    fi
+    [ "$down" -eq 1 ] || echo "  $name: $(restage_busy_said "$pstate"): its crontab commented; its next wake tries the re-stage again"
+    [ "$fails" -lt "$RESTAGE_ALERT_AFTER" ] ||
+      restage_alert "$name" "$id" "$name could not be re-staged with its fleet's repository $fails times in a row ($reason); it is not started until it is"
     return 0
   fi
+  [ "$down" -eq 1 ] || echo "  $name: $(restage_busy_said "$pstate"): its crontab commented, and the host tick stops it once idle"
   case "$intent" in
     off-duty|paused|stopped) : ;;
     *) if [ "$down" -eq 1 ]; then CREW_ACTOR="$FLEET_REPO_HOLD_ACTOR" intent_set "$name" stopped
        else CREW_ACTOR="$FLEET_REPO_HOLD_ACTOR" intent_set "$name" stopped stopping; fi ;;
   esac
   restage_owed_set "$name" failed "$reason"
-  if [ "$intent" = off-duty ]; then advice="crew hire $name puts it back on duty as it is"
-  else advice="crew start $name starts it as it is"; fi
+  case "$intent" in
+    off-duty) advice="crew hire $name puts it back on duty as it is" ;;
+    paused) advice="fix that, then crew start $name — or crew start $name starts it as it is" ;;
+    *) advice="crew start $name starts it as it is" ;;
+  esac
   mkdir -p "$(dirname "$(fleet_repo_hold_stamp)")" && printf '%s\trestage %s\n' "$id" "$name" >"$(fleet_repo_hold_stamp)"
   echo "  $name: held — it could not be re-staged with its fleet's repository, so it does not go on duty ($reason); $advice"
   echo "ALERT: fleet $id: $name is held — it could not be re-staged with its fleet's repository" >&2
@@ -6216,9 +6343,10 @@ restage_hold() { # MEMBER REASON RC
 # answering) has its crontab commented and is re-staged strictly; done, the
 # debt is cleared and, on duty, its crontab is live again. Failed: rc 1
 # (restage_hold) — unless the operator's own start asked, which goes ahead,
-# said, the debt dropped with the warning.
+# said, the debt dropped with the warning (and a record of another fleet's
+# made this one's, so the drop holds).
 member_restage_gate() { # MEMBER [operator]
-  local name="$1" op="${2:-}" out rc=0 reason
+  local name="$1" op="${2:-}" out rc=0 reason rec
   restage_owed "$name" || return 0
   bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
   out="$(tick_restage "$name" strict)" || rc=$?
@@ -6234,6 +6362,8 @@ member_restage_gate() { # MEMBER [operator]
     printf '%s\n' "$out"
     echo "  $name: started as it is, by the operator — it was not re-staged with its fleet's repository ($reason); the re-stage it owed is dropped"
     restage_owed_clear "$name"
+    rec="$(restage_epoch_of "$name")"
+    [ -z "$rec" ] || [ "${rec%:*}" = "$(fleet_id_cached)" ] || restage_epoch_set "$name" "$(fleet_id_cached):0"
     [ "$(intent_of "$name")" != on-duty ] || bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1 || true
     return 0
   fi
@@ -6493,7 +6623,31 @@ tick_run() { # DRY_RUN
       [ "$(intent_line "$name" | awk '{print $3}')" != "$FLEET_REPO_HOLD_ACTOR" ] || by="the host's hold (#1014)"
       case "$intent:$state" in
         paused:frozen) echo "  $name: paused since $(intent_line "$name" | awk '{print $2}') — left frozen" ;;
-        paused:running) echo "  $name: paused, but running (thawed outside crew?) — left alone; crew pause or crew resume says which" ;;
+        paused:running)
+          if restage_owed_failed "$name"; then
+            # Its resume's re-stage failed (#1028 r8 D): the pause is kept,
+            # and the box goes down once its run ends.
+            read -r pstate _ <<<"$(drain_probe "$name")"
+            if [ "$pstate" != idle ]; then
+              echo "  $name: paused, its re-stage failed — finishing the run it is in ($pstate); taken down once idle"
+            elif [ "$dry" -eq 1 ]; then
+              echo "  $name: paused, its re-stage failed — would be drained and stopped"
+            elif member_stop_now "$name" >/dev/null; then
+              echo "  $name: paused, its re-stage failed — drained and stopped; fix that, then crew start $name"
+              stopped=$((stopped + 1)); running=$((running - 1))
+            else
+              echo "  $name: paused, its re-stage failed — stop FAILED"
+            fi
+          else
+            echo "  $name: paused, but running (thawed outside crew?) — left alone; crew pause or crew resume says which"
+          fi ;;
+        paused:stopped)
+          if restage_owed_failed "$name"; then
+            echo "  $name: paused, its box down: its re-stage with the fleet's repository failed ($(restage_owed_reason "$name")) — fix that, then crew start $name"
+          else
+            [ "$dry" -eq 1 ] || intent_set "$name" stopped
+            echo "  $name: paused, but the box is $state — its frozen state did not survive (a host restart?); held as stopped"
+          fi ;;
         paused:*)
           # A freeze lives in the host's memory: after a host restart the box
           # is stopped and its session gone. Held, and said, never read asleep.
@@ -6638,8 +6792,8 @@ tick_run() { # DRY_RUN
           echo "  $name: woke (running) why=$why"
           if [ "$dry" -eq 0 ] && tick_restage_for_duty "$name"; then tick_wake "$name" "$why"; tick_woken_record "$name" "$surviving" "$idle" "$login"
             sched_awake_note "$name" "$fleet_id" "$(sched_why_class "$why")" "$(tick_member_prio "$surviving")" "$why"
-            printf '%s\n' "$name" >>"$run/woke"; planner_plan_mark "$name" "$why"; fi
-          woke=$((woke + 1)) ;;
+            printf '%s\n' "$name" >>"$run/woke"; planner_plan_mark "$name" "$why"
+            woke=$((woke + 1)); fi ;;
         stopped)
           # A candidate (#935): ranked by the host pass with every fleet's,
           # and started there if the host has room. Its digest and its woken
@@ -6785,6 +6939,13 @@ tick_admit() {
   why="$(sed -n 's/^why //p' "$p" | head -1)"
   echo "  $name: starting why=$why"
   if sleep_diverged "$name"; then echo "  $name: not started — its last wake diverged (crew disk restore-superseded $name)"; sched_awake_drop "$name"; return 1; fi
+  # Backed off after may-pass re-stage failures (#1028 r8 C): not booted,
+  # staged, drained and stopped again on every tick.
+  local backoff
+  if backoff="$(restage_backoff "$name")"; then
+    echo "  $name: not started — its re-stage failed $(restage_owed_fails "$name") time(s) in a row; tried again from $backoff"
+    sched_awake_drop "$name"; return 1
+  fi
   local boot0; boot0="$(date +%s)"
   # The box's sleep lock across the start (#993): a deep sleep of it that is
   # under way finishes first, and one that comes after reads it running.
@@ -6794,6 +6955,8 @@ tick_admit() {
   if ! tick_box_ready "$name" "$HOST_TICK_READY_S"; then
     echo "  $name: started, but its guest did not answer within ${HOST_TICK_READY_S}s — next tick"
     printf '%s %s\n' "$name" "$(( $(date +%s) - boot0 ))" >>"$run/boots"
+    # One that owes a re-stage is not left up unstaged (#1028 F3).
+    ! restage_owed "$name" || box down "$name" </dev/null >/dev/null 2>&1 || true
     return 1
   fi
   # Boot overhead (#946): from `box start` to a guest that answers.
@@ -6903,6 +7066,9 @@ tick_sleep_locked() {
       echo "  $name: not deep-slept — its guest did not answer to be drained; stopped again, as it was"
       return 1
     fi
+    # Owing a re-stage (#1028 r8 K), its crontab is commented while it is up
+    # for the drain; the gate at its next start makes it live again.
+    ! restage_owed "$name" || bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
     # One hold from the first tree read to the stop (#993 r3): the
     # preservation keeps the duty lock and hands it on, the drain reuses it,
     # and the stop ends it. No duty runs in between.
@@ -6978,6 +7144,7 @@ $(cat "$CREW_ROOT/shared/lib/host/sleep-preserve.sh")" 2>&1 | tr -d '\r')" || rc
   # runs past the critical mark too.
   if ! box restore "$name" "$RESET_LABEL" --force </dev/null >/dev/null 2>&1; then
     store_py memory-release --box "$name" >/dev/null 2>&1 || true
+    restage_putback "$name"
     echo "  $name: deep sleep FAILED — the restore to $RESET_LABEL did not take; the box is stopped and as it was, its memory released"
     return 1
   fi
@@ -7105,6 +7272,7 @@ sleep_restore_superseded() {
   restage_owed_after_restore "$name"
   if ! box restore "$name" "$RESET_LABEL" --force </dev/null >/dev/null 2>&1; then
     sleep_unlock
+    restage_putback "$name"
     echo "  $name: the restore to $RESET_LABEL did not take — nothing changed; still diverged"
     return 1
   fi
@@ -7346,9 +7514,14 @@ member_bring_up() { # BOX [operator]
       box start "$b" </dev/null || { sleep_unlock; echo "  $b: start FAILED"; return 1; }
       sleep_unlock
       if ! tick_box_ready "$b" "$HOST_TICK_READY_S"; then
-        # Not left up half-made (#1028 F3): its crontab may be live, unstaged.
-        box down "$b" </dev/null >/dev/null 2>&1 || true
-        echo "  $b: started, but its guest did not answer within ${HOST_TICK_READY_S}s — taken down again"
+        # One that owes a re-stage is not left up half-made (#1028 F3): its
+        # crontab may be live, unstaged. Any other is left as on main.
+        if restage_owed "$b"; then
+          box down "$b" </dev/null >/dev/null 2>&1 || true
+          echo "  $b: started, but its guest did not answer within ${HOST_TICK_READY_S}s — taken down again: it owes a re-stage"
+        else
+          echo "  $b: started, but its guest did not answer within ${HOST_TICK_READY_S}s"
+        fi
         return 1
       fi ;;
   esac
@@ -7358,8 +7531,10 @@ member_bring_up() { # BOX [operator]
   # (the operator's crew start goes ahead when it fails, said).
   # defer (crew hire): the install comes first, and the hire's own gate after.
   local staged=0
-  if [ "$op" = defer ]; then
+  if [ "$op" = defer ] && restage_owed "$b"; then
     staged=1
+  elif [ "$op" = defer ]; then
+    :
   elif restage_owed "$b"; then
     member_restage_gate "$b" "$op" || return 1
     staged=1
@@ -7472,6 +7647,11 @@ cmd_resume() {
         intent_clear "$b"
         [ "$was_owed" -eq 0 ] || bxn "$b" "$(host_resume_sh)" >/dev/null 2>&1 || true
         echo "  $b: resumed (it was already running)"
+      elif restage_owed_failed "$b"; then
+        # Its last resume could not re-stage it (#1028 r8 D): the box went
+        # down, the pause kept. Said for what it is.
+        echo "  $b: paused, and its box is down: its re-stage with the fleet's repository failed ($(restage_owed_reason "$b")) — fix that, then crew start $b"
+        return 1
       else
         # The freeze is in the host's memory; a host restart drops it and the
         # box comes back stopped. Said, and held, rather than read as asleep.
@@ -8042,6 +8222,7 @@ cmd_status() {
       read -r _sl_since _sl_why _sl_idle <<<"$(sleep_line "$b")"
       echo "deep sleep: asleep since $(date -u -d "@$_sl_since" +%Y-%m-%dT%H:%MZ 2>/dev/null || echo '?') ($_sl_why, idle $(sleep_human "${_sl_idle:-0}") then) — its disk is back to $RESET_LABEL and its memory held in the store; it wakes on its next work"
     fi
+    [ -z "$(restage_note "$b")" ] || echo "re-stage: $(restage_note "$b")"
     if sleep_diverged "$b"; then
       echo "deep sleep: DIVERGED — its last wake found it had run without its memory (the store's is kept and held); crew disk restore-superseded $b"
     fi
@@ -8598,6 +8779,16 @@ cmd_status() {
     # shellcheck disable=SC2059
     printf "$fmt" "$name" "$state" "$host" "$hired" "$edisplay" "$ghs_d" "$vs_d" "$note"
   done < <(read_roster)
+  # Each member's re-stage with its fleet's repository (#1014, #1028 r8 C),
+  # whatever its intent: owed with its failures in a row, or failed and why.
+  local rs_name rs_note rs_any=0
+  while read -r rs_name _; do
+    [ -n "$rs_name" ] || continue
+    rs_note="$(restage_note "$rs_name")"
+    [ -n "$rs_note" ] || continue
+    [ "$rs_any" -eq 1 ] || { echo; echo "re-stage (#1014):"; rs_any=1; }
+    echo "  $rs_name: $rs_note"
+  done < <(read_roster 2>/dev/null)
   # The disk (#993): the pool against its marks, the gap no instance accounts
   # for, and each member's disk, snapshots and last trim. A read: nothing
   # is written.
@@ -8717,6 +8908,15 @@ cmd_upgrade() {
     else
       armed=0; flags=""
     fi
+    # Woken for the upgrade and owing a re-stage (#1028 r8 K): its crontab
+    # commented while it is up — it is read armed or not first, above — and
+    # left so after the install; the gate at its next start re-stages it and
+    # makes it live again.
+    local owed_paused=0
+    if [ "$woken" -eq 1 ] && restage_owed "$b"; then
+      bxn "$b" "$(host_pause_sh)" >/dev/null 2>&1 || true
+      owed_paused=1
+    fi
     line="$(roster_line "$b")"
     if [ -n "$line" ]; then
       read -r agent role _ <<<"$line"
@@ -8755,6 +8955,7 @@ cmd_upgrade() {
     if [ "$armed" -eq 0 ]; then
       echo "  note: $b was NOT cron-armed; left disarmed (arm it with: crew hire $b)"
     fi
+    [ "$owed_paused" -eq 0 ] || bxn "$b" "$(host_pause_sh)" >/dev/null 2>&1 || true
     [ "$woken" -eq 0 ] || upgrade_back_to_sleep "$b"
   done
   if [ -n "$skipped" ]; then
@@ -9232,7 +9433,7 @@ fleet_repo_hold() { # PROBLEM
 # re-staged first (#1014); `all` (the migration): every running member on
 # duty too, re-staged now rather than at its next wake.
 fleet_repo_hold_lift() { # [all]
-  local all="${1:-}" name _rest stamp id lifted="" kept="" running held out rc reason
+  local all="${1:-}" name _rest stamp id lifted="" kept="" running held out rc reason pstate
   stamp="$(fleet_repo_hold_stamp)"
   while read -r name _rest; do
     [ -n "$name" ] || continue
@@ -9252,6 +9453,14 @@ fleet_repo_hold_lift() { # [all]
       # repos.txt, or a box with no registry-sync, fails), before its crontab
       # is live; one that fails is held, its run finished first, and the
       # next lift tries again.
+      # Never under a duty that is running (#1028 r8 B): it is tried once the
+      # run ends, by the next lift.
+      read -r pstate _ <<<"$(drain_probe "$name")"
+      if [ "$pstate" = busy ]; then
+        echo "  $name: a duty is running ($pstate) — re-staged once it ends"
+        kept="$kept $name"
+        continue
+      fi
       rc=0; out="$(tick_restage "$name" strict)" || rc=$?
       if [ "$rc" -eq 0 ]; then
         [ -z "$out" ] || printf '%s\n' "$out"
@@ -9272,8 +9481,11 @@ fleet_repo_hold_lift() { # [all]
       printf '%s\n' "$out"
       reason="$(printf '%s\n' "$out" | tail -1 | sed "s/^  $name: //")"
       if [ "$held" -eq 1 ]; then
-        restage_owed_set "$name" owed "$reason"
-        echo "  $name: still held — it could not be re-staged with the fleet's repository, so its crontab stays commented; the next tick tries again"
+        # A veto stays failed (rc 2, #1028 r8 B): held until the operator's
+        # start; one that may pass is counted and tried again.
+        if [ "$rc" -eq 2 ]; then restage_owed_set "$name" failed "$reason"
+        else restage_owed_set "$name" owed "$reason" "$(( $(restage_owed_fails "$name") + 1 ))" "$(date +%s)"; fi
+        echo "  $name: still held — it could not be re-staged with the fleet's repository, so its crontab stays commented; $([ "$rc" -eq 2 ] && echo "crew start $name starts it as it is" || echo "the next tick tries again")"
       else
         restage_hold "$name" "$reason" "$rc"
       fi
@@ -9661,7 +9873,9 @@ fleet_migrate_apply() { # KEEP WIDEN_OK
   done
   # Every member owes a re-stage with the fleet's one repository, whatever
   # its state: nothing puts it on duty before it is made (member_restage_gate).
-  if [ -n "$MIG_KEPT" ]; then
+  # Only when something moved (#1028 r8 A): FLEET_REPO written, or repos.txt
+  # or a scope set aside. A fleet already migrated is left as it is.
+  if [ -n "$MIG_KEPT" ] && { [ -z "$MIG_RAW" ] || [ -n "$MIG_MOVING" ]; }; then
     local name _rest n=0
     fleet_repo_epoch_bump || return 1
     while read -r name _rest; do
