@@ -66,12 +66,17 @@ case "$cmd" in
         printf '::engine 9.9.9\n::integrity current\n::agent claude\n::uptime 1\n::now 2026-10-23T12:00:00Z\n::tickhealthstart\n::tickhealthend\n::tickage 30\n::gh nofail\n::vendor nofail\n::suppression \n::limitdropped 0\n::limitstart\n::limitend\n::cron 1\n::paused 0\n::vitals \n::logstart\n2026-10-23T11:00:00Z duty run start\n::logend\n::statefiles .identity\n::filestart .identity\nbot\n::fileend\n::logfrom 1\n::logtotal 1\n::filestart duty.log\n2026-10-23T11:00:00Z duty run start\n::fileend\n' ;;
       # The lift's own hold on the duty lock (#1028 r10 F3a): not taken under
       # a run, nor when $CF_STATE/<box>.nolock says a run beat it to it.
+      # Held, it reads as a run to the probe ($CF_STATE/<box>.held) until the
+      # stop hold's release lets it go, or the box goes down.
       *'# crew-restage-lock'*)
         echo "lock-take $1" >>"$CF_STATE/calls"
-        if [ -f "$CF_STATE/$1.busy" ] || [ -f "$CF_STATE/$1.nolock" ]; then echo "held 0"; else echo "held 1"; fi ;;
+        if [ -f "$CF_STATE/$1.busy" ] || [ -f "$CF_STATE/$1.nolock" ] || [ -f "$CF_STATE/$1.held" ]; then echo "held 0"
+        else : >"$CF_STATE/$1.held"; echo "held 1"; fi ;;
+      *'.crew-stop-hold'*'mine=0'*)
+        echo "lock-drop $1" >>"$CF_STATE/calls"; rm -f "$CF_STATE/$1.held" ;;
       *.duty.lock*)
         if [ -f "$CF_STATE/$1.unreadable" ]; then echo "unreadable -1"
-        elif [ -f "$CF_STATE/$1.busy" ]; then echo "busy 30"; else echo "idle 0"; fi ;;
+        elif [ -f "$CF_STATE/$1.busy" ] || [ -f "$CF_STATE/$1.held" ]; then echo "busy 30"; else echo "idle 0"; fi ;;
       *'df -Pk'*) echo 1000000 ;;
       *registry-sync*)
         case "$(cat "$CF_STATE/$1.rs" 2>/dev/null)" in
@@ -471,6 +476,8 @@ t migrate-lift-resumes-the-crontab "1 1" "$(grep -c -- '---RESUME_SH---' "$STATE
 # ...re-staged first (#1028 review r3): its box's repos.txt is the fleet's
 # one repository before it claims again.
 t migrate-lift-restages-before-the-resume "registry-sync RESUME_SH" "$(grep -o 'registry-sync\|---RESUME_SH---' "$STATE/exec" | sed 's/---//g' | uniq | paste -sd' ' -)"
+# ...under its duty lock, taken before and let go after (#1028 r11).
+t migrate-lift-holds-the-duty-lock "1 1 no" "$(grep -cx 'lock-take mr-tri' "$STATE/calls" | sed 's/^[1-9][0-9]*$/1/') $(grep -cx 'lock-drop mr-tri' "$STATE/calls" | sed 's/^[1-9][0-9]*$/1/') $([ -e "$STATE/mr-tri.held" ] && echo yes || echo no)"
 t migrate-keeps-the-operators-stop "stopped dan" "$(awk '{print $1, $3}' "$FLEETS/mr/store/intent/mr-op")"
 t migrate-keeps-the-operators-finished-stop "stopped dan" "$(awk '{print $1, $3}' "$FLEETS/mr/store/intent/mr-ds")"
 # The hold's alert clears only once no member still owes its re-stage
@@ -555,7 +562,8 @@ capture --fleet ml status
 t migrated-one-repo-warns-nothing 0 "$(grep -c 'repos.txt\|repos.d\|names no repository' <<<"$OUT")"
 # A running member that cannot be re-staged stays held, its crontab
 # commented, and the hold's alert stands; the next passing tick lifts it
-# (#1028 review r3).
+# (#1028 review r3). A box that does not answer is never staged blind: its
+# duty lock unread, it is taken for a run (#1028 r11).
 export CF_EXTRA_BOXES="$CF_EXTRA_BOXES rs-1"
 capture init --fleet rs
 printf 'rs-1 claude builder\n' >>"$FLEETS/rs/fleet.roster"
@@ -564,7 +572,7 @@ printf 'FLEET_FLOOR_ALERT_CHANNEL="%s"\n' "$TMP/alert.sh" >>"$FLEETS/rs/fleet.co
 capture --fleet rs tick
 : >"$STATE/exec"
 capture --fleet rs fleet migrate-repo --keep o/r
-t restage-failed-keeps-the-hold "0 stopped host(#1014) 1 0" "$RC $(awk '{print $1, $3}' "$FLEETS/rs/store/intent/rs-1") $(grep -c '^  rs-1: still held — it could not be re-staged' <<<"$OUT") $(grep -c -- '---RESUME_SH---' "$STATE/exec")"
+t restage-failed-keeps-the-hold "0 stopped host(#1014) 1 0" "$RC $(awk '{print $1, $3}' "$FLEETS/rs/store/intent/rs-1") $(grep -c '^  rs-1: its duty lock could not be read — its crontab commented; not re-staged under a run that may be going$' <<<"$OUT") $(grep -c -- '---RESUME_SH---' "$STATE/exec")"
 t restage-failed-keeps-the-alert 0 "$(grep -c 'fleet rs: its repository is settled' "$TMP/alerts")"
 CF_EXEC_OK=1 capture --fleet rs tick
 t restage-next-tick-lifts-the-hold "no 1 1" "$([ -e "$FLEETS/rs/store/intent/rs-1" ] && echo yes || echo no) $(grep -c -- '---RESUME_SH---' "$STATE/exec") $(grep -c 'fleet rs: its repository is settled' "$TMP/alerts")"
@@ -728,6 +736,7 @@ CF_EXEC_OK=1 CF_DOWN_RECORDS=1 capture --fleet tw tick
 t gate-busy-waits-for-the-run "0 1 0 owed" "$(grep -cx 'down w-1' "$STATE/calls") $(grep -c -- '---PAUSE_SH---' "$STATE/exec" | sed 's/^[1-9][0-9]*$/1/') $(grep -c registry-sync "$STATE/exec") $(head -1 "$FLEETS/tw/store/restage-owed/w-1")"
 rm -f "$STATE/w-1.busy"
 CF_EXEC_OK=1 CF_DOWN_RECORDS=1 capture --fleet tw tick
+t gate-hold-not-blocked-by-the-lifts-own-lock 0 "$(grep -c '^  w-1: a duty is running: it finishes' <<<"$OUT")"
 t gate-busy-hold-drains-gracefully "1 stopped host(#1014) failed" "$(grep -cx 'down w-1' "$STATE/calls" | sed 's/^[1-9][0-9]*$/1/') $(awk '{print $1, $3}' "$FLEETS/tw/store/intent/w-1") $(head -1 "$FLEETS/tw/store/restage-owed/w-1")"
 rm -f "$STATE/w-1.busy" "$STATE/w-1.rs"; echo stopped >"$STATE/w-1.state"
 rm -rf "$FLEETS/tw"
@@ -823,8 +832,13 @@ CF_EXEC_OK=1 capture --fleet pb fleet migrate-repo
 t migrate-busy-member-crontab-commented "0 1 1 owed 0" "$RC $(grep -c -- '---PAUSE_SH---' "$STATE/exec" | sed 's/^[1-9][0-9]*$/1/') $(grep -c '^  p-1: a duty is running — it finishes, its crontab commented' <<<"$OUT") $(head -1 "$FLEETS/pb/store/restage-owed/p-1") $(grep -c registry-sync "$STATE/exec")"
 CF_EXEC_OK=1 capture --fleet pb tick
 t tick-busy-owed-waits-for-the-run "owed 0 1" "$(head -1 "$FLEETS/pb/store/restage-owed/p-1") $(grep -c registry-sync "$STATE/exec") $(grep -c '^  p-1: owes a re-stage — its crontab commented; re-staged once the run it is in ends$' <<<"$OUT")"
-rm -f "$STATE/p-1.busy"; : >"$STATE/exec"
+rm -f "$STATE/p-1.busy"; : >"$STATE/exec"; : >"$STATE/calls"
 CF_EXEC_OK=1 capture --fleet pb tick
+# Its duty lock taken across the re-stage, and let go after (#1028 r11).
+t tick-in-place-takes-and-drops-the-lock "1 1 no" "$(grep -cx 'lock-take p-1' "$STATE/calls") $(grep -cx 'lock-drop p-1' "$STATE/calls") $([ -e "$STATE/p-1.held" ] && echo yes || echo no)"
+# ...let go at once, the next thing done in the box after its crontab is
+# live again — not held through the rest of the tick.
+t tick-in-place-drops-the-lock-at-once 1 "$(awk 'BEGIN{RS="\n---\n"} /^p-1 / {if (r) {print (/mine=0/ ? 1 : 0); exit} if (/---RESUME_SH---/) r=1}' "$STATE/exec")"
 t tick-idle-owed-restaged-in-place "no 1 1 pb:1" "$([ -e "$FLEETS/pb/store/restage-owed/p-1" ] && echo yes || echo no) $(grep -o 'registry-sync\|---RESUME_SH---' "$STATE/exec" | sed 's/---//g' | uniq | paste -sd' ' - | grep -c '^registry-sync RESUME_SH$') $(grep -c "^  p-1: re-staged with its fleet's repository — the re-stage it owed is done$" <<<"$OUT") $(cat "$CREW_HOST_STATE_DIR/restage-epoch/p-1")"
 rm -f "$CREW_HOST_STATE_DIR/restage-epoch/p-1"; echo stopped >"$STATE/p-1.state"
 rm -rf "$FLEETS/pb"
@@ -981,12 +995,24 @@ printf 'u-9 claude builder\n' >>"$FLEETS/ur/fleet.roster"
 printf 'FLEET_FLOOR_ALERT_CHANNEL="%s"\n' "$TMP/alert.sh" >>"$FLEETS/ur/fleet.conf"
 mkdir -p "$FLEETS/ur/store/restage-owed"; echo 2 >"$FLEETS/ur/store/fleet-repo-epoch"; echo owed >"$FLEETS/ur/store/restage-owed/u-9"
 rm -f "$STATE/u-9.state"; : >"$STATE/u-9.unreadable"
-for _ in 1 2 3 4; do CF_EXEC_OK=1 capture --fleet ur tick; done
-t unreadable-lock-alerts-once 1 "$(grep -c 'fleet ur: u-9 owes a re-stage .* duty lock could not be read for 3 ticks' "$TMP/alerts")"
+for _ in 1 2 3 4 5 6; do CF_EXEC_OK=1 capture --fleet ur tick; done
+t unreadable-lock-alerts-once 1 "$(grep -c 'fleet ur: u-9 owes a re-stage .* duty lock could not be read for [0-9]* ticks' "$TMP/alerts")"
 CF_EXEC_OK=1 capture --fleet ur status
-t unreadable-lock-in-status 1 "$(grep -c '^  u-9: its duty lock could not be read for 4 ticks — not re-staged while a run may be going$' <<<"$OUT")"
+t unreadable-lock-in-status 1 "$(grep -c '^  u-9: its duty lock could not be read for 6 ticks — not re-staged while a run may be going$' <<<"$OUT")"
 rm -f "$STATE/u-9.unreadable"; echo stopped >"$STATE/u-9.state"
 rm -rf "$FLEETS/ur"
+# A member the host holds, up, whose duty lock cannot be read is not re-
+# staged under it (#1028 r11, p7): said, its crontab commented, and counted.
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES h-7"
+capture init --fleet h7 --repo o/h
+printf 'h-7 claude builder\n' >>"$FLEETS/h7/fleet.roster"
+mkdir -p "$FLEETS/h7/store/restage-owed" "$FLEETS/h7/store/intent"; echo 2 >"$FLEETS/h7/store/fleet-repo-epoch"; echo owed >"$FLEETS/h7/store/restage-owed/h-7"
+printf 'stopped 2026-12-01T00:00:00Z host(#1014)\n' >"$FLEETS/h7/store/intent/h-7"
+rm -f "$STATE/h-7.state"; : >"$STATE/h-7.unreadable"; : >"$STATE/exec"; : >"$STATE/calls"
+CF_EXEC_OK=1 capture --fleet h7 tick
+t held-unreadable-not-restaged "0 0 1 1 owed" "$(grep -c registry-sync "$STATE/exec") $(grep -cx 'lock-take h-7' "$STATE/calls") $(grep -c '^  h-7: its duty lock could not be read — its crontab commented; not re-staged under a run that may be going$' <<<"$OUT") $(cat "$FLEETS/h7/store/restage-unreadable/h-7") $(head -1 "$FLEETS/h7/store/restage-owed/h-7")"
+rm -f "$STATE/h-7.unreadable"; echo stopped >"$STATE/h-7.state"
+rm -rf "$FLEETS/h7"
 # crew up whose owed member's guest does not answer takes it down again
 # (#1028 r7 F3), its debt kept for its next start.
 export CF_EXTRA_BOXES="$CF_EXTRA_BOXES n-1"

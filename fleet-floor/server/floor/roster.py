@@ -503,7 +503,7 @@ def roster_set(members, actor="", etag=None):
 def _forget_restage_epochs(removed):
     """A member taken off the roster leaves no record of the epoch its
     staging took for this fleet (#1028 r9 2): `<state>/restage-epoch/<box>`,
-    "<fleet>:<epoch>", host-wide as cli/crew keeps it. One that names another
+    "<fleet>:<epoch>", host-wide, as the CLI keeps it. One that names another
     fleet is that fleet's, and kept."""
     if not removed:
         return

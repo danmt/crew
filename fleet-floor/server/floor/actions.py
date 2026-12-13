@@ -128,7 +128,7 @@ def _paused_marker(box, on):
 
 
 def _restage_owed(box):
-    """`<config>/store/restage-owed/<box>` (cli/crew member_restage_gate,
+    """`<config>/store/restage-owed/<box>` (the CLI's member_restage_gate,
     #1014): the member's fleet changed its repository and it has not been
     re-staged since. Only `crew start` (the floor's Start) re-stages before
     duty, so the floor's own raw starts and resumes refuse it. A debt the CLI
