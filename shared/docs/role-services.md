@@ -376,7 +376,8 @@ a role that answers items one by one:
   (`floor/services.py` `mark_handed`). An item a wake was handed and left
   unanswered stays eligible, and that wake counts as a failed one for the
   backoff. So does every such wake in a row, until the host gives up for
-  Needs you; a wake that answered all it was handed clears the count. The
+  Needs you; a wake that answered all it was handed clears the count,
+  whatever its exit code (the code is said in the tick). The
   floor takes a wake's answers after it ends, so a wake that left items
   unanswered is settled 60 s after it ended (`CREW_SVC_SETTLE_GRACE_S`),
   and nothing is staged meanwhile. A role with a ledger keeps no
@@ -384,11 +385,22 @@ a role that answers items one by one:
   handed".
 - **One wake a box**: roles sharing a box never wake side by side, and
   `init --service` reinstalls `/opt/crew` only while no wake runs from it.
+  A wake counts in the box it was started in (`service/wake.box`), whatever
+  the switch says since; and `init --service` refuses while the role's own
+  wake runs, even after `service off`.
+- **A deadline on every wake.** The wake ends itself after 900 s, but a
+  wedged box can hold `box exec` open forever. The host gives a wake
+  `CREW_SVC_WAKE_MAX_S` (1800 s), then ends it, stops what the role's user
+  still runs in the box (`pkill` as root, itself bounded), counts a failed
+  wake, and records `service/timed-out`: said in the tick, `crew <role>
+  service` and Needs you until a wake does its work or a person runs
+  `crew <role> service retry`.
   The roles pass in turn: the one whose last wake started longest ago goes
   first, so no role starves another.
 - **The box is checked each time.** Before a pass sends the login or wakes
-  the service, the box's identity must still match the minted record
-  (below); a box made again under the name is not woken.
+  the service, and before it starts a stopped box, the box's identity must
+  still match the minted record (below), compared as a time; a box made
+  again under the name is neither started nor woken.
 
 The switch is written under the fleet definition's `.config.lock`, as
 every `fleet.conf` writer does: above `crew config`'s managed block when
@@ -426,8 +438,9 @@ order:
    the box's identity (its creation time, from `box info`) in
    `minted.<box>.id`. A later run (an upgrade) uses only a box recorded
    there **whose identity still matches**. A box removed and made again by
-   hand under the same name is refused, and the stale record is pruned, as
-   is the record of a box that is gone. A record from before identities
+   hand under the same name is refused, and the record is kept (one misread
+   never forgets a box for good); the record of a box that is gone (not in
+   `box list`) is pruned. A record from before identities
    were kept is trusted once and takes the box's identity then. **The roles
    share this trust:** any service role's record lets another role's init
    use the box, and that role copies the record into its own. A stopped box

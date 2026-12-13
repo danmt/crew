@@ -83,9 +83,9 @@
 # from `box info` — in minted.<box>.id): never a box on any fleet's roster,
 # never one crew did not make for this. THE ROLES SHARE THAT TRUST: one
 # role's record lets another role's init install into the same box (it
-# copies the record into its own). A record whose box is gone, or whose box
-# now has another identity (removed and made again by hand under the name),
-# is pruned and refused. A record from before identities were kept (no .id)
+# copies the record into its own). A record whose box is gone is pruned; a
+# box that now has another identity (removed and made again by hand under
+# the name) is refused and its record kept. A record from before identities were kept (no .id)
 # is trusted once, and takes the identity the box has then.
 #
 # THE LOGIN the service runs on is the chair member's own `agent:` pool entry
@@ -197,6 +197,10 @@ svc_box() {
 svc_switch_write() { fleetconf_with_lock "$2" svc_switch_write_locked "$@"; }
 svc_switch_write_locked() {
   local role="$1" dir="$2" conf="$2/fleet.conf" tmp key="${1^^}_SERVICE_BOX" before
+  if [ ! -e "$conf" ]; then
+    echo "crew: the $role fleet has no fleet.conf ($conf) — nothing written; crew $role init makes the fleet" >&2
+    return 1
+  fi
   if awk -v m="$FLEETCONF_MARK" -v re="^[[:space:]]*(export[[:space:]]+)?$key=" '
        $0 == m { s = 1; next } s && $0 ~ re { f = 1 } END { exit !f }' "$conf" 2>/dev/null; then
     echo "crew: $key sits below '$FLEETCONF_MARK' in $conf, in the block crew config owns — nothing written; move that line above the marker by hand" >&2
@@ -381,10 +385,25 @@ svc_awake() {
 # above), and an exit 0 says nothing. The lock not had in
 # CREW_SVC_WATCH_LOCK_S (30) is said in the wake's log, and the count
 # written anyway: a failed wake is never lost.
+#
+# THE DEADLINE. The wake ends itself (crew-service-wake.sh --timeout, 900s),
+# but a wedged box can hold `box exec` open for good — svc_awake true, no
+# role sharing the box woken again. So the host gives the wake SVC_WAKE_MAX_S
+# (CREW_SVC_WAKE_MAX_S, 1800), then ends it (TERM, KILL 30s on), stops what
+# the role's user still runs in the box (pkill as root, itself bounded), and
+# records it in service/timed-out: a failed wake, said in the tick, `crew
+# <role> service` and Needs you until a wake does its work or a person
+# clears it.
+SVC_WAKE_MAX_S="${CREW_SVC_WAKE_MAX_S:-1800}"
 # shellcheck disable=SC2016  # expanded by the watcher's own bash
-SVC_WATCH='sd=$1; digest=$2; ledger=$3; shift 3
-"$@" >"$sd/last-wake.log" 2>&1 </dev/null
+SVC_WATCH='sd=$1; digest=$2; ledger=$3; max=$4; box=$5; user=$6; shift 6
+timeout -k 30 "$max" "$@" >"$sd/last-wake.log" 2>&1 </dev/null
 rc=$?
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+  echo "crew-service-wake-watch: the wake ran past its deadline (${max}s) and was ended (rc $rc); stopping what $user still runs in $box" >>"$sd/last-wake.log"
+  timeout -k 5 60 box exec "$box" -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin pkill -KILL -u "$user" </dev/null >>"$sd/last-wake.log" 2>&1
+  printf "%s %s %s\n" "$(date +%s)" "$max" "$box" >"$sd/timed-out"
+fi
 printf "%s\n" "$rc" >"$sd/last-wake.rc"
 {
   flock -w "${CREW_SVC_WATCH_LOCK_S:-30}" 9 \
@@ -392,7 +411,7 @@ printf "%s\n" "$rc" >"$sd/last-wake.rc"
   if [ "$rc" -eq 0 ] && [ "$ledger" = 1 ]; then
     :
   elif [ "$rc" -eq 0 ]; then
-    printf "%s\n" "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures" "$sd/gave-up"
+    printf "%s\n" "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures" "$sd/gave-up" "$sd/timed-out"
   else
     n=0; read -r c _ <"$sd/wake.failures" 2>/dev/null && [[ "$c" =~ ^[0-9]+$ ]] && n=$c
     printf "%s %s\n" "$((n + 1))" "$(date +%s)" >"$sd/wake.failures"
@@ -411,6 +430,15 @@ exit "$rc"'
 # a whole session on the subscription: never every tick, never forever.
 # CREW_<ROLE>_WAKE_BACKOFF overrides (the suite).
 SVC_BACKOFF_DEFAULT="300 900 3600 14400"
+
+# svc_timed_out_line ROLE SD PREFIX — the last wake's deadline, said, when it
+# ran past it (service/timed-out, the watcher's).
+svc_timed_out_line() {
+  local at max wbox
+  read -r at max wbox <"$2/timed-out" 2>/dev/null || return 0
+  [[ "$at" =~ ^[0-9]+$ ]] || return 0
+  echo "${3}a wake ran past its deadline (${max}s) in ${wbox:-its box} at $(date -u -d "@$at" +%Y-%m-%dT%H:%MZ) and was stopped — counted as a failed wake (Needs you; crew $1 service retry clears it)"
+}
 
 svc_backoff_waits() { # ROLE — the waits, as words
   local v="CREW_${1^^}_WAKE_BACKOFF"
@@ -435,7 +463,7 @@ svc_failures() {
 svc_clear_failures() {
   # The ledger too: a person asked for a fresh start, so every open item is
   # staged again.
-  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/woken.digest" "$2/handed" "$2/handing"; } 9>>"$2/.failures.lock" 2>/dev/null; then
+  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/timed-out" "$2/woken.digest" "$2/handed" "$2/handing"; } 9>>"$2/.failures.lock" 2>/dev/null; then
     echo "$1 service: could not take $2/.failures.lock (not writable, or held over 30s) — the failed wakes are NOT cleared; run it again" >&2
     return 1
   fi
@@ -466,13 +494,18 @@ svc_boxes() {
 
 # svc_box_busy BOX [ROLE] — the role (other than ROLE) whose wake is in flight
 # in BOX, or nothing: one wake at a time per box, across the roles sharing it.
+# The box a wake runs in is the one it was started in (service/wake.box),
+# whatever the switch says since: `service off` during a wake leaves it
+# running there.
 svc_box_busy() {
-  local r d
+  local r d wb
   for r in $SVC_ROLES; do
     [ "$r" != "${2:-}" ] || continue
     d="$(svc_dir_of "$r")"
-    [ "$(svc_box "$r" "$d")" = "$1" ] || continue
-    if svc_awake "$d/service"; then printf '%s\n' "$r"; return 0; fi
+    svc_awake "$d/service" || continue
+    wb="$(cat "$d/service/wake.box" 2>/dev/null)" || wb=""  # Decision-path empty fallback: no record (a wake from before it was kept) falls back to the switch below
+    [ -n "$wb" ] || wb="$(svc_box "$r" "$d")"
+    if [ "$wb" = "$1" ]; then printf '%s\n' "$r"; return 0; fi
   done
   return 1
 }
@@ -524,23 +557,26 @@ svc_ledger() {
     if [ -f "$sd/handing" ] && [ "$dry" -eq 0 ]; then
       rc="$(cat "$sd/last-wake.rc" 2>/dev/null)"
       c=0; read -r c0 _ <"$sd/wake.failures" 2>/dev/null && [[ "$c0" =~ ^[0-9]+$ ]] && c=$c0
-      if [ "$rc" = 0 ]; then
+      if [ -n "$rc" ]; then
         missing="$(jq -R -s --argjson open "$open" --argjson h "$pruned" '
           split("\n") | map(select(length > 0)) | map(select(. as $k | ($open | index([$k])) and ($h | index([$k]) | not)))' "$sd/handing")" || exit 1
         n="$(jq length <<<"$missing")"
-        if [ "$n" -gt 0 ]; then
-          age=$(( $(date +%s) - $(stat -c %Y "$sd/last-wake.rc" 2>/dev/null || echo 0) ))
-          if [ "$age" -lt "$SVC_SETTLE_GRACE_S" ]; then
-            echo "  $role service: its last wake ended ${age}s ago with $n of what it was handed not yet answered — the floor may still be taking its answers; settled ${SVC_SETTLE_GRACE_S}s after it ended, nothing staged meanwhile"
-            echo settling; exit 0
-          fi
+        age=$(( $(date +%s) - $(stat -c %Y "$sd/last-wake.rc" 2>/dev/null || echo 0) ))
+        if [ "$n" -eq 0 ]; then
+          # Answered all it was handed: the wake did its work, whatever its
+          # rc (an answer sent, then a crash on the way out): its count,
+          # give-up and deadline cleared, and an rc not 0 said.
+          [ "$rc" = 0 ] || [ "$c" -eq 0 ] || echo "  $role service: its last wake ended $rc but answered all it was handed — its failed wakes are cleared (its output: $sd/last-wake.log)"
+          rm -f "$sd/wake.failures" "$sd/gave-up" "$sd/timed-out"
+        elif [ "$age" -lt "$SVC_SETTLE_GRACE_S" ]; then
+          echo "  $role service: its last wake ended ${age}s ago with $n of what it was handed not yet answered — the floor may still be taking its answers; settled ${SVC_SETTLE_GRACE_S}s after it ended, nothing staged meanwhile"
+          echo settling; exit 0
+        elif [ "$rc" = 0 ]; then
           printf '%s %s\n' "$((c + 1))" "$(date +%s)" >"$sd/wake.failures"
           echo "  $role service: its last wake ended 0 but left $n of what it was handed unanswered — counted as a failed wake; they stay open and are staged again"
-        else
-          # Answered all it was handed: the wake did its work.
-          rm -f "$sd/wake.failures" "$sd/gave-up"
         fi
-      elif [ -z "$rc" ]; then
+        # An rc not 0 with items unanswered: the watcher counted it already.
+      else
         # The watcher never said how the wake ended (killed): a failed wake.
         printf '%s %s\n' "$((c + 1))" "$(date +%s)" >"$sd/wake.failures"
       fi
@@ -565,6 +601,7 @@ svc_pass() {
   km="$(svc_killmode_why)"
   [ -z "$km" ] || { echo "  $role service: NOT WOKEN — $km; the $role box answers meanwhile"; return 0; }
   if svc_awake "$sd"; then echo "  $role service: awake in $box — nothing staged while its wake runs"; return 0; fi
+  svc_timed_out_line "$role" "$sd" "  $role service: "
   local other
   if other="$(svc_box_busy "$box" "$role")"; then
     echo "  $role service: the $other service's wake is running in $box (one wake a box) — woken once it ends"; return 0
@@ -617,8 +654,15 @@ svc_pass() {
   esac
   if [ "$dry" -eq 1 ]; then echo "  $role service: would stage $nums and wake it in $box"; return 0; fi
   # The box is the service's: started like any member when it is down, so a
-  # box that died is up again on the next pass.
+  # box that died is up again on the next pass — once it is known to be the
+  # box crew minted. The name is not the box: one removed and made again
+  # under it (by hand) is neither started, nor sent the login, nor woken.
   state="$(box_state "$box")"
+  if [ "$state" = stopped ] || [ "$state" = running ]; then
+    if ! svc_minted "$box"; then
+      echo "  $role service: $box is not the box crew minted for the service (made again under its name, or its identity unreadable) — not woken; crew $role init --service --box <new-name> mints one"; return 0
+    fi
+  fi
   if [ "$state" = stopped ]; then
     if ! box start "$box" </dev/null >/dev/null 2>&1 || ! tick_box_ready "$box" "${HOST_TICK_READY_S:-120}"; then
       echo "  $role service: $box is stopped and did not start — not woken"; return 0
@@ -626,11 +670,6 @@ svc_pass() {
     state=running
   fi
   [ "$state" = running ] || { echo "  $role service: $box is $state — not woken"; return 0; }
-  # The name is not the box: one removed and made again under it (by hand)
-  # is not the one crew minted, and is sent neither the login nor a wake.
-  if ! svc_minted "$box"; then
-    echo "  $role service: $box is not the box crew minted for the service (made again under its name, or its identity unreadable) — not woken; crew $role init --service --box <new-name> mints one"; return 0
-  fi
   why="$(svc_credential "$role" "$dir" "$box")" || { echo "  $role service: $why — not woken"; return 0; }
   boxes="$(svc_boxes)"
   staged="$("${role}svc_staged" "$home" "${boxes:-[]}" <<<"$items")"
@@ -662,9 +701,11 @@ svc_pass() {
     for fd in /proc/"$BASHPID"/fd/*; do
       fd="${fd##*/}"; [[ "$fd" =~ ^[0-9]+$ ]] && [ "$fd" -gt 2 ] && eval "exec $fd>&-" 2>/dev/null
     done
-    exec setsid -w bash -c "$SVC_WATCH" crew-service-wake-watch "$sd" "$digest" "$SVC_LEDGER" "${SVC_WAKE_ARGV[@]}" </dev/null >/dev/null 2>&1
+    exec setsid -w bash -c "$SVC_WATCH" crew-service-wake-watch "$sd" "$digest" "$SVC_LEDGER" "$SVC_WAKE_MAX_S" "$box" "$SVC_USER" "${SVC_WAKE_ARGV[@]}" </dev/null >/dev/null 2>&1
   ) &
   printf '%s\n' "$!" >"$sd/wake.pid"
+  # The box it runs in, whatever the switch says later (svc_box_busy).
+  printf '%s\n' "$box" >"$sd/wake.box"
   echo "  $role service: staged $nums and woke it in $box as $SVC_USER${SVC_WAKE_NOTE:+ ($SVC_WAKE_NOTE)}${why:+; $why}"
 }
 
@@ -733,11 +774,20 @@ svc_mint_forget() {
   rm -f "$1/minted.$2.id"
 }
 
+# svc_id_norm ID — an identity (a created_at) as epoch seconds when it reads
+# as a time (so `…:00Z` and `…:00.000Z` are one), else as written.
+svc_id_norm() {
+  local e
+  if e="$(date -u -d "$1" +%s 2>/dev/null)"; then printf '%s\n' "$e"; else printf '%s\n' "$1"; fi
+}
+
 # svc_minted BOX — crew minted BOX for a service: any role's record (one host
 # box serves the host's chairs, so the roles share this trust), and only while
-# the box is the one recorded (its identity). A record of another identity is
-# pruned: its box is gone, whatever now holds the name. A record with no
-# identity (made before they were kept) is trusted once and takes the box's.
+# the box is the one recorded (its identity, compared as a time). A record of
+# another identity is refused and KEPT: one misread (a format change, a box
+# CLI that answered oddly) never forgets a box for good; a box that is gone is
+# pruned by svc_minted_prune, from the box list. A record with no identity
+# (made before they were kept) is trusted once and takes the box's.
 svc_minted() {
   local r sd id want
   id="$(svc_box_identity "$1")"
@@ -750,8 +800,7 @@ svc_minted() {
       continue
     fi
     want="$(cat "$sd/minted.$1.id" 2>/dev/null)"
-    [ "$want" = "$id" ] && return 0
-    svc_mint_forget "$sd" "$1"
+    [ "$(svc_id_norm "$want")" = "$(svc_id_norm "$id")" ] && return 0
   done
   return 1
 }
@@ -828,6 +877,12 @@ svc_init() {
   mkdir -p "$HOST_STATE_DIR" 2>/dev/null
   exec {lk}>>"$HOST_JOB_LOCK" || die "cannot open the host maintenance lock at $HOST_JOB_LOCK"
   flock -w "${CREW_SVC_INIT_LOCK_WAIT_S:-120}" "$lk" || die "the host maintenance lock is held (a tick or another job) — nothing installed; re-run crew $role init --service"
+  # The role's own wake, whatever the switch says (`service off` during a
+  # wake leaves it running, in whatever box): its ledger is never cleared,
+  # nor its folder reinstalled, under it.
+  if svc_awake "$sd"; then
+    die "the $role service's wake is still running (in $(cat "$sd/wake.box" 2>/dev/null || echo its box)) — nothing installed, nothing cleared; re-run once it ends (crew $role service says)"
+  fi
   if busy="$(svc_box_busy "$box")"; then
     die "the $busy service's wake is running in $box, from the tree this would replace — nothing installed; re-run once it ends (crew $busy service says)"
   fi
@@ -899,6 +954,7 @@ svc_status() {
   echo "  user: $SVC_USER · tree: $SVC_TREE · staged: $(jq -r "$SVC_LIST_JQ" "$sd/$role-staged.json" 2>/dev/null || echo nothing)"
   if svc_awake "$sd"; then echo "  awake now"; else echo "  asleep; last wake: $(tail -1 "$sd/last-wake.log" 2>/dev/null || echo none)$([ ! -s "$sd/last-wake.rc" ] || echo " (rc $(cat "$sd/last-wake.rc"))")"; fi
   [ ! -f "$sd/box-retired" ] || echo "  the $role box was retired $(cat "$sd/box-retired")"
+  svc_timed_out_line "$role" "$sd" "  "
   # Failed wakes in a row (only a wake that ends 0, or a person, clears them).
   local c at n waits
   read -r c at <<<"$(svc_failures "$sd")"

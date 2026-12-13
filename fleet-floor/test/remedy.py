@@ -685,6 +685,15 @@ try:
     mdir = os.path.join(FLEETS, "mechanic")
     t("needs-you-no-give-up-no-item", None, queue.service_gave_up(mdir))
     os.makedirs(os.path.join(mdir, "service"), exist_ok=True)
+    # A wake the host stopped at its deadline (a wedged box) is raised too,
+    # Dismiss retrying it as the give-up's.
+    with open(os.path.join(mdir, "service", "timed-out"), "w") as f:
+        f.write("1765447200 1800 crew-host\n")
+    g = queue.service_gave_up(mdir) or {}
+    t("needs-you-lists-a-wake-past-its-deadline", ("service-gave-up", "2025-12-11T10:00:00Z", ["dismiss"], True),
+      (g.get("ref"), g.get("at"), g.get("actions"),
+       "ran past its deadline (1800s) in crew-host and was stopped" in g.get("title", "")))
+    os.remove(os.path.join(mdir, "service", "timed-out"))
     with open(os.path.join(mdir, "service", "gave-up"), "w") as f:
         f.write("5 2026-12-11T10:00:00Z\n")
     g = queue.service_gave_up(mdir) or {}

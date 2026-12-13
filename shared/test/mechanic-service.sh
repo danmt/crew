@@ -895,6 +895,57 @@ exec {FL}>&-
 t layer-the-watcher-says-its-lock-was-not-had "1 1" \
   "$(grep -c "^crew-service-wake-watch: $PSVC/.failures.lock not had in 1s — how the wake ended is recorded without it$" "$PSVC/last-wake.log") $(cut -d' ' -f1 "$PSVC/wake.failures" 2>/dev/null)"
 fx planner service retry
+pfails() { local c; c="$(cat "$PSVC/wake.failures" 2>/dev/null)"; echo "${c:-0}" | cut -d' ' -f1; }
+
+# A wake that answered all it was handed did its work, whatever its rc: its
+# count is cleared, and the rc said.
+asks y1
+reset; MS_WAKE_RC=1 fx tick; wait_wake; wait_asleep_p
+t layer-a-failed-rc-is-counted 1 "$(pfails)"
+accepted y1 >/dev/null
+reset; fx tick
+t layer-a-wake-that-answered-all-clears-its-count-whatever-its-rc "1 0" \
+  "$(grep -c "^  planner service: its last wake ended 1 but answered all it was handed — its failed wakes are cleared (its output: $PSVC/last-wake.log)$" <<<"$OUT") $(pfails)"
+
+# The host's deadline: a wake held past CREW_SVC_WAKE_MAX_S (a wedged box)
+# is ended, the role's user's processes in the box stopped, a failed wake
+# counted, and it is said in the tick, the status and Needs you
+# (service/timed-out) until a person clears it.
+asks y2
+reset; rm -f "$STATE/wake.release"
+MS_WAKE_HOLD=1 CREW_SVC_WAKE_MAX_S=1 fx tick
+wait_wake; wait_asleep_p
+t layer-a-wake-past-its-deadline-is-ended "1 1 1" \
+  "$(grep -c '^crew-service-wake-watch: the wake ran past its deadline (1s) and was ended (rc 124); stopping what crew-svc-planner-host still runs in crew-host$' "$PSVC/last-wake.log") $(pfails) $(grep -cE '^[0-9]+ 1 crew-host$' "$PSVC/timed-out" 2>/dev/null)"
+reset; CREW_PLANNER_WAKE_BACKOFF="0 0 0" fx tick; wait_asleep_p
+t layer-...said-in-the-tick 1 "$(grep -cE '^  planner service: a wake ran past its deadline \(1s\) in crew-host at [0-9T:-]+Z and was stopped — counted as a failed wake \(Needs you; crew planner service retry clears it\)$' <<<"$OUT")"
+fx planner service
+t layer-...and-the-status 1 "$(grep -c '^  a wake ran past its deadline (1s) in crew-host' <<<"$OUT")"
+fx planner service retry
+t layer-...a-retry-clears-it absent "$([ -e "$PSVC/timed-out" ] && echo left || echo absent)"
+
+# `service off` during the role's own wake leaves it running: init --service
+# then sees it (whatever the switch says) and neither reinstalls nor clears.
+asks y3; reset; rm -f "$STATE/wake.release" "$STATE"/root.*
+MS_WAKE_HOLD=1 fx tick; wait_wake
+fx planner service off
+echo failed-before >"$PSVC/wake.failures"
+rm -f "$STATE"/root.*
+fx planner init --service
+t layer-init-refuses-under-its-own-wake-after-off "1 0 1 kept" \
+  "$RC $(find "$STATE" -maxdepth 1 -name 'root.*.sh' | wc -l) $(grep -c "the planner service's wake is still running (in crew-host) — nothing installed, nothing cleared; re-run once it ends (crew planner service says)" <<<"$OUT") $([ -e "$PSVC/wake.failures" ] && echo kept)"
+touch "$STATE/wake.release"; wait_asleep_p; rm -f "$STATE/wake.release"
+fx planner init --service
+t layer-...and-installs-once-it-ends "0 1" "$RC $(grep -c '^PLANNER_SERVICE_BOX=crew-host$' "$FLEETS/planner/fleet.conf")"
+fx planner service retry
+
+# A switch write another writer holds the lock against: `service off` says
+# busy, and leaves the switch on.
+exec {CL}>>"$FLEETS/planner/.config.lock"; flock "$CL"
+CREW_CONFIG_LOCK_WAIT_S=0 fx planner service off
+exec {CL}>&-
+t layer-off-under-another-writer-says-busy "1 1 1" \
+  "$RC $(grep -c "^crew: busy, try again: another change to this fleet's definition holds its lock — nothing written$" <<<"$OUT") $(grep -c '^PLANNER_SERVICE_BOX=crew-host$' "$FLEETS/planner/fleet.conf")"
 
 # The KillMode loop covers every listed role: the planner's box, up, is
 # staged with its switch overridden.
@@ -907,7 +958,8 @@ echo stopped >"$STATE/plan-1.state"
 
 # The minted record and the box's identity: a record from before identities
 # is trusted once and takes the box's; a box made again under the name (a
-# new identity) is refused, and the stale records pruned.
+# new identity) is refused, and its records KEPT: one misread never forgets
+# a box for good.
 rm -f "$PSVC/minted.crew-host.id"
 reset
 fx planner init --service
@@ -916,7 +968,7 @@ echo 2026-12-31T00:00:00Z >"$STATE/crew-host.created"
 reset
 fx planner init --service
 t layer-a-box-of-another-identity-is-refused "1 1" "$RC $(grep -c 'crew-host was not minted by crew for the service' <<<"$OUT")"
-t layer-...its-records-are-pruned "0 0" "$({ grep -cx crew-host "$PSVC/minted"; grep -cx crew-host "$SVC/minted"; } | paste -sd' ' -)"
+t layer-...its-records-are-kept "1 1 $MID" "$({ grep -cx crew-host "$PSVC/minted"; grep -cx crew-host "$SVC/minted"; } | paste -sd' ' -) $(cat "$PSVC/minted.crew-host.id")"
 # The tick checks the box too, before it sends the login or wakes it: the
 # switch still names crew-host, now another box.
 asks z3; rm -f "$PSVC/credential.crew-host.digest"
@@ -924,6 +976,21 @@ reset
 fx tick
 t layer-a-box-of-another-identity-is-never-woken "1 0 0" \
   "$(grep -c '^  planner service: crew-host is not the box crew minted for the service (made again under its name, or its identity unreadable) — not woken; crew planner init --service --box <new-name> mints one$' <<<"$OUT") $(pwakes) $(cat "$STATE/exec.log" 2>/dev/null | grep -c ' stage planner host credential$')"
+# ...nor started: the identity is checked before a stopped box is started.
+echo stopped >"$STATE/crew-host.state"
+reset
+fx tick
+t layer-a-box-of-another-identity-is-never-started "1 0" \
+  "$(grep -c '^  planner service: crew-host is not the box crew minted for the service' <<<"$OUT") $(grep -c '^start crew-host$' "$STATE/calls")"
+echo running >"$STATE/crew-host.state"
+# The same box read back in another format (.000Z) is the same time: woken.
+echo "${MID%Z}.000Z" >"$STATE/crew-host.created"
+reset
+fx tick
+wait_asleep_p
+t layer-an-identity-in-another-format-is-the-same-box "0 1" "$(grep -c 'not the box crew minted' <<<"$OUT") $(pwakes)"
+echo "$MID" >"$STATE/crew-host.created"
+fx planner service retry
 
 # The switch is written under the fleet definition's .config.lock, held from
 # its read to its rename (#1022): a `crew config set` that read fleet.conf
@@ -985,5 +1052,11 @@ exec {CL}>>"$FLEETS/planner/.config.lock"; flock "$CL"
 SWO="$(CREW_CONFIG_LOCK_WAIT_S=0 sw crew-host 2>&1)"; SWRC=$?
 exec {CL}>&-
 t layer-the-switch-is-busy-under-another-writer "75 0" "$SWRC $(grep -c PLANNER_SERVICE_BOX "$TMP/planner.conf.real")"
+# A fleet with no fleet.conf is said as such, nothing written.
+mv "$TMP/planner.conf.real" "$TMP/planner.conf.bak"
+SWO="$(sw crew-host 2>&1)"; SWRC=$?
+mv "$TMP/planner.conf.bak" "$TMP/planner.conf.real"
+t layer-a-fleet-with-no-fleet-conf-is-said "1 1 0" \
+  "$SWRC $(grep -c "^crew: the planner fleet has no fleet.conf ($FLEETS/planner/fleet.conf) — nothing written; crew planner init makes the fleet$" <<<"$SWO") $(grep -c 'stat:' <<<"$SWO")"
 
 suite_finish
