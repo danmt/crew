@@ -122,7 +122,14 @@ intent_note() {
   ts="$(intent_line "$1" | awk '{print $2}')"
   case "$w" in
     stopped)
-      if intent_stopping "$1"; then echo "stopping by operator — finishing its run, then stopped"
+      if [ "$(intent_line "$1" | awk '{print $3}')" = "host(#1014)" ]; then
+        # The host's hold (#1014), and a re-stage that failed, with its reason.
+        local why
+        why="$(sed -n '2p' "${CONFIG_DIR:-.}/store/restage-owed/$1" 2>/dev/null)"
+        if [ -n "$why" ]; then echo "held by the host: not re-staged with its fleet's repository — $why"
+        elif intent_stopping "$1"; then echo "stopping, held by the host until its fleet's repository is settled (#1014)"
+        else echo "held by the host until its fleet's repository is settled (#1014)"; fi
+      elif intent_stopping "$1"; then echo "stopping by operator — finishing its run, then stopped"
       else echo "stopped by operator — Start lifts it"; fi ;;
     paused) echo "paused by operator${ts:+ since $ts} — Resume continues it" ;;
     off-duty)

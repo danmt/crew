@@ -339,7 +339,9 @@ sched_host_pass() {
     fi
     sched_held_count "$cb" clear >/dev/null
     sched_awake_note "$cb" "$cf" "$ccls" "$eff" "$cwhy" restart
-    sched_admit "$run" "$cd" "$cb" || true
+    # A start that did not take (its box, its guest, a re-stage it owed and
+    # could not make, #1014) is not counted started: its room stays counted.
+    sched_admit "$run" "$cd" "$cb" || SCHED_STARTED=$((SCHED_STARTED - 1))
   done
   [ "$dry" -eq 1 ] || sched_forget_absent "$run"
   # Memory held by awake boxes that bought nothing this pass (#946).

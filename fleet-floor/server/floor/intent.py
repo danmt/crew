@@ -47,6 +47,12 @@ def read(box, config_dir=None):
     rec["actor"] = words[2] if len(words) > 2 else ""
     rec["stopping"] = "stopping" in words[3:]
     rec["logout"] = "logout" in words[3:]
+    rec["restage_failed"] = ""
+    try:
+        with open(os.path.join(d, "store", "restage-owed", box), encoding="utf-8") as f:
+            rec["restage_failed"] = (f.read().split("\n") + ["", ""])[1].strip()
+    except OSError:
+        pass
     return rec
 
 
@@ -58,6 +64,14 @@ def held(box, config_dir=None):
 def note(rec):
     """The hold in one sentence, or "" when on duty."""
     w = rec["intent"]
+    if w == "stopped" and rec["actor"] == "host(#1014)":
+        # The host's hold (#1014), and a re-stage that failed, with its reason.
+        why = rec.get("restage_failed", "")
+        if why:
+            return "held by the host: not re-staged with its fleet's repository — %s" % why
+        if rec["stopping"]:
+            return "stopping, held by the host until its fleet's repository is settled (#1014)"
+        return "held by the host until its fleet's repository is settled (#1014)"
     if w == "stopped":
         if rec["stopping"]:
             return "stopping by operator — finishing its run, then stopped"

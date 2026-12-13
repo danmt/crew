@@ -127,6 +127,18 @@ def _paused_marker(box, on):
             pass
 
 
+def _restage_owed(box):
+    """`<config>/store/restage-owed/<box>` (cli/crew member_restage_gate,
+    #1014): the member's fleet changed its repository and it has not been
+    re-staged since. Only `crew start` (the floor's Start) re-stages before
+    duty, so the floor's own raw starts and resumes refuse it."""
+    return os.path.exists(os.path.join(CONFIG_DIR, "store", "restage-owed", box))
+
+
+RESTAGE_REFUSAL = ("it owes a re-stage with its fleet's repository (#1014) — Start it, "
+                   "which re-stages it before its duty; nothing was done")
+
+
 def _paused_marker_set(box):
     """Is the host's pause marker standing for this box? `crew pause` on a
     STOPPED box writes only the marker (there is no crontab to comment), so
@@ -490,7 +502,13 @@ def _do_command(fleet, body, actor=""):
                     "out": " ".join(lines)[-400:]}
         return None
 
+    def restage_refused(name, step):
+        log("%s %s (re-stage owed) -> refused" % (action, name))
+        return {"box": name, "ok": False, "step": step, "refused": True, "out": RESTAGE_REFUSAL}
+
     def wake_start(name, unpause=False):
+        if _restage_owed(name):
+            return restage_refused(name, "start")
         refused = disk_gate(name)
         if refused:
             return refused
@@ -521,6 +539,8 @@ def _do_command(fleet, body, actor=""):
         return resumed
 
     def wake_resume(name, unpause=False):
+        if _restage_owed(name):
+            return restage_refused(name, "resume")
         if unpause:
             _paused_marker(name, False)
         row = in_box(name, RESUME_SH, step="resume")
@@ -621,6 +641,11 @@ def _do_command(fleet, body, actor=""):
                 "verdict": verdict,
                 "error": "%s %s. Nothing was done — confirm again." % (box, became),
             }
+        if _restage_owed(box):
+            # Not stopped either: a restart that could not start it again
+            # would leave it down for nothing (#1014).
+            return 409, {"ok": False, "refused": True, "results": [restage_refused(box, "restart")],
+                         "error": "%s %s" % (box, RESTAGE_REFUSAL)}
         was_stopped = box_states().get(box) == "stopped"
         if verdict == "force":
             stop = one(box, force_stop_argv(box), step="force-stop")

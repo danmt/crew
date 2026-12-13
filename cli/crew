@@ -3588,6 +3588,11 @@ cmd_up() {
           sched_start_note "$name"
           box start "$name" </dev/null
           echo "$name: started"
+          # Owed a re-stage (#1014): made before it stays up on duty.
+          if restage_owed "$name"; then
+            tick_box_ready "$name" "$HOST_TICK_READY_S" >/dev/null 2>&1 || true
+            member_restage_gate "$name" || continue
+          fi
         fi
       fi
     fi
@@ -3788,6 +3793,8 @@ cycle_box() {
     echo "  restart FAILED on $name — box started but its guest stayed unreachable after $RESTART_READY_ATTEMPTS probes; inspect with: $(box_shell_hint "$name")"
     return 1
   }
+  # Owed a re-stage (#1014): made before it stays up on duty, or held.
+  member_restage_gate "$name" || { echo "  restart of $name: held, not left running — see above"; return 1; }
   if [ "$initial_state" = stopped ]; then
     clear_stale_duty_snapshots "$name" || {
       echo "  restart FAILED on $name — started, but could not clear stale duty snapshots"
@@ -5401,6 +5408,12 @@ restore_box() { # NAME
   fi
   # A deep sleeper reset is a sleeper woken: its memory is back (#993).
   ! sleep_is_asleep "$name" || { sleep_clear "$name"; echo "  $name: it was deep asleep — awake now"; }
+  # The restored disk carries the staging it was cut with: a member that owes
+  # a re-stage (#1014) gets it now, or is held, before its duty runs on.
+  if ! member_restage_gate "$name"; then
+    echo "  $name: restored to $RESET_LABEL (crew@$recorded), but held — it could not be re-staged with its fleet's repository (above)"
+    return 1
+  fi
   # THE PAUSE AND THE CAP ARE KEPT (#763 review). The restored disk's cron is
   # live, and the box had to be up for its memory to be written — but a
   # paused box is the host's to keep down, and a box past FLEET_MAX_RUNNING
@@ -6026,7 +6039,7 @@ tick_restage() {
     case "$out" in
       *"LEFT UNCHANGED"*)
         if [ -n "$strict" ]; then
-          echo "  $name: its box's ~/duty/repos.txt was changed in the box, so the fleet's repository was LEFT UNCHANGED there — reset its box (crew reset $name) or fix that file"
+          echo "  $name: its box's ~/duty/repos.txt was changed in the box, so the fleet's repository was LEFT UNCHANGED there — fix that file, or reset its box (crew reset $name), then crew start $name, which re-stages"
           return 2
         fi
         echo "  $name: re-staged — $(grep -m1 'LEFT UNCHANGED' <<<"$out" | tr -d '\r')" ;;
@@ -6045,37 +6058,76 @@ tick_restage() {
   return 1
 }
 
-# A member whose box was down when the host's hold on its fleet was lifted
-# (#1014) owes a re-stage: store/restage-owed/<member>, "owed", or "failed"
-# once a start of it could not re-stage it. The tick's wakes re-stage it
-# strictly before any duty; the operator's crew start goes ahead, said.
+# A member whose fleet's repository changed (#1014: every member of a
+# migrated fleet, and each the host's hold lets go) owes a re-stage:
+# store/restage-owed/<member> reads "owed", or "failed" and the reason on
+# its second line once a re-stage of it failed. Nothing puts it on duty
+# before member_restage_gate has re-staged it, strictly.
 restage_owed_file() { printf '%s/store/restage-owed/%s' "$CONFIG_DIR" "$1"; }
 restage_owed() { [ -f "$(restage_owed_file "$1")" ]; }
-restage_owed_set() { mkdir -p "$CONFIG_DIR/store/restage-owed" && printf '%s\n' "$2" >"$(restage_owed_file "$1")"; }
+restage_owed_set() { # MEMBER owed|failed [REASON]
+  mkdir -p "$CONFIG_DIR/store/restage-owed" && printf '%s\n%s' "$2" "${3:+$3
+}" >"$(restage_owed_file "$1")"
+}
 restage_owed_failed() { [ "$(head -1 "$(restage_owed_file "$1")" 2>/dev/null)" = failed ]; }
+restage_owed_reason() { sed -n '2p' "$(restage_owed_file "$1")" 2>/dev/null; }
 restage_owed_clear() { rm -f "$(restage_owed_file "$1")"; }
 
-# tick_restage_for_duty MEMBER — tick_restage before the tick sets MEMBER to
-# work; strict when a re-stage is owed. One that fails it is stopped again,
-# held by the host (#1014), and the hold's alert raised: rc 1.
-tick_restage_for_duty() {
-  local name="$1" id
-  if ! restage_owed "$name"; then tick_restage "$name" || true; return 0; fi
-  if tick_restage "$name" strict; then
-    restage_owed_clear "$name"
-    echo "  $name: re-staged with its fleet's repository — the re-stage the host's hold owed it is done"
-    return 0
+# restage_hold MEMBER REASON [graceful] — a member that could not be re-staged
+# (#1014) held by the host, the reason recorded, and the hold's alert raised.
+# Its crontab paused and its box down, marked "failed": held until the
+# operator's crew start. graceful (a running member, from the lift): through
+# crew stop, its run finished first, still "owed" — the next lift tries again.
+restage_hold() { # MEMBER REASON [graceful]
+  local name="$1" reason="$2" id mark=failed
+  if [ -n "${3:-}" ]; then
+    mark=owed
+    ( CREW_ACTOR="$FLEET_REPO_HOLD_ACTOR" cmd_stop "$name" ) >/dev/null 2>&1 || true
+  else
+    bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
+    box down "$name" </dev/null >/dev/null 2>&1 || true
   fi
-  bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
-  box down "$name" </dev/null >/dev/null 2>&1 || true
-  CREW_ACTOR="$FLEET_REPO_HOLD_ACTOR" intent_set "$name" stopped
-  restage_owed_set "$name" failed
+  [ "$(intent_of "$name")" = stopped ] || CREW_ACTOR="$FLEET_REPO_HOLD_ACTOR" intent_set "$name" stopped
+  restage_owed_set "$name" "$mark" "$reason"
   id="$(this_fleet_id)"
   mkdir -p "$(dirname "$(fleet_repo_hold_stamp)")" && printf '%s\trestage %s\n' "$id" "$name" >"$(fleet_repo_hold_stamp)"
-  echo "  $name: held again — it could not be re-staged with its fleet's repository, so it does not go on duty; crew start $name starts it as it is"
+  echo "  $name: held — it could not be re-staged with its fleet's repository, so it does not go on duty ($reason); crew start $name starts it as it is"
   echo "ALERT: fleet $id: $name is held — it could not be re-staged with its fleet's repository" >&2
-  sentinel_alert "$id" "⚠️ $(hostname): fleet $id: $name is held — it could not be re-staged with its fleet's repository; crew --fleet $id start $name starts it as it is"
+  sentinel_alert "$id" "⚠️ $(hostname): fleet $id: $name is held — it could not be re-staged with its fleet's repository: $reason; crew --fleet $id start $name starts it as it is"
+}
+
+# member_restage_gate MEMBER [operator] — THE gate before anything puts
+# MEMBER on duty, resumes its crontab or leaves its box up with one live
+# (#1014): rc 0 at once when no re-stage is owed. Owed, its box (up, and
+# answering) is re-staged strictly; done, the debt is cleared. Failed: rc 1,
+# the member held (restage_hold) — unless the operator's own crew start
+# asked, which goes ahead, said, the debt cleared with the warning.
+member_restage_gate() { # MEMBER [operator]
+  local name="$1" op="${2:-}" out rc=0 reason
+  restage_owed "$name" || return 0
+  out="$(tick_restage "$name" strict)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    [ -z "$out" ] || printf '%s\n' "$out"
+    restage_owed_clear "$name"
+    echo "  $name: re-staged with its fleet's repository — the re-stage it owed is done"
+    return 0
+  fi
+  reason="$(printf '%s\n' "$out" | tail -1 | sed "s/^  $name: //")"
+  if [ -n "$op" ]; then
+    printf '%s\n' "$out"
+    echo "  $name: started as it is, by the operator — it was not re-staged with its fleet's repository ($reason); the re-stage it owed is dropped"
+    restage_owed_clear "$name"
+    return 0
+  fi
+  restage_hold "$name" "$reason"
   return 1
+}
+
+# tick_restage_for_duty MEMBER — the tick's re-stage before it sets MEMBER
+# to work: the gate when a re-stage is owed, the ordinary one otherwise.
+tick_restage_for_duty() {
+  if restage_owed "$1"; then member_restage_gate "$1"; return; fi
+  tick_restage "$1" || true
 }
 
 # tick_unstaged_repo MEMBER REASON — prints the repository when REASON names
@@ -6319,6 +6371,8 @@ tick_run() { # DRY_RUN
       # finish what the operator asked: a stopping member, or one going off
       # duty, is stopped once its run ends.
       state="$(box_state "$name")"
+      local by="the operator"
+      [ "$(intent_line "$name" | awk '{print $3}')" != "$FLEET_REPO_HOLD_ACTOR" ] || by="the host's hold (#1014)"
       case "$intent:$state" in
         paused:frozen) echo "  $name: paused since $(intent_line "$name" | awk '{print $2}') — left frozen" ;;
         paused:running) echo "  $name: paused, but running (thawed outside crew?) — left alone; crew pause or crew resume says which" ;;
@@ -6336,18 +6390,18 @@ tick_run() { # DRY_RUN
           elif [ "$intent" = off-duty ]; then
             if unhire_finish "$name"; then stopped=$((stopped + 1)); running=$((running - 1)); fi
           elif ! ( CREW_DRAIN_HOLD=1 cmd_drain "$name" ) >/dev/null 2>&1; then
-            echo "  $name: stopped by the operator — drain failed; not stopping a box whose evidence the store does not hold"
+            echo "  $name: stopped by $by — drain failed; not stopping a box whose evidence the store does not hold"
           elif box down "$name" </dev/null; then
             sleep_note_stop "$name" 1
             # The stop stays whose it was: the operator's, or the host's
             # hold (#1014), which only the host lifts.
             CREW_ACTOR="$(intent_line "$name" | awk '{print $3}')" intent_set "$name" stopped
-            echo "  $name: stopped by the operator — drained and stopped"; stopped=$((stopped + 1)); running=$((running - 1))
+            echo "  $name: stopped by $by — drained and stopped"; stopped=$((stopped + 1)); running=$((running - 1))
           else
             drain_hold_release "$name"
-            echo "  $name: stopped by the operator — stop FAILED"
+            echo "  $name: stopped by $by — stop FAILED"
           fi ;;
-        *) echo "  $name: $intent by the operator — left alone" ;;
+        *) echo "  $name: $intent by $by — left alone" ;;
       esac
       continue
     fi
@@ -6635,17 +6689,17 @@ tick_admit() {
     return 1
   fi
   sleep_note_woke "$name"
+  # Its fleet definition as the host holds it now (#886), BEFORE its crontab
+  # is live: one that owes a re-stage goes on duty only re-staged (#1014).
+  if ! tick_restage_for_duty "$name"; then
+    sched_awake_drop "$name"
+    return 1
+  fi
   # A crontab a pause left commented, on a box resumed while it was stopped,
   # comes back live here; "nothing to resume" is the ordinary answer.
   bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1 || true
   # A pool entry rotated while this member slept reaches it now (#774).
   pool_fanout "$name" stale "tick" || true
-  # Its fleet definition as the host holds it now (#886); one a lifted hold
-  # owes a re-stage goes on duty only re-staged (#1014).
-  if ! tick_restage_for_duty "$name"; then
-    sched_awake_drop "$name"
-    return 1
-  fi
   tick_wake "$name" "$why"
   planner_plan_mark "$name" "$why"
   sed -n 's/^woken //p' "$p" | tick_woken_commit "$name"
@@ -6933,7 +6987,7 @@ sleep_restore_superseded() {
   echo "  $name: its disk is back to $RESET_LABEL; waking it with the store's memory"
   # As `crew start` wakes it: on duty again, or held if it does not come up.
   intent_clear "$name"
-  member_bring_up "$name" || { intent_set "$name" stopped; echo "  $name: held again — it did not come up"; return 1; }
+  member_bring_up "$name" || { restage_owed_failed "$name" || intent_set "$name" stopped; echo "  $name: held again — it did not come up"; return 1; }
   echo "  $name: on duty — the host tick wakes it when its board has work"
 }
 
@@ -7144,8 +7198,8 @@ member_apply_logouts() {
 # its crontab live again (a hold commented it), owed removals, rotated pool
 # entries, its fleet definition. No session is started: the tick, or its own
 # cron, does that when there is work.
-member_bring_up() {
-  local b="$1" st
+member_bring_up() { # BOX [operator]
+  local b="$1" op="${2:-}" st
   st="$(box_state "$b")"
   case "$st" in
     frozen) member_thaw "$b" || { echo "  $b: it was frozen, and the thaw FAILED"; return 1; } ;;
@@ -7169,17 +7223,17 @@ member_bring_up() {
   esac
   # A deep sleeper (#993): its memory back before its first duty.
   sleep_wake_finish "$b" || return 1
+  # Re-staged before its crontab is live (#1014): owed, through the gate
+  # (the operator's crew start goes ahead when it fails, said).
+  local staged=0
+  if restage_owed "$b"; then
+    member_restage_gate "$b" "$op" || return 1
+    staged=1
+  fi
   member_apply_logouts "$b"
   bxn "$b" "$(host_resume_sh)" >/dev/null 2>&1 || true
   pool_fanout "$b" stale "start" || true
-  if restage_owed "$b"; then
-    # The operator's own start (#1014): it goes ahead, the re-stage the
-    # host's hold owed it said when it does not take.
-    tick_restage "$b" strict || echo "  $b: started as it is, by the operator — it was not re-staged with its fleet's repository (see above)"
-    restage_owed_clear "$b"
-  else
-    tick_restage "$b" || true
-  fi
+  [ "$staged" -eq 1 ] || tick_restage "$b" || true
 }
 
 cmd_stop() {
@@ -7238,7 +7292,7 @@ cmd_start() {
     off-duty) die "$b is off duty — 'crew hire $b' puts it back on duty" ;;
   esac
   intent_clear "$b"
-  member_bring_up "$b" || { intent_set "$b" stopped; echo "  $b: held again — it did not come up"; return 1; }
+  member_bring_up "$b" operator || { restage_owed_failed "$b" || intent_set "$b" stopped; echo "  $b: held again — it did not come up"; return 1; }
   echo "  $b: on duty — the host tick wakes it when its board has work"
 }
 
@@ -7288,6 +7342,7 @@ cmd_resume() {
     *)
       # A crontab a pre-#898 pause left commented, on a member on duty.
       if [ "$st" = running ]; then
+        member_restage_gate "$b" || return 1
         bxn "$b" "$(host_resume_sh)" 2>&1 || { echo "  $b: its crontab did not take the resume"; return 1; }
       else
         echo "  $b: on duty and not paused — nothing to resume"
@@ -7316,6 +7371,8 @@ unhire_finish() {
   fi
   member_stop_now "$b" || return 1
   intent_set "$b" off-duty "$wants_logout"
+  # Off duty, it owes no re-stage (#1014): hire stages it afresh.
+  restage_owed_clear "$b"
   echo "  $b: off duty — disarmed and stopped, the box kept; 'crew hire $b' puts it back"
 }
 
@@ -8956,6 +9013,9 @@ fleet_repo_gate() { # VERB ARGS...
   shift
   case "$verb" in
     new|create-all|hire|hire-all|up|restart|resize|reset|tick|start|resume|upgrade|maintain|gold) ;;
+    # crew disk's one start, restore-superseded, wakes a member (its reads
+    # and the floor's disk gate stay open to an unsettled fleet).
+    disk) [ "${1:-}" = restore-superseded ] || return 0 ;;
     *) return 0 ;;
   esac
   for a in "$@"; do [ "$a" != --dry-run ] || return 0; done
@@ -9024,45 +9084,69 @@ fleet_repo_hold() { # PROBLEM
 # fleet_repo_hold_lift — the fleet is settled: the members the HOST stopped are
 # on duty again (the tick wakes them when their board has work), and the
 # alert clears. Run by a tick that passes the gate and by migrate-repo.
-fleet_repo_hold_lift() {
-  local name _rest stamp id lifted="" kept="" running
+# fleet_repo_hold_lift [all] — the host's hold let go, each member it held
+# re-staged first (#1014); `all` (the migration): every running member on
+# duty too, re-staged now rather than at its next wake.
+fleet_repo_hold_lift() { # [all]
+  local all="${1:-}" name _rest stamp id lifted="" kept="" running held out rc reason
   stamp="$(fleet_repo_hold_stamp)"
   while read -r name _rest; do
     [ -n "$name" ] || continue
-    [ "$(intent_of "$name")" = stopped ] || continue
-    [ "$(intent_line "$name" | awk '{print $3}')" = "$FLEET_REPO_HOLD_ACTOR" ] || continue
-    # No member goes back on duty with a registry not re-staged since its
-    # fleet's repository changed. A box the hold commented but never stopped
-    # (its run had not ended) is still up: it is re-staged now, strictly (a
-    # veto that LEFT UNCHANGED its repos.txt, or a box with no registry-sync,
-    # fails), before its crontab is live; one that fails stays held,
-    # commented. A box that is down owes the re-stage to its next start
-    # (restage-owed): the tick's start makes it before any duty, and one that
-    # failed there stays held until the operator starts it.
+    held=0
+    if [ "$(intent_of "$name")" = stopped ] && [ "$(intent_line "$name" | awk '{print $3}')" = "$FLEET_REPO_HOLD_ACTOR" ]; then held=1; fi
+    # Every member the hold lets go owes a re-stage, written BEFORE its hold
+    # is cleared; a migrated fleet's every member owes one already.
+    [ "$held" -eq 0 ] || restage_owed "$name" || restage_owed_set "$name" owed
+    restage_owed "$name" || continue
+    # A member the operator holds (stopped, paused, off duty) is theirs: its
+    # start makes the re-stage, when they start it. One on duty is re-staged
+    # here only by the migration; after it, by the gate at its next wake.
+    [ "$held" -eq 1 ] || { [ -n "$all" ] && [ "$(intent_of "$name")" = on-duty ]; } || continue
     running=0; [ "$(box_state "$name")" != running ] || running=1
-    if [ "$running" -eq 1 ] && ! tick_restage "$name" strict; then
-      echo "  $name: still held — it could not be re-staged with the fleet's repository, so its crontab stays commented; the next tick tries again"
+    if [ "$running" -eq 1 ]; then
+      # Up: re-staged now, strictly (a veto that LEFT UNCHANGED its
+      # repos.txt, or a box with no registry-sync, fails), before its crontab
+      # is live; one that fails is held, its run finished first, and the
+      # next lift tries again.
+      rc=0; out="$(tick_restage "$name" strict)" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        [ -z "$out" ] || printf '%s\n' "$out"
+        restage_owed_clear "$name"
+        if [ "$held" -eq 1 ]; then
+          intent_clear "$name" || continue
+          lifted="$lifted $name"
+          if bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1; then
+            echo "  $name: re-staged, and its crontab is live again"
+          else
+            echo "  $name: on duty again, but its crontab could not be made live — crew start $name"
+          fi
+        else
+          echo "  $name: re-staged with its fleet's repository"
+        fi
+        continue
+      fi
+      printf '%s\n' "$out"
+      reason="$(printf '%s\n' "$out" | tail -1 | sed "s/^  $name: //")"
+      if [ "$held" -eq 1 ]; then
+        restage_owed_set "$name" owed "$reason"
+        echo "  $name: still held — it could not be re-staged with the fleet's repository, so its crontab stays commented; the next tick tries again"
+      else
+        restage_hold "$name" "$reason" graceful
+      fi
       kept="$kept $name"
       continue
     fi
-    if [ "$running" -eq 0 ] && restage_owed_failed "$name"; then
-      echo "  $name: still held — its last start could not re-stage it with the fleet's repository; crew start $name starts it as it is"
+    # Down: its start makes the re-stage (member_restage_gate). One whose
+    # last start could not is held until the operator starts it.
+    [ "$held" -eq 1 ] || continue
+    if restage_owed_failed "$name"; then
+      echo "  $name: still held — its last start could not re-stage it with the fleet's repository ($(restage_owed_reason "$name")); crew start $name starts it as it is"
       kept="$kept $name"
       continue
     fi
     intent_clear "$name" || continue
     lifted="$lifted $name"
-    if [ "$running" -eq 1 ]; then
-      restage_owed_clear "$name"
-      if bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1; then
-        echo "  $name: re-staged, and its crontab is live again"
-      else
-        echo "  $name: on duty again, but its crontab could not be made live — crew start $name"
-      fi
-    else
-      restage_owed_set "$name" owed
-      echo "  $name: on duty again; its box is down, and is re-staged with the fleet's repository when it next starts"
-    fi
+    echo "  $name: on duty again; its box is down, and is re-staged with the fleet's repository when it next starts"
   done < <(read_roster 2>/dev/null)
   [ -z "$lifted" ] || echo "  on duty again, the host's hold lifted:$lifted"
   # The hold stands, and its alert with it, while any member is still held.
@@ -9331,7 +9415,7 @@ fleet_migrate_repo() {
   fleet_migrate_plan "$keep" "$widen_ok"
   fleet_repo_locked "$CONFIG_DIR" fleet_migrate_apply "$keep" "$widen_ok" ||
     die "the migration of $CONFIG_DIR did not complete — see above"
-  fleet_repo_hold_lift
+  fleet_repo_hold_lift all
   [ -z "$MIG_KEPT" ] || echo "the next staging (the tick's wake, crew upgrade) gives each member a work registry of that one repository"
 }
 # fleet_migrate_plan KEEP WIDEN_OK — every check of a migration, before any
@@ -9423,6 +9507,17 @@ fleet_migrate_apply() { # KEEP WIDEN_OK
     mv -- "$CONFIG_DIR/$d" "$CONFIG_DIR/$d.pre-1014" || return 1
     echo "kept $CONFIG_DIR/$d as $d.pre-1014 — it is no longer read"
   done
+  # Every member owes a re-stage with the fleet's one repository, whatever
+  # its state: nothing puts it on duty before it is made (member_restage_gate).
+  if [ -n "$MIG_KEPT" ]; then
+    local name _rest n=0
+    while read -r name _rest; do
+      [ -n "$name" ] || continue
+      restage_owed "$name" || restage_owed_set "$name" owed
+      n=$((n + 1))
+    done < <(read_roster 2>/dev/null)
+    [ "$n" -eq 0 ] || echo "each of its $n member(s) is re-staged with $MIG_KEPT before it goes on duty again"
+  fi
 }
 # migrate_repo_journal KEPT DROPPED — one line in the registry journal the
 # floor keeps (floor/registry.py), so the move is attributable like any other
