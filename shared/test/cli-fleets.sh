@@ -470,6 +470,9 @@ t migrate-keeps-the-operators-finished-stop "stopped dan" "$(awk '{print $1, $3}
 # (#1028 r7 F8): its stopped and down members owe theirs until they start.
 t migrate-withholds-the-settled-alert-while-owed 0 "$(grep -c 'fleet mr: its repository is settled' "$TMP/alerts")"
 rm -rf "$FLEETS/mr/store/restage-owed"
+# (Each re-staged at the fleet's epoch: one with no record would owe again.)
+mkdir -p "$CREW_HOST_STATE_DIR/restage-epoch"
+while read -r b _; do echo "mr:$(cat "$FLEETS/mr/store/fleet-repo-epoch")" >"$CREW_HOST_STATE_DIR/restage-epoch/$b"; done < <(awk '!/^#/ && NF' "$FLEETS/mr/fleet.roster")
 capture --fleet mr tick
 t migrate-clears-the-alert-once-none-owes 1 "$(grep -c 'fleet mr: its repository is settled' "$TMP/alerts")"
 capture --fleet mr up --dry-run
@@ -789,8 +792,112 @@ mkdir -p "$FLEETS/kf/store/intent"; echo 3 >"$FLEETS/kf/store/fleet-repo-epoch"
 printf 'off-duty 2026-12-01T00:00:00Z dan\n' >"$FLEETS/kf/store/intent/k-2"; echo stopped >"$STATE/k-2.state"
 CF_EXEC_OK=1 CF_RIG_OK=1 CREW_HOST_CPUS=32 CREW_HOST_MEM_BYTES=$((64*1024*1024*1024)) CREW_HOST_MEM_AVAILABLE_BYTES=$((60*1024*1024*1024)) capture --fleet kf hire k-2
 t hire-records-the-epoch kf:3 "$(cat "$CREW_HOST_STATE_DIR/restage-epoch/k-2" 2>/dev/null)"
+# ...and off duty it keeps none (#1028 r9 2): its next hire stages it afresh.
+rm -f "$STATE/k-2.state"
+CF_EXEC_OK=1 CF_DOWN_RECORDS=1 capture --fleet kf unhire k-2
+t unhire-forgets-the-epoch "off-duty no" "$(awk '{print $1}' "$FLEETS/kf/store/intent/k-2") $([ -e "$CREW_HOST_STATE_DIR/restage-epoch/k-2" ] && echo yes || echo no)"
 echo stopped >"$STATE/k-2.state"; rm -f "$CREW_HOST_STATE_DIR/restage-epoch/k-2"
 rm -rf "$FLEETS/kf"
+# A migrate meets an on-duty member mid-run (#1028 r9 1): its crontab is
+# commented at once, so the run is its last on the old staging; the ticks
+# leave it to finish, and once it is idle the tick's lift re-stages it in
+# place, through the gate, its crontab live again.
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES p-1"
+capture init --fleet pb
+printf 'p-1 claude builder\n' >>"$FLEETS/pb/fleet.roster"
+printf 'o/p\n' >"$FLEETS/pb/repos.txt"
+rm -f "$STATE/p-1.state"; : >"$STATE/p-1.busy"; : >"$STATE/exec"
+CF_EXEC_OK=1 capture --fleet pb fleet migrate-repo
+t migrate-busy-member-crontab-commented "0 1 1 owed 0" "$RC $(grep -c -- '---PAUSE_SH---' "$STATE/exec" | sed 's/^[1-9][0-9]*$/1/') $(grep -c '^  p-1: a duty is running — it finishes, its crontab commented' <<<"$OUT") $(head -1 "$FLEETS/pb/store/restage-owed/p-1") $(grep -c registry-sync "$STATE/exec")"
+CF_EXEC_OK=1 capture --fleet pb tick
+t tick-busy-owed-waits-for-the-run "owed 0 1" "$(head -1 "$FLEETS/pb/store/restage-owed/p-1") $(grep -c registry-sync "$STATE/exec") $(grep -c '^  p-1: owes a re-stage — its crontab commented; re-staged once the run it is in ends$' <<<"$OUT")"
+rm -f "$STATE/p-1.busy"; : >"$STATE/exec"
+CF_EXEC_OK=1 capture --fleet pb tick
+t tick-idle-owed-restaged-in-place "no 1 1 pb:1" "$([ -e "$FLEETS/pb/store/restage-owed/p-1" ] && echo yes || echo no) $(grep -o 'registry-sync\|---RESUME_SH---' "$STATE/exec" | sed 's/---//g' | uniq | paste -sd' ' - | grep -c '^registry-sync RESUME_SH$') $(grep -c "^  p-1: re-staged with its fleet's repository — the re-stage it owed is done$" <<<"$OUT") $(cat "$CREW_HOST_STATE_DIR/restage-epoch/p-1")"
+rm -f "$CREW_HOST_STATE_DIR/restage-epoch/p-1"; echo stopped >"$STATE/p-1.state"
+rm -rf "$FLEETS/pb"
+# A paused member whose resume's re-stage fails but may pass (#1028 r9 4):
+# the pause is kept — not read as a lost freeze — its box down, and its next
+# resume says so and tries again.
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES q-1"
+capture init --fleet pq --repo o/q
+printf 'q-1 claude builder\n' >>"$FLEETS/pq/fleet.roster"
+mkdir -p "$FLEETS/pq/store/restage-owed" "$FLEETS/pq/store/intent"; echo 1 >"$FLEETS/pq/store/fleet-repo-epoch"; echo owed >"$FLEETS/pq/store/restage-owed/q-1"
+printf 'paused 2026-12-01T00:00:00Z dan\n' >"$FLEETS/pq/store/intent/q-1"; echo frozen >"$STATE/q-1.state"; echo fail >"$STATE/q-1.rs"
+export CF_DOWN_RECORDS=1
+CF_EXEC_OK=1 capture --fleet pq resume q-1
+CF_EXEC_OK=1 capture --fleet pq tick
+t paused-transient-keeps-the-pause "paused stopped 1" "$(awk '{print $1}' "$FLEETS/pq/store/intent/q-1") $(cat "$STATE/q-1.state") $(grep -c "^  q-1: paused, its box down: its re-stage with the fleet's repository failed this time (.*) — crew resume q-1 tries it again$" <<<"$OUT")"
+rm -f "$STATE/q-1.rs"
+CF_EXEC_OK=1 capture --fleet pq resume q-1
+t paused-transient-resume-retries "0 1 no no" "$RC $(grep -c '^  q-1: paused, and its box is down: its last re-stage with the fleet.s repository failed (.*); its session did not survive — starting it again, re-staged$' <<<"$OUT") $([ -e "$FLEETS/pq/store/intent/q-1" ] && echo yes || echo no) $([ -e "$FLEETS/pq/store/restage-owed/q-1" ] && echo yes || echo no)"
+# The tick takes down a paused box whose re-stage failed, once idle (r8 D).
+printf 'paused 2026-12-01T00:00:00Z dan\n' >"$FLEETS/pq/store/intent/q-1"; rm -f "$STATE/q-1.state"
+printf 'owed\nthe sync failed\n1\n%s\n' "$(date +%s)" >"$FLEETS/pq/store/restage-owed/q-1"
+: >"$STATE/calls"
+CF_EXEC_OK=1 capture --fleet pq tick
+t paused-failed-restage-taken-down-idle "1 1 paused" "$(grep -cx 'down q-1' "$STATE/calls" | sed 's/^[1-9][0-9]*$/1/') $(grep -c '^  q-1: paused, its re-stage failed — drained and stopped' <<<"$OUT") $(awk '{print $1}' "$FLEETS/pq/store/intent/q-1")"
+unset CF_DOWN_RECORDS
+rm -f "$CREW_HOST_STATE_DIR/restage-epoch/q-1"; echo stopped >"$STATE/q-1.state"
+rm -rf "$FLEETS/pq"
+# The may-pass alert is said once a day at most (#1028 r8 C): the third
+# failure in a row alerts, the fourth the same day does not, and one a day
+# later does again.
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES r-1"
+capture init --fleet ra --repo o/r
+printf 'r-1 claude builder\n' >>"$FLEETS/ra/fleet.roster"
+printf 'FLEET_FLOOR_ALERT_CHANNEL="%s"\n' "$TMP/alert.sh" >>"$FLEETS/ra/fleet.conf"
+mkdir -p "$FLEETS/ra/store/restage-owed"; echo 1 >"$FLEETS/ra/store/fleet-repo-epoch"
+printf 'owed\nthe sync failed\n2\n1\n' >"$FLEETS/ra/store/restage-owed/r-1"; echo fail >"$STATE/r-1.rs"
+cf_ra_alerts() { grep -c 'fleet ra: r-1 could not be re-staged' "$TMP/alerts"; }
+cf_ra_n=()
+for cf_i in 1 2 3; do
+  [ "$cf_i" -ne 3 ] || { mkdir -p "$FLEETS/ra/store/restage-alerted"; echo 1 >"$FLEETS/ra/store/restage-alerted/r-1"; }
+  rm -f "$STATE/r-1.state"
+  CF_EXEC_OK=1 CF_DOWN_RECORDS=1 capture --fleet ra restart r-1
+  cf_ra_n+=("$(cf_ra_alerts)")
+done
+t restage-alert-once-a-day "1 1 2" "${cf_ra_n[*]}"
+rm -f "$STATE/r-1.rs"; echo stopped >"$STATE/r-1.state"
+rm -rf "$FLEETS/ra"
+# A member that owes nothing, whose guest does not answer at its start, is
+# left as on main (#1028 r8 I): not taken down.
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES n-2"
+capture init --fleet nv --repo o/n
+printf 'n-2 claude triage\n' >>"$FLEETS/nv/fleet.roster"
+printf 'HOST_TICK_READY_S=1\n' >>"$FLEETS/nv/fleet.conf"
+mkdir -p "$FLEETS/nv/store/intent"; printf 'stopped 2026-12-01T00:00:00Z dan\n' >"$FLEETS/nv/store/intent/n-2"
+echo stopped >"$STATE/n-2.state"; : >"$STATE/calls"
+CF_DOWN_RECORDS=1 capture --fleet nv start n-2
+t start-unanswering-not-owed-left-up "1 0" "$(grep -c '^  n-2: started, but its guest did not answer within 1s$' <<<"$OUT") $(grep -cx 'down n-2' "$STATE/calls")"
+echo stopped >"$STATE/n-2.state"
+rm -rf "$FLEETS/nv"
+# A member moved in from a fleet that never migrated carries no record: on
+# a migrated fleet that owes a re-stage (#1028 r9 3a), marked by the tick so
+# the floor reads it too (3b); a fleet that never migrated owes nothing.
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES v-1"
+capture init --fleet vm --repo o/v
+printf 'v-1 claude triage\n' >>"$FLEETS/vm/fleet.roster"
+echo stopped >"$STATE/v-1.state"; rm -f "$CREW_HOST_STATE_DIR/restage-epoch/v-1"
+capture --fleet vm tick
+cf_vm_before="$([ -e "$FLEETS/vm/store/restage-owed/v-1" ] && echo yes || echo no)"
+mkdir -p "$FLEETS/vm/store"; echo 2 >"$FLEETS/vm/store/fleet-repo-epoch"
+capture --fleet vm tick
+t moved-in-without-a-record-owes "no owed" "$cf_vm_before $(head -1 "$FLEETS/vm/store/restage-owed/v-1" 2>/dev/null)"
+# ...as one whose record is older than the fleet's epoch.
+rm -rf "$FLEETS/vm/store/restage-owed"; mkdir -p "$CREW_HOST_STATE_DIR/restage-epoch"; echo vm:1 >"$CREW_HOST_STATE_DIR/restage-epoch/v-1"
+capture --fleet vm tick
+t older-record-owes owed "$(head -1 "$FLEETS/vm/store/restage-owed/v-1" 2>/dev/null)"
+rm -rf "$FLEETS/vm/store/restage-owed"; echo vm:2 >"$CREW_HOST_STATE_DIR/restage-epoch/v-1"
+capture --fleet vm tick
+t current-record-owes-nothing no "$([ -e "$FLEETS/vm/store/restage-owed/v-1" ] && echo yes || echo no)"
+# A corrupt epoch file is repaired by the next migrate-repo, even with
+# nothing to move (#1028 r9 2): above every epoch a record names.
+printf 'garbage\n' >"$FLEETS/vm/store/fleet-repo-epoch"
+capture --fleet vm fleet migrate-repo
+t migrate-repairs-a-corrupt-epoch "0 3 1" "$RC $(cat "$FLEETS/vm/store/fleet-repo-epoch") $(grep -c '^its repository epoch could not be read — rewritten as 3$' <<<"$OUT")"
+rm -f "$CREW_HOST_STATE_DIR/restage-epoch/v-1"
+rm -rf "$FLEETS/vm"
 # crew up whose owed member's guest does not answer takes it down again
 # (#1028 r7 F3), its debt kept for its next start.
 export CF_EXTRA_BOXES="$CF_EXTRA_BOXES n-1"

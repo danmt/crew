@@ -364,6 +364,8 @@ case "$cmd" in
       # `install.sh` — that appears in stage_engine's `test -f` too, and
       # counting both made a single install look like two.
       case "$script" in *'retired obsolete box-side engine source'*) printf 'install %s\n' "$name" >>"$calls" ;; esac
+      # Its crontab commented (shared/lib/host/pause.sh, #1014's gate).
+      case "$script" in *'---PAUSE_SH---'*) printf 'pause %s\n' "$name" >>"$calls" ;; esac
       # A hire carrying a credential pool names it on the install line (#761).
       case "$script" in
         *"--pool '"*) printf 'pool %s %s\n' "$name" "$(printf '%s' "$script" | sed -n "s/.*--pool '\([^']*\)'.*/\1/p" | head -1)" >>"$calls" ;;
@@ -2271,8 +2273,9 @@ rm -rf "$CONF/store/restage-owed" "$CONF/store/intent" "$HOSTSTATE/restage-epoch
 reset_case
 capture reset --cut alpha
 t restage-first-cut-writes-the-line 1 "$(grep -c '^CHECKPOINT_REPO_EPOCH=$' "$CONF/checkpoints/alpha.conf")"
-# An epoch that cannot be read fails closed (#1028 r8 G): a corrupt one, or
-# one gone while a record names it, makes a restore owe a re-stage.
+# An epoch file that cannot be read fails closed (#1028 r8 G): a restore
+# owes a re-stage. No file is a fleet that never migrated (r9 2), whatever a
+# record says.
 echo 1 >"$CONF/store/fleet-repo-epoch"
 reset_case
 arm alpha "$BOX_STAMP_VERSION"; printf 'CHECKPOINT_REPO_EPOCH=%s:1\n' "$CONF" >>"$CONF/checkpoints/alpha.conf"
@@ -2287,7 +2290,28 @@ rm -f "$CONF/store/fleet-repo-epoch"
 reset_case
 arm alpha "$BOX_STAMP_VERSION"; printf 'CHECKPOINT_REPO_EPOCH=%s:1\n' "$CONF" >>"$CONF/checkpoints/alpha.conf"
 capture reset alpha
-t restage-lost-epoch-owes "0 1" "$RC $(grep -c '^registry-sync alpha' "$STATE/calls")"
+t restage-no-epoch-file-owes-nothing "0 0" "$RC $(grep -c '^registry-sync alpha' "$STATE/calls")"
+# ...not even with a record of another member naming this fleet — one moved
+# away, or a fleet made again under the id — nor under a veto.
+printf '%s:2\n' "$CONF" >"$HOSTSTATE/restage-epoch/zz-moved-away"
+reset_case
+arm alpha "$BOX_STAMP_VERSION"
+capture reset alpha
+t restage-never-migrated-ignores-records "0 no" "$RC $([ -e "$(owed_file alpha)" ] && echo yes || echo no)"
+reset_case
+arm alpha "$BOX_STAMP_VERSION"
+RST_RESTAGE_VETO=alpha capture reset alpha
+t restage-never-migrated-veto-as-on-main "0 no 0" "$RC $([ -e "$(owed_file alpha)" ] && echo yes || echo no) $(grep -c 'held' <<<"$OUT")"
+rm -f "$HOSTSTATE/restage-epoch/zz-moved-away"
+# crew upgrade wakes an owed member (#1028 r8 K): its crontab is commented
+# while it is up, before the install and again after it — the install arms
+# it — and only the gate at its next start makes it live.
+echo 1 >"$CONF/store/fleet-repo-epoch"; mkdir -p "$CONF/store/restage-owed"; echo owed >"$(owed_file alpha)"
+reset_case
+echo stopped >"$STATE/state-alpha"
+capture upgrade alpha
+t upgrade-owed-crontab-commented-around-the-install "0 1 1" "$RC $(sed -n '/^start alpha$/,/^install alpha$/p' "$STATE/calls" | grep -c '^pause alpha$' | sed 's/^[1-9][0-9]*$/1/') $(sed -n '/^install alpha$/,$p' "$STATE/calls" | grep -c '^pause alpha$' | sed 's/^[1-9][0-9]*$/1/')"
+rm -f "$CONF/store/fleet-repo-epoch" "$(owed_file alpha)"
 # A restore that fails puts back the marker and the record it changed
 # (#1028 r8 H): the disk did not go back.
 echo 3 >"$CONF/store/fleet-repo-epoch"; printf '%s:3\n' "$CONF" >"$HOSTSTATE/restage-epoch/alpha"

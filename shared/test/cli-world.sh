@@ -127,8 +127,14 @@ capture fleet rm cw
 t fleet-rm-without-a-terminal-or-yes-is-2 2 "$RC"
 capture fleet rm cw --chair --yes
 t fleet-rm-chair-is-for-chairs 2 "$RC"
+# The epoch records naming it go with it (#1028 r9 2): a member moved away
+# left one; another fleet's stays.
+mkdir -p "$CREW_HOST_STATE_DIR/restage-epoch"
+echo cw:3 >"$CREW_HOST_STATE_DIR/restage-epoch/cw-moved"; echo other:3 >"$CREW_HOST_STATE_DIR/restage-epoch/cw-other"
 capture fleet rm cw --yes
 t fleet-rm-an-empty-fleet "0 no" "$RC $([ -e "$FLEETS/cw" ] && echo yes || echo no)"
+t fleet-rm-forgets-its-epoch-records "no yes" "$([ -e "$CREW_HOST_STATE_DIR/restage-epoch/cw-moved" ] && echo yes || echo no) $([ -e "$CREW_HOST_STATE_DIR/restage-epoch/cw-other" ] && echo yes || echo no)"
+rm -f "$CREW_HOST_STATE_DIR/restage-epoch/cw-other"
 t fleet-rm-is-logged 1 "$(grep -c 'fleet cw deleted by cli:' "$CREW_HOST_STATE_DIR/host-maintenance.log")"
 for c in planner sentinel; do
   mkdir -p "$FLEETS/$c"; cp "$ROOT"/examples/fleet.conf "$FLEETS/$c/"; printf '# chair\n' >"$FLEETS/$c/fleet.roster"

@@ -131,7 +131,10 @@ def _restage_owed(box):
     """`<config>/store/restage-owed/<box>` (cli/crew member_restage_gate,
     #1014): the member's fleet changed its repository and it has not been
     re-staged since. Only `crew start` (the floor's Start) re-stages before
-    duty, so the floor's own raw starts and resumes refuse it."""
+    duty, so the floor's own raw starts and resumes refuse it. A debt the CLI
+    derives from the epoch records (a member moved in, or one with an older
+    epoch, #1028 r9 3) is written as this marker by every host tick, so the
+    marker is the one answer both read."""
     return os.path.exists(os.path.join(CONFIG_DIR, "store", "restage-owed", box))
 
 

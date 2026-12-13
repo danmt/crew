@@ -661,9 +661,10 @@ RESTART_READY_POLL_S="${CREW_RESTART_READY_POLL_SECONDS:-2}"
 # ways.
 #
 # Under XDG_STATE_HOME because that is what it is: host-side runtime evidence,
-# not configuration. The explicit override exists for fixtures and for an
-# operator running two fleet definitions on one host, who wants two schedules
-# that do not share a lock.
+# not configuration. The explicit override exists for fixtures. Every fleet on
+# a host shares it: the epoch each member's staging took (#1014,
+# restage-epoch/) lives here so a member moved between fleets is known, and
+# two fleets given two state dirs would not see each other's records.
 # On a service host, the service's own data dir (#822).
 if [ "$SERVICE_ON" -eq 1 ]; then HOST_STATE_DIR="${CREW_HOST_STATE_DIR:-$CREW_DATA_DIR/state}"
 else HOST_STATE_DIR="${CREW_HOST_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/crew}"; fi
@@ -6120,17 +6121,23 @@ tick_restage() {
 # "failed" and the reason once a re-stage of it failed for good. Nothing puts
 # it on duty before member_restage_gate has re-staged it, strictly.
 restage_owed_file() { printf '%s/store/restage-owed/%s' "$CONFIG_DIR" "$1"; }
-# restage_owed MEMBER — owes a re-stage: its marker, or (#1028 r8 J) a record
-# of the epoch it took that names another fleet — a member moved here by a
-# roster edit — when this fleet has an epoch; that one is marked here.
+# restage_owed MEMBER — owes a re-stage: its marker, or, on a fleet that has
+# migrated (a readable epoch above 0), a record of the epoch it took that is
+# missing (a member moved in from a fleet that never migrated, #1028 r9 3a),
+# names another fleet (one moved here by a roster edit, r8 J) or is older
+# than the fleet's. That one is marked here, so the floor, which reads only
+# the marker, sees it too: the tick's lift asks this of every member, every
+# tick (#1028 r9 3b). A fleet that never migrated owes nothing but a marker.
 restage_owed() {
   [ ! -f "$(restage_owed_file "$1")" ] || return 0
   local rec fe
-  rec="$(restage_epoch_of "$1")"
-  [ -n "$rec" ] || return 1
-  [ "${rec%:*}" != "$(fleet_id_cached)" ] || return 1
   fe="$(fleet_repo_epoch)"
-  [ -n "$fe" ] || return 1
+  case "$fe" in ''|corrupt|0|*[!0-9]*) return 1 ;; esac
+  rec="$(restage_epoch_of "$1")"
+  fleet_id_warm
+  if [ -n "$rec" ] && [ "${rec%:*}" = "$FLEET_ID_CACHED" ]; then
+    case "${rec##*:}" in ''|*[!0-9]*) ;; *) [ "${rec##*:}" -lt "$fe" ] || return 1 ;; esac
+  fi
   restage_owed_set "$1" owed
 }
 # Its lines: owed|failed · the last failure's reason · may-pass failures in a
@@ -6151,6 +6158,9 @@ restage_owed_num() { # MEMBER LINE — a count on that line, or 0
   case "$n" in ''|*[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
 }
 restage_owed_fails() { restage_owed_num "$1" 3; }
+# restage_owed_tried MEMBER — a re-stage it owes has failed: held (failed),
+# or owed with may-pass failures counted.
+restage_owed_tried() { restage_owed_failed "$1" || { [ "$(restage_owed_state "$1")" = owed ] && [ "$(restage_owed_fails "$1")" -gt 0 ]; }; }
 restage_owed_clear() { rm -f "$(restage_owed_file "$1")" "$CONFIG_DIR/store/restage-alerted/$1"; }
 # May-pass failures in a row before the alert that says so; repeated at most
 # once a day while it lasts (#1028 r8 C).
@@ -6181,13 +6191,20 @@ restage_backoff() {
 # strict re-stage records "<fleet>:<epoch>" host-wide, so a record follows a
 # member moved to another fleet (restage_owed); a cut copies it into the
 # checkpoint (CHECKPOINT_REPO_EPOCH): a disk put back to a checkpoint of
-# another fleet, or older than the fleet's epoch, owes a re-stage. An epoch
-# that cannot be read — unreadable, not a count, or gone while a record or a
-# checkpoint names one — reads "corrupt", and a restore then owes (r8 G).
+# another fleet, or older than the fleet's epoch, owes a re-stage. A file
+# that is there but cannot be read as a count reads "corrupt", and a restore
+# then owes (r8 G); no file is a fleet that never migrated, whatever a record
+# says (r9 2). The next migrate-repo rewrites a corrupt one above every
+# epoch a record or a checkpoint of the fleet names (fleet_repo_epoch_bump).
 fleet_repo_epoch_file() { printf '%s/store/fleet-repo-epoch' "$CONFIG_DIR"; }
 restage_epoch_file() { printf '%s/restage-epoch/%s' "$HOST_STATE_DIR" "$1"; }
-fleet_id_cached() {
+# fleet_id_warm — FLEET_ID_CACHED set for this CONFIG_DIR. Called where it
+# is not inside $(…), so the cache outlives the call (#1028 r9 6).
+fleet_id_warm() {
   [ "${FLEET_ID_CACHED_FOR:-}" = "$CONFIG_DIR" ] || { FLEET_ID_CACHED="$(this_fleet_id)"; FLEET_ID_CACHED_FOR="$CONFIG_DIR"; }
+}
+fleet_id_cached() {
+  fleet_id_warm
   printf '%s\n' "$FLEET_ID_CACHED"
 }
 # fleet_repo_epoch_traces — the epochs this fleet's records and checkpoints
@@ -6208,9 +6225,9 @@ fleet_repo_epoch() {
   if [ -e "$f" ]; then
     v="$(head -1 "$f" 2>/dev/null)"
     case "$v" in ''|*[!0-9]*) echo corrupt ;; *) echo "$v" ;; esac
-    return 0
   fi
-  [ -z "$(fleet_repo_epoch_traces | head -1)" ] || echo corrupt
+  # No file: never migrated, whatever any record says (#1028 r9 2).
+  return 0
 }
 # fleet_repo_epoch_bump — above every epoch the fleet ever had, whatever the
 # file says now: monotonic across a lost or corrupt file.
@@ -6362,8 +6379,10 @@ member_restage_gate() { # MEMBER [operator]
     printf '%s\n' "$out"
     echo "  $name: started as it is, by the operator — it was not re-staged with its fleet's repository ($reason); the re-stage it owed is dropped"
     restage_owed_clear "$name"
-    rec="$(restage_epoch_of "$name")"
-    [ -z "$rec" ] || [ "${rec%:*}" = "$(fleet_id_cached)" ] || restage_epoch_set "$name" "$(fleet_id_cached):0"
+    # Taken as it is, as of the fleet's epoch now — or restage_owed would
+    # read it owed again at once (no record, another fleet's, older).
+    rec="$(fleet_repo_epoch)"
+    case "$rec" in ''|corrupt) ;; *) restage_epoch_set "$name" "$(fleet_id_cached):$rec" ;; esac
     [ "$(intent_of "$name")" != on-duty ] || bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1 || true
     return 0
   fi
@@ -6624,7 +6643,7 @@ tick_run() { # DRY_RUN
       case "$intent:$state" in
         paused:frozen) echo "  $name: paused since $(intent_line "$name" | awk '{print $2}') — left frozen" ;;
         paused:running)
-          if restage_owed_failed "$name"; then
+          if restage_owed_tried "$name"; then
             # Its resume's re-stage failed (#1028 r8 D): the pause is kept,
             # and the box goes down once its run ends.
             read -r pstate _ <<<"$(drain_probe "$name")"
@@ -6644,6 +6663,8 @@ tick_run() { # DRY_RUN
         paused:stopped)
           if restage_owed_failed "$name"; then
             echo "  $name: paused, its box down: its re-stage with the fleet's repository failed ($(restage_owed_reason "$name")) — fix that, then crew start $name"
+          elif restage_owed_tried "$name"; then
+            echo "  $name: paused, its box down: its re-stage with the fleet's repository failed this time ($(restage_owed_reason "$name")) — crew resume $name tries it again"
           else
             [ "$dry" -eq 1 ] || intent_set "$name" stopped
             echo "  $name: paused, but the box is $state — its frozen state did not survive (a host restart?); held as stopped"
@@ -6955,8 +6976,13 @@ tick_admit() {
   if ! tick_box_ready "$name" "$HOST_TICK_READY_S"; then
     echo "  $name: started, but its guest did not answer within ${HOST_TICK_READY_S}s — next tick"
     printf '%s %s\n' "$name" "$(( $(date +%s) - boot0 ))" >>"$run/boots"
-    # One that owes a re-stage is not left up unstaged (#1028 F3).
-    ! restage_owed "$name" || box down "$name" </dev/null >/dev/null 2>&1 || true
+    # One that owes a re-stage is not left up unstaged (#1028 F3), and the
+    # timeout counts toward its back-off (#1028 r9 6): not booted every tick.
+    if restage_owed "$name"; then
+      box down "$name" </dev/null >/dev/null 2>&1 || true
+      [ "$(restage_owed_state "$name")" != owed ] ||
+        restage_owed_set "$name" owed "its guest did not answer within ${HOST_TICK_READY_S}s" "$(( $(restage_owed_fails "$name") + 1 ))" "$(date +%s)"
+    fi
     return 1
   fi
   # Boot overhead (#946): from `box start` to a guest that answers.
@@ -7652,6 +7678,14 @@ cmd_resume() {
         # down, the pause kept. Said for what it is.
         echo "  $b: paused, and its box is down: its re-stage with the fleet's repository failed ($(restage_owed_reason "$b")) — fix that, then crew start $b"
         return 1
+      elif restage_owed_tried "$b"; then
+        # Its last resume's re-stage failed, but may pass (#1028 r9 4): the box
+        # went down, the pause kept. Said, and tried again — its session is
+        # gone with the box.
+        echo "  $b: paused, and its box is down: its last re-stage with the fleet's repository failed ($(restage_owed_reason "$b")); its session did not survive — starting it again, re-staged"
+        member_bring_up "$b" || { echo "  $b: still paused, its box down — crew resume $b tries again"; return 1; }
+        intent_clear "$b"
+        echo "  $b: on duty again — re-staged with its fleet's repository"
       else
         # The freeze is in the host's memory; a host restart drops it and the
         # box comes back stopped. Said, and held, rather than read as asleep.
@@ -7695,8 +7729,10 @@ unhire_finish() {
   fi
   member_stop_now "$b" || return 1
   intent_set "$b" off-duty "$wants_logout"
-  # Off duty, it owes no re-stage (#1014): hire stages it afresh.
+  # Off duty, it owes no re-stage (#1014): hire stages it afresh, and
+  # records the epoch it takes (#1028 r9 2).
   restage_owed_clear "$b"
+  restage_epoch_set "$b" ""
   echo "  $b: off duty — disarmed and stopped, the box kept; 'crew hire $b' puts it back"
 }
 
@@ -9446,8 +9482,27 @@ fleet_repo_hold_lift() { # [all]
     # A member the operator holds (stopped, paused, off duty) is theirs: its
     # start makes the re-stage, when they start it. One on duty is re-staged
     # here only by the migration; after it, by the gate at its next wake.
-    [ "$held" -eq 1 ] || { [ -n "$all" ] && [ "$(intent_of "$name")" = on-duty ]; } || continue
     running=0; [ "$(box_state "$name")" != running ] || running=1
+    if [ "$held" -eq 0 ] && [ -z "$all" ]; then
+      # On duty and up, owing a re-stage (#1028 r9 1): no run starts on its
+      # old staging — its crontab commented — and once its run ends it is
+      # re-staged in place, through the gate, which makes the crontab live
+      # again (a failure is the gate's: counted, backed off, or held).
+      if [ "$running" -eq 1 ] && [ "$(intent_of "$name")" = on-duty ]; then
+        bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
+        read -r pstate _ <<<"$(drain_probe "$name")"
+        if [ "$pstate" != idle ]; then
+          echo "  $name: owes a re-stage — its crontab commented; re-staged once the run it is in ends"
+          kept="$kept $name"
+        elif restage_backoff "$name" >/dev/null; then
+          kept="$kept $name"
+        else
+          member_restage_gate "$name" || kept="$kept $name"
+        fi
+      fi
+      continue
+    fi
+    [ "$held" -eq 1 ] || [ "$(intent_of "$name")" = on-duty ] || continue
     if [ "$running" -eq 1 ]; then
       # Up: re-staged now, strictly (a veto that LEFT UNCHANGED its
       # repos.txt, or a box with no registry-sync, fails), before its crontab
@@ -9457,7 +9512,12 @@ fleet_repo_hold_lift() { # [all]
       # run ends, by the next lift.
       read -r pstate _ <<<"$(drain_probe "$name")"
       if [ "$pstate" = busy ]; then
-        echo "  $name: a duty is running ($pstate) — re-staged once it ends"
+        # Its crontab commented now (#1028 r9 1), so the run it is in is its
+        # last on the old staging: held, it is re-staged by the lift once it
+        # ends; on duty, by its next wake's gate, or its admit's once the
+        # tick stops it idle.
+        bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
+        echo "  $name: a duty is running — it finishes, its crontab commented; re-staged once it ends"
         kept="$kept $name"
         continue
       fi
@@ -9875,6 +9935,13 @@ fleet_migrate_apply() { # KEEP WIDEN_OK
   # its state: nothing puts it on duty before it is made (member_restage_gate).
   # Only when something moved (#1028 r8 A): FLEET_REPO written, or repos.txt
   # or a scope set aside. A fleet already migrated is left as it is.
+  # An epoch file that cannot be read is rewritten above every epoch the
+  # fleet's records and checkpoints name (#1028 r9 2), even with nothing to
+  # move: restores then read it again as on a migrated fleet.
+  if [ "$(fleet_repo_epoch)" = corrupt ] && ! { [ -n "$MIG_KEPT" ] && { [ -z "$MIG_RAW" ] || [ -n "$MIG_MOVING" ]; }; }; then
+    fleet_repo_epoch_bump || return 1
+    echo "its repository epoch could not be read — rewritten as $(fleet_repo_epoch)"
+  fi
   if [ -n "$MIG_KEPT" ] && { [ -z "$MIG_RAW" ] || [ -n "$MIG_MOVING" ]; }; then
     local name _rest n=0
     fleet_repo_epoch_bump || return 1
@@ -9935,6 +10002,13 @@ fleet_rm() {
 fleet_rm_run() { # ID DIR
   rm -rf -- "$2" || { echo "fleet $1: $2 could not be deleted whole — what is left is listed by: ls $2"; return 1; }
   mirror_forget "$1"
+  # The epoch records that name it (#1028 r9 2): members moved away left
+  # theirs, and a fleet made again under the id starts from none.
+  local f
+  for f in "$HOST_STATE_DIR"/restage-epoch/*; do
+    [ -f "$f" ] || continue
+    case "$(head -1 "$f" 2>/dev/null)" in "$1":*) rm -f -- "$f" ;; esac
+  done
   host_job_log "fleet $1 deleted by cli:${USER:-?}"
   echo "fleet $1: deleted ($2) — its building comes down from the world's layout"
 }

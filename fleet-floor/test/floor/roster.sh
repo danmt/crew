@@ -70,8 +70,12 @@ rs-stopped    codex   triage  rs-working/armed
 EOF
 RS_PROSE_BEFORE="$(grep '^#\|^$' "$RS_ROSTER")"
 printf 'rs-working running working\nrs-idle running idle\nrs-stopped stopped idle\n' >"$TMP/roster-fixture.txt"
+# The epoch each member's staging took (#1014), host-wide: a member the save
+# removes leaves none of this fleet's behind (#1028 r9 2); a kept one keeps its.
+RS_HOSTSTATE="$RS_STATE/host"; mkdir -p "$RS_HOSTSTATE/restage-epoch"
+echo "$CREW_CONFIG_DIR:1" >"$RS_HOSTSTATE/restage-epoch/rs-stopped"; echo "$CREW_CONFIG_DIR:1" >"$RS_HOSTSTATE/restage-epoch/rs-working"
 FLOOR_FIXTURE="$TMP/roster-fixture.txt" FLOOR_STATE="$RS_STATE" \
-CREW_FLOOR_ROSTER="$RS_ROSTER" CREW_FLOOR_STORE="$TMP/roster-store.sqlite" \
+CREW_FLOOR_ROSTER="$RS_ROSTER" CREW_FLOOR_STORE="$TMP/roster-store.sqlite" CREW_HOST_STATE_DIR="$RS_HOSTSTATE" \
 CREW_FLOOR_PASS="$PASSWD" CREW_FLOOR_USER="$USER" CREW_FLOOR_PORT="$RS_PORT" \
 CREW_FLOOR_BIND=127.0.0.1 CREW_FLOOR_INTERVAL=2 CREW_FLOOR_PING_INTERVAL=0 \
 CREW_FLOOR_PROBE_TIMEOUT="${FLOOR_TEST_PROBE_TIMEOUT:-6}" \
@@ -124,6 +128,8 @@ t "roster-set: the deltas come back" "rs-new|rs-stopped|rs-idle" \
   "$(printf '%s\n' "$RS_SAVE" | sed '$d' | jqf "','.join(d['roster']['added'])+'|'+','.join(d['roster']['removed'])+'|'+','.join(d['roster']['changed'])" 2>/dev/null || true)"
 t "roster-set: the answer carries the new etag, so the editor can keep going" "$(rs_etag)" \
   "$(printf '%s\n' "$RS_SAVE" | sed '$d' | jqf "d['roster']['etag']" 2>/dev/null || true)"
+t "roster-set: a removed member's epoch record goes, a kept one's stays (#1014)" "no yes" \
+  "$([ -e "$RS_HOSTSTATE/restage-epoch/rs-stopped" ] && echo yes || echo no) $([ -e "$RS_HOSTSTATE/restage-epoch/rs-working" ] && echo yes || echo no)"
 t "roster-set: the write is journalled with its actor and state" 1 \
   "$(grep -c "^[0-9T:Z-]* roster set actor=$USER members=rs-working:claude:builder,rs-idle:codex:reviewer,triage,rs-new:grok:reviewer@rs-working/armed added=rs-new removed=rs-stopped changed=rs-idle$" "$RS_JOURNAL")"
 # The same roster saved again is no change, and says so.

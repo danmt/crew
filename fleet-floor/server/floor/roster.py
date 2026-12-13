@@ -500,6 +500,27 @@ def roster_set(members, actor="", etag=None):
         return None, e
 
 
+def _forget_restage_epochs(removed):
+    """A member taken off the roster leaves no record of the epoch its
+    staging took for this fleet (#1028 r9 2): `<state>/restage-epoch/<box>`,
+    "<fleet>:<epoch>", host-wide as cli/crew keeps it. One that names another
+    fleet is that fleet's, and kept."""
+    if not removed:
+        return
+    from floor.fleets import fleet_id_of
+    from floor.jobs import host_state_dir
+    fid = fleet_id_of(CONFIG_DIR) or CONFIG_DIR
+    for box in removed:
+        path = os.path.join(host_state_dir(), "restage-epoch", box)
+        try:
+            with open(path, encoding="utf-8") as f:
+                rec = f.readline().strip()
+            if rec.rpartition(":")[0] == fid:
+                os.remove(path)
+        except OSError:
+            pass
+
+
 def _roster_set_locked(members, actor="", etag=None):
     """Rewrite fleet.roster. Returns (result, error) with the registry writers'
     three outcomes: `(result, "")` landed and recorded; `(None, error)` refused
@@ -616,6 +637,7 @@ def _roster_set_locked(members, actor="", etag=None):
                                      "durable record of it exists — reconcile the journal by hand."
                                      % (ROSTER_JOURNAL, e, ROSTER))
         log(line.strip())
+        _forget_restage_epochs(removed)
         return {"path": ROSTER, "etag": roster_etag(), "members": clean, "added": added,
                 "removed": removed, "changed": changed, "recorded": recorded}, jerr
 
