@@ -228,6 +228,11 @@ case "$cmd" in
         echo restored ;;
       *'.wake-reason'*) echo "wake $name" >>"$DS/calls" ;;
       true) exit 0 ;;
+      # The re-stage a restored disk owes (#1014); rsfail: it fails. The
+      # hold that follows pauses the crontab first.
+      *'registry-sync.sh'*) echo "registry-sync $name" >>"$DS/calls"; [ ! -f "$DS/rsfail" ] || exit 1 ;;
+      'rm -rf ~/duty/.crew-seed-agents') exit 0 ;;
+      *'echo "paused $armed"'*) echo "pause $name" >>"$DS/calls" ;;
       *'flock -n "$lock" true'*) if [ -f "$DS/busy" ]; then echo "busy 30"; else echo "idle 0"; fi ;;
       *'echo "::logstart"'*) echo "drain $name" >>"$DS/calls"; [ -f "$DS/drainfail" ] && exit 1
         held=""
@@ -1374,11 +1379,40 @@ t sleep-restore-superseded-clears-the-mark 0 "$([ -e "$STATE/sleep/diverged/a-tr
 S="$(sentinel)"
 t sleep-restore-superseded-clears-the-finding 1 "$(grep -c '^cleared	warn	sleep-diverged:a-tri	' <<<"$S")"
 rm -rf "$STATE/sentinel"
+# Its checkpoint's staging came back with the disk (#1014): owed before the
+# restore, re-staged strictly by the bring-up, the debt cleared.
+t sleep-restore-superseded-restages-after-the-start 1 "$(awk '/^start a-tri/{s=NR} /^registry-sync a-tri/{r=NR} END{print (s && r && r > s) ? 1 : 0}' "$DS/calls")"
+t sleep-restore-superseded-restages-strictly 1 "$(grep -c "^  a-tri: re-staged with its fleet's repository — the re-stage it owed is done$" <<<"$OUT")"
+t sleep-restore-superseded-restage-debt-cleared 0 "$([ -e "$FLEETS/a/store/restage-owed/a-tri" ] && echo 1 || echo 0)"
 # ...and the set-aside copies are pruned after SLEEP_SUPERSEDED_KEEP_DAYS.
 mkdir -p "$STATE/sleep/superseded/old-1"; touch -d '40 days ago' "$STATE/sleep/superseded/old-1"
 capture tick
 t sleep-superseded-pruned-after-30-days 0 "$([ -e "$STATE/sleep/superseded/old-1" ] && echo 1 || echo 0)"
 t sleep-superseded-recovered-copy-pruned-in-time 0 "$([ -d "$SL_KEEP" ] && echo 1 || echo 0)"
+echo stopped >"$DS/a-tri.state"
+
+# The recovery through the re-stage gate (#1014): owed, and the strict
+# re-stage fails — held, marked failed, its crontab paused, its box down.
+sleep_fixture
+CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-hold --box a-tri
+date +%s | awk '{print $1 " idle 864000"}' >"$STATE/sleep/asleep/a-tri"
+touch "$DS/ransince"
+capture start a-tri
+rm -f "$DS/ransince"
+mkdir -p "$FLEETS/a/store/restage-owed"; printf 'owed\n' >"$FLEETS/a/store/restage-owed/a-tri"
+touch "$DS/rsfail"
+: >"$DS/calls"
+capture disk restore-superseded a-tri --yes
+t restage-superseded-failed-fails 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+t restage-superseded-failed-restored 1 "$(calls 'restore a-tri armed')"
+t restage-superseded-failed-marks-failed failed "$(head -1 "$FLEETS/a/store/restage-owed/a-tri" 2>/dev/null)"
+t restage-superseded-failed-pauses-after-the-sync 1 "$(awk '/^registry-sync a-tri/{r=NR} /^pause a-tri/{p=NR} END{print (r && p && p > r) ? 1 : 0}' "$DS/calls")"
+t restage-superseded-failed-box-down stopped "$(cat "$DS/a-tri.state")"
+t restage-superseded-failed-held-as-host "stopped host(#1014)" "$(awk '{print $1, $3}' "$FLEETS/a/store/intent/a-tri" 2>/dev/null)"
+t restage-superseded-failed-says-held 1 "$(grep -c "^  a-tri: held — it could not be re-staged with its fleet's repository" <<<"$OUT")"
+rm -f "$DS/rsfail" "$FLEETS/a/store/restage-owed/a-tri" "$FLEETS/a/store/intent/a-tri" "$STATE/sleep/asleep/a-tri"
+rm -rf "$STATE/sleep/superseded" "$STATE/sleep/diverged" "$STATE/sentinel"
+CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-release --box a-tri >/dev/null 2>&1
 echo stopped >"$DS/a-tri.state"
 
 # Starts that would not write its memory back refuse a sleeper: the floor's

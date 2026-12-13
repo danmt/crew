@@ -302,8 +302,11 @@ case "$cmd" in
     elif [[ "$script" == *'destination="$HOME/duty/'* ]]; then
       # The memory write-back rides bxput (#761): the archive arrives on
       # stdin and the remote script names its destination under ~/duty.
-      cat >"$state_dir/memory-$name.tar"
-      printf 'memory %s %s\n' "$name" "$(printf '%s' "$script" | sed -n 's|.*destination="\$HOME/duty/\([^"]*\)".*|\1|p' | head -1)" >>"$calls"
+      # The re-stage every reset owes (#1014) rides it too, after the memory:
+      # only the memory's archive is kept where the ledger fixtures read it.
+      dest="$(printf '%s' "$script" | sed -n 's|.*destination="\$HOME/duty/\([^"]*\)".*|\1|p' | head -1)"
+      if [ "$dest" = .memory-restore.tar ]; then cat >"$state_dir/memory-$name.tar"; else cat >/dev/null; fi
+      printf 'memory %s %s\n' "$name" "$dest" >>"$calls"
     elif [[ "$script" == *'tar -xf .memory-restore.tar'* ]]; then
       # ...and is unpacked under the duty lock; the box answers `restored`.
       printf 'memory-unpack %s\n' "$name" >>"$calls"
@@ -331,6 +334,11 @@ case "$cmd" in
         paused) echo "cron-arm 0 1" ;;
         *) exit 1 ;;
       esac
+    elif [[ "$script" == *'registry-sync.sh'* ]]; then
+      # The re-stage's registry sync (#1014): every reset owes one, made
+      # strictly once the restored box answers. RST_RESTAGE_FAIL: it fails.
+      printf 'registry-sync %s\n' "$name" >>"$calls"
+      [ "$name" != "${RST_RESTAGE_FAIL:-}" ] || exit 1
     elif [[ "$script" == *'crontab -l'* ]]; then
       # The pause/resume shells (shared/lib/host/pause.sh) are logged by name:
       # the restore of a paused box must pause the crontab again whatever the
@@ -397,6 +405,7 @@ run_crew() {
     RST_RESTORE_FAIL="${RST_RESTORE_FAIL:-}" RST_DOWN_FAIL="${RST_DOWN_FAIL:-}" \
     RST_STOP_NOT_TAKE="${RST_STOP_NOT_TAKE:-}" RST_START_FAIL="${RST_START_FAIL:-}" \
     RST_DEVICE_SET_FAIL="${RST_DEVICE_SET_FAIL:-}" \
+    RST_RESTAGE_FAIL="${RST_RESTAGE_FAIL:-}" \
     CREW_HOST_CPUS="${CREW_HOST_CPUS:-32}" CREW_HOST_MEM_BYTES="${CREW_HOST_MEM_BYTES:-137438953472}" \
     CREW_RESET_CUT_MAX_USED_PCT="${CREW_RESET_CUT_MAX_USED_PCT-80}" \
     CREW_DRAIN_POLL_SECONDS=0 CREW_RESTART_READY_POLL_SECONDS=0 \
@@ -2179,5 +2188,42 @@ capture restart alpha
 t disk-restart-of-a-stopped-box-at-critical-refuses 1 "$(grep -c 'REFUSED — the storage pool default is 95% used' <<<"$OUT")"
 t disk-restart-of-a-stopped-box-at-critical-starts-nothing 0 "$(calls_of 'start alpha')"
 rm -f "$SHIM/incus" "$STATE/pool"; rm -rf "$HOSTSTATE/disk"
+
+# --- every reset owes a re-stage (#1014) -------------------------------------
+# The restored disk carries whatever staging its checkpoint was cut with, so
+# a reset marks the member owed before the restore and the gate re-stages it
+# strictly once the box answers — owed beforehand or not.
+owed_file() { printf '%s/store/restage-owed/%s' "$CONF" "$1"; }
+reset_case
+rm -rf "$CONF/store/restage-owed" "$CONF/store/intent"
+arm alpha "$BOX_STAMP_VERSION"
+capture reset alpha
+t restage-reset-not-owed-still-restages 0 "$RC"
+t restage-reset-syncs-after-the-start 1 \
+  "$(awk '/^start alpha/{s=NR} /^registry-sync alpha/{r=NR} END{print (s && r && r>s) ? 1 : 0}' "$STATE/calls")"
+t restage-reset-clears-the-debt no "$([ -e "$(owed_file alpha)" ] && echo yes || echo no)"
+t restage-reset-says-it 1 "$(grep -c "^  alpha: re-staged with its fleet's repository — the re-stage it owed is done$" <<<"$OUT")"
+# Owed, and the strict re-stage fails: held — marked failed, crontab paused,
+# box down, intent stopped by the host — and the reset counts it failed.
+reset_case
+arm alpha "$BOX_STAMP_VERSION"
+mkdir -p "$CONF/store/restage-owed" && printf 'owed\n' >"$(owed_file alpha)"
+RST_RESTAGE_FAIL=alpha capture reset alpha
+t restage-reset-failed-fails 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+t restage-reset-failed-marks-failed failed "$(head -1 "$(owed_file alpha)")"
+t restage-reset-failed-pauses-after-the-sync 1 \
+  "$(awk '/^registry-sync alpha/{r=NR} /^pause alpha/{p=NR} END{print (r && p && p>r) ? 1 : 0}' "$STATE/calls")"
+t restage-reset-failed-box-down stopped "$(cat "$STATE/state-alpha")"
+t restage-reset-failed-holds-as-host "stopped host(#1014)" "$(awk '{print $1, $3}' "$CONF/store/intent/alpha" 2>/dev/null)"
+t restage-reset-failed-is-said 1 "$(grep -c "^  alpha: restored to armed (crew@$BOX_STAMP_VERSION), but held — it could not be re-staged with its fleet's repository (above)$" <<<"$OUT")"
+# --all (the host-scheduled reset): the members that ended up held are named.
+reset_case
+rm -f "$(owed_file alpha)" "$CONF/store/intent/alpha"
+arm alpha "$BOX_STAMP_VERSION"; arm beta "$BOX_STAMP_VERSION"
+RST_RESTAGE_FAIL=beta capture reset --all
+t restage-reset-all-names-the-held 1 "$(grep -c "^  held, not re-staged with the fleet's repository (#1014): beta$" <<<"$OUT")"
+t restage-reset-all-restages-the-rest no "$([ -e "$(owed_file alpha)" ] && echo yes || echo no)"
+t restage-reset-all-holds-the-failed failed "$(head -1 "$(owed_file beta)" 2>/dev/null)"
+rm -rf "$CONF/store/restage-owed" "$CONF/store/intent/alpha" "$CONF/store/intent/beta"
 
 suite_finish

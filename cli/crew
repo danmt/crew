@@ -5365,6 +5365,10 @@ restore_box() { # NAME
     fi
     return 1
   fi
+  # The restored disk carries whatever staging its checkpoint was cut with
+  # (#1014): every reset owes a re-stage, made strictly once the box answers
+  # (member_restage_gate below), before its duty runs.
+  restage_owed "$name" || restage_owed_set "$name" owed
   # --force because there is no terminal here to confirm on: `box restore` is
   # a confirm row and refuses outright without one.
   if ! box restore "$name" "$RESET_LABEL" --force </dev/null; then
@@ -5641,7 +5645,7 @@ reset_run() { # CUT FORCE_SECONDS FORCE_HOURS TARGET...
   local cut="$1" force_seconds="$2" force_hours="$3"; shift 3
   local -a reset_targets=("$@")
   local name
-  local done_n=0 skipped=0 failed=0 skipped_names="" failed_names=""
+  local done_n=0 skipped=0 failed=0 skipped_names="" failed_names="" held_names=""
   # THE REFUSAL/FAILURE SPLIT IS #589's AND IS NOT REOPENED HERE. A box the
   # version interlock refuses counts into `failed` and is listed under
   # `failed:`, which that issue's fixtures pin deliberately. D4 asks that a
@@ -5704,7 +5708,10 @@ reset_run() { # CUT FORCE_SECONDS FORCE_HOURS TARGET...
       else failed=$((failed + 1)); failed_names="${failed_names}${failed_names:+, }$name"; fi
     else
       if restore_box "$name"; then done_n=$((done_n + 1))
-      else failed=$((failed + 1)); failed_names="${failed_names}${failed_names:+, }$name"; fi
+      else
+        failed=$((failed + 1)); failed_names="${failed_names}${failed_names:+, }$name"
+        ! restage_owed_failed "$name" || held_names="${held_names}${held_names:+, }$name"
+      fi
     fi
   done
   echo
@@ -5715,6 +5722,7 @@ reset_run() { # CUT FORCE_SECONDS FORCE_HOURS TARGET...
   fi
   [ -z "$skipped_names" ] || echo "  skipped: $skipped_names"
   [ -z "$failed_names" ] || echo "  failed: $failed_names"
+  [ -z "$held_names" ] || echo "  held, not re-staged with the fleet's repository (#1014): $held_names"
   if [ "$failed" -ne 0 ]; then return "$EXIT_BOX_FAILED"; fi
   if [ "$skipped" -ne 0 ]; then return "$EXIT_SKIPPED_BUSY"; fi
 }
@@ -6977,6 +6985,9 @@ sleep_restore_superseded() {
   st="$(box_state "$name")"
   [ "$st" = stopped ] || { echo "  $name: REFUSED — its box is $st; crew stop $name first"; return 1; }
   sleep_lock "$name" 120 || { echo "  $name: REFUSED — a deep sleep or a start of it holds its lock; try again in a minute"; return 1; }
+  # Its checkpoint's staging comes back with the disk, as on a reset (#1014):
+  # the bring-up below re-stages it strictly, or holds it.
+  restage_owed "$name" || restage_owed_set "$name" owed
   if ! box restore "$name" "$RESET_LABEL" --force </dev/null >/dev/null 2>&1; then
     sleep_unlock
     echo "  $name: the restore to $RESET_LABEL did not take — nothing changed; still diverged"
