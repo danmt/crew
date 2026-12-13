@@ -1014,7 +1014,7 @@ asks z3; rm -f "$PSVC/credential.crew-host.digest"
 reset
 fx tick
 t layer-a-box-of-another-identity-is-never-woken "1 0 0" \
-  "$(grep -c '^  planner service: crew-host is not the box crew minted for the service (made again under its name, or its identity unreadable) — not woken; crew planner init --service --box <new-name> mints one$' <<<"$OUT") $(pwakes) $(cat "$STATE/exec.log" 2>/dev/null | grep -c ' stage planner host credential$')"
+  "$(grep -c '^  planner service: crew-host is not the box crew minted for the service (made again under its name, or its identity unreadable) — not woken; crew planner init --service --box <new-name> mints one$' <<<"$OUT") $(pwakes) $(touch "$STATE/exec.log"; grep -c ' stage planner host credential$' "$STATE/exec.log")"
 # ...nor started: the identity is checked before a stopped box is started.
 echo stopped >"$STATE/crew-host.state"
 reset
