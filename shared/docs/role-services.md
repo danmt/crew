@@ -394,7 +394,12 @@ a role that answers items one by one:
   still runs in the box (`pkill` as root, itself bounded), counts a failed
   wake, and records `service/timed-out`: said in the tick, `crew <role>
   service` and Needs you until a wake does its work or a person runs
-  `crew <role> service retry`.
+  `crew <role> service retry`. Only the host's own deadline counts as one,
+  judged by the time the wake took: the wake's own timeout (124, or 137
+  by its KILL) and an OOM kill (137) are an ordinary failed wake. A
+  `CREW_SVC_WAKE_MAX_S` that is no whole number, or under 960 s (the
+  wake's 900 s, its 10 s KILL grace and a margin), is said in the tick and
+  the default used.
   The roles pass in turn: the one whose last wake started longest ago goes
   first, so no role starves another.
 - **The box is checked each time.** Before a pass sends the login or wakes

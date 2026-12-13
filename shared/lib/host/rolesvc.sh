@@ -394,12 +394,34 @@ svc_awake() {
 # records it in service/timed-out: a failed wake, said in the tick, `crew
 # <role> service` and Needs you until a wake does its work or a person
 # clears it.
-SVC_WAKE_MAX_S="${CREW_SVC_WAKE_MAX_S:-1800}"
+#
+# Only the HOST's deadline is one: the wake's own timeout ends it 124 (or
+# 137 by its KILL), and the kernel's OOM killer gives 137 too — those are a
+# failed wake like any other. So the watcher decides by the time the wake
+# took (its own clock, at least SVC_WAKE_MAX_S) with timeout's rc, never by
+# the rc alone.
+#
+# SVC_WAKE_MAX_S must outlast the wake's own limit, its KILL grace and a
+# margin (SVC_WAKE_MIN_S: 900 + 10 + 50): a value that is no whole number,
+# or under that, is said in the tick and the default used (svc_wake_max).
+SVC_WAKE_MAX_DEFAULT=1800
+SVC_WAKE_MIN_S="${CREW_SVC_WAKE_MIN_S:-960}"   # the suite lowers it, to run a deadline in a second
+# svc_wake_max ROLE — sets SVC_WAKE_MAX_S from CREW_SVC_WAKE_MAX_S, checked; says
+# (stdout, the tick's) when the value was refused.
+svc_wake_max() {
+  local v="${CREW_SVC_WAKE_MAX_S:-}"
+  SVC_WAKE_MAX_S="$SVC_WAKE_MAX_DEFAULT"
+  [ -n "$v" ] || return 0
+  if [[ "$v" =~ ^[1-9][0-9]{0,6}$ ]] && [ "$v" -ge "$SVC_WAKE_MIN_S" ]; then SVC_WAKE_MAX_S="$v"; return 0; fi
+  echo "  $1 service: CREW_SVC_WAKE_MAX_S=${v:0:20} is not a whole number of seconds of at least $SVC_WAKE_MIN_S (the wake's own 900s, its 10s KILL grace and a margin) — the default ${SVC_WAKE_MAX_DEFAULT}s is used"
+}
 # shellcheck disable=SC2016  # expanded by the watcher's own bash
 SVC_WATCH='sd=$1; digest=$2; ledger=$3; max=$4; box=$5; user=$6; shift 6
+start=$(date +%s)
 timeout -k 30 "$max" "$@" >"$sd/last-wake.log" 2>&1 </dev/null
 rc=$?
-if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+took=$(( $(date +%s) - start ))
+if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$took" -ge "$max" ]; then
   echo "crew-service-wake-watch: the wake ran past its deadline (${max}s) and was ended (rc $rc); stopping what $user still runs in $box" >>"$sd/last-wake.log"
   timeout -k 5 60 box exec "$box" -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin pkill -KILL -u "$user" </dev/null >>"$sd/last-wake.log" 2>&1
   printf "%s %s %s\n" "$(date +%s)" "$max" "$box" >"$sd/timed-out"
@@ -689,6 +711,7 @@ svc_pass() {
       echo "  $role service: cannot write $sd/handing — not woken"; return 0
     fi
   fi
+  svc_wake_max "$role"
   SVC_WAKE_EXTRA=(); SVC_WAKE_NOTE=""
   "${role}svc_wake_extra"
   svc_wake_argv "$role" "$box" ${SVC_WAKE_EXTRA[@]+"${SVC_WAKE_EXTRA[@]}"}

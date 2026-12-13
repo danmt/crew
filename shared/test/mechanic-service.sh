@@ -87,6 +87,7 @@ case "$cmd" in
           for _ in $(seq 1 600); do [ -e "$MS_STATE/wake.release" ] && break; sleep 0.05; done
         fi
         echo "crew-service-wake: mechanic (host) on claude — rc ${MS_WAKE_RC:-0}"; exit "${MS_WAKE_RC:-0}" ;;
+      *" pkill -KILL -u "*) printf '%s\n' "exec $name -- $*" >>"$MS_STATE/exec.log" ;;
       *"/etc/passwd"*) echo claude ;;
       *) script="${*: -1}"
          case "$script" in *'$HOME/duty/conf/fleet.conf'*) cat >"$MS_STATE/conf.$name"; exit 0 ;; esac
@@ -913,22 +914,60 @@ t layer-a-wake-that-answered-all-clears-its-count-whatever-its-rc "1 0" \
 # (service/timed-out) until a person clears it.
 asks y2
 reset; rm -f "$STATE/wake.release"
-MS_WAKE_HOLD=1 CREW_SVC_WAKE_MAX_S=1 fx tick
+MS_WAKE_HOLD=1 CREW_SVC_WAKE_MIN_S=1 CREW_SVC_WAKE_MAX_S=1 fx tick
 wait_wake; wait_asleep_p
 t layer-a-wake-past-its-deadline-is-ended "1 1 1" \
   "$(grep -c '^crew-service-wake-watch: the wake ran past its deadline (1s) and was ended (rc 124); stopping what crew-svc-planner-host still runs in crew-host$' "$PSVC/last-wake.log") $(pfails) $(grep -cE '^[0-9]+ 1 crew-host$' "$PSVC/timed-out" 2>/dev/null)"
+t layer-...the-role-s-user-s-processes-stopped-as-root-in-its-box "1 1" \
+  "$(grep -c '^exec crew-host -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin pkill -KILL -u crew-svc-planner-host$' "$STATE/exec.log") $(grep -c ' pkill ' "$STATE/exec.log")"
 reset; CREW_PLANNER_WAKE_BACKOFF="0 0 0" fx tick; wait_asleep_p
 t layer-...said-in-the-tick 1 "$(grep -cE '^  planner service: a wake ran past its deadline \(1s\) in crew-host at [0-9T:-]+Z and was stopped — counted as a failed wake \(Needs you; crew planner service retry clears it\)$' <<<"$OUT")"
 fx planner service
 t layer-...and-the-status 1 "$(grep -c '^  a wake ran past its deadline (1s) in crew-host' <<<"$OUT")"
+# A wake that then answers all it was handed clears it, as it clears the count.
+accepted y2 >/dev/null
+reset; fx tick
+t layer-...a-wake-that-answered-all-clears-it "absent 0" "$([ -e "$PSVC/timed-out" ] && echo left || echo absent) $(pfails)"
+printf '%s 1 crew-host\n' "$(date +%s)" >"$PSVC/timed-out"
 fx planner service retry
 t layer-...a-retry-clears-it absent "$([ -e "$PSVC/timed-out" ] && echo left || echo absent)"
+
+# The wake's own timeout (124, or 137 by its KILL) and an OOM kill (137)
+# are a failed wake, never the host's deadline: no pkill, no timed-out.
+asks y4
+GOT=""
+for wrc in 124 137; do
+  reset; MS_WAKE_RC=$wrc fx tick; wait_wake; wait_asleep_p
+  GOT="$GOT $(grep -c 'ran past its deadline' "$PSVC/last-wake.log"):$([ -e "$PSVC/timed-out" ] && echo timed-out || echo -):$(grep -c ' pkill ' "$STATE/exec.log"):$(pfails)"
+  fx planner service retry
+done
+t layer-the-wake-s-own-timeout-is-no-host-deadline " 0:-:0:1 0:-:0:1" "$GOT"
+
+# CREW_SVC_WAKE_MAX_S is checked: no whole number, or under the wake's own
+# limit and a margin (960s), is said and the default 1800s used.
+GOT=""
+for v in abc 0 959 2000; do
+  reset; rm -f "$STATE/wake.release"
+  MS_WAKE_HOLD=1 CREW_SVC_WAKE_MAX_S=$v fx tick; wait_wake
+  GOT="$GOT $v:$(grep -c "^  planner service: CREW_SVC_WAKE_MAX_S=$v is not a whole number of seconds of at least 960 (the wake's own 900s, its 10s KILL grace and a margin) — the default 1800s is used$" <<<"$OUT"):$(tr '\0' ' ' <"/proc/$(cat "$PSVC/wake.pid")/cmdline" 2>/dev/null | grep -oE ' (1800|2000) crew-host crew-svc-planner-host ' | awk '{print $1}')"
+  touch "$STATE/wake.release"; wait_asleep_p; rm -f "$STATE/wake.release"
+  fx planner service retry
+done
+t layer-the-host-deadline-is-checked " abc:1:1800 0:1:1800 959:1:1800 2000:0:2000" "$GOT"
 
 # `service off` during the role's own wake leaves it running: init --service
 # then sees it (whatever the switch says) and neither reinstalls nor clears.
 asks y3; reset; rm -f "$STATE/wake.release" "$STATE"/root.*
 MS_WAKE_HOLD=1 fx tick; wait_wake
 fx planner service off
+# Another role sharing the box still sees that wake there (wake.box), though
+# the planner's switch no longer names the box.
+cp "$FLEETS/mechanic/fleet.conf" "$TMP/mech.conf.keep"
+printf 'MECHANIC_SERVICE_BOX=crew-host\n' >>"$FLEETS/mechanic/fleet.conf"
+reset; fx tick
+cp "$TMP/mech.conf.keep" "$FLEETS/mechanic/fleet.conf"
+t layer-a-wake-after-off-still-holds-its-box-for-another-role "0 1" \
+  "$(grep -c '^  planner service:' <<<"$OUT") $(grep -c "^  mechanic service: the planner service's wake is running in crew-host (one wake a box) — woken once it ends$" <<<"$OUT")"
 echo failed-before >"$PSVC/wake.failures"
 rm -f "$STATE"/root.*
 fx planner init --service
