@@ -6,6 +6,9 @@ removed on a feed that lands. A box's checkouts read only its replica while
 its fleet reads through the host (HOST_MIRROR=1) and never fall back to
 GitHub, so a box the host cannot feed waits — UNFED_TRIES failed feeds in a
 row is a finding that needs a human (`mirror-unfed:<box>`), in Needs you.
+So, at once, is `<copy>.overbudget/<box>` (`<epoch> <bytes sent> <cap>`):
+the box was sent all the bytes it may be sent of the copy in a day, and is
+not fed again until that passes or `crew mirror feed --force <box>`.
 
 Stdlib only, like the rest of the floor.
 """
@@ -19,11 +22,32 @@ UNFED_TRIES = 6
 
 def findings(state_dir, fleets, now=None):
     """[{kind, subject, fleet, severity, what, evidence, human}] for every
-    box of FLEETS ({id: dir}) left unfed UNFED_TRIES feeds in a row."""
+    box of FLEETS ({id: dir}) left unfed UNFED_TRIES feeds in a row, or past
+    its byte budget (one finding a box and repository, the budget's first)."""
     now = now or time.time()
     out = []
     for fleet in sorted(fleets):
         base = os.path.join(state_dir, "mirrors", fleet)
+        over = set()
+        for f in sorted(glob.glob(os.path.join(base, "*", "*.git.overbudget", "*"))):
+            try:
+                with open(f, encoding="utf-8") as fh:
+                    words = fh.read().split()
+                at, sent, cap = int(words[0]), int(words[1]), int(words[2])
+            except (OSError, ValueError, IndexError):
+                continue
+            box = os.path.basename(f)
+            copy = os.path.dirname(f)[:-len(".git.overbudget")]
+            repo = "%s/%s" % (os.path.basename(os.path.dirname(copy)), os.path.basename(copy))
+            over.add((box, repo))
+            out.append({"kind": "mirror-unfed", "subject": "%s/%s" % (box, repo), "fleet": fleet,
+                        "severity": "warn", "human": True,
+                        "what": "%s was sent %d bytes of %s in a day, all it may be (%d): the host stopped "
+                                "feeding it (a box that keeps asking for the repository again); its checkouts "
+                                "wait and never read GitHub — look at the box, then crew mirror feed --force %s" % (
+                                    box, sent, repo, cap, box),
+                        "evidence": {"box": box, "repo": repo, "reason": "bytes", "sent": sent, "cap": cap,
+                                     "since": at, "for_s": max(0, int(now - at))}})
         for f in sorted(glob.glob(os.path.join(base, "*", "*.git.unfed", "*"))):
             try:
                 with open(f, encoding="utf-8") as fh:
@@ -36,6 +60,8 @@ def findings(state_dir, fleets, now=None):
             box = os.path.basename(f)
             copy = os.path.dirname(f)[:-len(".git.unfed")]
             repo = "%s/%s" % (os.path.basename(os.path.dirname(copy)), os.path.basename(copy))
+            if (box, repo) in over:
+                continue
             out.append({"kind": "mirror-unfed", "subject": "%s/%s" % (box, repo), "fleet": fleet,
                         "severity": "warn", "human": True,
                         "what": "the host could not feed %s's replica of %s %d times in a row (since %s): its "
