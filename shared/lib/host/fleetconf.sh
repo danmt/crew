@@ -56,6 +56,9 @@ source "$CREW_ROOT/shared/lib/host/alert-notify.sh"
 #   enum     one of MIN's comma-separated words, or empty
 #   dest     the alert notifier's destination (checked against the notifier)
 #   repo     owner/repo — kept for FLEET_REPO (#1014), which joins as one line
+#   mem      a role service's memory limit (#1040): a share of the box's
+#            memory (1% to 100%), bytes (with K, M, G or T) or infinity
+#   mem?     the same, or empty (empty = the fleet's SVC_* value)
 # A key added here is writable; nothing else is.
 FLEETCONF_SCHEMA='
 FLEET_HUMAN                  login     -                -        human
@@ -75,6 +78,15 @@ SESSION_MEM_MAX_PCT_BUILDER  int       0                100      budgets
 SESSION_MEM_MAX_PCT_REVIEWER int       0                100      budgets
 VITALS_DISK_LOW_PCT          int?      1                100      budgets
 VITALS_MEMORY_LOW_PCT        int?      1                100      budgets
+SVC_MEMORY_HIGH              mem       -                -        services
+SVC_MEMORY_MAX               mem       -                -        services
+SVC_CPU_WEIGHT               int       1                10000    services
+MECHANIC_SVC_MEMORY_HIGH     mem?      -                -        services
+MECHANIC_SVC_MEMORY_MAX      mem?      -                -        services
+MECHANIC_SVC_CPU_WEIGHT      int?      1                10000    services
+SENTINEL_SVC_MEMORY_HIGH     mem?      -                -        services
+SENTINEL_SVC_MEMORY_MAX      mem?      -                -        services
+SENTINEL_SVC_CPU_WEIGHT      int?      1                10000    services
 '
 # The prefix of a member's deep-sleep key: sleep.<box>.
 FLEETCONF_SLEEP_PREFIX="sleep."
@@ -119,6 +131,9 @@ fleetconf_type_valid() {
     enum) [ -z "$v" ] || [[ ",$min," == *",$v,"* && "$v" =~ ^[a-z]+$ ]] ;;
     dest) [ -z "$v" ] || alert_dest_valid ntfy "$v" || alert_dest_valid webhook "$v" ;;
     repo) [[ "$v" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] ;;
+    mem|mem\?)
+      if [ -z "$v" ]; then [ "$type" = 'mem?' ]; return; fi
+      [[ "$v" =~ ^(([1-9][0-9]?|100)%|[1-9][0-9]{0,12}[KMGT]?|infinity)$ ]] ;;
     *) return 1 ;;
   esac
 }
@@ -164,6 +179,8 @@ fleetconf_hint() {
     enum) echo "one of ${min//,/, }" ;;
     dest) echo "an ntfy topic, or an https URL on a host in host.conf ALERT_WEBHOOK_HOSTS; a raw FLEET_FLOOR_ALERT_CHANNEL in fleet.conf wins" ;;
     repo) echo "owner/repo" ;;
+    mem) echo "a share of the box's memory like 60%, bytes like 2G, or infinity" ;;
+    mem\?) echo "a share of the box's memory like 60%, bytes like 2G, or infinity; empty for the fleet's ${1#*_}" ;;
   esac
 }
 

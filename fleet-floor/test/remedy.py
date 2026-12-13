@@ -694,6 +694,16 @@ try:
       (g.get("ref"), g.get("at"), g.get("actions"),
        "ran past its deadline (1800s) in crew-host and was stopped" in g.get("title", "")))
     os.remove(os.path.join(mdir, "service", "timed-out"))
+    # A wake killed for memory (#1040: systemd's Result=oom-kill) is its own
+    # item, with its own reason, Dismiss retrying it the same way.
+    with open(os.path.join(mdir, "service", "oom-killed"), "w") as f:
+        f.write("1765447200 60% crew-host\n")
+    g = queue.service_gave_up(mdir) or {}
+    t("needs-you-lists-a-wake-killed-for-memory", ("service-gave-up", "2025-12-11T10:00:00Z", ["dismiss"], True, True),
+      (g.get("ref"), g.get("at"), g.get("actions"),
+       "killed for memory (MemoryMax=60%) in crew-host" in g.get("title", ""),
+       "MECHANIC_SVC_MEMORY_MAX" in g.get("title", "")))
+    os.remove(os.path.join(mdir, "service", "oom-killed"))
     with open(os.path.join(mdir, "service", "gave-up"), "w") as f:
         f.write("5 2026-12-11T10:00:00Z\n")
     g = queue.service_gave_up(mdir) or {}

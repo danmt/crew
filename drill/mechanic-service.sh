@@ -37,6 +37,17 @@
 #    max RSS), disk (the service folder, the CLI binary, the guest's root),
 #    time to first action (the wake's start to its first outbox message), and
 #    the subscription usage the CLI reported (tokens, cost, turns).
+# 5. THE UNIT (#1040): what the host assumes of systemd and cannot check
+#    offline. The template is installed and readied by the tree's own root
+#    helper (install-unit, unit), then run with stand-in commands (one more
+#    drop-in swaps ExecStart=; no session is spent): systemd is PID 1 on
+#    cgroup v2; the drop-ins' limits read back (a percentage of the box's
+#    memory); the run is the role's user from env -i, an empty
+#    $CREW_SVC_WAKE_ARGS no argument; while it runs a start job is on record
+#    (Job=) and it is activating; a good run reads back inactive/success, a
+#    failed one keeps Result=exit-code and its status until the next start;
+#    TimeoutStartSec= ends the run's every process with Result=timeout; and
+#    MemoryMax= ends it with Result=oom-kill. --print-unit prints that script.
 #
 # Every check prints PASS or FAIL and every measure a MEASURE line; the exit
 # status is the count of FAILs. The output is what the #994 record quotes. The
@@ -57,7 +68,8 @@ while [ "$#" -gt 0 ]; do
     --keep) KEEP=1; shift ;;
     --print-inbox) PRINT=1; shift ;;
     --role) case "${2:-}" in mechanic|sentinel) ROLE="$2" ;; *) echo "mechanic-service drill: --role is mechanic or sentinel" >&2; exit 2 ;; esac; shift 2 ;;
-    -h|--help) sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --print-unit) PRINT=2; shift ;;
+    -h|--help) sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "mechanic-service drill: unknown argument '$1'" >&2; exit 2 ;;
   esac
 done
@@ -68,6 +80,7 @@ die2() { echo "mechanic-service drill: $*" >&2; exit 2; }
 # under this script's own set -u.
 inbox_script() {
   PAYLOAD="$(tar -C "$ROOT" -cz "shared/bin/crew-mcp-$ROLE.py" shared/bin/crew-service-wake.sh shared/lib/services.sh \
+    shared/bin/crew-service-root.sh shared/conf/systemd/crew-svc@.service \
     shared/conf/agents "shared/prompts/$ROLE-service.txt" | base64 -w0)"
   NOW="$(date -u +%Y-%m-%dT%H:%MZ)"
   DIAG="$(jq -cn --arg now "$NOW" '{home: "crew-drill/chairs", boxes: ["crew-drill-target"], diagnoses: [{number: 1,
@@ -127,6 +140,69 @@ grep -rlF -f "\$D/credential" "\$D/outbox" "\$D/run/last-wake.out" "\$D/run/last
 tail -5 "\$D/run/last-wake.err" 2>/dev/null | sed 's/^/ERR=/'
 EOF
 }
+# unit_script — what runs as root in the host box after the wake (its KEY=value
+# lines are read back): section 5, the unit, probed with stand-in runs.
+unit_script() {
+  printf 'ROLE=%s\n' "$ROLE"
+  cat <<'EOF'
+set -u
+H=/opt/crew-drill/shared/bin/crew-service-root.sh
+U="crew-svc@$ROLE.service"
+D="/etc/systemd/system/$U.d"
+echo "PID1=$(cat /proc/1/comm)"
+echo "CGROUP=$(stat -fc %T /sys/fs/cgroup)"
+"$H" install-unit >/dev/null 2>&1; echo "UNIT_INSTALL=$?"
+"$H" unit "$ROLE" host 50% 60% 100 1800 >/dev/null 2>&1; echo "UNIT_READY=$?"
+echo "UNIT_VERIFY=$(systemd-analyze verify "$U" 2>&1 | grep -v 'crew-service-wake.sh' | grep -c . || true)"
+echo "MEMTOTAL=$(awk '/^MemTotal:/ {print $2 * 1024}' /proc/meminfo)"
+echo "UNIT_LIMITS=$(systemctl show -p Type -p User -p MemoryHigh -p MemoryMax -p CPUWeight -p TimeoutStartUSec -p KillMode -p OOMPolicy "$U" | paste -sd' ')"
+# probe NAME — one run under the stand-in in $D/zz-drill.conf (stdin): its
+# state a second in, then once it has ended (bounded), then 5s later.
+probe() {
+  { echo '[Service]'; cat; } >"$D/zz-drill.conf"
+  systemctl daemon-reload; systemctl reset-failed "$U" 2>/dev/null
+  systemctl start --no-block "$U"; echo "PROBE_$1_START=$?"
+  sleep 1
+  echo "PROBE_$1_DURING=$(systemctl show -p ActiveState -p Job "$U" | paste -sd' ')"
+  for _ in $(seq 1 90); do
+    [ -z "$(systemctl show -p Job --value "$U")" ] && [ "$(systemctl show -p ActiveState --value "$U")" != activating ] && break
+    sleep 1
+  done
+  echo "PROBE_$1_AFTER=$(systemctl show -p LoadState -p ActiveState -p Job -p Result -p ExecMainStatus "$U" | paste -sd' ')"
+  echo "PROBE_$1_LEFT=$(pgrep -u "crew-svc-$ROLE-host" | grep -c . || true)"
+  sleep 5
+  echo "PROBE_$1_LATER=$(systemctl show -p ActiveState -p Result -p ExecMainStatus "$U" | paste -sd' ')"
+}
+# The template's own start (env -i, the role's user), the wake swapped for a
+# report: who it runs as, what environment it has, how many args it got
+# ($$ is systemd's escape for a $ the shell expands).
+probe OK <<'P'
+ExecStart=
+ExecStart=/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 /bin/sh -c 'sleep 3; echo "drill-who=$$(id -un) args=$$# env=$$(env | cut -d= -f1 | sort | paste -sd, -)"' drill $CREW_SVC_WAKE_ARGS
+P
+echo "PROBE_OK_SAID=$(journalctl -u "$U" -o cat --no-pager -n 20 | grep '^drill-who=' | tail -1)"
+probe EXIT <<'P'
+ExecStart=
+ExecStart=/bin/sh -c 'exit 3'
+P
+probe TIMEOUT <<'P'
+TimeoutStartSec=3
+ExecStart=
+ExecStart=/bin/sh -c 'sleep 120 & sleep 120'
+P
+probe OOM <<'P'
+MemoryHigh=infinity
+MemoryMax=64M
+MemorySwapMax=0
+ExecStart=
+ExecStart=/usr/bin/python3 -c 'b = [bytearray(16 << 20) for _ in range(64)]'
+P
+rm -f "$D/zz-drill.conf"; systemctl daemon-reload; systemctl reset-failed "$U" 2>/dev/null
+EOF
+}
+if [ "$PRINT" = 2 ]; then
+  unit_script; exit $?
+fi
 if [ "$PRINT" = 1 ]; then
   # Rendered only, nothing run: a stand-in token, never a real one.
   TOKEN=drill-print-only-not-a-token; inbox_script; exit $?
@@ -242,5 +318,38 @@ measure "after: disk (the host box's whole root)" "$(mib "$(val ROOT_USED)")"
 measure "after: time to first action" "$(jq -r 'if .first_action_s == null then "none" else "\(.first_action_s * 10 | round / 10) s" end' <<<"$LW" 2>/dev/null)"
 measure "after: wake wall time" "$(val WALL_S) s"
 measure "after: subscription usage" "${RES:-unreadable}"
+
+# 5. The unit (#1040).
+UOUT="$(unit_script | box root "$HB" 2>&1)"
+uval() { sed -n "s/^$1=//p" <<<"$UOUT" | tail -1; }
+has() { [[ " $(uval "$1") " == *" $2 "* ]]; }
+[ "$(uval PID1)" = systemd ] && [ "$(uval CGROUP)" = cgroup2fs ] && pass "the box runs systemd on cgroup v2" \
+  || fail "the box runs systemd on cgroup v2" "PID 1 $(uval PID1), /sys/fs/cgroup $(uval CGROUP)"
+[ "$(uval UNIT_INSTALL)" = 0 ] && [ "$(uval UNIT_READY)" = 0 ] && pass "crew-service-root.sh installs and readies crew-svc@$ROLE.service" \
+  || fail "crew-service-root.sh installs and readies crew-svc@$ROLE.service" "install-unit rc $(uval UNIT_INSTALL), unit rc $(uval UNIT_READY)"
+[ "$(uval UNIT_VERIFY)" = 0 ] && pass "systemd-analyze verify finds nothing in the unit" || fail "systemd-analyze verify finds nothing in the unit" "$(uval UNIT_VERIFY) line(s)"
+mt="$(uval MEMTOTAL)"; mh="$(sed -n 's/.*MemoryHigh=\([0-9]*\).*/\1/p' <<<"$(uval UNIT_LIMITS)")"; mm="$(sed -n 's/.*MemoryMax=\([0-9]*\).*/\1/p' <<<"$(uval UNIT_LIMITS)")"
+if [[ "$mt$mh$mm" =~ ^[0-9]+$ ]] && [ $((mh * 100 / mt)) -eq 50 ] && [ $((mm * 100 / mt)) -eq 60 ] \
+   && has UNIT_LIMITS CPUWeight=100 && has UNIT_LIMITS TimeoutStartUSec=30min && has UNIT_LIMITS Type=oneshot \
+   && has UNIT_LIMITS "User=crew-svc-$ROLE-host" && has UNIT_LIMITS KillMode=control-group && has UNIT_LIMITS OOMPolicy=stop; then
+  pass "the drop-ins' limits read back (50% and 60% of the box's memory, CPUWeight=100, a 30min deadline)"
+else
+  fail "the drop-ins' limits read back" "$(uval UNIT_LIMITS) (memory $mt)"
+fi
+[ "$(uval PROBE_OK_START)" = 0 ] && has PROBE_OK_DURING ActiveState=activating && [[ "$(uval PROBE_OK_DURING)" =~ Job=[0-9]+ ]] \
+  && pass "a run in flight is activating, with a start job on record" || fail "a run in flight is activating, with a start job on record" "$(uval PROBE_OK_DURING)"
+said="$(uval PROBE_OK_SAID)"
+[[ "$said" == "drill-who=crew-svc-$ROLE-host args=0 env="* ]] && [[ ",${said##*env=}," == *,LANG,*PATH,* ]] \
+  && ! grep -qE '(=|,)(HOME|USER|LOGNAME|SHELL|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID)(,|$)' <<<"$said" \
+  && pass "it runs as crew-svc-$ROLE-host from env -i, an empty CREW_SVC_WAKE_ARGS no argument" \
+  || fail "it runs as crew-svc-$ROLE-host from env -i, an empty CREW_SVC_WAKE_ARGS no argument" "$(uval PROBE_OK_SAID)"
+has PROBE_OK_AFTER ActiveState=inactive && has PROBE_OK_AFTER Result=success && has PROBE_OK_LATER Result=success \
+  && pass "a good run reads back inactive, Result=success (collected or not)" || fail "a good run reads back inactive, Result=success" "$(uval PROBE_OK_AFTER) / $(uval PROBE_OK_LATER)"
+has PROBE_EXIT_AFTER Result=exit-code && has PROBE_EXIT_AFTER ExecMainStatus=3 && has PROBE_EXIT_LATER ActiveState=failed && has PROBE_EXIT_LATER ExecMainStatus=3 \
+  && pass "a failed run keeps Result=exit-code and its status" || fail "a failed run keeps Result=exit-code and its status" "$(uval PROBE_EXIT_AFTER) / $(uval PROBE_EXIT_LATER)"
+has PROBE_TIMEOUT_AFTER Result=timeout && [ "$(uval PROBE_TIMEOUT_LEFT)" = 0 ] \
+  && pass "TimeoutStartSec= ends the run, every process of it: Result=timeout" || fail "TimeoutStartSec= ends the run, every process of it: Result=timeout" "$(uval PROBE_TIMEOUT_AFTER), $(uval PROBE_TIMEOUT_LEFT) process(es) left"
+has PROBE_OOM_AFTER Result=oom-kill \
+  && pass "MemoryMax= ends the run: Result=oom-kill" || fail "MemoryMax= ends the run: Result=oom-kill" "$(uval PROBE_OOM_AFTER)"
 echo "mechanic-service drill ($ROLE): $FAILS failure(s)"
 exit "$FAILS"

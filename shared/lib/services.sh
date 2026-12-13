@@ -164,3 +164,37 @@ service_stage_file() {
     rm -f "$tmp"; return 1
   fi
 }
+
+# THE UNIT (#1040). A role's runs are one systemd unit in its box, the
+# template crew-svc@.service (shared/conf/systemd) instanced by role; the host
+# readies each run with the instance's two drop-ins (crew-service-root.sh
+# unit), rendered here — a file systemd reads as root, so every value is
+# checked against a narrow alphabet first.
+#
+# service_unit_limits MEMORYHIGH MEMORYMAX CPUWEIGHT DEADLINE — limits.conf on
+# stdout: memory a percentage (1-100%), bytes (K, M, G, T) or infinity; the
+# weight 1 to 10000; the deadline (TimeoutStartSec=: a oneshot's run is its
+# start) whole seconds. 2, said, when a value is not one it takes.
+service_unit_limits() {
+  local m
+  for m in "$1" "$2"; do
+    [[ "$m" =~ ^(([1-9][0-9]?|100)%|[1-9][0-9]{0,12}[KMGT]?|infinity)$ ]] \
+      || { echo "services: '$m' is not a memory limit (a percentage, bytes with K, M, G or T, or infinity)" >&2; return 2; }
+  done
+  { [[ "$3" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$3" -le 10000 ]; } || { echo "services: '$3' is not a CPU weight (1 to 10000)" >&2; return 2; }
+  [[ "$4" =~ ^[1-9][0-9]{0,6}$ ]] || { echo "services: '$4' is not a deadline in whole seconds" >&2; return 2; }
+  printf '%s\n' "# crew-service-root.sh unit (#1040): this role's limits and its deadline, the host's settings." \
+    "[Service]" "MemoryHigh=$1" "MemoryMax=$2" "CPUWeight=$3" "TimeoutStartSec=$4"
+}
+
+# service_unit_wake ARGS... — wake.conf on stdout: the wake's own arguments,
+# each letters, digits and ._:- only, as CREW_SVC_WAKE_ARGS (the template's
+# ExecStart= splits it into words). 2, said, otherwise.
+service_unit_wake() {
+  local a
+  for a in "$@"; do
+    [[ "$a" =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || { echo "services: '$a' is not a wake argument (letters, digits and ._:- only)" >&2; return 2; }
+  done
+  printf '%s\n' "# crew-service-root.sh unit (#1040): the wake's own arguments." \
+    "[Service]" "Environment=\"CREW_SVC_WAKE_ARGS=$*\""
+}

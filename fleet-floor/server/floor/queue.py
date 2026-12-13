@@ -100,13 +100,14 @@ SERVICE_ROLES = {"mechanic": ("diagnoses", "service-gave-up"),
 
 def service_gave_up(mdir, role="mechanic"):
     """A role service's give-up (#994), as a Needs you item, or None.
-    Short of a give-up, a wake the host stopped at its deadline (a wedged box,
-    service/timed-out) is the item: Dismiss retries it the same way."""
+    Short of a give-up, a wake stopped at its deadline (a wedged box,
+    service/timed-out), else one killed for memory (service/oom-killed,
+    #1040), is the item: Dismiss retries it the same way."""
     try:
         with open(os.path.join(mdir, "service", "gave-up"), encoding="utf-8") as f:
             words = f.read().split()
     except OSError:
-        return service_blocked(mdir, role) or service_timed_out(mdir, role)
+        return service_blocked(mdir, role) or service_timed_out(mdir, role) or service_oom_killed(mdir, role)
     n = words[0] if words and words[0].isdigit() else "?"
     at = words[1] if len(words) > 1 else ""
     what, ref = SERVICE_ROLES[role]
@@ -151,6 +152,25 @@ def service_timed_out(mdir, role="mechanic"):
             "title": "a %s service wake ran past its deadline (%ss) in %s and was stopped — its box may be "
                      "wedged; counted as a failed wake. Dismiss tries again (crew %s service retry; its "
                      "output: service/last-wake.log)" % (role, max_s, box, role),
+            "url": "", "at": at, "actions": ["dismiss"]}
+
+
+def service_oom_killed(mdir, role="mechanic"):
+    """A role service's last wake killed for memory (#1040: its unit's
+    MemoryMax, systemd's Result=oom-kill; rolesvc.sh svc_settle), as a Needs
+    you item, or None."""
+    try:
+        with open(os.path.join(mdir, "service", "oom-killed"), encoding="utf-8") as f:
+            words = f.read().split()
+    except OSError:
+        return None
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(words[0]))) if words and words[0].isdigit() else ""
+    limit = words[1] if len(words) > 1 else "?"
+    box = words[2] if len(words) > 2 else "its box"
+    return {"source": role, "kind": "service", "ref": SERVICE_ROLES[role][1], "repo": "",
+            "title": "a %s service wake was killed for memory (MemoryMax=%s) in %s — counted as a failed wake; "
+                     "%s_SVC_MEMORY_MAX (crew config) raises the limit. Dismiss tries again (crew %s service "
+                     "retry; its output: service/last-wake.log)" % (role, limit, box, role.upper(), role),
             "url": "", "at": at, "actions": ["dismiss"]}
 
 

@@ -38,10 +38,15 @@ FLEETS="$CREW_DATA_DIR/fleets"
 SECRET='sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789'
 
 # box: a box's state is <box>.state (stopped when absent; <box>.absent: no
-# such box). exec: one line per call in exec.log (argv joined by spaces), its
-# stdin in stdin.<n>; a wake records wake.argv, then, under MS_WAKE_HOLD,
-# waits for wake.release (a wake in flight for as long as the suite says),
-# and ends MS_WAKE_RC (0). A running box's staged fleet.conf lands in
+# such box). exec: one line per call in exec.log (argv joined by spaces), a
+# root helper call's stdin in stdin.<its line>. The service box's systemd and
+# the helper's unit step are shared/test/data/svc-unit/box-systemd.sh's
+# (#1040): a run started records wake.argv (and a `unit <box> -- User=…
+# ExecStart…` line in exec.log, as the installed template and its drop-in
+# run it); under MS_WAKE_HOLD it stays activating until wake.release (a wake
+# in flight for as long as the suite says); it ends MS_WAKE_RC (0: success,
+# else Result=exit-code with that status), or SU_RESULT/SU_STATUS. `box root`
+# with the install installs the template there. A running box's staged fleet.conf lands in
 # conf.<box>; MS_BUSY: a duty holds its lock. info's created_at is
 # <box>.created (a box `new` makes gets a fresh one). root:
 # each script in root.<n>.sh, answered "crew-install: ok" for the install
@@ -49,6 +54,8 @@ SECRET='sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789'
 cat >"$SHIM/box" <<'EOF'
 #!/usr/bin/env bash
 set -u
+# shellcheck source=shared/test/data/svc-unit/box-systemd.sh
+. "$SU_HELPER"
 cmd="${1:-}"; shift || true
 state_of() { if [ -e "$MS_STATE/$1.absent" ]; then echo absent; else cat "$MS_STATE/$1.state" 2>/dev/null || echo stopped; fi; }
 count() { local n; n="$(cat "$MS_STATE/$1.n" 2>/dev/null || echo 0)"; n=$((n + 1)); echo "$n" >"$MS_STATE/$1.n"; echo "$n"; }
@@ -71,6 +78,7 @@ case "$cmd" in
     n="$(count root)"; cat >"$MS_STATE/root.$n.sh"
     if grep -q 'crew-service-root.sh provision' "$MS_STATE/root.$n.sh"; then
       [ -z "${MS_INSTALL_FAIL:-}" ] || { echo "crew-install: /usr/local is not root's alone — nothing installed"; exit 1; }
+      ! grep -q 'crew-service-root.sh install-unit$' "$MS_STATE/root.$n.sh" || su_install "$1"
       echo "crew-install: ok 9.9.9 — /opt/crew, /usr/local/bin/claude, crew-svc-mechanic-host"
     fi ;;
   exec)
@@ -78,16 +86,19 @@ case "$cmd" in
     name="$1"; shift; [ "${1:-}" = -- ] && shift
     [ "$(state_of "$name")" = running ] || exit 1
     case "$*" in
-      *crew-service-root.sh*)
-        n="$(count exec)"; printf '%s\n' "exec $name -- $*" >>"$MS_STATE/exec.log"; cat >"$MS_STATE/stdin.$n"
-        case "$*" in *" stage "*) [ -z "${MS_STAGE_FAIL:-}" ] || exit 1 ;; esac ;;
-      *crew-service-wake.sh*)
-        printf '%s\n' "exec $name -- $*" >>"$MS_STATE/exec.log"; printf '%s\n' "exec $name -- $*" >"$MS_STATE/wake.argv"
-        if [ -n "${MS_WAKE_HOLD:-}" ]; then
-          for _ in $(seq 1 600); do [ -e "$MS_STATE/wake.release" ] && break; sleep 0.05; done
+      *"crew-service-root.sh unit "*|*" systemctl "*|*" journalctl "*)
+        printf '%s\n' "exec $name -- $*" >>"$MS_STATE/exec.log"
+        [ "${MS_WAKE_RC:-0}" = 0 ] || export SU_RESULT="${SU_RESULT:-exit-code}" SU_STATUS="${SU_STATUS:-$MS_WAKE_RC}"
+        [ -z "${MS_WAKE_HOLD:-}" ] || export SU_HOLD=1
+        su_exec "$name" "$@"; rc=$?
+        if [ "$rc" -eq 0 ] && [[ "$*" == *" systemctl start "* ]]; then
+          l="unit $name -- $(tail -1 "$(su_dir "$name")/starts" | cut -d' ' -f2-)"
+          printf '%s\n' "$l" >>"$MS_STATE/exec.log"; printf '%s\n' "$l" >"$MS_STATE/wake.argv"
         fi
-        echo "crew-service-wake: mechanic (host) on claude — rc ${MS_WAKE_RC:-0}"; exit "${MS_WAKE_RC:-0}" ;;
-      *" pkill -KILL -u "*) printf '%s\n' "exec $name -- $*" >>"$MS_STATE/exec.log" ;;
+        exit "$rc" ;;
+      *crew-service-root.sh*)
+        printf '%s\n' "exec $name -- $*" >>"$MS_STATE/exec.log"; cat >"$MS_STATE/stdin.$(wc -l <"$MS_STATE/exec.log")"
+        case "$*" in *" stage "*) [ -z "${MS_STAGE_FAIL:-}" ] || exit 1 ;; esac ;;
       *"/etc/passwd"*) echo claude ;;
       *) script="${*: -1}"
          case "$script" in *'$HOME/duty/conf/fleet.conf'*) cat >"$MS_STATE/conf.$name"; exit 0 ;; esac
@@ -123,18 +134,6 @@ case "$*" in
 esac
 EOF
 chmod +x "$SHIM/gh"
-# systemctl: the tick's unit, KillMode=process unless MS_KILLMODE says
-# otherwise; MS_UNIT=absent: no such unit (no crew service on this host).
-cat >"$SHIM/systemctl" <<'EOF'
-#!/usr/bin/env bash
-case "$*" in
-  "show -p LoadState -p KillMode crew-tick.service")
-    if [ "${MS_UNIT:-}" = absent ]; then printf 'KillMode=control-group\nLoadState=not-found\n'
-    else printf 'KillMode=%s\nLoadState=loaded\n' "${MS_KILLMODE:-process}"; fi ;;
-  *) exit 1 ;;
-esac
-EOF
-chmod +x "$SHIM/systemctl"
 # flock: the real one; MS_RACE=FILE: the failures lock's first taker removes
 # FILE first (a retry that held the lock just before). MS_FLOCK_FAIL: the
 # failures lock is never had (another holder past the wait).
@@ -147,19 +146,27 @@ fi
 exec /usr/bin/flock "$@"
 EOF
 chmod +x "$SHIM/flock"
-export CREW_SYSTEMCTL="$SHIM/systemctl"
+export SU_HELPER="$ROOT/shared/test/data/svc-unit/box-systemd.sh" SU_STATE="$STATE" SU_TREE="$ROOT"
 export PATH="$SHIM:$PATH"
 capture() { OUT="$(bash "$CLI" "$@" 2>&1)"; RC=$?; [ -z "${MS_DEBUG:-}" ] || printf '### crew %s (rc %s)\n%s\n' "$*" "$RC" "$OUT" >>"$MS_DEBUG"; }
 calls() { grep -c "^$1" "$STATE/calls" 2>/dev/null || true; }
 stage_calls() { grep -c " stage mechanic host $1\$" "$STATE/exec.log" 2>/dev/null || true; }
 # stdin_of FILE — what the last `stage … FILE` call was handed.
 stdin_of() { local n; n="$(grep -n "crew-service-root.sh" "$STATE/exec.log" | grep " stage mechanic host $1\$" | tail -1 | cut -d: -f1)"; [ -n "$n" ] && cat "$STATE/stdin.$n"; }
-# The wake's start, and its end: the watcher the host recorded in wake.pid
-# (before its tick returned) gone — so its rc and woken.digest are written.
-# Each waits for the event itself, bounded; none sleeps a guess.
-wait_wake() { local _i; for _i in $(seq 1 600); do [ -s "$STATE/wake.argv" ] && return 0; sleep 0.05; done; return 1; }
-wait_asleep() { local _i pid; pid="$(cat "$SVC/wake.pid" 2>/dev/null)"; [ -n "$pid" ] || return 0
-  for _i in $(seq 1 600); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.05; done; return 1; }
+# The wake's start, and its end. A run is started in the box's systemd before
+# the tick returns (wake.argv); how it ended is recorded by the next pass's
+# first step (svc_settle), which `settle ROLE` runs alone — so the suite reads
+# its rc and woken.digest before the tick that follows it. A held run
+# (MS_WAKE_HOLD) is still activating, and settles nothing.
+wait_wake() { [ -s "$STATE/wake.argv" ]; }
+settle() {
+  CREW_ROOT="$ROOT" bash -c '
+    fleets_dir() { printf "%s\n" "$1"; }
+    source "$CREW_ROOT/shared/lib/host/rolesvc.sh"; source "$CREW_ROOT/shared/lib/host/mechsvc.sh"
+    source "$CREW_ROOT/shared/lib/host/sentsvc.sh"; [ -z "$3" ] || source "$3"
+    svc_role "$2" && svc_settle "$2" "$1/$2/service"' _ "$FLEETS" "$1" "${2:-}" >/dev/null 2>&1
+}
+wait_asleep() { settle mechanic; }
 diags() { printf '%s\n' "$1" >"$STATE/diags.json"; }
 reset() { rm -f "$STATE/exec.log" "$STATE"/stdin.* "$STATE/exec.n" "$STATE/wake.argv" "$STATE/calls"; : >"$STATE/calls"; }
 SVC="$FLEETS/mechanic/service"
@@ -190,6 +197,17 @@ printf 'MECHANIC_SERVICE_BOX=crew-host\n' >>"$FLEETS/mechanic/fleet.conf"
 # crew minted crew-host for the service (a record from before identities:
 # trusted once, it takes the box's) — the tick wakes only such a box.
 ( umask 077; mkdir -p "$SVC" ) && echo crew-host >"$SVC/minted"
+# A host set up before #1040: no unit in the box, and none on the host's
+# record. Not woken, said with what to run, and nothing run in the box; the
+# mechanic box answers meanwhile (the whole of that: the no-unit block below).
+reset
+capture tick
+t nounit-not-woken 1 "$(grep -c '^  mechanic service: NOT WOKEN — the mechanic service in crew-host has no systemd unit yet (it was set up before #1040) — re-run: crew mechanic init --service; the mechanic box answers meanwhile$' <<<"$OUT")"
+t nounit-nothing-run-in-the-box 0 "$(grep -c . "$STATE/exec.log" 2>/dev/null || echo 0)"
+rm -rf "$CREW_HOST_STATE_DIR/sched" "$FLEETS"/*/store/wake; echo stopped >"$STATE/mech-1.state"
+# init installed it (#1040): the template in the box, and the host's record.
+install_unit() { bash -c '. "$1"; su_install crew-host' _ "$SU_HELPER"; echo 9.9.9 >"$SVC/unit.crew-host"; }
+install_unit
 printf '%s' "$SECRET" | bash "$CLI" --fleet mechanic creds add agent mechlogin claude >/dev/null 2>&1
 bash "$CLI" --fleet mechanic creds assign mech-1 agent:mechlogin >/dev/null 2>&1
 reset
@@ -209,10 +227,25 @@ t on-staged-through-the-root-helper-from-env-i 1 \
   "$(grep -c '^exec crew-host -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /opt/crew/shared/bin/crew-service-root.sh stage mechanic host diagnoses.json$' "$STATE/exec.log")"
 t on-the-login-goes-on-stdin "$SECRET" "$(stdin_of credential)"
 t on-the-login-is-on-no-command-line 0 "$(grep -c "$SECRET" "$STATE/exec.log")"
+# The run (#1040): the unit readied with the settings' limits and the host's
+# deadline, then started in the box's systemd — and what systemd runs, by the
+# installed template and its drop-in, is the wake as the role's user, from
+# env -i, directly.
+t on-the-unit-is-readied-through-the-root-helper 1 \
+  "$(grep -c '^exec crew-host -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /opt/crew/shared/bin/crew-service-root.sh unit mechanic host 50% 60% 100 1800 --autonomy propose$' "$STATE/exec.log")"
+t on-the-run-is-started-not-waited-for 1 \
+  "$(grep -c '^exec crew-host -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin systemctl start --no-block crew-svc@mechanic.service$' "$STATE/exec.log")"
+t on-readied-before-it-starts "unit start" \
+  "$(grep -oE 'crew-service-root.sh unit |systemctl start ' "$STATE/exec.log" | awk '{print $NF}' | paste -sd' ' -)"
 t on-the-wake-is-the-roles-user-from-env-i-run-directly \
-  "exec crew-host -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 /usr/sbin/runuser -u crew-svc-mechanic-host -- /opt/crew/shared/bin/crew-service-wake.sh mechanic host --autonomy propose" \
+  "unit crew-host -- User=crew-svc-mechanic-host /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 /opt/crew/shared/bin/crew-service-wake.sh mechanic host --autonomy propose" \
   "$(cat "$STATE/wake.argv")"
 t on-no-shell-in-the-wake 0 "$(tr ' ' '\n' <"$STATE/wake.argv" | grep -cxE '(/usr)?(/bin/)?(ba|da)?sh|-c|-lc')"
+t on-the-run-is-recorded "crew-host crew-svc@mechanic.service 1800" "$(cut -d' ' -f1-3 "$SVC/wake.run")"
+DROP="$STATE/box.crew-host/etc/crew-svc@mechanic.service.d"
+t on-the-limits-drop-in "MemoryHigh=50%|MemoryMax=60%|CPUWeight=100|TimeoutStartSec=1800" "$(grep -E '^[A-Z]' "$DROP/limits.conf" | paste -sd'|' -)"
+t on-the-wake-drop-in 'Environment="CREW_SVC_WAKE_ARGS=--autonomy propose"' "$(grep '^Environment=' "$DROP/wake.conf")"
+t on-the-template-is-not-rewritten-per-run 1 "$(cmp -s "$ROOT/shared/conf/systemd/crew-svc@.service" "$STATE/box.crew-host/etc/crew-svc@.service" && echo 1 || echo 0)"
 t on-the-host-copy-is-written-before-the-staging 1 \
   "$([ "$SVC/mechanic-staged.json" -ot "$STATE/stdin.$(grep -n 'stage mechanic host diagnoses.json' "$STATE/exec.log" | tail -1 | cut -d: -f1)" ] && echo 1 || echo 0)"
 wait_asleep
@@ -361,8 +394,44 @@ reset
 capture tick
 wait_wake
 t ring1-the-wake-is-told 1 "$(grep -c -- '--autonomy ring1$' "$STATE/wake.argv")"
+t ring1-by-its-drop-in 'Environment="CREW_SVC_WAKE_ARGS=--autonomy ring1"' "$(grep '^Environment=' "$DROP/wake.conf")"
 wait_asleep
 bash "$CLI" policy set MECHANIC_AUTONOMY=propose >/dev/null 2>&1
+
+# THE LIMITS (#1040): the same defaults for every role (50% 60% 100, above),
+# overridden by the role's fleet with crew config — SVC_* for every role it
+# runs as a service, <ROLE>_SVC_* for one, which wins. Listed by crew config.
+# A changed limit rewrites the instance's drop-in, never the template.
+capture config get mechanic
+t limits-crew-config-lists-them "3 3" "$(grep -cE '^  SVC_(MEMORY_HIGH +50%|MEMORY_MAX +60%|CPU_WEIGHT +100) +default' <<<"$OUT") $(grep -cE '^  MECHANIC_SVC_(MEMORY_HIGH|MEMORY_MAX|CPU_WEIGHT) +- +default' <<<"$OUT")"
+capture config set mechanic SVC_MEMORY_HIGH=40%
+capture config set mechanic SVC_CPU_WEIGHT=50
+capture config set mechanic MECHANIC_SVC_MEMORY_MAX=2G
+capture config set mechanic MECHANIC_SVC_CPU_WEIGHT=200
+capture config set mechanic MECHANIC_SVC_MEMORY_HIGH=101%
+t limits-crew-config-refuses-a-bad-one 2 "$RC"
+D7s="${D7/10:00:00Z/14:30:00Z}"; diags "[$D5,$D7s]"
+reset
+capture tick
+wait_wake
+t limits-overridden-per-fleet-and-per-role 1 \
+  "$(grep -c '/crew-service-root.sh unit mechanic host 40% 2G 200 1800 --autonomy propose$' "$STATE/exec.log")"
+t limits-the-drop-in-holds-them "MemoryHigh=40%|MemoryMax=2G|CPUWeight=200|TimeoutStartSec=1800" "$(grep -E '^[A-Z]' "$DROP/limits.conf" | paste -sd'|' -)"
+t limits-the-template-is-untouched 1 "$(cmp -s "$ROOT/shared/conf/systemd/crew-svc@.service" "$STATE/box.crew-host/etc/crew-svc@.service" && echo 1 || echo 0)"
+t limits-the-oom-record-names-the-limit 2G "$(cut -d' ' -f6 "$SVC/wake.run")"
+wait_asleep
+# A value written by hand that crew config would refuse: said, and passed
+# over for the fleet's, then the shipped default.
+printf 'MECHANIC_SVC_CPU_WEIGHT=0\nSVC_CPU_WEIGHT=lots\n' >>"$FLEETS/mechanic/fleet.conf"
+D7t="${D7/10:00:00Z/14:40:00Z}"; diags "[$D5,$D7t]"
+reset
+capture tick
+wait_wake
+t limits-a-bad-hand-value-is-said-and-passed-over "1 1 1" \
+  "$(grep -c '^  mechanic service: MECHANIC_SVC_CPU_WEIGHT=0 is not a value it takes (a whole number, 1 to 10000; empty for the engine.s shipped value) — passed over$' <<<"$OUT") $(grep -c '^  mechanic service: SVC_CPU_WEIGHT=lots is not a value it takes (a whole number, 1 to 10000) — passed over$' <<<"$OUT") $(grep -c '/crew-service-root.sh unit mechanic host 40% 2G 100 1800 ' "$STATE/exec.log")"
+wait_asleep
+sed -i '/^MECHANIC_SVC_CPU_WEIGHT=0$/d; /^SVC_CPU_WEIGHT=lots$/d' "$FLEETS/mechanic/fleet.conf"
+for k in SVC_MEMORY_HIGH SVC_CPU_WEIGHT MECHANIC_SVC_MEMORY_MAX MECHANIC_SVC_CPU_WEIGHT; do bash "$CLI" config unset mechanic "$k" >/dev/null 2>&1; done
 
 # The dry run says, and runs nothing.
 D7f="${D7/10:00:00Z/15:00:00Z}"; diags "[$D5,$D7f]"
@@ -435,59 +504,77 @@ t boxdown-started 1 "$(calls 'start crew-host')"
 t boxdown-then-woken 1 "$(grep -c '^  mechanic service: staged #5 #7 and woke it in crew-host' <<<"$OUT")"
 wait_asleep
 
-# The tick's unit still KillMode=control-group (a host upgraded without
-# `crew service setup`): every wake would be killed with its tick. Not woken,
-# said with what to run — and a mechanic answers: the box path resumes as
-# with the switch unset, its staging overriding the switch so its duty does
-# not stand down. No such unit (cron ticks): woken as ever.
+# A host set up before #1040 (upgraded, init not re-run): no unit on the
+# host's record. Not woken, said with what to run — and a mechanic answers:
+# the box path resumes as with the switch unset, its staging overriding the
+# switch so its duty does not stand down. Re-running init brings the service
+# back. (This was the KillMode fallback of #994; the wake is no longer the
+# tick's child, so the tick's KillMode no longer matters.)
 D7j="${D7/10:00:00Z/16:30:00Z}"; diags "[$D5,$D7j]"
 echo running >"$STATE/mech-1.state"; rm -f "$STATE/conf.mech-1"
+rm -f "$SVC/unit.crew-host"
 reset
-MS_KILLMODE=control-group capture tick
-t killmode-not-woken 1 "$(grep -c '^  mechanic service: NOT WOKEN — crew-tick.service is KillMode=control-group, which kills the wake when the tick ends — run: sudo crew service setup .*; the mechanic box answers meanwhile$' <<<"$OUT")"
-t killmode-nothing-staged 0 "$(grep -c . "$STATE/exec.log" 2>/dev/null || echo 0)"
-t killmode-the-box-answers-meanwhile 1 "$(grep -c '^  the mechanic service in crew-host cannot be woken (crew-tick.service is KillMode=control-group.*) — the mechanic box answers meanwhile$' <<<"$OUT")"
-t killmode-the-box-is-not-stood-down 0 "$(calls 'down mech-1')"
-t killmode-the-box-is-staged-to-answer "" "$(sed -n 's/^MECHANIC_SERVICE_BOX=//p' "$STATE/conf.mech-1" 2>/dev/null | tail -1)"
-t killmode-the-staging-names-the-switch-then-overrides 2 "$(grep -c '^MECHANIC_SERVICE_BOX=' "$STATE/conf.mech-1" 2>/dev/null || echo 0)"
+capture tick
+t nounit-not-woken-said 1 "$(grep -c '^  mechanic service: NOT WOKEN — the mechanic service in crew-host has no systemd unit yet (it was set up before #1040) — re-run: crew mechanic init --service; the mechanic box answers meanwhile$' <<<"$OUT")"
+t nounit-nothing-staged 0 "$(grep -c . "$STATE/exec.log" 2>/dev/null || echo 0)"
+t nounit-the-box-answers-meanwhile 1 "$(grep -c '^  the mechanic service in crew-host cannot be woken (the mechanic service in crew-host has no systemd unit yet .*) — the mechanic box answers meanwhile$' <<<"$OUT")"
+t nounit-the-box-is-not-stood-down 0 "$(calls 'down mech-1')"
+t nounit-the-box-is-staged-to-answer "" "$(sed -n 's/^MECHANIC_SERVICE_BOX=//p' "$STATE/conf.mech-1" 2>/dev/null | tail -1)"
+t nounit-the-staging-names-the-switch-then-overrides 2 "$(grep -c '^MECHANIC_SERVICE_BOX=' "$STATE/conf.mech-1" 2>/dev/null || echo 0)"
 # Up, with nothing to wake it for: staged at once all the same, so its own
 # cron's duty answers the next diagnosis rather than standing down.
 diags "[$D6]"; rm -f "$STATE/conf.mech-1" "$SVC"/restaged.*
 reset
-MS_KILLMODE=control-group capture tick
-t killmode-an-idle-up-box-is-re-staged "0 " "$(calls 'wake mech-1') $(sed -n 's/^MECHANIC_SERVICE_BOX=//p' "$STATE/conf.mech-1" 2>/dev/null | tail -1)"
-t killmode-an-idle-up-box-has-a-staging 1 "$([ -s "$STATE/conf.mech-1" ] && echo 1 || echo 0)"
-t killmode-the-re-staging-is-marked 1 "$([ -e "$SVC/restaged.mech-1" ] && echo 1 || echo 0)"
+capture tick
+t nounit-an-idle-up-box-is-re-staged "0 " "$(calls 'wake mech-1') $(sed -n 's/^MECHANIC_SERVICE_BOX=//p' "$STATE/conf.mech-1" 2>/dev/null | tail -1)"
+t nounit-an-idle-up-box-has-a-staging 1 "$([ -s "$STATE/conf.mech-1" ] && echo 1 || echo 0)"
+t nounit-the-re-staging-is-marked 1 "$([ -e "$SVC/restaged.mech-1" ] && echo 1 || echo 0)"
 # Once: the next tick does not stage it again (each is ~8 box calls).
 rm -f "$STATE/conf.mech-1"
 reset
-MS_KILLMODE=control-group capture tick
-t killmode-re-staged-once-only 0 "$([ -e "$STATE/conf.mech-1" ] && echo 1 || echo 0)"
+capture tick
+t nounit-re-staged-once-only 0 "$([ -e "$STATE/conf.mech-1" ] && echo 1 || echo 0)"
 # A box the operator holds off (stopped, off duty) is not touched.
 rm -f "$SVC"/restaged.*
 mkdir -p "$FLEETS/mechanic/store/intent"; echo "off-duty 2026-12-11T00:00:00Z op" >"$FLEETS/mechanic/store/intent/mech-1"
 reset
-MS_KILLMODE=control-group capture tick
-t killmode-a-held-box-is-not-re-staged "0 0" "$([ -e "$STATE/conf.mech-1" ] && echo 1 || echo 0) $([ -e "$SVC/restaged.mech-1" ] && echo 1 || echo 0)"
+capture tick
+t nounit-a-held-box-is-not-re-staged "0 0" "$([ -e "$STATE/conf.mech-1" ] && echo 1 || echo 0) $([ -e "$SVC/restaged.mech-1" ] && echo 1 || echo 0)"
 rm -f "$FLEETS/mechanic/store/intent/mech-1"; echo running >"$STATE/mech-1.state"; reset
 diags "[$D5,$D7j]"
-MS_KILLMODE=control-group capture mechanic service
-t killmode-status-says-so 1 "$(grep -c '^  NOT WOKEN: crew-tick.service is KillMode=control-group' <<<"$OUT")"
-MS_KILLMODE=control-group capture mechanic retire
-t killmode-retire-refused "1 0" "$RC $(calls 'down mech-1')"
+capture mechanic service
+t nounit-status-says-so 1 "$(grep -c '^  NOT WOKEN: the mechanic service in crew-host has no systemd unit yet (it was set up before #1040) — re-run: crew mechanic init --service; the mechanic box answers meanwhile$' <<<"$OUT")"
+capture mechanic retire
+t nounit-retire-refused "1 0" "$RC $(calls 'down mech-1')"
 # A stopped mechanic box is started on the diagnosis, as the box path does.
 echo stopped >"$STATE/mech-1.state"
 rm -rf "$CREW_HOST_STATE_DIR/sched" "$FLEETS"/*/store/wake
 reset
-MS_KILLMODE=control-group capture tick
-t killmode-a-stopped-box-is-started "1 1" "$(grep -c '^  mech-1: starting why=remedy#o/mech#' <<<"$OUT") $(calls 'start mech-1')"
+capture tick
+t nounit-a-stopped-box-is-started "1 1" "$(grep -c '^  mech-1: starting why=remedy#o/mech#' <<<"$OUT") $(calls 'start mech-1')"
+echo stopped >"$STATE/mech-1.state"
+# On the record, but the box's tree is older than its unit (rc 2: the root
+# helper has no `unit` step), or its template is gone (rc 4): not woken, said,
+# nothing counted, and the record goes — the box answers from the next tick.
+for urc in 2 4; do
+  install_unit; rm -f "$SVC/wake.failures"
+  reset
+  SU_UNIT_RC=$urc capture tick
+  t "nounit-rc$urc-in-the-box-not-woken" "1 0 absent 0" \
+    "$(grep -c "^  mechanic service: NOT WOKEN — crew-host has no crew-svc@.service of this tree's (.*); re-run: crew mechanic init --service — the mechanic box answers meanwhile$" <<<"$OUT") $(grep -c ' systemctl start ' "$STATE/exec.log") $([ -e "$SVC/unit.crew-host" ] && echo kept || echo absent) $(cut -d' ' -f1 "$SVC/wake.failures" 2>/dev/null || echo 0)"
+done
+reset
+capture tick
+t nounit-...then-the-box-answers 1 "$(grep -c '^  the mechanic service in crew-host cannot be woken (the mechanic service in crew-host has no systemd unit yet' <<<"$OUT")"
+# init run again: the unit on the record, the service woken, the marks gone.
 echo stopped >"$STATE/mech-1.state"
 reset
 : >"$SVC/restaged.mech-1"
-MS_UNIT=absent capture tick
+install_unit
+capture tick
 wait_wake; wait_asleep
-t killmode-no-unit-is-woken 1 "$(grep -c '^  mechanic service: staged #5 #7 and woke it' <<<"$OUT")"
-t killmode-fixed-the-marks-go 0 "$(find "$SVC" -maxdepth 1 -name 'restaged.*' | wc -l)"
+t nounit-init-again-is-woken 1 "$(grep -c '^  mechanic service: staged #5 #7 and woke it' <<<"$OUT")"
+t nounit-fixed-the-marks-go 0 "$(find "$SVC" -maxdepth 1 -name 'restaged.*' | wc -l)"
 
 # The mechanic box up under the switch (started by hand): never woken; staged
 # the switch (its own duty stands down on it), then drained and stopped — but
@@ -539,6 +626,7 @@ reset
 capture tick
 t back-the-box-path-resumes 1 "$(grep -c '^  mech-1: starting why=remedy#o/mech#' <<<"$OUT")"
 t back-no-service-runs 0 "$(grep -c 'mechanic service' <<<"$OUT")"
+t back-no-unit-is-started-once-off 0 "$(grep -c ' systemctl ' "$STATE/exec.log" 2>/dev/null || echo 0)"
 capture mechanic retire
 t retire-refused-without-the-switch 1 "$RC"
 t retire-refused-says-why 1 "$(grep -c 'the mechanic does not run as a service (MECHANIC_SERVICE_BOX is unset)' <<<"$OUT")"
@@ -561,6 +649,7 @@ t notminted-nothing-installed 0 "$(find "$STATE" -maxdepth 1 -name 'root.*.sh' |
 # The box absent: minted with the agent's tenant, then the tree, then the
 # switch; the mechanic box, up, is staged the switch and stopped.
 rm -f "$STATE/crew-host.state"; touch "$STATE/crew-host.absent"; rm -f "$STATE"/root.*
+rm -rf "$STATE/box.crew-host"; rm -f "$SVC/unit.crew-host"
 echo running >"$STATE/mech-1.state"; rm -f "$STATE/conf.mech-1"
 printf '5 1\n' >"$SVC/wake.failures"; echo '5 x' >"$SVC/gave-up"
 reset
@@ -583,6 +672,12 @@ t init-every-folder-above-is-checked 1 "$(grep -c '^for d in / /usr /usr/local /
 t init-the-cli-is-read-as-the-tenant 1 "$(grep -c '/usr/bin/env -i /usr/sbin/runuser -u claude -- /usr/bin/cat -- "$cli" >/usr/local/bin/claude.new' "$INSTALL")"
 t init-provisions-the-user-and-folder 1 "$(grep -cx '/opt/crew/shared/bin/crew-service-root.sh provision mechanic host' "$INSTALL")"
 t init-stages-the-agent 1 "$(grep -cx "printf '%s\\\\n' claude | /opt/crew/shared/bin/crew-service-root.sh stage mechanic host agent" "$INSTALL")"
+# The unit its runs are (#1040): the template installed once the user is
+# there, and recorded on the host — what the tick reads before it wakes one.
+t init-installs-the-unit "provision install-unit" \
+  "$(grep -oE '^/opt/crew/shared/bin/crew-service-root.sh (provision|install-unit)' "$INSTALL" | awk '{print $2}' | paste -sd' ' -)"
+t init-the-template-is-in-the-box 1 "$(cmp -s "$ROOT/shared/conf/systemd/crew-svc@.service" "$STATE/box.crew-host/etc/crew-svc@.service" && echo 1 || echo 0)"
+t init-records-the-unit 9.9.9 "$(cat "$SVC/unit.crew-host" 2>/dev/null)"
 t init-keeps-the-chairs-home o/mech "$(registry_home)"
 t init-keeps-the-chairs-member 1 "$(grep -c '^mech-1 claude mechanic' "$FLEETS/mechanic/fleet.roster")"
 t init-sends-the-login 1 "$(grep -c '^mechanic: the service.s login: sent agent:mechlogin$' <<<"$OUT")"
@@ -591,7 +686,8 @@ t init-sends-the-login 1 "$(grep -c '^mechanic: the service.s login: sent agent:
 PAY="$TMP/payload"; mkdir -p "$PAY"
 sed -n "s/^printf '%s' '\([A-Za-z0-9+\/=]*\)' | base64 -d.*/\1/p" "$INSTALL" | base64 -d | tar -C "$PAY" -xz
 for f in VERSION shared/bin/crew-service-wake.sh shared/bin/crew-service-root.sh shared/bin/crew-mcp-mechanic.py \
-         shared/bin/crew-service-outbox-watch.py shared/lib/services.sh shared/conf/agents/claude.conf shared/prompts/mechanic-service.txt; do
+         shared/bin/crew-service-outbox-watch.py shared/lib/services.sh shared/conf/agents/claude.conf shared/prompts/mechanic-service.txt \
+         shared/conf/systemd/crew-svc@.service; do
   t "init-the-tree-holds-$f" 1 "$([ -f "$PAY/$f" ] && echo 1 || echo 0)"
 done
 t init-the-tree-holds-nothing-else "VERSION shared" "$(find "$PAY" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | paste -sd' ' -)"
@@ -631,12 +727,9 @@ MS_INSTALL_FAIL=1 capture mechanic init --service
 t installfail-refused 1 "$RC"
 t installfail-says-why 1 "$(grep -c 'the install in crew-host failed: crew-install: /usr/local is not root.s alone' <<<"$OUT")"
 t installfail-no-switch 0 "$(grep -c 'MECHANIC_SERVICE_BOX' "$FLEETS/mechanic/fleet.conf")"
+t installfail-no-unit-on-record absent "$([ -e "$SVC/unit.crew-host" ] && echo kept || echo absent)"
 
 # Refusals before anything runs in a box.
-reset
-MS_KILLMODE=control-group capture mechanic init --service
-t killmode-init-refused "1 0" "$RC $(grep -c . "$STATE/calls")"
-t killmode-init-says-what-to-run 1 "$(grep -c 'the service.s wake would not survive the tick: crew-tick.service is KillMode=control-group, .* run: sudo crew service setup .*; then re-run crew mechanic init --service' <<<"$OUT")"
 reset
 CREW_BOX_ENTRY_MODE=stamp capture mechanic init --service
 t stamp-refused "1 0" "$RC $(grep -c . "$STATE/calls")"
@@ -745,6 +838,46 @@ else
   [ "${GITHUB_ACTIONS:-}" != true ] || echo "::warning title=mechanic-service: install script not run::no unprivileged user and mount namespace on this runner — the ns-install checks were skipped"
 fi
 
+# The root helper's unit steps, run for real (#1040): as root in a user and
+# mount namespace, over a scratch /etc/systemd/system, a systemctl that logs,
+# and a passwd that knows the role's user. install-unit puts the tree's
+# template byte for byte; `unit` writes the drop-ins, reloads only when they
+# change, resets a failed run; refuses a value outside its alphabet (2), and a
+# template not installed or not this tree's (4) — an older tree has no `unit`
+# step at all (its usage: 2). Both are what the tick reads as "re-run init".
+NU="$TMP/nsunit"; mkdir -p "$NU/etcsd"
+{ cat /etc/passwd; echo 'crew-svc-mechanic-host:x:990:990::/nonexistent:/usr/sbin/nologin'; } >"$NU/passwd"
+printf '#!/bin/sh\necho "$*" >>%s/systemctl.log\n' "$NU" >"$NU/systemctl"; chmod +x "$NU/systemctl"
+if unshare -r -m true 2>/dev/null && [ -d /etc/systemd/system ] && [ -e /usr/bin/systemctl ]; then
+  # shellcheck disable=SC2016  # expands in the namespace's shell
+  NU_OUT="$(unshare -r -m bash -c '
+    N=$1 H=$2/shared/bin/crew-service-root.sh
+    mount --bind "$N/etcsd" /etc/systemd/system && mount --bind "$N/systemctl" /usr/bin/systemctl && mount --bind "$N/passwd" /etc/passwd || exit 9
+    "$H" install-unit >/dev/null; echo "install=$?"
+    "$H" unit mechanic host 50% 60% 100 1800 --autonomy propose >/dev/null; echo "unit=$?"
+    "$H" unit mechanic host 50% 60% 100 1800 --autonomy propose >/dev/null; echo "again=$?"
+    "$H" unit mechanic host 40% 2G 200 1800 --autonomy propose >/dev/null; echo "changed=$?"
+    "$H" unit mechanic host "50%;x" 60% 100 1800 2>/dev/null; echo "badmem=$?"
+    "$H" unit mechanic host 50% 60% 100 1800 "a b" 2>/dev/null; echo "badarg=$?"
+    cat /etc/systemd/system/crew-svc@mechanic.service.d/limits.conf /etc/systemd/system/crew-svc@mechanic.service.d/wake.conf | sed "s/^/dropin /"
+    cmp -s "$2/shared/conf/systemd/crew-svc@.service" /etc/systemd/system/crew-svc@.service && echo "template=same"
+    echo "# edited" >>/etc/systemd/system/crew-svc@.service
+    "$H" unit mechanic host 50% 60% 100 1800 2>/dev/null; echo "foreign=$?"
+    rm -f /etc/systemd/system/crew-svc@.service
+    "$H" unit mechanic host 50% 60% 100 1800 2>/dev/null; echo "absent=$?"' nsunit "$NU" "$ROOT" 2>&1)"
+  t nsunit-installs-and-readies "install=0 unit=0 again=0 changed=0" "$(grep -E '^(install|unit|again|changed)=' <<<"$NU_OUT" | paste -sd' ' -)"
+  t nsunit-the-template-is-the-tree-s template=same "$(grep '^template=' <<<"$NU_OUT")"
+  t nsunit-the-drop-ins "MemoryHigh=40%|MemoryMax=2G|CPUWeight=200|TimeoutStartSec=1800|Environment=\"CREW_SVC_WAKE_ARGS=--autonomy propose\"" \
+    "$(sed -n 's/^dropin \([A-Z]\)/\1/p' <<<"$NU_OUT" | paste -sd'|' -)"
+  t nsunit-reloads-only-on-a-change 3 "$(grep -cx 'daemon-reload' "$NU/systemctl.log")"
+  t nsunit-resets-a-failed-run-each-time 3 "$(grep -cx 'reset-failed crew-svc@mechanic.service' "$NU/systemctl.log")"
+  t nsunit-refuses-outside-its-alphabet "badmem=2 badarg=2" "$(grep -E '^bad(mem|arg)=' <<<"$NU_OUT" | paste -sd' ' -)"
+  t nsunit-a-template-not-the-tree-s-is-4 "foreign=4 absent=4" "$(grep -E '^(foreign|absent)=' <<<"$NU_OUT" | paste -sd' ' -)"
+else
+  echo "SKIP nsunit: no user and mount namespace (or no /etc/systemd/system, /usr/bin/systemctl) here — the root helper's unit steps are NOT run"
+  [ "${GITHUB_ACTIONS:-}" != true ] || echo "::warning title=mechanic-service: unit steps not run::no unprivileged user and mount namespace on this runner — the nsunit checks were skipped"
+fi
+
 # ── the layer with a second role (#994): a fixture beside the mechanic ──────
 # rolesvc.sh is role-agnostic; the mechanic alone would leave its generic
 # parts untested. A fixture role, planner (a chair with no service of its
@@ -766,8 +899,7 @@ asks() { local a o=""; for a in "$@"; do o="$o${o:+,}{\"key\":\"$a\",\"label\":\
 accepted() { python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from floor import services
 services.ROLES["planner"] = "host"; print(services.mark_handed("planner", sys.argv[2], sys.argv[3]))' "$ROOT/fleet-floor/server" "$1" "$FLEETS/planner"; }
 handed() { paste -sd' ' "$PSVC/handed" 2>/dev/null; }
-wait_asleep_p() { local _i pid; pid="$(cat "$PSVC/wake.pid" 2>/dev/null)"; [ -n "$pid" ] || return 0
-  for _i in $(seq 1 600); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.05; done; return 1; }
+wait_asleep_p() { settle planner "$FIX"; }
 # The floor's grace before a wake's unanswered items count (60s) is none
 # here, but where a check sets its own.
 fx() { CREW_SVC_FIXTURE="$FIX" CREW_SVC_SETTLE_GRACE_S="${CREW_SVC_SETTLE_GRACE_S:-0}" capture "$@"; }
@@ -801,7 +933,7 @@ t layer-init-provisions-its-own-role 1 "$(grep -lx '/opt/crew/shared/bin/crew-se
 
 # The host passes, in SVC_ROLES's order, one wake a box: the planner's wake
 # held in flight, the mechanic waits for it.
-printf 'MECHANIC_SERVICE_BOX=crew-host\n' >>"$FLEETS/mechanic/fleet.conf"
+printf 'MECHANIC_SERVICE_BOX=crew-host\n' >>"$FLEETS/mechanic/fleet.conf"; install_unit  # set up since #1040: its unit on record
 D7k="${D7/10:00:00Z/17:00:00Z}"; diags "[$D5,$D7k]"
 asks a1 a2 a3
 reset; rm -f "$STATE/wake.release"
@@ -899,17 +1031,17 @@ t layer-...never-already-handed 0 "$(grep -c 'already handed' <<<"$OUT")"
 echo stale >"$PSVC/woken.digest"
 fx planner service retry
 t layer-retry-clears-the-digest "absent absent" "$([ -e "$PSVC/woken.digest" ] && echo left || echo absent) $([ -e "$PSVC/gave-up" ] && echo left || echo absent)"
-# The watcher's lock is checked: not had in its wait, it says so in the
+# The settling's lock is checked: not had in its wait, it says so in the
 # wake's log, and counts the failed wake all the same.
 asks z2
 reset; rm -f "$STATE/wake.release"
-MS_WAKE_HOLD=1 MS_WAKE_RC=1 CREW_SVC_WATCH_LOCK_S=1 fx tick
+MS_WAKE_HOLD=1 MS_WAKE_RC=1 fx tick
 wait_wake
 exec {FL}>>"$PSVC/.failures.lock"; flock "$FL"
-touch "$STATE/wake.release"; wait_asleep_p; rm -f "$STATE/wake.release"
+touch "$STATE/wake.release"; CREW_SVC_SETTLE_LOCK_S=1 wait_asleep_p; rm -f "$STATE/wake.release"
 exec {FL}>&-
-t layer-the-watcher-says-its-lock-was-not-had "1 1" \
-  "$(grep -c "^crew-service-wake-watch: $PSVC/.failures.lock not had in 1s — how the wake ended is recorded without it$" "$PSVC/last-wake.log") $(cut -d' ' -f1 "$PSVC/wake.failures" 2>/dev/null)"
+t layer-the-settling-says-its-lock-was-not-had "1 1" \
+  "$(grep -c "^crew-service-settle: $PSVC/.failures.lock not had in 1s — how the wake ended is recorded without it$" "$PSVC/last-wake.log") $(cut -d' ' -f1 "$PSVC/wake.failures" 2>/dev/null)"
 fx planner service retry
 pfails() { local c; c="$(cat "$PSVC/wake.failures" 2>/dev/null)"; echo "${c:-0}" | cut -d' ' -f1; }
 
@@ -923,52 +1055,103 @@ reset; fx tick
 t layer-a-wake-that-answered-all-clears-its-count-whatever-its-rc "1 0" \
   "$(grep -c "^  planner service: its last wake ended 1 but answered all it was handed — its failed wakes are cleared (its output: $PSVC/last-wake.log)$" <<<"$OUT") $(pfails)"
 
-# The host's deadline: a wake held past CREW_SVC_WAKE_MAX_S (a wedged box)
-# is ended, the role's user's processes in the box stopped, a failed wake
-# counted, and it is said in the tick, the status and Needs you
-# (service/timed-out) until a person clears it.
-asks y2
+# HOW A RUN ENDED is systemd's word (#1040): Result= and ExecMainStatus=, read
+# by the next pass — never the host's guess from an rc and the wall clock.
+# A run held in flight is awake for as long as systemd says so, however
+# long: there is no host-side deadline to judge it by.
+asks y5
 reset; rm -f "$STATE/wake.release"
-MS_WAKE_HOLD=1 CREW_SVC_WAKE_MIN_S=1 CREW_SVC_WAKE_MAX_S=1 fx tick
-wait_wake; wait_asleep_p
-t layer-a-wake-past-its-deadline-is-ended "1 1 1" \
-  "$(grep -c '^crew-service-wake-watch: the wake ran past its deadline (1s) and was ended (rc 124); stopping what crew-svc-planner-host still runs in crew-host$' "$PSVC/last-wake.log") $(pfails) $(grep -cE '^[0-9]+ 1 crew-host$' "$PSVC/timed-out" 2>/dev/null)"
-t layer-...the-role-s-user-s-processes-stopped-as-root-in-its-box "1 1" \
-  "$(grep -c '^exec crew-host -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin pkill -KILL -u crew-svc-planner-host$' "$STATE/exec.log") $(grep -c ' pkill ' "$STATE/exec.log")"
+MS_WAKE_HOLD=1 fx tick; wait_wake
+reset; fx tick
+t layer-a-run-in-flight-is-awake-while-systemd-says-so "1 0 1" \
+  "$(grep -c '^  planner service: awake in crew-host — nothing staged while its wake runs$' <<<"$OUT") $(grep -c ' systemctl start ' "$STATE/exec.log") $(grep -c ' systemctl show ' "$STATE/exec.log")"
+touch "$STATE/wake.release"; wait_asleep_p; rm -f "$STATE/wake.release"
+t layer-...then-settled-once-it-ended "0 success absent" "$(cat "$PSVC/last-wake.rc") $(cat "$PSVC/last-wake.result") $([ -e "$PSVC/wake.run" ] && echo left || echo absent)"
+accepted y5 >/dev/null
+# Result=timeout: the run ran past its deadline (the unit's TimeoutStartSec=,
+# CREW_SVC_WAKE_MAX_S) and systemd ended its every process (the run's
+# cgroup: no pkill). A failed wake, said in the tick, the status and Needs you
+# (service/timed-out) until a wake does its work or a person clears it.
+asks y2
+reset; SU_RESULT=timeout SU_STATUS=15 fx tick; wait_wake; wait_asleep_p
+t layer-a-timeout-is-the-deadline "1 1 124 timeout" \
+  "$(grep -c '^crew-service-settle: crew-svc@planner.service in crew-host ended: Result=timeout ExecMainStatus=15 (rc 124) — it ran past its deadline (1800s), and systemd stopped it$' "$PSVC/last-wake.log") $(grep -cE '^[0-9]+ 1800 crew-host$' "$PSVC/timed-out" 2>/dev/null) $(cat "$PSVC/last-wake.rc") $(cat "$PSVC/last-wake.result")"
+t layer-...counted-and-nothing-killed-by-hand "1 0" "$(pfails) $(grep -c 'pkill' "$STATE/exec.log")"
 reset; CREW_PLANNER_WAKE_BACKOFF="0 0 0" fx tick; wait_asleep_p
-t layer-...said-in-the-tick 1 "$(grep -cE '^  planner service: a wake ran past its deadline \(1s\) in crew-host at [0-9T:-]+Z and was stopped — counted as a failed wake \(Needs you; crew planner service retry clears it\)$' <<<"$OUT")"
+t layer-...said-in-the-tick 1 "$(grep -cE '^  planner service: a wake ran past its deadline \(1800s\) in crew-host at [0-9T:-]+Z and was stopped — counted as a failed wake \(Needs you; crew planner service retry clears it\)$' <<<"$OUT")"
 fx planner service
-t layer-...and-the-status 1 "$(grep -c '^  a wake ran past its deadline (1s) in crew-host' <<<"$OUT")"
+t layer-...and-the-status 1 "$(grep -c '^  a wake ran past its deadline (1800s) in crew-host' <<<"$OUT")"
 # A wake that then answers all it was handed clears it, as it clears the count.
 accepted y2 >/dev/null
 reset; fx tick
 t layer-...a-wake-that-answered-all-clears-it "absent 0" "$([ -e "$PSVC/timed-out" ] && echo left || echo absent) $(pfails)"
-printf '%s 1 crew-host\n' "$(date +%s)" >"$PSVC/timed-out"
+printf '%s 1800 crew-host\n' "$(date +%s)" >"$PSVC/timed-out"
 fx planner service retry
 t layer-...a-retry-clears-it absent "$([ -e "$PSVC/timed-out" ] && echo left || echo absent)"
 
-# The wake's own timeout (124, or 137 by its KILL) and an OOM kill (137)
-# are a failed wake, never the host's deadline: no pkill, no timed-out.
+# Result=oom-kill: killed for memory (the unit's MemoryMax=). Its own reason:
+# said by the pass that settles it, then every pass, the status and Needs you
+# (service/oom-killed) — never the deadline.
+asks y6
+reset; SU_RESULT=oom-kill SU_STATUS=9 fx tick; wait_wake
+reset; CREW_PLANNER_WAKE_BACKOFF="0 0 0" fx tick
+t layer-an-oom-kill-is-its-own-reason "1 1 1 oom-kill absent" \
+  "$(grep -c "^  planner service: its last wake failed — it was killed for memory (MemoryMax=60%) (its output: $PSVC/last-wake.log)$" <<<"$OUT") $(grep -cE '^  planner service: a wake was killed for memory \(MemoryMax=60%\) in crew-host at [0-9T:-]+Z — counted as a failed wake \(Needs you; crew config set planner PLANNER_SVC_MEMORY_MAX=… raises it, crew planner service retry clears it\)$' <<<"$OUT") $(grep -cE '^[0-9]+ 60% crew-host$' "$PSVC/oom-killed" 2>/dev/null) $(cat "$PSVC/last-wake.result") $([ -e "$PSVC/timed-out" ] && echo timed-out || echo absent)"
+wait_asleep_p
+fx planner service
+t layer-...and-the-status-says-it 1 "$(grep -c '^  a wake was killed for memory (MemoryMax=60%) in crew-host' <<<"$OUT")"
+accepted y6 >/dev/null
+reset; fx tick
+t layer-...a-wake-that-answered-all-clears-it-too absent "$([ -e "$PSVC/oom-killed" ] && echo left || echo absent)"
+fx planner service retry
+
+# Result=exit-code is an ordinary failed wake — the wake's own 900s timeout
+# (124) and a KILL (137) among them: never the deadline, never memory.
+# Result=signal is one too, its rc 128+N. A start systemd refused ran
+# nothing, and is a failed wake as well.
 asks y4
 GOT=""
-for wrc in 124 137; do
-  reset; MS_WAKE_RC=$wrc fx tick; wait_wake; wait_asleep_p
-  GOT="$GOT $(grep -c 'ran past its deadline' "$PSVC/last-wake.log"):$([ -e "$PSVC/timed-out" ] && echo timed-out || echo -):$(grep -c ' pkill ' "$STATE/exec.log"):$(pfails)"
+for r in exit-code:124 exit-code:137 signal:9; do
+  reset; SU_RESULT="${r%%:*}" SU_STATUS="${r#*:}" fx tick; wait_wake; wait_asleep_p
+  GOT="$GOT $(cat "$PSVC/last-wake.result"):$(cat "$PSVC/last-wake.rc"):$([ -e "$PSVC/timed-out" ] && echo timed-out || echo -):$([ -e "$PSVC/oom-killed" ] && echo oom || echo -):$(pfails)"
   fx planner service retry
 done
-t layer-the-wake-s-own-timeout-is-no-host-deadline " 0:-:0:1 0:-:0:1" "$GOT"
+t layer-exit-code-and-signal-are-ordinary-failures " exit-code:124:-:-:1 exit-code:137:-:-:1 signal:137:-:-:1" "$GOT"
+reset; SU_START_FAIL=1 fx tick
+t layer-a-refused-start-is-a-failed-wake "1 absent 1 absent" \
+  "$(grep -c '^  planner service: crew-svc@planner.service did not start in crew-host (Failed to start crew-svc@planner.service: Unit crew-svc@planner.service has a bad unit file setting.) — counted as a failed wake$' <<<"$OUT") $([ -e "$PSVC/wake.run" ] && echo left || echo absent) $(pfails) $([ -e "$PSVC/handing" ] && echo left || echo absent)"
+fx planner service retry
+# A box that does not answer `show`: the run is taken as in flight (nothing
+# started beside it) until its deadline and a grace are long past — then the
+# box is taken as wedged: a failed wake past its deadline, said where a person
+# looks, and nothing left waiting on it for good.
+reset; rm -f "$STATE/wake.release"
+MS_WAKE_HOLD=1 fx tick; wait_wake
+reset; SU_SHOW_FAIL=1 fx tick
+t layer-an-unreadable-run-is-in-flight "1 0" \
+  "$(grep -c "^  planner service: awake in crew-host (its unit's state could not be read) — nothing staged while its wake runs$" <<<"$OUT") $(grep -c ' systemctl start ' "$STATE/exec.log")"
+read -r wb un mx _at dg mm <"$PSVC/wake.run"
+printf '%s %s %s %s %s %s\n' "$wb" "$un" "$mx" "$(( $(date +%s) - mx - 301 ))" "$dg" "$mm" >"$PSVC/wake.run"
+reset; SU_SHOW_FAIL=1 CREW_PLANNER_WAKE_BACKOFF="0 0 0" fx tick
+t layer-...until-long-past-its-deadline "1 1 1 unreachable" \
+  "$(grep -c "^  planner service: its last wake failed — crew-host did not answer for 300s past its deadline (1800s) — the box may be wedged" <<<"$OUT") $(grep -cE '^[0-9]+ 1800 crew-host$' "$PSVC/timed-out" 2>/dev/null) $(pfails) $(cat "$PSVC/last-wake.result")"
+rm -f "$STATE/wake.release"; wait_asleep_p
+fx planner service retry
 
 # CREW_SVC_WAKE_MAX_S is checked: no whole number, or under the wake's own
-# limit and a margin (960s), is said and the default 1800s used.
+# limit and a margin (960s, fixed: CREW_SVC_WAKE_MIN_S is no longer read,
+# #1037), is said and the default 1800s used. It is the unit's deadline
+# (limits.conf TimeoutStartSec=), and the run's record.
 GOT=""
 for v in abc 0 959 2000; do
-  reset; rm -f "$STATE/wake.release"
-  MS_WAKE_HOLD=1 CREW_SVC_WAKE_MAX_S=$v fx tick; wait_wake
-  GOT="$GOT $v:$(grep -c "^  planner service: CREW_SVC_WAKE_MAX_S=$v is not a whole number of seconds of at least 960 (the wake's own 900s, its 10s KILL grace and a margin) — the default 1800s is used$" <<<"$OUT"):$(tr '\0' ' ' <"/proc/$(cat "$PSVC/wake.pid")/cmdline" 2>/dev/null | grep -oE ' (1800|2000) crew-host crew-svc-planner-host ' | awk '{print $1}')"
-  touch "$STATE/wake.release"; wait_asleep_p; rm -f "$STATE/wake.release"
+  reset
+  CREW_SVC_WAKE_MIN_S=1 CREW_SVC_WAKE_MAX_S=$v fx tick; wait_wake
+  GOT="$GOT $v:$(grep -c "^  planner service: CREW_SVC_WAKE_MAX_S=$v is not a whole number of seconds of at least 960 (the wake's own 900s, its 10s KILL grace and a margin) — the default 1800s is used$" <<<"$OUT"):$(cut -d' ' -f3 "$PSVC/wake.run"):$(sed -n 's/^TimeoutStartSec=//p' "$STATE/box.crew-host/etc/crew-svc@planner.service.d/limits.conf")"
+  wait_asleep_p
   fx planner service retry
 done
-t layer-the-host-deadline-is-checked " abc:1:1800 0:1:1800 959:1:1800 2000:0:2000" "$GOT"
+t layer-the-host-deadline-is-checked " abc:1:1800:1800 0:1:1800:1800 959:1:1800:1800 2000:0:2000:2000" "$GOT"
+t layer-the-deadline-floor-is-fixed 0 "$(grep -c 'CREW_SVC_WAKE_MIN_S' "$ROOT/shared/lib/host/rolesvc.sh")"
 
 # `service off` during the role's own wake leaves it running: init --service
 # then sees it (whatever the switch says) and neither reinstalls nor clears.
@@ -1001,13 +1184,15 @@ exec {CL}>&-
 t layer-off-under-another-writer-says-busy "1 1 1" \
   "$RC $(grep -c "^crew: busy, try again: another change to this fleet's definition holds its lock — nothing written$" <<<"$OUT") $(grep -c '^PLANNER_SERVICE_BOX=crew-host$' "$FLEETS/planner/fleet.conf")"
 
-# The KillMode loop covers every listed role: the planner's box, up, is
-# staged with its switch overridden.
+# The no-unit loop covers every listed role: the planner's box, up, is
+# staged with its switch overridden while its service has no unit on record.
 echo running >"$STATE/plan-1.state"; rm -f "$STATE/conf.plan-1"
+mv "$PSVC/unit.crew-host" "$TMP/planner-unit.keep"
 reset
-MS_KILLMODE=control-group fx tick
-t layer-killmode-the-second-role-s-box-answers "" "$(sed -n 's/^PLANNER_SERVICE_BOX=//p' "$STATE/conf.plan-1" 2>/dev/null | tail -1)"
-t layer-killmode-...its-staging-names-the-switch-then-overrides 2 "$(grep -c '^PLANNER_SERVICE_BOX=' "$STATE/conf.plan-1" 2>/dev/null || echo 0)"
+fx tick
+t layer-nounit-the-second-role-s-box-answers "" "$(sed -n 's/^PLANNER_SERVICE_BOX=//p' "$STATE/conf.plan-1" 2>/dev/null | tail -1)"
+t layer-nounit-...its-staging-names-the-switch-then-overrides 2 "$(grep -c '^PLANNER_SERVICE_BOX=' "$STATE/conf.plan-1" 2>/dev/null || echo 0)"
+mv "$TMP/planner-unit.keep" "$PSVC/unit.crew-host"
 echo stopped >"$STATE/plan-1.state"
 
 # The minted record and the box's identity: a record from before identities
