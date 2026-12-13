@@ -1430,17 +1430,10 @@ def item_kind(repo, n):
 
 def fleet_repos_of(fdir):
     """The repositories fleet FDIR's work registry names, or None when it
-    cannot be read (a caller then filters nothing). Today that is the fleet
-    definition's repos.txt; one repository per fleet (#1028, crew#1014)
-    switches this one helper to its FLEET_REPO."""
-    from floor import registry
-    path = os.path.join(fdir, "repos.txt")
-    try:
-        with open(path, encoding="utf-8"):
-            pass
-    except OSError:
-        return None
-    return [e.split()[0] for e in registry.read_entries(path) if e.split()]
+    cannot be read (a caller then filters nothing): its one FLEET_REPO
+    (crew#1014, floor/fleetrepo.py)."""
+    repo = fleetrepo.of(fdir)
+    return None if repo is None else [repo]
 
 
 def fleet_repos():

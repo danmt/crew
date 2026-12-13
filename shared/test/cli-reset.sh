@@ -2303,6 +2303,11 @@ arm alpha "$BOX_STAMP_VERSION"
 RST_RESTAGE_VETO=alpha capture reset alpha
 t restage-never-migrated-veto-as-on-main "0 no 0" "$RC $([ -e "$(owed_file alpha)" ] && echo yes || echo no) $(grep -c 'held' <<<"$OUT")"
 rm -f "$HOSTSTATE/restage-epoch/zz-moved-away"
+# ...and a failed restore there is said as on main (#1028 r10 F6).
+reset_case
+arm alpha "$BOX_STAMP_VERSION"
+RST_RESTORE_FAIL=alpha capture reset alpha
+t restage-never-migrated-failed-restore-as-on-main 1 "$(grep -cx '  alpha: FAILED — restore failed; the box is stopped and NOT started' <<<"$OUT")"
 # crew upgrade wakes an owed member (#1028 r8 K): its crontab is commented
 # while it is up, before the install and again after it — the install arms
 # it — and only the gate at its next start makes it live.
