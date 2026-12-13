@@ -6456,7 +6456,7 @@ member_restage_gate() { # MEMBER [operator]
     [ -z "$out" ] || printf '%s\n' "$out"
     restage_done "$name"
     echo "  $name: re-staged with its fleet's repository — the re-stage it owed is done"
-    [ "$(intent_of "$name")" != on-duty ] || bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1 || true
+    [ "$(intent_of "$name")" != on-duty ] || task_cron_arm "$name" || true
     return 0
   fi
   reason="$(printf '%s\n' "$out" | tail -1 | sed "s/^  $name: //")"
@@ -6468,7 +6468,7 @@ member_restage_gate() { # MEMBER [operator]
     # read it owed again at once (no record, another fleet's, older).
     rec="$(fleet_repo_epoch)"
     case "$rec" in ''|corrupt) ;; *) restage_epoch_set "$name" "$(fleet_id_cached):$rec" ;; esac
-    [ "$(intent_of "$name")" != on-duty ] || bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1 || true
+    [ "$(intent_of "$name")" != on-duty ] || task_cron_arm "$name" || true
     return 0
   fi
   restage_hold "$name" "$reason" "$rc"
@@ -7854,13 +7854,13 @@ cmd_resume() {
         ! restage_owed "$b" || was_owed=1
         member_restage_gate "$b" || return 1
         intent_clear "$b"
-        [ "$was_owed" -eq 0 ] || bxn "$b" "$(host_resume_sh)" >/dev/null 2>&1 || true
+        [ "$was_owed" -eq 0 ] || task_cron_arm "$b" || true
         echo "  $b: resumed — its session continues where it was"
       elif [ "$st" = running ]; then
         ! restage_owed "$b" || was_owed=1
         member_restage_gate "$b" || return 1
         intent_clear "$b"
-        [ "$was_owed" -eq 0 ] || bxn "$b" "$(host_resume_sh)" >/dev/null 2>&1 || true
+        [ "$was_owed" -eq 0 ] || task_cron_arm "$b" || true
         echo "  $b: resumed (it was already running)"
       elif restage_owed_failed "$b"; then
         # Its last resume could not re-stage it (#1028 r8 D): the box went
@@ -10263,8 +10263,12 @@ fleet_repo_hold_lift() { # [all]
         if [ "$held" -eq 1 ]; then
           intent_clear "$name" || continue
           lifted="$lifted $name"
-          if bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1; then
-            echo "  $name: re-staged, and its crontab is live again"
+          if task_cron_arm "$name" >/dev/null; then
+            if task_order_holds "$name"; then
+              echo "  $name: re-staged; its crontab stays paused while the $ORDER_VERB of $ORDER_REF is under way (#1013)"
+            else
+              echo "  $name: re-staged, and its crontab is live again"
+            fi
           else
             echo "  $name: on duty again, but its crontab could not be made live — crew start $name"
           fi
