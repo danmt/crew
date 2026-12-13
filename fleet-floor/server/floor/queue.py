@@ -98,17 +98,37 @@ def mechanic_items(issues, home):
 
 
 def service_gave_up(mdir):
-    """The mechanic service's give-up (#994), as a Needs you item, or None."""
+    """The mechanic service's give-up (#994), as a Needs you item, or None.
+    Short of a give-up, a wake the host stopped at its deadline (a wedged box,
+    service/timed-out) is the item: Dismiss retries it the same way."""
     try:
         with open(os.path.join(mdir, "service", "gave-up"), encoding="utf-8") as f:
             words = f.read().split()
     except OSError:
-        return None
+        return service_timed_out(mdir)
     n = words[0] if words and words[0].isdigit() else "?"
     at = words[1] if len(words) > 1 else ""
     return {"source": "mechanic", "kind": "service", "ref": "service-gave-up", "repo": "",
             "title": "the mechanic service gave up after %s failed wakes in a row — no mechanic answers diagnoses; "
                      "Dismiss tries again (crew mechanic service retry; its output: service/last-wake.log)" % n,
+            "url": "", "at": at, "actions": ["dismiss"]}
+
+
+def service_timed_out(mdir):
+    """The mechanic service's last wake stopped at the host's deadline
+    (rolesvc.sh SVC_WAKE_MAX_S), as a Needs you item, or None."""
+    try:
+        with open(os.path.join(mdir, "service", "timed-out"), encoding="utf-8") as f:
+            words = f.read().split()
+    except OSError:
+        return None
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(words[0]))) if words and words[0].isdigit() else ""
+    max_s = words[1] if len(words) > 1 and words[1].isdigit() else "?"
+    box = words[2] if len(words) > 2 else "its box"
+    return {"source": "mechanic", "kind": "service", "ref": "service-gave-up", "repo": "",
+            "title": "a mechanic service wake ran past its deadline (%ss) in %s and was stopped — its box may be "
+                     "wedged; counted as a failed wake. Dismiss tries again (crew mechanic service retry; its "
+                     "output: service/last-wake.log)" % (max_s, box),
             "url": "", "at": at, "actions": ["dismiss"]}
 
 

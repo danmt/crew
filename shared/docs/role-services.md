@@ -199,7 +199,7 @@ The amendment fixes the shapes:
 
 | box | runs | concurrency | if it is down |
 |---|---|---|---|
-| host box | planner, sentinel, mechanic | one wake per role at a time (each role's own lock), roles side by side | the host-wide roles stop. Project fleets keep working, and remedies and plans wait. |
+| host box | planner, sentinel, mechanic | one wake per role at a time (each role's own lock), and one wake per box: the host starts a role's wake only while no other role's is in flight there (`svc_box_busy`) | the host-wide roles stop. Project fleets keep working, and remedies and plans wait. |
 | fleet box | that fleet's judgment roles | one wake per role at a time | only that fleet's judgment roles stop. It deep-sleeps as a whole (#993) when its fleet is idle. |
 
 - **Size.** A wake is one CLI process plus one small Python server: no VM boot
@@ -362,8 +362,60 @@ mechanic box answers diagnoses as before.
 
 ## Running the mechanic as a service (part 2, PR B)
 
-The host's half lives in `shared/lib/host/mechsvc.sh`, and the operator's
-steps are three `crew mechanic` verbs. It stays opt-in per host. The default
+The host's half lives in `shared/lib/host/rolesvc.sh`, the role-agnostic
+layer every host chair's service shares (the switch, staging, the wake and
+its watcher, backoff and give-up, the KillMode fallback, init, retire and
+the way back, as `svc_* <role>`), and `shared/lib/host/mechsvc.sh`, the
+mechanic's descriptor and hooks on it: what it answers (the open
+diagnoses), what it stages (`diagnoses.json`) and its wake's own argument
+(`--autonomy`). A later role plugs in with its own descriptor and hooks
+(the contract is in `rolesvc.sh`'s header). Two parts of the layer serve
+a role that answers items one by one:
+- **The ledger** (`SVC_LEDGER=1`). A wake's exit 0 never marks an item
+  answered: the floor does, when it accepts that item's answer
+  (`floor/services.py` `mark_handed`). An item a wake was handed and left
+  unanswered stays eligible, and that wake counts as a failed one for the
+  backoff. So does every such wake in a row, until the host gives up for
+  Needs you; a wake that answered all it was handed clears the count,
+  whatever its exit code (the code is said in the tick). The
+  floor takes a wake's answers after it ends, so a wake that left items
+  unanswered is settled 60 s after it ended (`CREW_SVC_SETTLE_GRACE_S`),
+  and nothing is staged meanwhile. A role with a ledger keeps no
+  `woken.digest`: an exit 0 that answered nothing is never "already
+  handed".
+- **One wake a box**: roles sharing a box never wake side by side, and
+  `init --service` reinstalls `/opt/crew` only while no wake runs from it.
+  A wake counts in the box it was started in (`service/wake.box`), whatever
+  the switch says since; and `init --service` refuses while the role's own
+  wake runs, even after `service off`.
+- **A deadline on every wake.** The wake ends itself after 900 s, but a
+  wedged box can hold `box exec` open forever. The host gives a wake
+  `CREW_SVC_WAKE_MAX_S` (1800 s), then ends it, stops what the role's user
+  still runs in the box (`pkill` as root, itself bounded), counts a failed
+  wake, and records `service/timed-out`: said in the tick, `crew <role>
+  service` and Needs you until a wake does its work or a person runs
+  `crew <role> service retry`. Only the host's own deadline counts as one,
+  judged by the time the wake took: the wake's own timeout (124, or 137
+  by its KILL) and an OOM kill (137) are an ordinary failed wake. A
+  `CREW_SVC_WAKE_MAX_S` that is no whole number, or under 960 s (the
+  wake's 900 s, its 10 s KILL grace and a margin), is said in the tick and
+  the default used.
+  The roles pass in turn: the one whose last wake started longest ago goes
+  first, so no role starves another.
+- **The box is checked each time.** Before a pass sends the login or wakes
+  the service, and before it starts a stopped box, the box's identity must
+  still match the minted record (below), compared as a time; a box made
+  again under the name is neither started nor woken.
+
+The switch is written under the fleet definition's `.config.lock`, as
+every `fleet.conf` writer does: above `crew config`'s managed block when
+the file has one (`# --- managed by crew config (do not edit below) ---`),
+with the file's mode, owner and group, fsynced, and journalled in
+`.config-journal.log` — by one writer for every role (`svc_switch_write`,
+on `crew config`'s own helpers in `shared/lib/host/fleetconf.sh`). A switch
+line found inside the managed block is refused, never moved: a person puts
+it above the marker. The operator's steps are three
+`crew mechanic` verbs. It stays opt-in per host. The default
 flips only once the drill's numbers are recorded on #994.
 
 **`crew mechanic init --service [--box <b>]`** (default box `crew-host`)
@@ -387,9 +439,17 @@ order:
      such unit (ticks from cron) kills nothing and passes.
 2. **It mints the box when it is absent.** The box gets the agent's tenant,
    2 CPU, 4 GiB of memory and 20 GiB of disk (`box_mint_fresh`, as the drill
-   does). The mint is recorded in `<mechanic fleet>/service/minted`, and a
-   later run (an upgrade) uses only a box recorded there. A stopped box is
-   started.
+   does). The mint is recorded in `<mechanic fleet>/service/minted`, with
+   the box's identity (its creation time, from `box info`) in
+   `minted.<box>.id`. A later run (an upgrade) uses only a box recorded
+   there **whose identity still matches**. A box removed and made again by
+   hand under the same name is refused, and the record is kept (one misread
+   never forgets a box for good); the record of a box that is gone (not in
+   `box list`) is pruned. A record from before identities
+   were kept is trusted once and takes the box's identity then. **The roles
+   share this trust:** any service role's record lets another role's init
+   use the box, and that role copies the record into its own. A stopped box
+   is started.
 3. **It installs crew's files at `/opt/crew` through the root door**
    (`box root`, the script on stdin).
    - Every folder above the tree (`/`, `/usr`, `/usr/local`,
@@ -401,8 +461,10 @@ order:
    - The tar is extracted into `/opt/crew.new` with no owner or mode of its
      own, then made `root:root` and `go-w`. Two renames swap it in: the
      old tree moves to `/opt/crew.old`, then the new one to `/opt/crew`.
-     Between them there is a moment with no `/opt/crew`; a wake that starts
-     then fails and is woken again on the next pass.
+     Between them there is a moment with no `/opt/crew`, so the install
+     never runs while any wake does: it is refused while a wake of any role
+     on that box is in flight, and it holds the host maintenance lock, so no
+     tick starts one meanwhile.
 4. **It puts the agent's CLI on the system PATH.** The tenant's
    `~/.local/bin/claude` becomes `/usr/local/bin/claude`, root's, mode
    0755. Two safeguards apply:
@@ -472,7 +534,7 @@ collects the service's outbox.
 
   This rule keeps an App remedy that a person rejected before turning the
   service off from running later, after the box answers.
-- **The host pass (`mechsvc_pass`, after the sentinel's pass and before
+- **The host pass (`svc_passes`, after the sentinel's pass and before
   `remedy_pass`) does the rest:**
   - It reads the home's open diagnoses: labelled `needs-action`, not
     `remedied`.
