@@ -62,7 +62,7 @@ case "$cmd" in
       *'echo "::logstart"'*)
         echo "drain $1" >>"$CF_STATE/calls"
         printf '::engine 9.9.9\n::integrity current\n::agent claude\n::uptime 1\n::now 2026-10-23T12:00:00Z\n::tickhealthstart\n::tickhealthend\n::tickage 30\n::gh nofail\n::vendor nofail\n::suppression \n::limitdropped 0\n::limitstart\n::limitend\n::cron 1\n::paused 0\n::vitals \n::logstart\n2026-10-23T11:00:00Z duty run start\n::logend\n::statefiles .identity\n::filestart .identity\nbot\n::fileend\n::logfrom 1\n::logtotal 1\n::filestart duty.log\n2026-10-23T11:00:00Z duty run start\n::fileend\n' ;;
-      *.duty.lock*) echo "idle 0" ;;
+      *.duty.lock*) if [ -f "$CF_STATE/$1.busy" ]; then echo "busy 30"; else echo "idle 0"; fi ;;
       *'df -Pk'*) echo 1000000 ;;
       *registry-sync*)
         case "$(cat "$CF_STATE/$1.rs" 2>/dev/null)" in
@@ -464,7 +464,12 @@ t migrate-lift-resumes-the-crontab "1 1" "$(grep -c -- '---RESUME_SH---' "$STATE
 t migrate-lift-restages-before-the-resume "registry-sync RESUME_SH" "$(grep -o 'registry-sync\|---RESUME_SH---' "$STATE/exec" | sed 's/---//g' | uniq | paste -sd' ' -)"
 t migrate-keeps-the-operators-stop "stopped dan" "$(awk '{print $1, $3}' "$FLEETS/mr/store/intent/mr-op")"
 t migrate-keeps-the-operators-finished-stop "stopped dan" "$(awk '{print $1, $3}' "$FLEETS/mr/store/intent/mr-ds")"
-t migrate-clears-the-alert 1 "$(grep -c 'fleet mr: its repository is settled' "$TMP/alerts")"
+# The hold's alert clears only once no member still owes its re-stage
+# (#1028 r7 F8): its stopped and down members owe theirs until they start.
+t migrate-withholds-the-settled-alert-while-owed 0 "$(grep -c 'fleet mr: its repository is settled' "$TMP/alerts")"
+rm -rf "$FLEETS/mr/store/restage-owed"
+capture --fleet mr tick
+t migrate-clears-the-alert-once-none-owes 1 "$(grep -c 'fleet mr: its repository is settled' "$TMP/alerts")"
 capture --fleet mr up --dry-run
 t migrated-fleet-runs 0 "$RC"
 t migrated-fleet-warns-nothing 0 "$(grep -c 'repos.txt\|repos.d\|names no repository' <<<"$OUT")"
@@ -605,7 +610,7 @@ capture --fleet hx tick
 echo stopped >"$STATE/h1.state"
 CF_EXEC_OK=1 capture --fleet hx fleet migrate-repo --keep o/b
 t restage-down-member-owes-it "no owed" "$([ -e "$cf_hi" ] && echo yes || echo no) $(head -1 "$FLEETS/hx/store/restage-owed/h1")"
-echo fail >"$STATE/h1.rs"; : >"$STATE/calls"
+echo veto >"$STATE/h1.rs"; : >"$STATE/calls"
 CF_EXEC_OK=1 capture --fleet hx tick
 t restage-failed-start-holds-it-again "stopped host(#1014) failed 1 stopped" "$(awk '{print $1, $3}' "$cf_hi") $(head -1 "$FLEETS/hx/store/restage-owed/h1") $(grep -c '^  h1: held — it could not be re-staged' <<<"$OUT") $(grep -c '^down h1$' "$STATE/calls" | sed 's/^[1-9][0-9]*$/stopped/')"
 t restage-failed-start-alerts 1 "$(grep -c 'fleet hx: h1 is held — it could not be re-staged' "$TMP/alerts")"
@@ -620,18 +625,27 @@ rm -rf "$FLEETS/hx"
 # resumes its crontab or starts its box refuses one that owes a re-stage it
 # cannot make — held by the host, "failed" and its reason recorded, its box
 # down, its crontab never resumed, no duty launched.
-export CF_EXTRA_BOXES="$CF_EXTRA_BOXES t-up t-rs t-re t-ad t-wk"
+# (A failure that will not pass: the box's own veto. One that may pass is
+# the table after this one.)
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES t-up t-rs t-re t-ad t-wk t-rp"
 capture init --fleet tb --repo o/t
-printf 't-up claude triage\nt-rs claude triage\nt-re claude triage\nt-ad claude triage\nt-wk claude triage\n' >>"$FLEETS/tb/fleet.roster"
+printf 't-up claude triage\nt-rs claude triage\nt-re claude triage\nt-ad claude triage\nt-wk claude triage\nt-rp claude triage\n' >>"$FLEETS/tb/fleet.roster"
 printf 'FLEET_MAX_RUNNING=9\n' >>"$FLEETS/tb/fleet.conf"
 export CF_DOWN_RECORDS=1
 mkdir -p "$FLEETS/tb/store/restage-owed"
-for cf_b in t-up t-rs t-re t-ad t-wk; do echo owed >"$FLEETS/tb/store/restage-owed/$cf_b"; echo fail >"$STATE/$cf_b.rs"; done
+for cf_b in t-up t-rs t-re t-ad t-wk t-rp; do echo owed >"$FLEETS/tb/store/restage-owed/$cf_b"; echo veto >"$STATE/$cf_b.rs"; done
 echo stopped >"$STATE/t-up.state"; echo stopped >"$STATE/t-ad.state"
+# t-rp: paused by the operator, frozen — its resume goes through the gate
+# too (#1028 r7 F2), and a hold keeps the operator's pause (F4).
+mkdir -p "$FLEETS/tb/store/intent"; printf 'paused 2026-12-01T00:00:00Z dan\n' >"$FLEETS/tb/store/intent/t-rp"
+echo frozen >"$STATE/t-rp.state"
 : >"$STATE/exec"; : >"$STATE/calls"
 CF_EXEC_OK=1 capture --fleet tb up t-up
+cf_up_out="$OUT"
 CF_EXEC_OK=1 capture --fleet tb restart t-rs
 CF_EXEC_OK=1 capture --fleet tb resume t-re
+CF_EXEC_OK=1 capture --fleet tb resume t-rp
+t gate-paused-resume-held-keeps-the-pause "1 paused dan failed 1 1" "$RC $(awk '{print $1, $3}' "$FLEETS/tb/store/intent/t-rp") $(head -1 "$FLEETS/tb/store/restage-owed/t-rp") $(grep -c '^exec t-rp' "$STATE/calls" | sed 's/^[1-9][0-9]*$/1/') $(grep -cx 'down t-rp' "$STATE/calls" | sed 's/^[1-9][0-9]*$/1/')"
 CF_EXEC_OK=1 CREW_HOST_CPUS=32 CREW_HOST_MEM_BYTES=$((64*1024*1024*1024)) CREW_HOST_MEM_AVAILABLE_BYTES=$((60*1024*1024*1024)) capture --fleet tb tick
 while read -r cf_b cf_path; do
   t "gate-$cf_path-refuses-an-owed-member" "stopped host(#1014) failed 1" \
@@ -646,10 +660,86 @@ PATHS
 t gate-no-crontab-resumed 0 "$(grep -c -- '---RESUME_SH---' "$STATE/exec")"
 t gate-no-duty-launched 0 "$(grep -c 'wake-reason' "$STATE/exec")"
 t gate-failed-admit-not-counted-started 1 "$(grep -c '^host: started 0,' <<<"$OUT")"
+# crew up does not go on to hire a member its gate held (#1028 r7, MD).
+t gate-up-goes-no-further "1 0" "$(grep -c '^  t-up: held — ' <<<"$cf_up_out") $(awk '/^ALERT: fleet tb: t-up is held/{f=1; next} /^auth:/{f=0} f && NF' <<<"$cf_up_out" | grep -c .)"
 unset CF_DOWN_RECORDS
 capture --fleet tb status
-t gate-status-says-why 1 "$(grep -c 't-ad .*held by the host: not re-staged with its fleet'"'"'s repository — its fleet definition could not be re-staged' <<<"$OUT")"
+t gate-status-says-why 1 "$(grep -c 't-ad .*held by the host: not re-staged with its fleet'"'"'s repository — its box'"'"'s ~/duty/repos.txt was changed' <<<"$OUT")"
 rm -rf "$FLEETS/tb"
+# A failure that may pass (the sync failed, #1028 r7 F1): no hold. Each path
+# leaves the member on duty, its box down, its crontab never resumed, still
+# owed with the count of failures — the next start tries again.
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES u-up u-rs u-ad"
+capture init --fleet tc --repo o/u
+printf 'u-up claude triage\nu-rs claude triage\nu-ad claude triage\n' >>"$FLEETS/tc/fleet.roster"
+printf 'FLEET_MAX_RUNNING=9\n' >>"$FLEETS/tc/fleet.conf"
+export CF_DOWN_RECORDS=1
+mkdir -p "$FLEETS/tc/store/restage-owed"
+for cf_b in u-up u-rs u-ad; do echo owed >"$FLEETS/tc/store/restage-owed/$cf_b"; echo fail >"$STATE/$cf_b.rs"; done
+echo stopped >"$STATE/u-up.state"; echo stopped >"$STATE/u-ad.state"
+: >"$STATE/exec"; : >"$STATE/calls"
+CF_EXEC_OK=1 capture --fleet tc up u-up
+CF_EXEC_OK=1 capture --fleet tc restart u-rs
+t gate-transient-restart-not-held "1 1" "$RC $(grep -c '^  u-rs: not started this time — it could not be re-staged' <<<"$OUT")"
+cf_tc_counts="$(sed -n 3p "$FLEETS/tc/store/restage-owed/u-up") $(sed -n 3p "$FLEETS/tc/store/restage-owed/u-rs")"
+CF_EXEC_OK=1 CREW_HOST_CPUS=32 CREW_HOST_MEM_BYTES=$((64*1024*1024*1024)) CREW_HOST_MEM_AVAILABLE_BYTES=$((60*1024*1024*1024)) capture --fleet tc tick
+# (Counted before the tick, which may try the up and restart ones again.)
+t gate-transient-counts-one-each "1 1" "$cf_tc_counts"
+for cf_b in u-up u-rs u-ad; do
+  t "gate-transient-$cf_b-stays-owed-on-duty" "no owed 1" \
+    "$([ -e "$FLEETS/tc/store/intent/$cf_b" ] && echo yes || echo no) $(head -1 "$FLEETS/tc/store/restage-owed/$cf_b") $(grep -cx "down $cf_b" "$STATE/calls" | sed 's/^[1-9][0-9]*$/1/')"
+done
+t gate-transient-no-crontab-resumed 0 "$(grep -c -- '---RESUME_SH---' "$STATE/exec")"
+t gate-transient-no-alert-yet 0 "$(grep -c 'fleet tc: .* could not be re-staged' "$TMP/alerts")"
+unset CF_DOWN_RECORDS
+rm -rf "$FLEETS/tc"
+# A duty may be running when its wake's re-stage fails (#1028 r7 F6): its
+# crontab commented, it is left to finish — not taken down under it — and
+# the host's stop is the graceful one, the tick stopping it once idle.
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES w-1"
+capture init --fleet tw --repo o/w
+printf 'w-1 claude triage\n' >>"$FLEETS/tw/fleet.roster"
+mkdir -p "$FLEETS/tw/store/restage-owed"; echo owed >"$FLEETS/tw/store/restage-owed/w-1"
+echo veto >"$STATE/w-1.rs"; : >"$STATE/w-1.busy"; rm -f "$STATE/w-1.state"
+: >"$STATE/exec"; : >"$STATE/calls"
+CF_EXEC_OK=1 CF_DOWN_RECORDS=1 capture --fleet tw tick
+t gate-busy-hold-drains-gracefully "0 1 stopped host(#1014) stopping failed" "$(grep -cx 'down w-1' "$STATE/calls") $(grep -c -- '---PAUSE_SH---' "$STATE/exec" | sed 's/^[1-9][0-9]*$/1/') $(awk '{print $1, $3, $4}' "$FLEETS/tw/store/intent/w-1") $(head -1 "$FLEETS/tw/store/restage-owed/w-1")"
+rm -f "$STATE/w-1.busy" "$STATE/w-1.rs"; echo stopped >"$STATE/w-1.state"
+rm -rf "$FLEETS/tw"
+# The lift marks each member it lets go owed BEFORE its hold is cleared
+# (#1028 r7, ME): one the host held, down, with no debt yet, owes one.
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES m-1"
+capture init --fleet me --repo o/m
+printf 'm-1 claude builder\n' >>"$FLEETS/me/fleet.roster"
+echo stopped >"$STATE/m-1.state"
+mkdir -p "$FLEETS/me/store/intent"; printf 'stopped 2026-12-01T00:00:00Z host(#1014)\n' >"$FLEETS/me/store/intent/m-1"
+capture --fleet me tick
+t lift-marks-the-held-owed "no owed" "$([ -e "$FLEETS/me/store/intent/m-1" ] && echo yes || echo no) $(head -1 "$FLEETS/me/store/restage-owed/m-1" 2>/dev/null)"
+rm -rf "$FLEETS/me"
+# crew up whose owed member's guest does not answer takes it down again
+# (#1028 r7 F3), its debt kept for its next start.
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES n-1"
+capture init --fleet nu --repo o/n
+printf 'n-1 claude triage\n' >>"$FLEETS/nu/fleet.roster"
+printf 'HOST_TICK_READY_S=1\n' >>"$FLEETS/nu/fleet.conf"
+mkdir -p "$FLEETS/nu/store/restage-owed"; echo owed >"$FLEETS/nu/store/restage-owed/n-1"
+echo stopped >"$STATE/n-1.state"; : >"$STATE/calls"
+CF_DOWN_RECORDS=1 capture --fleet nu up n-1
+t up-unanswering-owed-taken-down "1 stopped owed" "$(grep -c '^n-1: its guest did not answer within 1s — taken down again' <<<"$OUT") $(cat "$STATE/n-1.state") $(head -1 "$FLEETS/nu/store/restage-owed/n-1")"
+rm -rf "$FLEETS/nu"
+# crew hire is the operator's (#1028 r7 F5): an off-duty member owed, whose
+# box's veto fails its re-stage, is hired back as it is — installed first,
+# then the gate, said — and its debt dropped.
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES k-1"
+capture init --fleet kh --repo o/k
+printf 'k-1 claude triage\n' >>"$FLEETS/kh/fleet.roster"
+mkdir -p "$FLEETS/kh/store/intent" "$FLEETS/kh/store/restage-owed"
+printf 'off-duty 2026-12-01T00:00:00Z dan\n' >"$FLEETS/kh/store/intent/k-1"; echo owed >"$FLEETS/kh/store/restage-owed/k-1"
+echo stopped >"$STATE/k-1.state"; echo veto >"$STATE/k-1.rs"
+CF_EXEC_OK=1 CREW_HOST_CPUS=32 CREW_HOST_MEM_BYTES=$((64*1024*1024*1024)) CREW_HOST_MEM_AVAILABLE_BYTES=$((60*1024*1024*1024)) capture --fleet kh hire k-1
+t hire-goes-ahead-as-it-is "no no 1 0" "$([ -e "$FLEETS/kh/store/intent/k-1" ] && echo yes || echo no) $([ -e "$FLEETS/kh/store/restage-owed/k-1" ] && echo yes || echo no) $(grep -c '^  k-1: started as it is, by the operator' <<<"$OUT") $(grep -c 'held' <<<"$OUT")"
+echo stopped >"$STATE/k-1.state"
+rm -rf "$FLEETS/kh"
 # The migration marks every member owed, asleep ones too (#1028 review r5,
 # H1): one asleep at the migration is re-staged, strictly, at its next start.
 capture init --fleet pa
@@ -658,7 +748,7 @@ export CF_EXTRA_BOXES="$CF_EXTRA_BOXES p-1"
 printf 'o/a\n' >"$FLEETS/pa/repos.txt"; echo stopped >"$STATE/p-1.state"
 CF_EXEC_OK=1 capture --fleet pa fleet migrate-repo
 t migrate-marks-an-asleep-member-owed "no owed" "$([ -e "$FLEETS/pa/store/intent/p-1" ] && echo yes || echo no) $(head -1 "$FLEETS/pa/store/restage-owed/p-1")"
-echo fail >"$STATE/p-1.rs"; : >"$STATE/exec"
+echo veto >"$STATE/p-1.rs"; : >"$STATE/exec"
 CF_EXEC_OK=1 CREW_HOST_CPUS=32 CREW_HOST_MEM_BYTES=$((64*1024*1024*1024)) CREW_HOST_MEM_AVAILABLE_BYTES=$((60*1024*1024*1024)) capture --fleet pa tick
 t migrate-asleep-member-restaged-strictly-at-its-start "stopped host(#1014) failed 1 0" "$(awk '{print $1, $3}' "$FLEETS/pa/store/intent/p-1") $(head -1 "$FLEETS/pa/store/restage-owed/p-1") $(grep -c registry-sync "$STATE/exec") $(grep -c -- '---RESUME_SH---' "$STATE/exec")"
 rm -rf "$FLEETS/pa"

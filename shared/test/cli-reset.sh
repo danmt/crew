@@ -339,6 +339,8 @@ case "$cmd" in
       # strictly once the restored box answers. RST_RESTAGE_FAIL: it fails.
       printf 'registry-sync %s\n' "$name" >>"$calls"
       [ "$name" != "${RST_RESTAGE_FAIL:-}" ] || exit 1
+      # RST_RESTAGE_VETO: the box's own veto left its repos.txt as it was.
+      [ "$name" != "${RST_RESTAGE_VETO:-}" ] || echo "crew: $name: ${RST_RESTAGE_VETO_FILE:-repos.txt} diverged from its last transported value — LEFT UNCHANGED" >&2
     elif [[ "$script" == *'crontab -l'* ]]; then
       # The pause/resume shells (shared/lib/host/pause.sh) are logged by name:
       # the restore of a paused box must pause the crontab again whatever the
@@ -405,7 +407,7 @@ run_crew() {
     RST_RESTORE_FAIL="${RST_RESTORE_FAIL:-}" RST_DOWN_FAIL="${RST_DOWN_FAIL:-}" \
     RST_STOP_NOT_TAKE="${RST_STOP_NOT_TAKE:-}" RST_START_FAIL="${RST_START_FAIL:-}" \
     RST_DEVICE_SET_FAIL="${RST_DEVICE_SET_FAIL:-}" \
-    RST_RESTAGE_FAIL="${RST_RESTAGE_FAIL:-}" \
+    RST_RESTAGE_FAIL="${RST_RESTAGE_FAIL:-}" RST_RESTAGE_VETO="${RST_RESTAGE_VETO:-}" RST_RESTAGE_VETO_FILE="${RST_RESTAGE_VETO_FILE:-}" \
     CREW_HOST_CPUS="${CREW_HOST_CPUS:-32}" CREW_HOST_MEM_BYTES="${CREW_HOST_MEM_BYTES:-137438953472}" \
     CREW_RESET_CUT_MAX_USED_PCT="${CREW_RESET_CUT_MAX_USED_PCT-80}" \
     CREW_DRAIN_POLL_SECONDS=0 CREW_RESTART_READY_POLL_SECONDS=0 \
@@ -2189,41 +2191,86 @@ t disk-restart-of-a-stopped-box-at-critical-refuses 1 "$(grep -c 'REFUSED — th
 t disk-restart-of-a-stopped-box-at-critical-starts-nothing 0 "$(calls_of 'start alpha')"
 rm -f "$SHIM/incus" "$STATE/pool"; rm -rf "$HOSTSTATE/disk"
 
-# --- every reset owes a re-stage (#1014) -------------------------------------
-# The restored disk carries whatever staging its checkpoint was cut with, so
-# a reset marks the member owed before the restore and the gate re-stages it
-# strictly once the box answers — owed beforehand or not.
+# --- a reset and its fleet's repository (#1014) --------------------------------
+# The restored disk carries the staging its checkpoint was cut with. On a
+# fleet that never migrated that is nothing to make good: a reset there is
+# what it was on main, a box's own repos.txt veto included (#1028 r7 F1).
 owed_file() { printf '%s/store/restage-owed/%s' "$CONF" "$1"; }
 reset_case
-rm -rf "$CONF/store/restage-owed" "$CONF/store/intent"
+rm -rf "$CONF/store/restage-owed" "$CONF/store/intent" "$CONF/store/restage-epoch" "$CONF/store/fleet-repo-epoch"
+arm alpha "$BOX_STAMP_VERSION"; arm beta "$BOX_STAMP_VERSION"
+RST_RESTAGE_VETO=beta capture reset --all
+t restage-never-migrated-reset-all-restores-both "0 2" "$RC $(grep -c '^  [a-z]*: restored to armed (crew@'"$BOX_STAMP_VERSION"') and started$' <<<"$OUT")"
+t restage-never-migrated-owes-nothing "no no 0" "$([ -e "$(owed_file beta)" ] && echo yes || echo no) $([ -e "$CONF/store/intent/beta" ] && echo yes || echo no) $(grep -c '^registry-sync ' "$STATE/calls")"
+t restage-never-migrated-holds-nothing 0 "$(grep -c 'held' <<<"$OUT")"
+# A migrated fleet (its epoch 1): a checkpoint cut before the migration — no
+# epoch on its record — owes a re-stage, though the member owed none before.
+mkdir -p "$CONF/store"; echo 1 >"$CONF/store/fleet-repo-epoch"
+reset_case
 arm alpha "$BOX_STAMP_VERSION"
 capture reset alpha
-t restage-reset-not-owed-still-restages 0 "$RC"
-t restage-reset-syncs-after-the-start 1 \
+t restage-old-checkpoint-restages 0 "$RC"
+t restage-old-checkpoint-syncs-after-the-start 1 \
   "$(awk '/^start alpha/{s=NR} /^registry-sync alpha/{r=NR} END{print (s && r && r>s) ? 1 : 0}' "$STATE/calls")"
-t restage-reset-clears-the-debt no "$([ -e "$(owed_file alpha)" ] && echo yes || echo no)"
-t restage-reset-says-it 1 "$(grep -c "^  alpha: re-staged with its fleet's repository — the re-stage it owed is done$" <<<"$OUT")"
-# Owed, and the strict re-stage fails: held — marked failed, crontab paused,
-# box down, intent stopped by the host — and the reset counts it failed.
+t restage-old-checkpoint-pauses-before-the-sync 1 \
+  "$(awk '/^pause alpha/{p=NR} /^registry-sync alpha/{r=NR} END{print (p && r && p<r) ? 1 : 0}' "$STATE/calls")"
+t restage-old-checkpoint-resumes-after-the-sync 1 \
+  "$(awk '/^registry-sync alpha/{r=NR} /^resume alpha/{u=NR} END{print (r && u && u>r) ? 1 : 0}' "$STATE/calls")"
+t restage-old-checkpoint-debt-cleared no "$([ -e "$(owed_file alpha)" ] && echo yes || echo no)"
+t restage-old-checkpoint-records-the-epoch 1 "$(cat "$CONF/store/restage-epoch/alpha" 2>/dev/null)"
+t restage-old-checkpoint-says-it 1 "$(grep -c "^  alpha: re-staged with its fleet's repository — the re-stage it owed is done$" <<<"$OUT")"
+# ...and a cut records the epoch its staging took: a checkpoint cut since the
+# migration owes nothing.
+reset_case
+capture reset --cut alpha
+t restage-cut-records-the-epoch 1 "$(sed -n 's/^CHECKPOINT_REPO_EPOCH=//p' "$CONF/checkpoints/alpha.conf")"
+: >"$STATE/calls"
+RST_STAMP_alpha="$(sed -n 's/^CHECKPOINT_VERSION=//p' "$CONF/checkpoints/alpha.conf")" capture reset alpha
+t restage-new-checkpoint-owes-nothing "0 0" "$RC $(grep -c '^registry-sync alpha' "$STATE/calls")"
+# A veto on a migrated fleet is what must not survive: held — marked failed,
+# its crontab paused, its box down, stopped by the host — and named.
+rm -f "$CONF/store/restage-epoch/alpha"
+reset_case
+arm alpha "$BOX_STAMP_VERSION"; arm beta "$BOX_STAMP_VERSION"
+RST_RESTAGE_VETO=beta capture reset --all
+t restage-veto-fails 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+t restage-veto-marks-failed failed "$(head -1 "$(owed_file beta)" 2>/dev/null)"
+t restage-veto-names-the-file 1 "$(grep -c "^  beta: held — .*its box's ~/duty/repos.txt was changed in the box" <<<"$OUT")"
+t restage-veto-box-down stopped "$(cat "$STATE/state-beta")"
+t restage-veto-holds-as-host "stopped host(#1014)" "$(awk '{print $1, $3}' "$CONF/store/intent/beta" 2>/dev/null)"
+t restage-veto-not-resumed 0 "$(grep -c '^resume beta$' "$STATE/calls")"
+t restage-veto-reset-all-names-the-held 1 "$(grep -c "^  held, not re-staged with the fleet's repository (#1014): beta$" <<<"$OUT")"
+t restage-veto-the-rest-restaged no "$([ -e "$(owed_file alpha)" ] && echo yes || echo no)"
+# A failure that may pass (the sync failed): not held, its intent untouched,
+# its box down, still owed with the count; the third in a row alerts once.
+rm -rf "$CONF/store/restage-owed" "$CONF/store/intent" "$CONF/store/restage-epoch"
+cf_outs=()
+for _ in 1 2 3 4; do
+  reset_case
+  arm alpha "$BOX_STAMP_VERSION"
+  RST_RESTAGE_FAIL=alpha capture reset alpha
+  cf_outs+=("$OUT")
+done
+t restage-transient-stays-owed "owed 4" "$(head -1 "$(owed_file alpha)") $(sed -n 3p "$(owed_file alpha)")"
+t restage-transient-not-held no "$([ -e "$CONF/store/intent/alpha" ] && echo yes || echo no)"
+t restage-transient-box-down stopped "$(cat "$STATE/state-alpha")"
+t restage-transient-named 1 "$(grep -c '^  not started, their re-stage retried at their next start (#1014): alpha$' <<<"${cf_outs[0]}")"
+t restage-transient-alerts-on-the-third "0 0 1 0" "$(for v in "${cf_outs[@]}"; do grep -c 'ALERT: .*alpha could not be re-staged with its fleet.s repository 3 times in a row' <<<"$v"; done | paste -sd' ' -)"
+# The operator's own intent is kept: an off-duty member a veto holds stays
+# off duty, the failure on its marker, and the advice is its hire.
+rm -rf "$CONF/store/restage-owed" "$CONF/store/intent"
+mkdir -p "$CONF/store/intent"; printf 'off-duty 2026-12-01T00:00:00Z operator\n' >"$CONF/store/intent/alpha"
 reset_case
 arm alpha "$BOX_STAMP_VERSION"
-mkdir -p "$CONF/store/restage-owed" && printf 'owed\n' >"$(owed_file alpha)"
-RST_RESTAGE_FAIL=alpha capture reset alpha
-t restage-reset-failed-fails 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
-t restage-reset-failed-marks-failed failed "$(head -1 "$(owed_file alpha)")"
-t restage-reset-failed-pauses-after-the-sync 1 \
-  "$(awk '/^registry-sync alpha/{r=NR} /^pause alpha/{p=NR} END{print (r && p && p>r) ? 1 : 0}' "$STATE/calls")"
-t restage-reset-failed-box-down stopped "$(cat "$STATE/state-alpha")"
-t restage-reset-failed-holds-as-host "stopped host(#1014)" "$(awk '{print $1, $3}' "$CONF/store/intent/alpha" 2>/dev/null)"
-t restage-reset-failed-is-said 1 "$(grep -c "^  alpha: restored to armed (crew@$BOX_STAMP_VERSION), but held — it could not be re-staged with its fleet's repository (above)$" <<<"$OUT")"
-# --all (the host-scheduled reset): the members that ended up held are named.
+RST_RESTAGE_VETO=alpha capture reset alpha
+t restage-veto-keeps-off-duty "off-duty failed" "$(awk '{print $1}' "$CONF/store/intent/alpha") $(head -1 "$(owed_file alpha)")"
+t restage-veto-off-duty-advice 1 "$(grep -c '^  alpha: held — .*; crew hire alpha puts it back on duty as it is$' <<<"$OUT")"
+# A veto of its notify-repos.txt is named as that file (#1028 r7 F8).
+rm -rf "$CONF/store/restage-owed" "$CONF/store/intent"
 reset_case
-rm -f "$(owed_file alpha)" "$CONF/store/intent/alpha"
-arm alpha "$BOX_STAMP_VERSION"; arm beta "$BOX_STAMP_VERSION"
-RST_RESTAGE_FAIL=beta capture reset --all
-t restage-reset-all-names-the-held 1 "$(grep -c "^  held, not re-staged with the fleet's repository (#1014): beta$" <<<"$OUT")"
-t restage-reset-all-restages-the-rest no "$([ -e "$(owed_file alpha)" ] && echo yes || echo no)"
-t restage-reset-all-holds-the-failed failed "$(head -1 "$(owed_file beta)" 2>/dev/null)"
-rm -rf "$CONF/store/restage-owed" "$CONF/store/intent/alpha" "$CONF/store/intent/beta"
+arm alpha "$BOX_STAMP_VERSION"
+RST_RESTAGE_VETO=alpha RST_RESTAGE_VETO_FILE=notify-repos.txt capture reset alpha
+t restage-notify-veto-names-its-file 1 "$(grep -c "^  alpha: held — .*its box's ~/duty/notify-repos.txt was changed in the box" <<<"$OUT")"
+rm -rf "$CONF/store/restage-owed" "$CONF/store/intent" "$CONF/store/restage-epoch" "$CONF/store/fleet-repo-epoch"
 
 suite_finish

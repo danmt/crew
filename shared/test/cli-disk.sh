@@ -228,9 +228,10 @@ case "$cmd" in
         echo restored ;;
       *'.wake-reason'*) echo "wake $name" >>"$DS/calls" ;;
       true) exit 0 ;;
-      # The re-stage a restored disk owes (#1014); rsfail: it fails. The
-      # hold that follows pauses the crontab first.
-      *'registry-sync.sh'*) echo "registry-sync $name" >>"$DS/calls"; [ ! -f "$DS/rsfail" ] || exit 1 ;;
+      # The re-stage a restored disk owes (#1014); rsfail: it fails, rsveto:
+      # the box's veto left its repos.txt. The gate pauses the crontab first.
+      *'registry-sync.sh'*) echo "registry-sync $name" >>"$DS/calls"; [ ! -f "$DS/rsfail" ] || exit 1
+        [ ! -f "$DS/rsveto" ] || echo "crew: $name: repos.txt diverged from its last transported value — LEFT UNCHANGED" ;;
       'rm -rf ~/duty/.crew-seed-agents') exit 0 ;;
       *'echo "paused $armed"'*) echo "pause $name" >>"$DS/calls" ;;
       *'flock -n "$lock" true'*) if [ -f "$DS/busy" ]; then echo "busy 30"; else echo "idle 0"; fi ;;
@@ -898,9 +899,12 @@ t sleep-dry-run-says-who 1 "$(grep -c '^  a-tri: would be deep-slept (idle, idle
 t sleep-dry-run-restores-nothing 0 "$(calls restore)"
 t sleep-a-member-idle-under-its-threshold-stays 0 "$(grep -c 'a-build: would be deep-slept' <<<"$OUT")"
 
+# Its fleet migrated (#1014: epoch 1) after the checkpoint was cut (it records
+# none): the disk the sleep puts back owes a re-stage, made at its wake.
+echo 1 >"$FLEETS/a/store/fleet-repo-epoch"
 capture tick
 t sleep-restores-armed 1 "$(calls 'restore a-tri armed')"
-# Its checkpoint's staging comes back with the disk (#1014): owed from here.
+# The checkpoint's staging comes back with the disk (#1014): owed from here.
 t sleep-owes-a-restage owed "$(head -1 "$FLEETS/a/store/restage-owed/a-tri" 2>/dev/null)"
 t sleep-fresh-drain-starts-nothing 0 "$(calls 'start a-tri')"
 t sleep-fresh-drain-spends-its-proof 0 "$([ -e "$STATE/sleep/clean/a-tri" ] && echo 1 || echo 0)"
@@ -962,6 +966,9 @@ t sleep-wake-notes-the-wake 1 "$([ -s "$STATE/sleep/woke/a-tri" ] && echo 1 || e
 t sleep-wake-restages-strictly 1 "$(grep -c "^  a-tri: re-staged with its fleet's repository — the re-stage it owed is done$" <<<"$OUT")"
 t sleep-wake-restages-before-the-first-duty 1 "$(awk '/^registry-sync a-tri/{r=NR} /^wake a-tri/{k=NR} END{print (r && k && r < k) ? 1 : 0}' "$DS/calls")"
 t sleep-wake-restage-debt-cleared 0 "$([ -e "$FLEETS/a/store/restage-owed/a-tri" ] && echo 1 || echo 0)"
+t sleep-wake-records-the-epoch 1 "$(cat "$FLEETS/a/store/restage-epoch/a-tri" 2>/dev/null)"
+# A fleet that never migrated owes nothing on a restore (#1028 r7 F1).
+rm -f "$FLEETS/a/store/fleet-repo-epoch"; rm -rf "$FLEETS/a/store/restage-epoch"
 
 # A write-back that fails keeps it asleep, and stops the box again rather
 # than let its cron run a duty with none of its ledgers.
@@ -1375,8 +1382,10 @@ capture tick
 t sleep-superseded-diverged-copy-never-pruned 1 "$([ -d "$SL_KEEP" ] && echo 1 || echo 0)"
 # ...and the recovery: back to the checkpoint, the store's memory written
 # back, awake.
+echo 1 >"$FLEETS/a/store/fleet-repo-epoch"
 : >"$DS/calls"
 capture disk restore-superseded a-tri --yes
+rm -f "$FLEETS/a/store/fleet-repo-epoch"; rm -rf "$FLEETS/a/store/restage-epoch"
 t sleep-restore-superseded-restores "1" "$(calls 'restore a-tri armed')"
 t sleep-restore-superseded-writes-back 1 "$(calls 'writeback-guarded a-tri')"
 t sleep-restore-superseded-restore-before-start 1 "$(awk '/^restore a-tri/{r=NR} /^start a-tri/{s=NR} END{print (r && s && r < s) ? 1 : 0}' "$DS/calls")"
@@ -1385,8 +1394,9 @@ t sleep-restore-superseded-clears-the-mark 0 "$([ -e "$STATE/sleep/diverged/a-tr
 S="$(sentinel)"
 t sleep-restore-superseded-clears-the-finding 1 "$(grep -c '^cleared	warn	sleep-diverged:a-tri	' <<<"$S")"
 rm -rf "$STATE/sentinel"
-# Its checkpoint's staging came back with the disk (#1014): owed before the
-# restore, re-staged strictly by the bring-up, the debt cleared.
+# Its checkpoint's staging came back with the disk (#1014; the fleet at
+# epoch 1, the checkpoint at none): owed before the restore, re-staged
+# strictly by the bring-up, the debt cleared.
 t sleep-restore-superseded-restages-after-the-start 1 "$(awk '/^start a-tri/{s=NR} /^registry-sync a-tri/{r=NR} END{print (s && r && r > s) ? 1 : 0}' "$DS/calls")"
 t sleep-restore-superseded-restages-strictly 1 "$(grep -c "^  a-tri: re-staged with its fleet's repository — the re-stage it owed is done$" <<<"$OUT")"
 t sleep-restore-superseded-restage-debt-cleared 0 "$([ -e "$FLEETS/a/store/restage-owed/a-tri" ] && echo 1 || echo 0)"
@@ -1398,7 +1408,8 @@ t sleep-superseded-recovered-copy-pruned-in-time 0 "$([ -d "$SL_KEEP" ] && echo 
 echo stopped >"$DS/a-tri.state"
 
 # The recovery through the re-stage gate (#1014): owed, and the strict
-# re-stage fails — held, marked failed, its crontab paused, its box down.
+# re-stage fails for good (the box's veto) — held, marked failed, its crontab
+# paused, its box down.
 sleep_fixture
 CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-hold --box a-tri
 date +%s | awk '{print $1 " idle 864000"}' >"$STATE/sleep/asleep/a-tri"
@@ -1406,7 +1417,7 @@ touch "$DS/ransince"
 capture start a-tri
 rm -f "$DS/ransince"
 mkdir -p "$FLEETS/a/store/restage-owed"; printf 'owed\n' >"$FLEETS/a/store/restage-owed/a-tri"
-touch "$DS/rsfail"
+touch "$DS/rsveto"
 : >"$DS/calls"
 capture disk restore-superseded a-tri --yes
 t restage-superseded-failed-fails 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
@@ -1416,7 +1427,7 @@ t restage-superseded-failed-pauses-after-the-sync 1 "$(awk '/^registry-sync a-tr
 t restage-superseded-failed-box-down stopped "$(cat "$DS/a-tri.state")"
 t restage-superseded-failed-held-as-host "stopped host(#1014)" "$(awk '{print $1, $3}' "$FLEETS/a/store/intent/a-tri" 2>/dev/null)"
 t restage-superseded-failed-says-held 1 "$(grep -c "^  a-tri: held — it could not be re-staged with its fleet's repository" <<<"$OUT")"
-rm -f "$DS/rsfail" "$FLEETS/a/store/restage-owed/a-tri" "$FLEETS/a/store/intent/a-tri" "$STATE/sleep/asleep/a-tri"
+rm -f "$DS/rsveto" "$FLEETS/a/store/restage-owed/a-tri" "$FLEETS/a/store/intent/a-tri" "$STATE/sleep/asleep/a-tri"
 rm -rf "$STATE/sleep/superseded" "$STATE/sleep/diverged" "$STATE/sentinel"
 CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-release --box a-tri >/dev/null 2>&1
 echo stopped >"$DS/a-tri.state"
