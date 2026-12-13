@@ -699,8 +699,9 @@ fi
 # the roster, against two fixture issues the round names (both `ready`,
 # nobody assigned): FLEET_DRILL_TASK_ISSUES="<owner/repo>#<a> <owner/repo>#<b>".
 # The board is the evidence, read with fleet_claim_reading; the verbs' own
-# words with fleet_task_order_outcome. Without the fixture the leg is a skip,
-# never a pass.
+# words with fleet_task_order_outcome. Without the fixture the leg is not run
+# and says so on a line of its own: never a pass, and never a skip either —
+# the fleet leg's verdict carries no skip a round can supply (#795).
 echo
 echo "-- crew park / unpark / cancel (one task, the member on duty)"
 TASK_BOX=""
@@ -709,8 +710,7 @@ for i in "${!TARGETS[@]}"; do
 done
 read -r TASK_A TASK_B _ <<<"${FLEET_DRILL_TASK_ISSUES:-}"
 if [ -z "$TASK_BOX" ] || [ -z "${TASK_A:-}" ] || [ -z "${TASK_B:-}" ]; then
-  skip "park → a new claim → unpark, and cancel → ready" \
-    "needs a builder in --roles and FLEET_DRILL_TASK_ISSUES naming two ready fixture issues"
+  echo "  (not run: park → a new claim → unpark, and cancel → ready — needs a builder in --roles and FLEET_DRILL_TASK_ISSUES naming two ready fixture issues)"
 else
   task_login="$(bx "$TASK_BOX" 'gh api user --jq .login' 2>/dev/null | tr -d '\r' | tail -1)"
   task_claim() { # REF — the member claims it as its own session would

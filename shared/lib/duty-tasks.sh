@@ -234,7 +234,9 @@ _task_handoff_text() {
 _task_label_exists() { gh api "repos/$1/labels/$2" >/dev/null 2>&1; }
 
 _task_issue_has_label() {
-  gh issue view "$2" -R "$1" --json labels --jq '.labels[].name' 2>/dev/null | grep -qxF "$3"
+  local names
+  names="$(gh issue view "$2" -R "$1" --json labels --jq '.labels[].name' 2>/dev/null)" || return 1
+  grep -qxF "$3" <<<"$names"
 }
 
 # task_order_claims — stdin: the repositories. This member's claims,
