@@ -480,7 +480,8 @@ root="$(git -C "$COPY" rev-list --max-parents=0 main | head -1)"
 fake_recv f2 "$root" "$(git -C "$COPY" rev-list --reverse main | sed -n 2p)"
 for i in 1 2 3 4; do MIRROR_DELTA_SEED_MIN=0 within 60 mirror_feed f2 acme/app >"$TMP/f2.$i" 2>&1; rm -f "$COPY.backoff/f2"; done
 t r3-f3-stale-seeds-counted 2 "$(wc -l <"$COPY.seeds-sent/f2" 2>/dev/null || echo 0)"
-t r3-f3-stale-capped yes "$(grep -q 'WARNING f2: asked for a whole seed' "$TMP/f2.3" && echo yes || echo "no: $(cat "$TMP/f2.3")")"
+# Round 8 (F1b): past its cap, a root tip is refused before anything is built.
+t r3-f3-stale-capped yes "$(grep -q 'WARNING f2: its tips of acme/app are far behind the copy, a seed asked for past its 2 in 6h; nothing built' "$TMP/f2.3" && echo yes || echo "no: $(cat "$TMP/f2.3")")"
 t r3-f3-stale-at-most-seed-sized yes "$(awk -v max="$(( $(seed_size) + 4096 ))" '$1 > max {bad=1} END {print bad ? "no" : "yes"}' "$STUB_BOXES/f2.bytes")"
 # ...while a small delta past a known tip stays a delta.
 fake_recv f3 "$(git -C "$COPY" rev-parse main~1)"
@@ -707,7 +708,7 @@ R
 chmod +x "$STUB_BOXES/w3.recv"
 MIRROR_FED=()
 MIRROR_BOX_BUDGET_S=6 MIRROR_SEND_S=30 MIRROR_EXEC_S=30 within 60 mirror_feed_member w3 >"$TMP/w3.1" 2>&1
-t r4-4-budget-out-said yes "$(grep -q 'w3: its 6s for this tick ran out; the rest waits for the next' "$TMP/w3.1" && echo yes || echo "no: $(cat "$TMP/w3.1")")"
+t r4-4-budget-out-said yes "$(grep -q 'w3: its 6s for this tick ran out; the rest waits' "$TMP/w3.1" && echo yes || echo "no: $(cat "$TMP/w3.1")")"
 t r4-4-budget-out-not-unfed absent "$([ -e "$COPY.unfed/w3" ] && echo present || echo absent)"
 t r7-3-cut-no-wait 0 "$(mirror_backoff_left "$COPY" w3)"
 t r7-1-cut-time-counted yes "$(u="$(mirror_time_used w3)"; [ "$u" -ge 5 ] && [ "$u" -le 7 ] && echo yes || echo "no: ${u}s")"
@@ -788,12 +789,14 @@ t r7-1-alt-lib-no-wait 0 "$(mirror_backoff_left "$LIB" x1)"
 x1_tick 2 none
 t r7-1-alt-clean-fed "$(refs_of "$LIB")" "$(refs_of "$(replica x1 acme/lib)")"
 x1_tick 3 acme/app
-t r7-1-rot-app-cut yes "$(grep -q 'x1: its 6s for this tick ran out' "$TMP/x1.3" && echo yes || echo "no: $(cat "$TMP/x1.3")")"
+# Round 8 (F2): cut to what is left of its time in the window.
+t r7-1-rot-app-cut yes "$(grep -q 'x1: its 14s for the last 60 min ran out' "$TMP/x1.3" && echo yes || echo "no: $(cat "$TMP/x1.3")")"
 x1_used="$(mirror_time_used x1)"
 x1_tick 4 none
 t r7-1-over-said yes "$(grep -q 'x1: its execs took [0-9]*s of the last 60 min, all it may use (14)' "$TMP/x1.4" && echo yes || echo "no: $(cat "$TMP/x1.4")")"
 t r7-1-over-not-fed 0 "$(execs x1)"
-t r7-1-bounded yes "$([ "$x1_used" -ge 14 ] && [ "$x1_used" -le $((14 + 6)) ] && echo yes || echo "no: ${x1_used}s")"
+# Round 8 (F2): no exec runs past the cap (a seed's own deadline aside).
+t r7-1-bounded yes "$([ "$x1_used" -ge 13 ] && [ "$x1_used" -le 14 ] && echo yes || echo "no: ${x1_used}s")"
 t r7-1-overtime-counted 1 "$(awk '{print $1}' "$BOXES_DIR/x1.overtime" 2>/dev/null)"
 # MIRROR_TIME_WINDOWS windows in a row is the sentinel's; a window since not
 # over is stale.
@@ -830,18 +833,113 @@ t r7-1-reset-takes-time 0 "$(find "$BOXES_DIR" -name 'rs.*' | wc -l)"
 
 # Round 7 (4): one turn a box a tick — a wake's turn, fed or not, is the pass's.
 fake_recv t1 "$prev"
-one_turn() {
+printf '#!/usr/bin/env bash\nexit 1\n' >"$STUB_BOXES/t2.recv"; chmod +x "$STUB_BOXES/t2.recv"
+one_turn() { # BOX — its wake's turn, then the pass's; prints the pass's execs into it
   MIRROR_FED=()
-  mirror_feed_member t1 >/dev/null 2>&1
+  mirror_feed_member "$1" >/dev/null 2>&1
   : >"$STUB_BOXES/exec.log"
   mirror_pass 0 >/dev/null 2>&1
-  execs t1
+  execs "$1"
 }
 cp "$CONFIG_DIR/fleet.roster" "$TMP/roster.saved"
 printf 't1 claude builder\n' >"$CONFIG_DIR/fleet.roster"
-t r7-4-one-turn-a-tick 0 "$(within 60 one_turn)"
+t r7-4-one-turn-a-tick 0 "$(within 60 one_turn t1)"
+# Round 8 (M4): a wake that failed is the box's turn too.
+printf 't2 claude builder\n' >"$CONFIG_DIR/fleet.roster"
+t r8-m4-failed-wake-one-turn 0 "$(within 60 one_turn t2)"
+t r8-m4-failed-wake-did-fail 1 "$(awk '{print $1}' "$COPY.unfed/t2" 2>/dev/null)"
 mv "$TMP/roster.saved" "$CONFIG_DIR/fleet.roster"
-rm -f "$STUB_BOXES/t1.recv"
+rm -f "$STUB_BOXES/t1.recv" "$STUB_BOXES/t2.recv"
+
+# Round 8 (M3): over-cap windows in a row count up, MIRROR_TIME_WINDOWS of
+# them said as Needs you.
+echo "$(date +%s) 999999" >"$BOXES_DIR/c3.time"
+c3_w=$(( $(date +%s) / MIRROR_TIME_WINDOW_S ))
+echo "1 100 $((c3_w - 1))" >"$BOXES_DIR/c3.overtime"
+_mirror_time_over c3 >/dev/null 2>&1
+t r8-m3-second-window 2 "$(awk '{print $1}' "$BOXES_DIR/c3.overtime")"
+echo "2 100 $((c3_w - 1))" >"$BOXES_DIR/c3.overtime"
+c3_out="$(_mirror_time_over c3 2>&1)"
+t r8-m3-third-window "3 100 $c3_w" "$(cat "$BOXES_DIR/c3.overtime")"
+t r8-m3-third-said yes "$(grep -q 'c3: over its time 3 windows in a row; Needs you' <<<"$c3_out" && echo yes || echo "no: $c3_out")"
+_mirror_time_over c3 >/dev/null 2>&1
+t r8-m3-same-window-once "3 100 $c3_w" "$(cat "$BOXES_DIR/c3.overtime")"
+# (F4) A turn that feeds every repository ends it: the floor's finding goes.
+rm -f "$BOXES_DIR/c3.time"
+fake_recv c3 "$prev"
+MIRROR_FED=(); within 60 mirror_feed_member c3 >/dev/null 2>&1
+t r8-4-recovered-overtime-gone absent "$([ -e "$BOXES_DIR/c3.overtime" ] && echo present || echo absent)"
+rm -f "$STUB_BOXES/c3.recv"
+
+# Round 8 (F1, ancient.sh): past its seed cap, a box alternates main at the
+# root (a seed asked for) with "current". The ask is refused before anything
+# is built, and "current" undoes neither the wait nor the failed count; a
+# feed that lands, or --force, does.
+cat >"$STUB_BOXES/a1.recv" <<R
+#!/usr/bin/env bash
+if [ "\$1" = --tips ] && [ -e "$STUB_BOXES/a1.root" ]; then echo "$root refs/heads/main"; exit 0; fi
+exec "$SHARED/bin/crew-mirror-recv.sh" "\$@"
+R
+chmod +x "$STUB_BOXES/a1.recv"
+MIRROR_FORCE=1 within 60 mirror_feed a1 acme/app >/dev/null 2>&1
+now="$(date +%s)"; printf '%s\n%s\n' "$now" "$now" >"$COPY.seeds-sent/a1"
+a1_age() { local u w; read -r u w <"$COPY.backoff/a1"; echo "$(( $(date +%s) - 1 )) $w" >"$COPY.backoff/a1"; }
+a1_tick() { # N ROOT(1|0)
+  if [ "$2" = 1 ]; then touch "$STUB_BOXES/a1.root"; else rm -f "$STUB_BOXES/a1.root"; fi
+  MIRROR_DELTA_SEED_MIN=0 within 60 mirror_feed a1 acme/app >"$TMP/a1.$1" 2>&1
+}
+a1_host() { grep -c ' host$' "$BOXES_DIR/a1.time" 2>/dev/null || true; }
+a1_host0="$(a1_host)"
+a1_tick 1 1
+t r8-1-root-refused yes "$(grep -q 'a1: its tips of acme/app are far behind the copy.*nothing built' "$TMP/a1.1" && echo yes || echo "no: $(cat "$TMP/a1.1")")"
+t r8-1-root-nothing-built "$a1_host0" "$(a1_host)"
+t r8-1-root-unfed 1 "$(awk '{print $1}' "$COPY.unfed/a1" 2>/dev/null)"
+t r8-1-root-refusal-stands seeds "$(awk '{print $2}' "$COPY.refused/a1" 2>/dev/null)"
+a1_age
+a1_tick 2 0
+t r8-1-current-said yes "$(grep -q 'a1: acme/app current, but its last ask was refused (seeds); its wait and failed count stand' "$TMP/a1.2" && echo yes || echo "no: $(cat "$TMP/a1.2")")"
+t r8-1-current-keeps-unfed 1 "$(awk '{print $1}' "$COPY.unfed/a1" 2>/dev/null)"
+t r8-1-current-keeps-wait "$MIRROR_BACKOFF_S" "$(awk '{print $2}' "$COPY.backoff/a1" 2>/dev/null)"
+a1_age
+a1_tick 3 1
+t r8-1-again-unfed 2 "$(awk '{print $1}' "$COPY.unfed/a1" 2>/dev/null)"
+t r8-1-again-wait-doubles $((MIRROR_BACKOFF_S * 2)) "$(awk '{print $2}' "$COPY.backoff/a1" 2>/dev/null)"
+rm -f "$STUB_BOXES/a1.root"
+MIRROR_FORCE=1 within 60 mirror_feed a1 acme/app >/dev/null 2>&1
+t r8-1-force-ends-refusal absent "$([ -e "$COPY.refused/a1" ] || [ -e "$COPY.unfed/a1" ] && echo present || echo absent)"
+rm -f "$STUB_BOXES/a1.recv"
+# (F1a) The host's delta for the tips a box chose is its time.
+fake_recv a2 "$prev"
+within 60 mirror_feed a2 acme/app >/dev/null 2>&1
+t r8-1-delta-time-counted yes "$(awk '$3 == "host" && $2 > 0 {n++} END {print n ? "yes" : "no"}' "$BOXES_DIR/a2.time" 2>/dev/null)"
+rm -f "$STUB_BOXES/a2.recv"
+# (F1b) Past its byte budget: nothing built, the refusal stands.
+fake_recv a3 "$prev"
+mkdir -p "$COPY.bytes"; echo "$(date +%s) $(_mirror_bytes_cap "$COPY")" >"$COPY.bytes/a3"
+within 60 mirror_feed a3 acme/app >"$TMP/a3.1" 2>&1
+t r8-1-bytes-refused yes "$(grep -q 'WARNING a3: sent all it may be sent of acme/app in 24h; nothing built' "$TMP/a3.1" && echo yes || echo "no: $(cat "$TMP/a3.1")")"
+t r8-1-bytes-nothing-built 0 "$(grep -c ' host$' "$BOXES_DIR/a3.time" 2>/dev/null || true)"
+t r8-1-bytes-refusal-stands bytes "$(awk '{print $2}' "$COPY.refused/a3" 2>/dev/null)"
+rm -f "$STUB_BOXES/a3.recv"
+
+# Round 8 (F3, honest.sh): a seed is counted only past the time its bytes
+# are owed (scaled: MIRROR_SEED_RATE such that it is owed 3 s). One that
+# unpacks in 1 s costs nothing; one that stalls 5 s pays the rest.
+for b in s8 s9; do
+  cat >"$STUB_BOXES/$b.recv" <<R
+#!/usr/bin/env bash
+[ "\$1" = --tips ] || sleep "\$(cat "$STUB_BOXES/$b.sleep")"
+exec "$SHARED/bin/crew-mirror-recv.sh" "\$@"
+R
+  chmod +x "$STUB_BOXES/$b.recv"
+done
+echo 1 >"$STUB_BOXES/s8.sleep"; echo 5 >"$STUB_BOXES/s9.sleep"
+s_rate=$(( $(seed_size) / 3 ))
+for b in s8 s9; do MIRROR_SEED_RATE="$s_rate" within 60 mirror_feed "$b" acme/app >"$TMP/$b.1" 2>&1; done
+t r8-3-honest-seed-fed "$(refs_of "$COPY")" "$(refs_of "$(replica s8 acme/app)")"
+t r8-3-honest-seed-not-counted 0 "$(mirror_time_used s8)"
+t r8-3-stalled-seed-pays-rest yes "$(u="$(mirror_time_used s9)"; [ "$u" -ge 1 ] && [ "$u" -le 3 ] && echo yes || echo "no: ${u}s")"
+rm -f "$STUB_BOXES"/s[89].*
 
 # Round 6 (2): a seed put off after the box's own time use is not put first
 # in line next pass. z1 takes the pass's seed; z2 spends 2 s of its 3 s on
