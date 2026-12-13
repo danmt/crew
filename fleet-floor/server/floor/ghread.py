@@ -253,6 +253,23 @@ GQL_GROUPS = collections.OrderedDict((name, _gql_norm(text)) for name, text in (
     ("verdicts_short", "latestOpinionatedReviews(first:N){nodes{author{login} state commit{oid}}}"),
     ("commits_last", "commits(last:N){totalCount nodes{commit{oid committedDate}}}"),
     ("reviews_first", "reviews(first:N){totalCount nodes{author{login} state commit{oid} submittedAt}}"),
+    # The ready gate's reads (#1018: duty-builder.sh's sweep, ready-ci.sh's
+    # signal), each one exact text: its alias, its item types and fields, and
+    # a fixed count. No timelineItems but these.
+    ("createdAt", "createdAt"),
+    ("ready_moments", "ready: timelineItems(last:20, itemTypes:[READY_FOR_REVIEW_EVENT, REOPENED_EVENT]){"
+                      " nodes{ ... on ReadyForReviewEvent{createdAt} ... on ReopenedEvent{createdAt} }}"),
+    ("ci_waivers", "waivers: timelineItems(last:100, itemTypes:[LABELED_EVENT]){"
+                   " nodes{ ... on LabeledEvent{createdAt actor{__typename login} label{name}} }}"),
+    ("force_pushes", "pushes: timelineItems(last:20, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){"
+                     " nodes{ ... on HeadRefForcePushedEvent{createdAt afterCommit{oid}} }}"),
+    ("review_requested", "requested: timelineItems(last:1, itemTypes:[REVIEW_REQUESTED_EVENT]){"
+                         "nodes{... on ReviewRequestedEvent{createdAt}}}"),
+    ("head_ci", "commits(last:1){nodes{commit{ oid committedDate"
+                " checkSuites(last:100){totalCount nodes{"
+                " status conclusion createdAt app{slug} workflowRun{event file{path} workflow{name resourcePath}}"
+                " checkRuns(first:100, filterBy:{checkType:LATEST}){totalCount nodes{status conclusion}} }}"
+                " status{contexts{state}} }}}"),
 ))
 _GQL_RX = collections.OrderedDict(
     (name, re.compile(re.escape(text).replace(":N\\)", ":([1-9][0-9]?|100)\\)") + (r"(?![A-Za-z0-9_])" if text.isalnum() else "")))

@@ -268,6 +268,32 @@ try:
                for q in _re.findall(r"gh api graphql -f query='(query\(.*?)'\s+-f owner", src, _re.S)]
     t("gql-shipped-queries-found", True, len(shipped) >= 5)
     t("gql-shipped-queries-answered", [], [q[:60] for q in shipped if is_refused(b_, dict(own, query=q))])
+    # #1018's ready gate: ready-ci.sh's pull request read too, and the groups
+    # it brought, exactly — no other item type, field, alias or count.
+    src = open(os.path.join(ROOT, "shared", "lib", "ready-ci.sh")).read()
+    ready_ci = _re.findall(r"gh api graphql -f query='(query\(\$owner:String!,\$name:String!,\$num:Int!\).*?)'\s+-f owner", src, _re.S)
+    t("r1018-ready-ci-query-found", 1, len(ready_ci))
+    t("r1018-ready-ci-query-answered", [], [q[:60] for q in ready_ci if is_refused(b_, dict(own, query=q))])
+    t("r1018-ready-ci-groups", ["isDraft", "createdAt", "labels", "ci_waivers", "force_pushes", "ready_moments",
+                                "review_requested", "head_ci"],
+      [g["g"] for g in ghread.gql_select(ready_ci[0])] if ready_ci else None)
+    ready = ("ready: timelineItems(last:20, itemTypes:[READY_FOR_REVIEW_EVENT, REOPENED_EVENT]){"
+             " nodes{ ... on ReadyForReviewEvent{createdAt} ... on ReopenedEvent{createdAt} }}")
+    t("r1018-ready-group", [{"g": "ready_moments", "n": 0}], ghread.gql_select(gq % ready))
+    t("r1018-ready-group-built", True, ghread._gql_norm(ready) in b_(dict(own, query=gq % ready))[2])
+    for name, sel in (
+        ("other-item-type", ready.replace("REOPENED_EVENT]", "CLOSED_EVENT]")),
+        ("extra-item-type", ready.replace("REOPENED_EVENT]", "REOPENED_EVENT, CROSS_REFERENCED_EVENT]")),
+        ("other-field", ready.replace("ReopenedEvent{createdAt}", "ReopenedEvent{createdAt actor{login}}")),
+        ("other-fragment", ready.replace("... on ReopenedEvent{createdAt}", "... on IssueComment{body}")),
+        ("other-alias", ready.replace("ready:", "x:")),
+        ("no-alias", ready.replace("ready: ", "")),
+        ("other-count", ready.replace("last:20", "last:100")),
+        ("first-not-last", ready.replace("last:20", "first:20")),
+        ("general-timeline", "timelineItems(last:20){nodes{__typename}}"),
+        ("head-ci-more-fields", "commits(last:1){nodes{commit{ oid committedDate message }}}"),
+    ):
+        t("r1018-refused-" + name, True, is_refused(b_, dict(own, query=gq % sel)))
 
     # The member's repositories: FLEET_REPO, else its own selection within repos.txt.
     os.makedirs(os.path.join(CONF, "repos.d"))
