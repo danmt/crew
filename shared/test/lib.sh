@@ -29,7 +29,7 @@ SUITES=(common common/logging common/operating-limits common/conf common/checkou
         triage builder review hygiene reaper release model-prices conf cli-lifecycle cli-reset cli-store cli-fleets cli-world box-entry service drill drill-provision drill-creds drill-backup vitals boot-gate host-tick host-sched
         credentials pool engine harness ready-push-check
         rehearsal-legs rehearsal-notify host-engine drill-install builder-flow cli-host install-manifest bus cli-backup cli-disk
-        maintain services mechanic-service cli-config push-gate)
+        maintain services mechanic-service cli-config push-gate mirror ghread)
 PASS=0 FAIL=0
 
 # A suite runs the same inside a session as in CI (#1006): a session's

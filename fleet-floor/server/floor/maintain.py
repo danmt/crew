@@ -1455,7 +1455,13 @@ def fleet_repos():
 
 
 # Bus types whose own hook services them: never also a pass for their item.
-OWN_SERVICE = ("rerun", "merge-approved", "remedy", "ask")
+OWN_SERVICE = ("rerun", "merge-approved", "remedy", "ask", "gh-read")
+
+# The bus types that ask for a pass (`from_message`): an allowlist, so a type
+# added to the bus later is never a pass by default. A gh-read (#1024) is a
+# member reading GitHub; were it a pass, any member could run the engine.
+# Empty today: every registered type is serviced by its own hook.
+PASS_TYPES = set()
 
 
 class Asks:
@@ -1464,8 +1470,9 @@ class Asks:
     collapse into it; a repository outside this fleet's registry is ignored
     (one repo, one fleet). `run_item` is the pass, replaceable in tests."""
 
-    def __init__(self, repos=None, run_item=None, log=None):
+    def __init__(self, repos=None, run_item=None, log=None, types=None):
         self._repos = repos or fleet_repos
+        self._types = PASS_TYPES if types is None else set(types)
         self._run_item = run_item or self._run
         self._log = log or _floor_log
         self._queue = []     # outbox asks: a box is waiting on each
@@ -1487,8 +1494,10 @@ class Asks:
         item queues that item. Anything else is not an ask for a pass, and
         neither is a `rerun`, a `merge-approved` or a `remedy`: each has its
         own hook (floor/rerun.py, floor/merge.py, floor/remedy.py), and a pass
-        beside it would race it (a merge queues the pass after itself)."""
-        if not isinstance(msg, dict) or mtype in OWN_SERVICE:
+        beside it would race it (a merge queues the pass after itself).
+        Only a type in the allowlist (PASS_TYPES, or the `types` given) is
+        an ask at all."""
+        if not isinstance(msg, dict) or mtype in OWN_SERVICE or mtype not in self._types:
             return False
         repo, ref = msg.get("repo"), msg.get("ref")
         if not isinstance(repo, str) or not RE_REPO.match(repo) or not isinstance(ref, str):
