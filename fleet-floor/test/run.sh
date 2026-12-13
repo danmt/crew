@@ -343,7 +343,7 @@ mkdir -p "$CREW_DATA_DIR"
 mkdir -p "$CREW_CONFIG_DIR"
 cp "$HERE/fixtures/roster.txt" "$CREW_CONFIG_DIR/fleet.roster"
 printf 'FLEET_HUMAN=fixture\n' >"$CREW_CONFIG_DIR/fleet.conf"
-printf 'heavy-duty/crew\n' >"$CREW_CONFIG_DIR/repos.txt"
+printf 'FLEET_REPO=heavy-duty/crew\n' >>"$CREW_CONFIG_DIR/fleet.conf"
 # The alert sink is a host command from fleet.conf. `tee` is deliberately
 # boring: it makes every delivered stdin message observable without a network
 # service, credential, or box-side helper.
@@ -826,7 +826,14 @@ if [ "$BROWSER" -eq 1 ] && { [ "$PART" = page ] || [ "$PART" = page-live ]; }; t
       # the tiles (FLOORDEV.states), the layout-order row is the overflow
       # strip's roster order, and a real droid click opening its own console is
       # new. Everything inside the console is unchanged.
-      walk "browser walk" 147 "http://127.0.0.1:$PORT/" "$TMP/shots" "$USER" "$PASSWD"
+      #
+      # 147 -> 146 with #1014. A member has no scope of its own. Five checks
+      # went: the inherit/override label, the inherit action, switches rather
+      # than a free field, one switch per repository, and every switch on for
+      # an inheriting box. Four came: the fleet's label on both lists, no
+      # inherit, override or selection control, the work list naming the
+      # fleet's one FLEET_REPO, and at most one repository. Inside `if (LIVE)`; the DEMO floor is unmoved.
+      walk "browser walk" 146 "http://127.0.0.1:$PORT/" "$TMP/shots" "$USER" "$PASSWD"
       # DEMO is a shipped mode, not a fallback. It was `open index.html` with no
       # collector and every control disabled; there is no file:// mode now
       # (#932), and DEMO is the world's sandbox (?demo=1) on the served page:

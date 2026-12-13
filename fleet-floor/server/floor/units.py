@@ -860,6 +860,11 @@ def apply_member_state(u, rec, state):
                 u["note"] = "waiting on a human — %s" % u["waiting"]
             elif u["unstaged"]:
                 u["note"] = "unstaged — its box was staged without %s; its next wake re-stages it" % u["unstaged"]
+        # A re-stage it owes (#1014), on duty too (#1028 r8 C): said beside
+        # whatever else is.
+        rn = member_intent.restage_note(rec)
+        if rn:
+            u["note"] = "%s · %s" % (u["note"], rn) if u.get("note") else rn
     u["status"] = health_status(u)
     return u
 

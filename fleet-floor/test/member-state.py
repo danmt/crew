@@ -17,7 +17,7 @@ os.environ["CREW_FLOOR_STORE"] = os.path.join(TMP, "fleet.sqlite")
 os.makedirs(os.path.join(CONF, "store"))
 with open(os.path.join(CONF, "fleet.roster"), "w") as f:
     f.write("mm-a claude builder\nmm-b claude reviewer\n")
-for name in ("fleet.conf", "repos.txt"):
+for name in ("fleet.conf",):
     open(os.path.join(CONF, name), "w").close()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -56,6 +56,16 @@ try:
     write("store/intent/mm-a", "off-duty 2026-11-27T10:00:00Z op logout\n")
     r = intent.read("mm-a")
     t("off duty keeps its logout flag", ("off-duty", True, False), (r["intent"], r["logout"], r["stopping"]))
+    # A re-stage it owes (#1014, #1028 r8 C), whatever the hold — and on duty
+    # too, through restage_note() — word for word the CLI's.
+    write("store/restage-owed/mm-a", "owed\nthe sync failed\n2\n1700000000\n")
+    r = intent.read("mm-a")
+    t("an owed re-stage is said with its failures", "re-stage owed — failed 2 time(s) in a row: the sync failed", intent.restage_note(r))
+    t("...beside the operator's hold", "off duty — Hire puts it back · re-stage owed — failed 2 time(s) in a row: the sync failed", intent.note(r))
+    write("store/restage-owed/mm-a", "failed\nits repos.txt was changed\n")
+    t("a failed one says why", "re-stage failed — its repos.txt was changed", intent.restage_note(intent.read("mm-a")))
+    os.remove(os.path.join(CONF, "store/restage-owed/mm-a"))
+    t("none owed says nothing", "", intent.restage_note(intent.read("mm-a")))
     write("store/intent/mm-a", "garbled\n")
     t("an unknown word holds, as stopped", "stopped", intent.read("mm-a")["intent"])
     os.remove(os.path.join(CONF, "store/intent/mm-a"))

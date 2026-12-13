@@ -163,13 +163,13 @@ wait_asleep() { local _i pid; pid="$(cat "$SVC/wake.pid" 2>/dev/null)"; [ -n "$p
 diags() { printf '%s\n' "$1" >"$STATE/diags.json"; }
 reset() { rm -f "$STATE/exec.log" "$STATE"/stdin.* "$STATE/exec.n" "$STATE/wake.argv" "$STATE/calls"; : >"$STATE/calls"; }
 SVC="$FLEETS/mechanic/service"
-registry_home() { awk '!/^[[:space:]]*(#|$)/ {print; exit}' "$FLEETS/mechanic/repos.txt"; }
+registry_home() { sed -n 's/^FLEET_REPO=//p' "$FLEETS/mechanic/fleet.conf" | tail -1; }
 
 # The fixture: one project fleet, the mechanic chair (mech-1, claude), the
 # service's box crew-host, up.
 bash "$CLI" init --fleet b >/dev/null 2>&1
 printf 'b-build claude builder\nb-rev claude reviewer\n' >>"$FLEETS/b/fleet.roster"
-echo o/b >"$FLEETS/b/repos.txt"
+echo FLEET_REPO=o/b >>"$FLEETS/b/fleet.conf"
 capture mechanic init --repo o/mech --name mech-1
 t fixture-the-mechanic-chair 0 "$RC"
 echo running >"$STATE/crew-host.state"
@@ -410,6 +410,21 @@ capture tick
 t wrongkind-not-woken 1 "$(grep -c "^  mechanic service: agent:apikey is a 'api-key' login; the service runs on its agent's 'oauth-token' (claude setup-token) — not woken$" <<<"$OUT")"
 bash "$CLI" --fleet mechanic creds unassign mech-1 agent:apikey >/dev/null 2>&1
 bash "$CLI" --fleet mechanic creds assign mech-1 agent:mechlogin >/dev/null 2>&1
+# A mechanic fleet not migrated (#1014): said as such, not "no home" (#1028
+# review M4); migrated again, its home is back.
+sed -i 's|^FLEET_REPO=o/mech$|FLEET_REPO=|' "$FLEETS/mechanic/fleet.conf"; printf 'o/mech\n' >"$FLEETS/mechanic/repos.txt"
+reset
+capture tick
+t unmigrated-not-woken 1 "$(grep -cxF '  mechanic service: fleet not migrated (repos.txt) — crew --fleet mechanic fleet migrate-repo — not woken' <<<"$OUT")"
+bash "$CLI" --fleet mechanic fleet migrate-repo >/dev/null 2>&1
+t unmigrated-migrated-again o/mech "$(registry_home)"
+# Its FLEET_REPO set, but a repos.txt naming another: the host holds the
+# fleet, so the service is not woken for it either (#1028 review M-c).
+printf 'o/other\n' >"$FLEETS/mechanic/repos.txt"
+reset
+capture tick
+t disagreeing-not-woken 1 "$(grep -c '^  mechanic service: .* works o/mech (FLEET_REPO), but its repos.txt still names o/other .* — not woken$' <<<"$OUT")"
+rm -f "$FLEETS/mechanic/repos.txt"
 
 # The service's box down: started first, like any member.
 echo stopped >"$STATE/crew-host.state"

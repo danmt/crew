@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from floor import FLOOR_ENVELOPE
 from floor.ping import log, run
-from floor.registry import KINDS, clear_override, set_fleet, set_override
+from floor.registry import KINDS, set_fleet
 from floor import conflock
 from floor.roster import CONFIG_DIR, CREW_ROOT, RosterChanged, box_states, read_roster, roster_set
 from floor.credentials import credentials_set
@@ -21,6 +21,10 @@ from floor.inflight import INFLIGHT, busy_reply
 from floor.boxentry import box_exec
 from floor import intent as member_intent
 from floor.member import member_row, run_verb
+
+# The actor the host writes on the members it stops while a fleet's
+# repository is not settled (cli/crew FLEET_REPO_HOLD_ACTOR, #1014).
+HOST_HOLD_ACTOR = "host(#1014)"
 
 ACTION_TIMEOUT_S = int(os.environ.get("CREW_FLOOR_ACTION_TIMEOUT", "120"))
 # Fleet-wide controls share the host with evidence and heartbeat fan-outs.
@@ -121,6 +125,21 @@ def _paused_marker(box, on):
             os.remove(path)
         except FileNotFoundError:
             pass
+
+
+def _restage_owed(box):
+    """`<config>/store/restage-owed/<box>` (the CLI's member_restage_gate,
+    #1014): the member's fleet changed its repository and it has not been
+    re-staged since. Only `crew start` (the floor's Start) re-stages before
+    duty, so the floor's own raw starts and resumes refuse it. A debt the CLI
+    derives from the epoch records (a member moved in, or one with an older
+    epoch, #1028 r9 3) is written as this marker by every host tick, so the
+    marker is the one answer both read."""
+    return os.path.exists(os.path.join(CONFIG_DIR, "store", "restage-owed", box))
+
+
+RESTAGE_REFUSAL = ("it owes a re-stage with its fleet's repository (#1014) — Start it, "
+                   "which re-stages it before its duty; nothing was done")
 
 
 def _paused_marker_set(box):
@@ -229,9 +248,9 @@ echo "session started; log $slog"
 
 
 def registry_command(action, box, body, actor):
-    """The three registry writes (#488). Returns (http_status, result dict).
+    """The registry write (#488, #1014). Returns (http_status, result dict).
 
-    Split out of `do_command`'s ladder rather than adding three more `elif`
+    Split out of `do_command`'s ladder rather than adding more `elif`
     arms to it, because these share nothing with the arms around them: no
     `box exec`, no host verb, no per-box row, and — the reason it matters —
     NO REFRESH. Every other action changes what the fleet snapshot renders, so
@@ -259,13 +278,9 @@ def registry_command(action, box, body, actor):
     if kind not in KINDS:
         return 400, {"ok": False, "error": "unknown registry %r" % kind}
 
-    if action == "registry-set":
-        result, err = set_fleet(kind, list(body.get("entries") or []), actor)
-    elif action == "registry-override":
-        result, err = set_override(kind, box, list(body.get("entries") or []),
-                                   actor)
-    else:
-        result, err = clear_override(kind, box, actor)
+    # One write: the fleet's (#1014). A member's own scope (registry-override,
+    # registry-inherit) is gone — every member works the fleet's repository.
+    result, err = set_fleet(kind, list(body.get("entries") or []), actor)
 
     if err and result is not None:
         return 500, {"ok": False, "action": action, "error": err,
@@ -344,16 +359,14 @@ def _do_command(fleet, body, actor=""):
     roster = {u["box"]: u for u in read_roster()}
     fleet_wide = {"start-all", "stop-all", "wake-silent", "registry-set", "roster-set",
                   "pool-add", "pool-rotate", "pool-rm", "pool-chat", "panel-set"}
-    registry = {"registry-set", "registry-override", "registry-inherit"}
+    registry = {"registry-set"}
 
     if action not in fleet_wide:
         if box not in roster:
             return 400, {"ok": False, "error": "unknown box %r" % box}
 
-    # AFTER the roster check and before everything else. The per-box writes
-    # need `box` to name a real roster member — an override file for a box that
-    # is not in the fleet is a file nothing will ever read — and the fleet-wide
-    # write needs no box at all, which is why it joins the set above.
+    # AFTER the roster check and before everything else. The fleet-wide write
+    # needs no box at all, which is why it joins the set above.
     if action in registry:
         return registry_command(action, box, body, actor)
     if action == "credentials-set":
@@ -492,7 +505,13 @@ def _do_command(fleet, body, actor=""):
                     "out": " ".join(lines)[-400:]}
         return None
 
+    def restage_refused(name, step):
+        log("%s %s (re-stage owed) -> refused" % (action, name))
+        return {"box": name, "ok": False, "step": step, "refused": True, "out": RESTAGE_REFUSAL}
+
     def wake_start(name, unpause=False):
+        if _restage_owed(name):
+            return restage_refused(name, "start")
         refused = disk_gate(name)
         if refused:
             return refused
@@ -523,6 +542,8 @@ def _do_command(fleet, body, actor=""):
         return resumed
 
     def wake_resume(name, unpause=False):
+        if _restage_owed(name):
+            return restage_refused(name, "resume")
         if unpause:
             _paused_marker(name, False)
         row = in_box(name, RESUME_SH, step="resume")
@@ -623,6 +644,11 @@ def _do_command(fleet, body, actor=""):
                 "verdict": verdict,
                 "error": "%s %s. Nothing was done — confirm again." % (box, became),
             }
+        if _restage_owed(box):
+            # Not stopped either: a restart that could not start it again
+            # would leave it down for nothing (#1014).
+            return 409, {"ok": False, "refused": True, "results": [restage_refused(box, "restart")],
+                         "error": "%s %s" % (box, RESTAGE_REFUSAL)}
         was_stopped = box_states().get(box) == "stopped"
         if verdict == "force":
             stop = one(box, force_stop_argv(box), step="force-stop")
@@ -728,7 +754,11 @@ def _do_command(fleet, body, actor=""):
                                       "out": "off duty — Hire puts it back"},)))
             elif verb == "start" and (st == "stopped" or held["intent"] == "stopped"):
                 tasks.append((member_task, (name,)))
-            elif verb == "down" and held["intent"] == "on-duty" or (verb == "down" and held["stopping"]):
+            elif verb == "down" and (held["intent"] == "on-duty" or held["stopping"]
+                                     or held["actor"] == HOST_HOLD_ACTOR):
+                # A stop the host made while a fleet's repository was not
+                # settled (#1014) is the host's to lift; the operator's Stop
+                # all takes it over, so the stop is theirs and stays.
                 tasks.append((member_task, (name,)))
             else:
                 tasks.append((done, ({"box": name, "ok": True,

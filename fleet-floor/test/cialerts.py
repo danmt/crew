@@ -132,15 +132,15 @@ record("alpha", ["stuck acme/site#8 %s pending %d %d" % ("b" * 40, LONG - 3600, 
 # its holds fall back to the two-day age-out; while it is named, it stands.
 with open(os.path.join(WAKE, "acme_site.merge"), "w") as fh:
     fh.write("8 ok %s\n" % ("b" * 40))
-with open(os.path.join(FLEET, "repos.txt"), "w") as fh:
-    fh.write("# work\nacme/other\n")
+with open(os.path.join(FLEET, "fleet.conf"), "w") as fh:
+    fh.write("# work\nFLEET_REPO=acme/other\n")
 f = found()
 t("a repository out of the registry ages out", False, ("ci-stuck:acme/site#8@" + "b" * 12) in f)
-with open(os.path.join(FLEET, "repos.txt"), "w") as fh:
-    fh.write("Acme/Site\n")
+with open(os.path.join(FLEET, "fleet.conf"), "w") as fh:
+    fh.write("FLEET_REPO=Acme/Site\n")
 f = found()
 t("one in the registry stands", True, ("ci-stuck:acme/site#8@" + "b" * 12) in f)
-os.remove(os.path.join(FLEET, "repos.txt"))
+os.remove(os.path.join(FLEET, "fleet.conf"))
 # The operator dismisses it: Needs you skips a finding whose ack names its
 # `since`, and `since` holds while the finding stands — three days on, with
 # its box still stopped, it is the same finding, so the dismissal holds.

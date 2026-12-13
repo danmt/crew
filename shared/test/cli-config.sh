@@ -31,7 +31,7 @@ FLEETS="$CREW_DATA_DIR/fleets"
 MARK='# --- managed by crew config (do not edit below) ---'
 for id in lf dev; do
   mkdir -p "$FLEETS/$id"
-  cp "$ROOT/examples/fleet.conf" "$ROOT/examples/repos.txt" "$FLEETS/$id/"
+  cp "$ROOT/examples/fleet.conf" "$FLEETS/$id/"
   # alpha2 beside alpha: a prefix match on the member or its line is a bug.
   printf '# members\nalpha claude builder\nalpha2 claude builder\nbeta  claude reviewer  sleep=never\n' >"$FLEETS/$id/fleet.roster"
 done

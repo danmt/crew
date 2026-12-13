@@ -27,9 +27,16 @@ t "pages: the poll calls it" 2 "$(grep -c 'pageOnPoll();' "$APP")"
 # Nothing new on the wire: every action the pages send is one the collector has.
 PG_ACTS="$(sed -n '/^\/\* ===================== pages, not modals (#870)/,/^function pageCredSet/p' "$APP" \
   | grep -oE 'act\("[a-z:]+"(\+box)?,"[a-z-]+"' | sed -E 's/.*,"([a-z-]+)"$/\1/' | sort -u | paste -sd' ' -)"
-t "pages: every write is an existing action" "panel-set registry-inherit registry-override registry-set roster-set" "$PG_ACTS"
-for a in roster-set registry-set registry-override registry-inherit credentials-set power-on power-off pause resume; do
+# A member has no scope of its own (#1014): registry-override and
+# registry-inherit are gone from the page as from the collector.
+t "pages: every write is an existing action" "panel-set registry-set roster-set" "$PG_ACTS"
+for a in roster-set registry-set credentials-set power-on power-off pause resume; do
   t "pages: the collector has $a" 1 "$(grep -c "\"$a\"" "$FLOOR/server/floor/actions.py" | awk '{print ($1>0)}')"
+done
+# Scope's two writes are gone from the collector (#1014); the page that still
+# sends them leaves the repo with the world (crew-world).
+for a in registry-override registry-inherit; do
+  t "pages: the collector no longer takes $a" 0 "$(grep -c "\"$a\"" "$FLOOR/server/floor/actions.py" || true)"
 done
 
 # #874 finding: a refused write is said BESIDE its control, not only in the
@@ -70,7 +77,7 @@ t "pages: ...Add and remove hand their block to it" 2 \
   "$(grep -cE 'return repoWrite\(k,cur\.(filter|concat)\(.*\),rb,"saved — ' "$APP")"
 t "pages: a refusal repaints nothing, so the input stays as typed" 1 \
   "$(grep -c 'if(!(r&&r.ok)){pgSay(scope,r,okText);return r;}' "$APP")"
-t "pages: member scope, edit, remove and Add member say theirs inline" "2 1 1 1" \
+t "pages: member edit, remove and Add member say theirs inline; its scope writes nothing (#1014)" "0 1 1 1" \
   "$(grep -c 'return pgAfter(r,blk,' "$APP") $(grep -c 'return pgAfter(r,eacts,' "$APP") $(grep -c 'pgSay(racts,r,"");' "$APP") $(grep -c 'pgSay(acts,r,"");' "$APP")"
 t "pages: the pool and the engine say theirs inline too" "1 1" \
   "$(grep -c 'out.textContent=(r&&r.ok)?((r.lines&&r.lines.join(" · "))||"done"):"refused — "+replyWhy(r);' "$APP") $(grep -c 'pgSay(b.parentNode,r,"");return;}' "$APP" | awk '{print ($1>=2)}')"

@@ -631,8 +631,12 @@ svc_pass() {
   dir="$(svc_dir_of "$role")"
   box="$(svc_box "$role" "$dir")"
   [ -n "$box" ] || return 0
-  home="$(registry_entries "$dir/repos.txt" | head -1)"
-  [ -n "$home" ] || { echo "  $role service: no home repository (the $role fleet's repos.txt) — not woken"; return 0; }
+  home="$(fleet_repo_of "$dir")"
+  # A chair fleet whose repository is not settled (#1014) is one the host
+  # holds: its service is not woken for it either, or the two would fight.
+  if [ -z "$home" ] || [ -n "$(fleet_repo_problem "$dir" "$dir/fleet.conf")" ]; then
+    echo "  $role service: $(fleet_repo_missing "$dir") — not woken"; return 0
+  fi
   sd="$(svc_state_dir "$dir")" || { echo "  $role service: cannot write $dir/service — not woken"; return 0; }
   local km
   km="$(svc_killmode_why)"
@@ -910,7 +914,7 @@ svc_init() {
     || die "the $role runs on $agent, and $agent has no verified way to run with only an MCP server's tools — only claude does today"
   svc_cred_kind "$agent" >/dev/null || die "the $agent profile names no login that travels in the environment"
   local blocked
-  if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$(registry_entries "$dir/repos.txt" | head -1)")"; then
+  if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$(fleet_repo_of "$dir")")"; then
     die "the service would answer nothing: $blocked — nothing set up; re-run crew $role init --service once it can"
   fi
   [ "$(box_entry_mode)" = user ] || die "a service needs box 0.11.0 or later (box exec --user) — upgrade box first"
@@ -1028,7 +1032,7 @@ svc_status() {
   svc_timed_out_line "$role" "$sd" "  "
   # Nothing it answers could land (<role>svc_blocked): said, and why.
   local blocked
-  if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$(registry_entries "$dir/repos.txt" | head -1)")"; then
+  if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$(fleet_repo_of "$dir")")"; then
     echo "  BLOCKED: $blocked — nothing is woken, and nothing counted, until it can"
   fi
   # Failed wakes in a row (only a wake that ends 0, or a person, clears them).

@@ -339,7 +339,9 @@ sched_host_pass() {
     fi
     sched_held_count "$cb" clear >/dev/null
     sched_awake_note "$cb" "$cf" "$ccls" "$eff" "$cwhy" restart
-    sched_admit "$run" "$cd" "$cb" || true
+    # A start that did not take (its box, its guest, a re-stage it owed and
+    # could not make, #1014) is not counted started: its room stays counted.
+    sched_admit "$run" "$cd" "$cb" || SCHED_STARTED=$((SCHED_STARTED - 1))
   done
   [ "$dry" -eq 1 ] || sched_forget_absent "$run"
   # Memory held by awake boxes that bought nothing this pass (#946).
@@ -741,9 +743,14 @@ remedy_ambiguous() {
 remedy_pass() { # DRY
   local mdir home auto rows n labels line act box lane when epoch dir out rc authors also newest aline bline newest_at approved_at
   mdir="$(fleets_dir)/mechanic"
-  [ -f "$mdir/repos.txt" ] || return 0
-  home="$(registry_entries "$mdir/repos.txt" | head -1)"
-  [ -n "$home" ] || return 0
+  home="$(fleet_repo_of "$mdir")"
+  if [ -n "$home" ] && [ -n "$(fleet_repo_problem "$mdir" "$mdir/fleet.conf")" ]; then home=""; fi
+  if [ -z "$home" ]; then
+    # No mechanic fleet is nothing to say; one not migrated is (#1014).
+    [ ! -f "$mdir/fleet.conf" ] || [ -z "$(fleet_repo_raw "$mdir/fleet.conf")$(fleet_legacy_entries "$mdir/repos.txt")" ] ||
+      echo "  remedies: not run — the mechanic's $(fleet_repo_missing "$mdir")"
+    return 0
+  fi
   auto="$(policy_value MECHANIC_AUTONOMY)"
   engine_prime "$home" >/dev/null 2>&1 || true
   authors="$(remedy_authors "$mdir")"

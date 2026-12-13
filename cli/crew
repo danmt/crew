@@ -284,12 +284,10 @@ fi
 # a required file failed loudly, and a shipped-examples directory missing one
 # ran unchecked (#216). Nothing about "is this file here" depends on who wrote
 # the directory.
-missing=""
-for required in fleet.conf repos.txt; do
-  [ -f "$CONFIG_DIR/$required" ] || missing="$missing $required"
-done
-[ -z "$missing" ] ||
-  { echo "crew: fleet definition '$CONFIG_DIR' is incomplete; missing:$missing" >&2; exit 1; }
+# fleet.conf alone since #1014: the fleet's one repository is its FLEET_REPO
+# key, and repos.txt is no longer part of a definition.
+[ -f "$CONFIG_DIR/fleet.conf" ] ||
+  { echo "crew: fleet definition '$CONFIG_DIR' is incomplete; missing: fleet.conf" >&2; exit 1; }
 # Rehearsals that claim to exercise operator-owned configuration set this
 # assertion. Keep it beside resolution so a missing CREW_CONFIG_DIR cannot
 # silently fall through to examples/ and turn a real-host drill into coverage
@@ -320,11 +318,9 @@ config_file() { # NAME
 # in it exits non-zero, and under `pipefail` that kills the caller.
 #
 # The strip is what makes this half agree with the floor's `read_entries`,
-# which has always emitted `line.strip()`. Without it a hand-indented entry in
-# the fleet-wide file reaches `resolved_registry`'s exact-match `awk` with its
-# leading spaces and matches no selection, so a box WITH an override silently
-# drops a repository the console shows it watching — the console-vs-transport
-# drift this family exists to make impossible. One `awk` rather than a
+# which has always emitted `line.strip()`. Without it a hand-indented entry
+# compares unequal to the same repository everywhere else — the
+# console-vs-transport drift this family exists to make impossible. One `awk` rather than a
 # `grep | sed` pipeline: a pipeline here is one more way to red under
 # `pipefail` and buys nothing.
 #
@@ -336,109 +332,234 @@ config_file() { # NAME
 registry_entries() { # FILE
   awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") } $0 != "" && $0 !~ /^#/' "$1" 2>/dev/null || true
 }
-# registry_fleet_file KIND / registry_override_file BOX KIND — the two files
-# behind one box's registry. KIND is `work` or `notify`. The override printer
-# is silent when the box has none, so "" IS the inherit state and every caller
-# tests it the same way.
-registry_fleet_file() { # KIND
-  case "$1" in
-    work)   printf '%s\n' "$REPOS_SEED" ;;
-    notify) printf '%s\n' "$NOTIFY_REPOS_SEED" ;;
-    *)      die "registry_fleet_file: unknown registry '$1'" ;;
-  esac
+# --- the fleet's one repository (#1014) ---------------------------------------
+#
+# A fleet works exactly ONE repository, named by its own fleet.conf:
+# FLEET_REPO=owner/name. That key replaced repos.txt, the list a definition
+# used to carry, and Scope with it — the per-member narrowing of that list
+# (repos.d/<box>.txt, #488): one repository leaves nothing to narrow.
+#
+# A box still carries a work registry, ~/duty/repos.txt, and every duty module
+# is still bounded by it. The host writes it now, one line, from FLEET_REPO
+# (work_seed_write), so the interlock that refuses out-of-scope work holds as
+# before, against one repository; the box-side veto of #886 is unchanged.
+#
+# READ, NEVER SOURCED: these run over every fleet on the host, and sourcing
+# another fleet's fleet.conf would overwrite this one's settings. The floor
+# reads the key the same way (floor/fleetrepo.py), and both validate it.
+FLEET_REPO_RE='^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$'
+# fleet_repo_valid VALUE — rc 0 when VALUE is one owner/name repository: the
+# pattern above, compared byte by byte (C locale: no range matches a letter
+# outside ASCII), and a name that is not only dots (`.`, `..`).
+fleet_repo_valid() { # VALUE
+  local LC_ALL=C
+  [[ "$1" =~ $FLEET_REPO_RE ]] && ! [[ "${1#*/}" =~ ^\.+$ ]]
 }
-registry_override_file() { # BOX KIND
-  local f
-  case "$2" in
-    work)   f="$CONFIG_DIR/repos.d/$1.txt" ;;
-    notify) f="$CONFIG_DIR/notify-repos.d/$1.txt" ;;
-    *)      die "registry_override_file: unknown registry '$2'" ;;
-  esac
-  [ -f "$f" ] && printf '%s\n' "$f"
+# fleet_repo_value RHS — what the shell would assign from `FLEET_REPO=RHS`, as
+# far as a repository can be spelled: one word, quoted or not, a trailing
+# comment and trailing blanks (space, tab, CR) off. Anything the shell would
+# read otherwise — an expansion, an operator, a second word, an unclosed
+# quote, a blank right after the `=` — comes back as RHS itself, which is
+# never a valid repository, so it is said, never silently dropped.
+# floor/fleetrepo.py value() is the same parser, line for line.
+fleet_repo_value() { # RHS
+  local LC_ALL=C rhs="$1" out="" i=0 j n c c2 rest seg closed
+  # Trailing blanks off, then one CR (a CRLF line); a blank left before that
+  # CR is a second word to the shell (`o/r \r`), so it is said.
+  while [[ "$rhs" == *[$' \t'] ]]; do rhs="${rhs%?}"; done
+  [[ "$rhs" != *$'\r' ]] || rhs="${rhs%?}"
+  if [[ "$rhs" == *[$' \t'] ]]; then printf '%s\n' "$rhs"; return 0; fi
+  [ -n "$rhs" ] || return 0
+  case "${rhs:0:1}" in ' '|$'\t') printf '%s\n' "$rhs"; return 0 ;; esac
+  n=${#rhs}
+  while [ "$i" -lt "$n" ]; do
+    c="${rhs:i:1}"
+    case "$c" in
+      ' '|$'\t')
+        rest="${rhs:i}"; rest="${rest#"${rest%%[!$' \t']*}"}"
+        [ "${rest:0:1}" = '#' ] || { printf '%s\n' "$rhs"; return 0; }
+        break ;;
+      "'")
+        rest="${rhs:i+1}"
+        [[ "$rest" == *"'"* ]] || { printf '%s\n' "$rhs"; return 0; }
+        seg="${rest%%"'"*}"; out+="$seg"; i=$((i + 2 + ${#seg})) ;;
+      '"')
+        j=$((i + 1)); closed=0
+        while [ "$j" -lt "$n" ]; do
+          c="${rhs:j:1}"
+          case "$c" in
+            "\\")
+              c2="${rhs:j+1:1}"
+              case "$c2" in '"'|"\\"|'$'|'`') out+="$c2"; j=$((j + 2)) ;; *) out+="$c"; j=$((j + 1)) ;; esac ;;
+            '"') closed=1; break ;;
+            '$'|'`') printf '%s\n' "$rhs"; return 0 ;;
+            *) out+="$c"; j=$((j + 1)) ;;
+          esac
+        done
+        [ "$closed" -eq 1 ] || { printf '%s\n' "$rhs"; return 0; }
+        i=$((j + 1)) ;;
+      "\\")
+        [ $((i + 1)) -lt "$n" ] || { printf '%s\n' "$rhs"; return 0; }
+        out+="${rhs:i+1:1}"; i=$((i + 2)) ;;
+      '$'|'`'|';'|'&'|'|'|'<'|'>'|'('|')') printf '%s\n' "$rhs"; return 0 ;;
+      *) out+="$c"; i=$((i + 1)) ;;
+    esac
+  done
+  [ -z "$out" ] || printf '%s\n' "$out"
+}
+# fleet_repo_raw CONF — the last FLEET_REPO assignment in one fleet.conf, an
+# `export` one included (the shell sees it), as fleet_repo_value reads it.
+# Nothing when unset or set empty. Lines end at \n alone; a NUL byte is read
+# as \001 (bash's read would drop it), so a value carrying one is invalid,
+# as it is to the floor.
+fleet_repo_raw() { # CONF
+  local LC_ALL=C line last="" re=$'^[ \t]*(export[ \t]+)?FLEET_REPO=(.*)$'
+  [ -r "$1" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ $re ]] || continue
+    last="$(fleet_repo_value "${BASH_REMATCH[2]}")"
+  done < <(tr '\000' '\001' <"$1" 2>/dev/null)
+  [ -z "$last" ] || printf '%s\n' "$last"
+}
+# fleet_repo_in CONF / fleet_repo_of DIR / fleet_repo — the fleet's repository
+# when FLEET_REPO names one owner/name, and nothing otherwise: an invalid value
+# is never handed to `gh` or staged (fleet_repo_problem says why).
+fleet_repo_in() { # CONF
+  local r
+  r="$(fleet_repo_raw "$1")"
+  if fleet_repo_valid "$r"; then printf '%s\n' "$r"; fi
   return 0
 }
-# resolved_registry BOX KIND — the repositories this box actually watches: the
-# fleet-wide list, narrowed to the box's own selection when it has one (#488).
-#
-# THIS IS WHAT MAKES THE OVERRIDE A LAYER RATHER THAN A FILE. The floor writes
-# `repos.d/<box>.txt`; without this resolver the transport would keep staging
-# the fleet-wide list over it and the selection would be a file nothing reads —
-# which is worse than not having one, because the console would report a
-# narrowing the box does not have.
-#
-# The INTERSECTION, and not the override's own contents, is the operator's
-# direction of 2026-08-29 arriving where it actually binds: a droid's watch set
-# is drawn from the host-level list, so a repository the fleet-wide registry no
-# longer names must not reach a guest merely because some box selected it
-# before it was retired. `floor/registry.py`'s `effective()` resolves the same
-# way, and the floor suite asserts the two agree — a drift between what the
-# console renders and what the transport ships is the one failure this layer
-# can introduce that nobody would see until a tick.
-#
-# Fleet-wide order, because that is the order the operator maintains upstream;
-# awk rather than `comm`, which would need both sides sorted and would hand the
-# box a registry ordered by nothing anyone chose.
-#
-# Existence is the whole test for HAVING a selection. An EMPTY override file is
-# a box deliberately pointed at no board at all — containment state, the
-# narrowing repos.txt's own header describes — and falling through to the
-# fleet-wide list on emptiness would silently re-widen precisely that box.
-resolved_registry() { # BOX KIND
-  local fleet override
-  fleet="$(registry_fleet_file "$2")"
-  override="$(registry_override_file "$1" "$2")"
-  if [ -z "$override" ]; then registry_entries "$fleet"; return 0; fi
-  awk 'NR==FNR{sel[$0]=1;next} ($0 in sel)' \
-    <(registry_entries "$override") <(registry_entries "$fleet")
+fleet_repo_of() { # DIR
+  fleet_repo_in "$1/fleet.conf"
 }
-# registry_seed BOX KIND — a FILE holding what this box should carry, for the
-# transport to put. Prints the fleet-wide file itself when the box inherits, so
-# the 60 lines of doctrine `repos.txt` ships reach the guest verbatim as they
-# always have; a box with a selection gets a generated file instead, headed
-# with what it is and where it came from, because shipping the fleet-wide
-# doctrine header over a narrowed list would describe a scope the box does not
-# have. A generated file is a TEMPORARY one and the caller removes it; the test
-# for "did this generate" is `[ "$seed" != "$(registry_fleet_file KIND)" ]`,
-# a comparison against the one path this can return without generating, rather
-# than a guess about which directory mktemp used.
-registry_seed() { # BOX KIND
-  local override tmp
-  override="$(registry_override_file "$1" "$2")"
-  if [ -z "$override" ]; then registry_fleet_file "$2"; return 0; fi
-  tmp="$(mktemp)"
+fleet_repo() {
+  fleet_repo_in "$FLEET_CONF"
+}
+# fleet_legacy_entries FILE — a pre-#1014 repos.txt (or a repos.d/<box>.txt
+# selection) as the box read it (read_repo_list, shared/lib/common/conf.sh):
+# a comment cut wherever it starts, every blank gone, empty lines dropped;
+# each repository once, in file order.
+fleet_legacy_entries() { # FILE
+  [ -f "$1" ] || return 0
+  # A NUL read as \001, as fleet_repo_in reads it (the floor too): a command
+  # substitution would drop it.
+  { tr '\000' '\001' <"$1" 2>/dev/null | LC_ALL=C sed -e 's/#.*$//' -e 's/[[:space:]]//g' -e '/^$/d' || true; } | awk '!seen[$0]++'
+}
+# fleet_repo_in_managed CONF — rc 0 when a FLEET_REPO line sits below crew
+# config's managed-block mark: there it is crew config's, not the fleet's.
+fleet_repo_in_managed() { # CONF
+  [ -f "$1" ] || return 1
+  LC_ALL=C awk -v mark="$FLEETCONF_MARK" '$0 == mark { below = 1; next }
+    below && /^[ \t]*(export[ \t]+)?FLEET_REPO=/ { f = 1 } END { exit !f }' "$1" 2>/dev/null
+}
+# fleet_flag DIR — ` --fleet <id>` for a fleet in the index, for messages.
+fleet_flag() { # DIR
+  local id dir
+  while IFS=$'\t' read -r id dir; do
+    [ "$dir" != "$1" ] || { printf ' --fleet %s' "$id"; return 0; }
+  done < <(fleet_dirs)
+  return 0
+}
+# fleet_repo_problem DIR CONF — why this definition does not run under #1014,
+# or nothing (operator, 2026-12-12; review of #1028):
+#   - a FLEET_REPO that is not one owner/name;
+#   - a FLEET_REPO beside a repos.txt that names anything else;
+#   - no FLEET_REPO and a repos.txt still naming the fleet's work: one entry
+#     is a migration not yet made, several are a fleet to split first;
+#   - per-member scope (repos.d/, notify-repos.d/) not yet put aside.
+# floor/fleetrepo.py problem() says the same sentences.
+fleet_repo_problem() { # DIR CONF
+  local raw legacy n flag scope
+  if fleet_repo_in_managed "$2"; then
+    printf 'FLEET_REPO in %s is inside the managed block — move it above the marker (%s); one fleet, one repository (#1014)\n' "$2" "$FLEETCONF_MARK"
+    return 0
+  fi
+  raw="$(fleet_repo_raw "$2")"
+  if [ -n "$raw" ] && ! fleet_repo_valid "$raw"; then
+    printf 'FLEET_REPO=%s in %s is not one owner/name repository — one fleet, one repository (#1014)\n' "$raw" "$2"
+    return 0
+  fi
+  legacy="$(fleet_legacy_entries "$1/repos.txt")"
+  n=0; [ -z "$legacy" ] || n="$(wc -l <<<"$legacy" | tr -d ' ')"
+  flag="$(fleet_flag "$1")"
+  if [ -n "$raw" ]; then
+    if [ "$n" -gt 0 ] && [ "$legacy" != "$raw" ]; then
+      printf '%s works %s (FLEET_REPO), but its repos.txt still names %s — one fleet, one repository (#1014): it does not run until they agree. Put repos.txt aside with: crew%s fleet migrate-repo --keep %s\n' \
+        "$1" "$raw" "$(paste -sd' ' - <<<"$legacy")" "$flag" "$raw"
+      return 0
+    fi
+  elif [ "$n" -eq 1 ]; then
+    printf '%s still names its repository in repos.txt, which is no longer read: one fleet, one repository, named by FLEET_REPO in fleet.conf (#1014) — move it there with: crew%s fleet migrate-repo\n' "$1" "$flag"
+    return 0
+  elif [ "$n" -gt 1 ]; then
+    printf '%s works %s repositories (%s) in repos.txt — one fleet, one repository (#1014): it does not run until it is split. Keep one with: crew%s fleet migrate-repo --keep <owner/name>; and make a fleet for each of the others: crew init --fleet <id> --repo <owner/name>\n' \
+      "$1" "$n" "$(paste -sd' ' - <<<"$legacy")" "$flag"
+    return 0
+  fi
+  scope="$(registry_scope_leftovers "$1")"
+  [ -z "$scope" ] ||
+    printf '%s still holds per-member scope (%s), which is no longer read: every member works the fleet'"'"'s one repository (#1014) — put it aside with: crew%s fleet migrate-repo\n' \
+      "$1" "$scope" "$flag"
+}
+# fleet_repo_missing DIR — why DIR's fleet hands a host pass no repository,
+# in a phrase: a fleet not migrated yet is said as one (#1028 review M4).
+fleet_repo_missing() { # DIR
+  local p
+  if [ -z "$(fleet_repo_raw "$1/fleet.conf")" ] && [ -n "$(fleet_legacy_entries "$1/repos.txt")" ]; then
+    printf 'fleet not migrated (repos.txt) — crew%s fleet migrate-repo\n' "$(fleet_flag "$1")"
+    return 0
+  fi
+  p="$(fleet_repo_problem "$1" "$1/fleet.conf")"
+  if [ -n "$p" ]; then printf '%s\n' "$p"; else printf 'no home repository (FLEET_REPO in %s/fleet.conf)\n' "$1"; fi
+}
+# work_seed_write REPO FILE — the work registry a box carries, as the host
+# writes it: a header and the fleet's one repository (none when REPO is
+# empty). Byte-stable for one REPO, so the box's provenance check (#886) sees
+# an unchanged fleet as unchanged. With REPO empty it is the shipped example
+# install.sh compares a box's copy against.
+work_seed_write() { # REPO FILE
   {
-    printf '# %s registry — resolved by crew for box %s (#488).\n' "$2" "$1"
-    printf '# A per-box selection from %s, edited on the floor.\n' "$(registry_fleet_file "$2")"
-    printf '# Edits here are overwritten by the next crew upgrade.\n'
-    resolved_registry "$1" "$2"
-  } >"$tmp"
-  printf '%s\n' "$tmp"
+    printf '# repos.txt — this box'"'"'s work registry, written by crew from FLEET_REPO\n'
+    printf '# in the fleet'"'"'s fleet.conf (#1014). One fleet, one repository: every duty\n'
+    printf '# module is bounded by the line below. Change FLEET_REPO, not this file — the\n'
+    printf '# next staging converges it; a copy changed here is left as it is and said.\n'
+    if [ -n "$1" ]; then printf '%s\n' "$1"; fi
+  } >"$2"
 }
-# registry_seed_discard KIND PATH — remove a seed registry_seed generated, and
-# leave a fleet-wide file it merely pointed at alone. The comparison IS the
-# test, so a caller can pair every registry_seed with this and never has to
-# remember which of the two it got back.
+# registry_seed KIND — a FILE holding what a box should carry, for the
+# transport to put. `work` is always generated (work_seed_write) and so is a
+# TEMPORARY file; `notify` is the fleet's notify-repos.txt itself.
+# registry_seed_discard removes what registry_seed generated and leaves the
+# fleet's own file alone, so every caller pairs the two.
+registry_seed() { # KIND
+  local tmp
+  case "$1" in
+    work) tmp="$(mktemp)"; work_seed_write "$(fleet_repo)" "$tmp"; printf '%s\n' "$tmp" ;;
+    notify) printf '%s\n' "$NOTIFY_REPOS_SEED" ;;
+    *) die "registry_seed: unknown registry '$1'" ;;
+  esac
+}
 registry_seed_discard() { # KIND PATH
-  [ "$2" = "$(registry_fleet_file "$1")" ] || rm -f "$2"
+  [ "$1" != work ] || rm -f "$2"
 }
-# fleet_carried_seed BOX — a temporary FILE naming every repository another
-# roster member works: the union of their resolved work registries (#794).
+# fleet_carried_seed BOX — a temporary FILE naming the repository the OTHER
+# roster members work (#794): the fleet's own, when the box has a sibling.
 # Staged to the box as duty/fleet-repos.txt, host-owned and overwritten on
 # every staging, so a demand a sibling carries under a shared login is logged
 # by the box rather than alerted to the operator. A box alone on its roster
 # gets a file with only the header: every outside demand stays its to report.
 fleet_carried_seed() { # BOX
-  local tmp member
+  local tmp member others=0
   tmp="$(mktemp)"
+  while read -r member; do
+    if [ -n "$member" ] && [ "$member" != "$1" ]; then others=1; fi
+  done < <(roster_names 2>/dev/null)
   {
     printf '# fleet-repos.txt — the repositories the OTHER fleet members work,\n'
     printf '# resolved by crew for box %s (#794). Host-owned: overwritten by the\n' "$1"
     printf '# next crew upgrade or hire. Read by the attention wake only.\n'
-    while read -r member; do
-      if [ -n "$member" ] && [ "$member" != "$1" ]; then
-        resolved_registry "$member" work
-      fi
-    done < <(roster_names 2>/dev/null) | awk '!seen[$0]++'
+    if [ "$others" -eq 1 ]; then fleet_repo; fi
   } >"$tmp"
   printf '%s\n' "$tmp"
 }
@@ -470,7 +591,6 @@ agent_names() {
 }
 ROSTER="${CREW_ROSTER:-$CONFIG_DIR/fleet.roster}"
 FLEET_CONF="$(config_file fleet.conf)"
-REPOS_SEED="$(config_file repos.txt)"
 NOTIFY_REPOS_SEED="$(config_file notify-repos.txt)"
 DOCTRINE_CONF="$(config_file doctrine.conf)"
 CREW_REPO="${CREW_REPO:-heavy-duty/crew}"
@@ -541,9 +661,10 @@ RESTART_READY_POLL_S="${CREW_RESTART_READY_POLL_SECONDS:-2}"
 # ways.
 #
 # Under XDG_STATE_HOME because that is what it is: host-side runtime evidence,
-# not configuration. The explicit override exists for fixtures and for an
-# operator running two fleet definitions on one host, who wants two schedules
-# that do not share a lock.
+# not configuration. The explicit override exists for fixtures. Every fleet on
+# a host shares it: the epoch each member's staging took (#1014,
+# restage-epoch/) lives here so a member moved between fleets is known, and
+# two fleets given two state dirs would not see each other's records.
 # On a service host, the service's own data dir (#822).
 if [ "$SERVICE_ON" -eq 1 ]; then HOST_STATE_DIR="${CREW_HOST_STATE_DIR:-$CREW_DATA_DIR/state}"
 else HOST_STATE_DIR="${CREW_HOST_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/crew}"; fi
@@ -629,7 +750,7 @@ require_operator_config() { # VERB
   service (#822) —
     sudo crew service setup          # once per machine
     crew init --fleet <id>           # a fleet, or the floor's New fleet
-  then add members (repos.txt ships EMPTY: name your repos) and run again. 'crew status', 'crew profiles' and 'crew up --dry-run' keep
+  then add members and name its one repository (FLEET_REPO in its fleet.conf, #1014) and run again. 'crew status', 'crew profiles' and 'crew up --dry-run' keep
   working here, which is how you inspect a host in this state."
 }
 
@@ -805,7 +926,7 @@ CMDS=(
   "service^setup [options] | check | teardown [--purge]^Make this machine's crew service (account, box grant, units), read it back, or remove it — as root^cmd_service"
   "init^[config-dir] | --fleet <id> [--repo <owner/repo>]^Scaffold a new operator fleet definition, or a new empty fleet in the index^cmd_init"
   "box^rm <box> [--logout] [--yes]^Discharge a member: unhire it, stop it, delete its box and everything belonging to it but its history^cmd_box"
-  "fleet^rm <id> [--chair] [--yes]^Delete an empty fleet: its roster, registries, store and journals; a host chair needs --chair, last built first^cmd_fleet"
+  "fleet^rm <id> [--chair] [--yes] | migrate-repo [--keep <owner/name>] [--accept-widen]^Delete an empty fleet: its roster, registries, store and journals; a host chair needs --chair, last built first. migrate-repo moves a fleet's repos.txt to FLEET_REPO (#1014)^cmd_fleet"
   "mirror^[status] | sync | feed [--force] <box>^The host copy of the fleet's repository (HOST_MIRROR=1): where it is and how fresh, fetch it now, or feed a member's replica now (--force: past its seed cap and its wait)^cmd_mirror"
   "queue^[--json] | reject <planner|mechanic|sentinel> <ref> [--reason <text>] | answer <box>:<id> (--option <id> | --text <words>)^Needs you: what waits on the operator, the operator's no to a proposal, a remedy or a finding, and the answer to an ask^cmd_queue"
   "profiles^^List the role and agent profiles this crew resolves^cmd_profiles"
@@ -943,9 +1064,13 @@ SEVERAL FLEETS ON ONE HOST (#814)
       crew queue answer <box>:<id> (--option <id> | --text <words>)
                                       answer a judgment role's ask (Needs you)
   --fleet may sit anywhere on the line; with one fleet it may be left off.
-  A project fleet works ONE repository (its repos.txt names one work entry)
-  and each member has ONE role (#932): both are refused otherwise, and an
-  existing fleet that breaks either is reported by crew status.
+  A fleet works ONE repository, FLEET_REPO in its fleet.conf (#1014), and a
+  project fleet's member has ONE role (#932): both are refused otherwise.
+  A fleet still naming its work in repos.txt does not run until migrated:
+      crew fleet migrate-repo [--keep <owner/name>] [--accept-widen]
+                                      move each fleet's repos.txt to FLEET_REPO;
+                                      a fleet listing several keeps one (--keep,
+                                      with --fleet) and is split by hand
   A box belongs to exactly one fleet: up, hire and the floor's roster refuse a
   box another fleet lists. The schedule (tick, restart --all, reset --all, with
   no fleet named) walks every fleet in turn; HOST_SCHEDULE=off in a fleet's
@@ -1779,13 +1904,19 @@ stage_agent_profiles() { # BOX
   return 0
 }
 
+# stage_registry_examples BOX — the shipped examples install.sh compares an
+# unrecorded box copy against. The work one is the registry crew writes for a
+# fleet naming no repository (#1014): examples/ no longer ships a repos.txt.
 stage_registry_examples() { # BOX
-  local box_name="$1"
+  local box_name="$1" example rc=0
   if [ "$CONFIG_IS_OPERATOR" -eq 0 ]; then return 0; fi
-  bxput "$box_name" "$CREW_ROOT/examples/repos.txt" \
-    'duty/.crew-example-repos.txt' &&
+  example="$(mktemp)"
+  work_seed_write "" "$example"
+  bxput "$box_name" "$example" 'duty/.crew-example-repos.txt' &&
     bxput "$box_name" "$CREW_ROOT/examples/notify-repos.txt" \
-      'duty/.crew-example-notify-repos.txt'
+      'duty/.crew-example-notify-repos.txt' || rc=1
+  rm -f "$example"
+  return "$rc"
 }
 
 # stage_planner_watch BOX — on the planner's box, the repositories it reads beside
@@ -1835,12 +1966,12 @@ stage_fleet_definition() { # BOX
       fi
     done
   } >"$runtime_conf"
-  # Resolved ONCE and held in a variable, not called inline twice. A box with a
-  # selection gets a generated file (registry_seed, above), so an inline call
+  # Resolved ONCE and held in a variable, not called inline twice. The work
+  # registry is a generated file (registry_seed, above), so an inline call
   # in the `bxput` chain would leak one temp file per staging and leave nothing
   # holding its name to remove — the same reason $runtime_conf is a local.
-  work_seed="$(registry_seed "$box_name" work)"
-  notify_seed="$(registry_seed "$box_name" notify)"
+  work_seed="$(registry_seed work)"
+  notify_seed="$(registry_seed notify)"
   carried_seed="$(fleet_carried_seed "$box_name")"
   if bxput "$box_name" "$ROSTER" 'duty/fleet.roster' &&
      bxput "$box_name" "$carried_seed" 'duty/fleet-repos.txt' &&
@@ -2755,27 +2886,11 @@ status_duration() {
   fi
 }
 
-# production_registry — the repo list THIS checkout would seed into a box.
-#
-# THROUGH `registry_entries`, WHICH IS THE POINT (#488). This used to read the
-# fleet-wide file with its own `grep -vE '^[[:space:]]*(#|$)'` — the same
-# entries, but as WRITTEN rather than stripped. That was harmless while
-# hire_guard's inheriting branch assigned `reg="$prod"`, because the comparison
-# below it was then false by construction. It stopped being harmless the moment
-# that branch derived its side from `resolved_registry`, which strips: two
-# readers of one file disagreeing about trailing whitespace, feeding a `!=`
-# whose every difference is read as "this box is narrowed". One trailing space
-# or a CRLF in a hand-edited `repos.txt` and #51's off-roster refusal is gone
-# — while the guard's own line prints the production registry it is letting the
-# box have. A registry file is defined by ONE reader in this CLI, and every
-# comparison against it goes through that reader.
-#
-# `registry_entries` carries the `|| true` this function used to need, and for
-# the same reason: an EMPTY or all-comment registry exits non-zero, pipefail
-# takes that status, and `prod="$(production_registry)"` in hire_guard then
-# dies under set -e with no message at all.
+# production_registry — the repository THIS checkout would seed into a box:
+# the fleet's FLEET_REPO, one line or none (#1014). Every comparison against
+# the production registry goes through this one reader.
 production_registry() {
-  registry_entries "$REPOS_SEED" | sort
+  fleet_repo
 }
 # planner_watch_repos — every repository the host's project fleets own (#938):
 # what the planner reads beside its own. Derived at each use, so a fleet made or
@@ -2784,7 +2899,7 @@ planner_watch_repos() {
   local id dir
   while IFS=$'\t' read -r id dir; do
     ! sched_is_chair "$id" || continue
-    registry_entries "$dir/repos.txt" 2>/dev/null
+    fleet_repo_of "$dir"
   done < <(fleet_dirs) | sort -u
 }
 is_planner_fleet() { [ "$(sched_fleet_id)" = "$SCHED_PLANNER_FLEET" ]; }
@@ -2794,17 +2909,6 @@ tick_registry() {
   if is_planner_fleet; then { production_registry; planner_watch_repos; } | awk 'NF && !seen[$0]++'
   else production_registry; fi
 }
-# The one-repo-one-fleet sweep below still walks the FLEET-WIDE list and needs
-# no union with the per-box selections (#488). Under the operator's direction
-# of 2026-08-29 a selection can only narrow — every repository any box watches
-# is by construction a repository the fleet-wide registry names — so the
-# fleet-wide list is not merely a good enough sweep set, it is exactly the set.
-# Written down because the opposite is the intuitive reading of a per-box
-# override, and was in fact this branch's first one: a free override CAN aim a
-# droid at a board nobody else watches, and would have left that board — the
-# one an operator just made a decision about — as the only one nothing checked
-# for a second fleet. Containment is what removes the hole, and if containment
-# is ever relaxed this sweep is the second thing that has to move.
 # box_registry NAME — the repos.txt the box actually carries, or empty when it
 # has none yet (install.sh seeds this box's own resolved default in that case).
 #
@@ -2936,19 +3040,10 @@ hire_guard() {
   prod="$(production_registry)"
   reg="$(box_registry "$name")"
   if [ -z "$reg" ]; then
-    # The registry this box would actually get, which is its own selection from
-    # the fleet-wide list when it has one (#488). Reading `$prod` here claimed
-    # a box with a narrowing selection was about to be armed against
-    # production, and the guard below then refused an off-roster box over a
-    # registry it was never going to carry — the "dirty member" reading the
-    # operator ruled out on 2026-08-29. A narrowed member is narrowed, and
-    # `$reg` differing from `$prod` is what lets it through.
-    reg="$(resolved_registry "$name" work | sort)"
-    # A box selected down to NOTHING is a state this layer supports on purpose
-    # — the containment state repos.txt's own header describes — so the line
-    # says so rather than trailing off after "seed " with nothing behind it.
+    # The registry this box would get: the fleet's one repository (#1014).
+    reg="$prod"
     if [ -z "$reg" ]; then
-      echo "  registry: none yet — this box selects no repositories, so install.sh will seed an empty one"
+      echo "  registry: none yet — the fleet names no repository (FLEET_REPO), so install.sh will seed an empty one"
     else
       echo "  registry: none yet — install.sh will seed $(printf '%s' "$reg" | tr '\n' ' ')"
     fi
@@ -3117,6 +3212,15 @@ hire_box() {
       echo "  note: $name's $RESET_LABEL checkpoint was already marked stale for crew@$want and stays marked; a reset REFUSES this box until it is re-cut with: crew reset --cut $name"
     fi
     return 1
+  fi
+  # Its fleet's repository (#1014): a re-stage it owes is made now, through
+  # the gate — the operator's when crew hire asked (HIRE_GATE_MODE) — since
+  # this install armed its crontab; on a fleet with an epoch, a strict stage
+  # that holds is recorded (#1028 r8 F), so its next cut carries it.
+  if restage_owed "$name"; then
+    member_restage_gate "$name" "${HIRE_GATE_MODE:-}" || return 1
+  elif [ -n "$(fleet_repo_epoch)" ] && tick_restage "$name" strict >/dev/null 2>&1; then
+    restage_done "$name"
   fi
   # The pool's assigned credentials, carried at hire (#774): a member hired
   # with `creds=` on its roster line is logged in by the system, not by hand.
@@ -3287,14 +3391,19 @@ cmd_hire() {
     was_off=1
     tick_conf_knobs
     intent_clear "$name"
-    member_bring_up "$name" || { intent_set "$name" off-duty; die "$name did not come up — it stays off duty"; }
+    member_bring_up "$name" defer || { intent_set "$name" off-duty; die "$name did not come up — it stays off duty"; }
     echo "  $name: back on duty"
   fi
   local rc=0
   # The box is named, so a hired box found disarmed is armed rather than
   # skipped (#912); hire_box reads this through bash's dynamic scope.
-  local HIRE_ARMS_DISARMED=1
+  local HIRE_ARMS_DISARMED=1 HIRE_GATE_MODE=operator
   hire_box "$name" "$agent" "$role" "$ref" "$force" "$allow" || rc=$?
+  # A hire is the operator's (#1028 F5): a re-stage it owes is made after the
+  # install, and one that fails is said and goes ahead, as crew start does.
+  if { [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; } && restage_owed "$name" && [ "$(box_state "$name")" = running ]; then
+    member_restage_gate "$name" operator
+  fi
   case "$rc" in
     0) return 0 ;;
     3) [ "$was_off" -eq 0 ] || return 0; return 1 ;;
@@ -3494,6 +3603,18 @@ cmd_up() {
           sched_start_note "$name"
           box start "$name" </dev/null
           echo "$name: started"
+          # Owed a re-stage (#1014): made before it stays up on duty.
+          if restage_owed "$name"; then
+            # The tick's knobs, read here for its ready wait (it was unset
+            # under set -u, and the whole of crew up died on it).
+            [ -n "${HOST_TICK_READY_S:-}" ] || tick_conf_knobs
+            if ! tick_box_ready "$name" "$HOST_TICK_READY_S" >/dev/null 2>&1; then
+              echo "$name: its guest did not answer within ${HOST_TICK_READY_S}s — taken down again: it owes a re-stage, made at its next start"
+              box down "$name" </dev/null >/dev/null 2>&1 || true
+              continue
+            fi
+            member_restage_gate "$name" || continue
+          fi
         fi
       fi
     fi
@@ -3694,6 +3815,12 @@ cycle_box() {
     echo "  restart FAILED on $name — box started but its guest stayed unreachable after $RESTART_READY_ATTEMPTS probes; inspect with: $(box_shell_hint "$name")"
     return 1
   }
+  # Owed a re-stage (#1014): made before it stays up on duty, or held.
+  if ! member_restage_gate "$name"; then
+    if restage_owed_failed "$name"; then echo "  restart of $name: held, not left running — see above"
+    else echo "  restart of $name: not left running — its re-stage failed this time (above); its next start tries again"; fi
+    return 1
+  fi
   if [ "$initial_state" = stopped ]; then
     clear_stale_duty_snapshots "$name" || {
       echo "  restart FAILED on $name — started, but could not clear stale duty snapshots"
@@ -4183,8 +4310,8 @@ cmd_disk() {
 
 # crew planner — the host's planner (#938). `init` makes the reserved
 # fleet `planner` (not a project fleet: no share, no fleet cap, the scheduler's
-# reserved slot) with one member of the role `planner`, its own repository first
-# in its repos.txt; every member mechanism then works for it as for any
+# reserved slot) with one member of the role `planner`, its own repository
+# as its FLEET_REPO; every member mechanism then works for it as for any
 # member (hire, credentials, the floor's Cell, Messages). With no argument it
 # says where the planner stands.
 cmd_planner() { chair_cmd planner "$@"; }
@@ -4192,7 +4319,7 @@ cmd_planner() { chair_cmd planner "$@"; }
 # chair_cmd CHAIR [init …] — the host's chairs (#938, #941, #942): the planner,
 # the sentinel and the mechanic, each the one member of a reserved host-level
 # fleet named after it, with the role of the same name and its own repository
-# first in its repos.txt (heavy-duty/log by default: the chairs tell their
+# as its FLEET_REPO (heavy-duty/log by default: the chairs tell their
 # records apart by label). `init` makes the fleet and the member; with no
 # argument it says where the chair stands. Every member mechanism then works
 # for it as for any member: up, hire, credentials and the pool, its Cell.
@@ -4205,7 +4332,7 @@ chair_cmd() {
       [ "$chair" != sentinel ] || [ "$sub" != --json ] || { sentinel_py list --state "$HOST_STATE_DIR" --json; return 0; }
       if [ ! -f "$dir/fleet.roster" ]; then echo "$chair: none on this host — crew $chair init makes it"; else
         echo "$chair: fleet $chair ($dir)"
-        echo "  home: $(registry_entries "$dir/repos.txt" | head -1)"
+        echo "  home: $(fleet_repo_of "$dir")"
         echo "  member: $(awk '!/^[[:space:]]*(#|$)/ {print; exit}' "$dir/fleet.roster")"
       fi
       case "$chair" in
@@ -4247,7 +4374,7 @@ chair_cmd() {
       *) usage_error "unknown argument '$1' (usage: $(synopsis_of "$chair"))" ;;
     esac
   done
-  [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$ ]] || usage_error "--repo is owner/repo, not '$repo'"
+  fleet_repo_valid "$repo" || usage_error "--repo is owner/repo, not '$repo'"
   case "$size" in s|m|l|xl) ;; *) usage_error "--size is s, m, l or xl" ;; esac
   # A chair as a service (#994) that exists: its member and home stay as
   # they are; only the service is set up.
@@ -4263,7 +4390,7 @@ chair_cmd() {
       die "$chair: $(fleetconf_failed $? "could not add $name to $dir/fleet.roster")"
     echo "$chair: $name ($agent, size $size) on the $chair's roster"
   fi
-  printf '# The %s'"'"'s own repository (#934): its records, by label.\n%s\n' "$chair" "$repo" >"$dir/repos.txt"
+  fleet_repo_write "$dir" "$repo" "the $chair's own repository (#934): its records, by label"
   echo "$chair: its home is $repo"
   if [ "$chair" = planner ]; then
     echo "planner: it reads every project fleet's repositories beside it"
@@ -4457,7 +4584,7 @@ cmd_flow() {
         rm -f "$cache.err"
       fi
       [ -s "$cache" ] && pages+=(--page "$repo=$id=$cache")
-    done < <(registry_entries "$dir/repos.txt" 2>/dev/null)
+    done < <(fleet_repo_of "$dir")
   done < <(sched_fleets)
   usage="$(mktemp)"
   cmd_usage --json >"$usage" 2>/dev/null || : >"$usage"
@@ -4787,6 +4914,9 @@ checkpoint_record() { # BOX VERSION — the cut's own write; clears any stale ma
     printf 'CHECKPOINT_VERSION=%s\n' "$2"
     printf 'CHECKPOINT_CUT_AT=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
     printf 'CHECKPOINT_STALE=\n'
+    # The fleet repository epoch its staging took (#1014): "<fleet>:<epoch>",
+    # or empty when it has taken none.
+    printf 'CHECKPOINT_REPO_EPOCH=%s\n' "$(restage_epoch_of "$1")"
   } 2>/dev/null >"$f.tmp.$$" || { rm -f "$f.tmp.$$" 2>/dev/null; return 1; }
   mv -f "$f.tmp.$$" "$f" || { rm -f "$f.tmp.$$" 2>/dev/null; return 1; }
 }
@@ -5264,12 +5394,17 @@ restore_box() { # NAME
     fi
     return 1
   fi
+  # The restored disk carries whatever staging its checkpoint was cut with
+  # (#1014): one cut before its fleet's repository last changed owes a
+  # re-stage, made strictly once the box answers (member_restage_gate below).
+  restage_owed_after_restore "$name"
   # --force because there is no terminal here to confirm on: `box restore` is
   # a confirm row and refuses outright without one.
   if ! box restore "$name" "$RESET_LABEL" --force </dev/null; then
-    echo "  $name: FAILED — restore failed; the box is stopped and NOT started"
+    echo "  $name: FAILED — restore failed; the box is stopped and NOT started$([ -z "$(fleet_repo_epoch)" ] || echo " (its disk is as it was, and owes no re-stage for it)")"
     # The disk did not go back: its files are still the truth.
     store_py memory-release --box "$name" >/dev/null 2>&1 || true
+    restage_putback "$name"
     return 1
   fi
   # What a failure from here on leaves behind (round 10): the credentials read
@@ -5307,6 +5442,16 @@ restore_box() { # NAME
   fi
   # A deep sleeper reset is a sleeper woken: its memory is back (#993).
   ! sleep_is_asleep "$name" || { sleep_clear "$name"; echo "  $name: it was deep asleep — awake now"; }
+  # The restored disk carries the staging it was cut with: a member that owes
+  # a re-stage (#1014) gets it now, or is held, before its duty runs on.
+  if ! member_restage_gate "$name"; then
+    if restage_owed_failed "$name"; then
+      echo "  $name: restored to $RESET_LABEL (crew@$recorded), but held — it could not be re-staged with its fleet's repository (above)"
+    else
+      echo "  $name: restored to $RESET_LABEL (crew@$recorded), but not started — its re-stage failed this time (above); its next start tries again"
+    fi
+    return 1
+  fi
   # THE PAUSE AND THE CAP ARE KEPT (#763 review). The restored disk's cron is
   # live, and the box had to be up for its memory to be written — but a
   # paused box is the host's to keep down, and a box past FLEET_MAX_RUNNING
@@ -5534,7 +5679,7 @@ reset_run() { # CUT FORCE_SECONDS FORCE_HOURS TARGET...
   local cut="$1" force_seconds="$2" force_hours="$3"; shift 3
   local -a reset_targets=("$@")
   local name
-  local done_n=0 skipped=0 failed=0 skipped_names="" failed_names=""
+  local done_n=0 skipped=0 failed=0 skipped_names="" failed_names="" held_names="" owed_names=""
   # THE REFUSAL/FAILURE SPLIT IS #589's AND IS NOT REOPENED HERE. A box the
   # version interlock refuses counts into `failed` and is listed under
   # `failed:`, which that issue's fixtures pin deliberately. D4 asks that a
@@ -5597,7 +5742,11 @@ reset_run() { # CUT FORCE_SECONDS FORCE_HOURS TARGET...
       else failed=$((failed + 1)); failed_names="${failed_names}${failed_names:+, }$name"; fi
     else
       if restore_box "$name"; then done_n=$((done_n + 1))
-      else failed=$((failed + 1)); failed_names="${failed_names}${failed_names:+, }$name"; fi
+      else
+        failed=$((failed + 1)); failed_names="${failed_names}${failed_names:+, }$name"
+        if restage_owed_failed "$name"; then held_names="${held_names}${held_names:+, }$name"
+        elif restage_owed "$name"; then owed_names="${owed_names}${owed_names:+, }$name"; fi
+      fi
     fi
   done
   echo
@@ -5608,6 +5757,8 @@ reset_run() { # CUT FORCE_SECONDS FORCE_HOURS TARGET...
   fi
   [ -z "$skipped_names" ] || echo "  skipped: $skipped_names"
   [ -z "$failed_names" ] || echo "  failed: $failed_names"
+  [ -z "$held_names" ] || echo "  held, not re-staged with the fleet's repository (#1014): $held_names"
+  [ -z "$owed_names" ] || echo "  not started, their re-stage retried at their next start (#1014): $owed_names"
   if [ "$failed" -ne 0 ]; then return "$EXIT_BOX_FAILED"; fi
   if [ "$skipped" -ne 0 ]; then return "$EXIT_SKIPPED_BUSY"; fi
 }
@@ -5920,23 +6071,400 @@ tick_passed() {
 # veto. A registry the operator changed after hire reaches the box at its next
 # wake, not only at its next upgrade. A failure is said and changes nothing:
 # the box keeps what it was last staged with.
+#
+# tick_restage MEMBER strict — the same, for a member that must not go on
+# duty with what it was staged with before (a fleet's repository changed,
+# #1014). rc 1: a failure that may pass (the staging, or the sync, failed) ·
+# rc 2: one that will not — a registry the box's veto LEFT UNCHANGED (the file
+# is named), or a box with no registry-sync.sh. The reason is said.
 tick_restage() {
-  local name="$1" out feed_err
-  if stage_fleet_definition "$name" >/dev/null 2>&1 &&
-     out="$(bxn "$name" 'bash ~/duty/bin/registry-sync.sh' 2>&1)"; then
-    case "$out" in *"LEFT UNCHANGED"*) echo "  $name: re-staged — $(grep -m1 'LEFT UNCHANGED' <<<"$out" | tr -d '\r')" ;; esac
-    # A fleet that reads through the host (#1024): the member's replica is
-    # brought to the host's copy before the wake's tick reads it. Said only
-    # when it fails; the checkout waits for a feed rather than read GitHub.
-    if mirror_enabled; then
-      feed_err="$(mktemp)"
-      mirror_feed_member "$name" >/dev/null 2>"$feed_err" || sed "s/^/  $name: /" "$feed_err"
-      rm -f -- "$feed_err"
+  local name="$1" strict="${2:-}" out rc=0 label feed_err
+  if ! stage_fleet_definition "$name" >/dev/null 2>&1; then
+    echo "  $name: its fleet definition could not be re-staged on this wake — it keeps what it was last staged with"
+    return 1
+  fi
+  out="$(bxn "$name" 'bash ~/duty/bin/registry-sync.sh' 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ -n "$strict" ] && [ "$rc" -eq 127 ]; then
+      echo "  $name: its box has no ~/duty/bin/registry-sync.sh (an engine older than #886), so it cannot take the fleet's repository — crew upgrade $name installs one"
+      return 2
     fi
+    echo "  $name: its fleet definition could not be re-staged on this wake — it keeps what it was last staged with"
+    return 1
+  fi
+  case "$out" in
+    *"LEFT UNCHANGED"*)
+      if [ -n "$strict" ]; then
+        # registry-apply.sh names the file it left: repos.txt or notify-repos.txt.
+        label="$(sed -n 's/^crew: [^:]*: \([A-Za-z.-]*\) diverged from its last transported value.*/\1/p' <<<"$out" | head -1)"
+        echo "  $name: its box's ~/duty/${label:-repos.txt} was changed in the box, so the fleet's repository was LEFT UNCHANGED there — fix that file, or reset its box (crew reset $name), then crew start $name, which re-stages"
+        return 2
+      fi
+      echo "  $name: re-staged — $(grep -m1 'LEFT UNCHANGED' <<<"$out" | tr -d '\r')" ;;
+  esac
+  # A fleet that reads through the host (#1024): the member's replica is
+  # brought to the host's copy before the wake's tick reads it. Said only
+  # when it fails; the checkout waits for a feed rather than read GitHub.
+  if mirror_enabled; then
+    feed_err="$(mktemp)"
+    mirror_feed_member "$name" >/dev/null 2>"$feed_err" || sed "s/^/  $name: /" "$feed_err"
+    rm -f -- "$feed_err"
+  fi
+  return 0
+}
+
+# A member whose fleet's repository changed (#1014: every member of a
+# migrated fleet, each the host's hold lets go, and one whose disk went back
+# to a checkpoint cut before the change) owes a re-stage:
+# store/restage-owed/<member> reads "owed" — its reason and the count of
+# failures in a row on lines 2 and 3 once one may-pass failure happened — or
+# "failed" and the reason once a re-stage of it failed for good. Nothing puts
+# it on duty before member_restage_gate has re-staged it, strictly.
+restage_owed_file() { printf '%s/store/restage-owed/%s' "$CONFIG_DIR" "$1"; }
+# restage_owed MEMBER — owes a re-stage: its marker, or, on a fleet that has
+# migrated (a readable epoch above 0), a record of the epoch it took that is
+# missing (a member moved in from a fleet that never migrated, #1028 r9 3a),
+# names another fleet (one moved here by a roster edit, r8 J) or is older
+# than the fleet's. That one is marked here, so the floor, which reads only
+# the marker, sees it too: the tick's lift asks this of every member, every
+# tick (#1028 r9 3b). A fleet that never migrated owes nothing but a marker.
+restage_owed() {
+  [ ! -f "$(restage_owed_file "$1")" ] || return 0
+  local rec fe
+  fe="$(fleet_repo_epoch)"
+  case "$fe" in ''|corrupt|0|*[!0-9]*) return 1 ;; esac
+  rec="$(restage_epoch_of "$1")"
+  fleet_id_warm
+  if [ -n "$rec" ] && [ "${rec%:*}" = "$FLEET_ID_CACHED" ]; then
+    case "${rec##*:}" in ''|*[!0-9]*) ;; *) [ "${rec##*:}" -lt "$fe" ] || return 1 ;; esac
+  fi
+  restage_owed_set "$1" owed
+}
+# Its lines: owed|failed · the last failure's reason · may-pass failures in a
+# row · when the last one was (epoch seconds).
+restage_owed_set() { # MEMBER owed|failed [REASON [FAILS [AT]]]
+  mkdir -p "$CONFIG_DIR/store/restage-owed" && {
+    printf '%s\n' "$2"
+    [ -z "${3:-}${4:-}${5:-}" ] || printf '%s\n' "${3:-}"
+    [ -z "${4:-}${5:-}" ] || printf '%s\n' "${4:-0}"
+    [ -z "${5:-}" ] || printf '%s\n' "$5"
+  } >"$(restage_owed_file "$1")"
+}
+restage_owed_state() { head -1 "$(restage_owed_file "$1")" 2>/dev/null; }
+restage_owed_failed() { [ "$(restage_owed_state "$1")" = failed ]; }
+restage_owed_reason() { sed -n '2p' "$(restage_owed_file "$1")" 2>/dev/null; }
+restage_owed_num() { # MEMBER LINE — a count on that line, or 0
+  local n; n="$(sed -n "${2}p" "$(restage_owed_file "$1")" 2>/dev/null)"
+  case "$n" in ''|*[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
+}
+restage_owed_fails() { restage_owed_num "$1" 3; }
+# restage_owed_tried MEMBER — a re-stage it owes has failed: held (failed),
+# or owed with may-pass failures counted.
+restage_owed_tried() { restage_owed_failed "$1" || { [ "$(restage_owed_state "$1")" = owed ] && [ "$(restage_owed_fails "$1")" -gt 0 ]; }; }
+restage_owed_clear() { rm -f "$(restage_owed_file "$1")" "$CONFIG_DIR/store/restage-alerted/$1" "$CONFIG_DIR/store/restage-unreadable/$1"; }
+# restage_unreadable_note MEMBER PSTATE — an owed member up whose duty lock
+# cannot be read is never re-staged in place (a run may be going): counted
+# by tick, and from RESTAGE_UNREADABLE_AFTER on in a row said to the
+# operator once, as a drain that timed out is (#1028 r10 F3b); crew status
+# says it while it lasts.
+RESTAGE_UNREADABLE_AFTER=${CREW_RESTAGE_UNREADABLE_AFTER:-3}
+restage_unreadable_note() { # MEMBER PSTATE
+  local f n
+  f="$CONFIG_DIR/store/restage-unreadable/$1"
+  if [ "$2" != unreadable ]; then rm -f "$f"; return 0; fi
+  n="$(head -1 "$f" 2>/dev/null)"; case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  n=$((n + 1))
+  mkdir -p "${f%/*}" && printf '%s\n' "$n" >"$f"
+  [ "$n" -eq "$RESTAGE_UNREADABLE_AFTER" ] || return 0
+  local id; id="$(this_fleet_id)"
+  echo "ALERT: fleet $id: $1 owes a re-stage, and its duty lock could not be read for $n ticks — it is not re-staged under a run that may be going" >&2
+  sentinel_alert "$id" "⚠️ $(hostname): fleet $id: $1 owes a re-stage with its fleet's repository, and its duty lock could not be read for $n ticks in a row — it is not re-staged under a run that may be going; crew --fleet $id stop $1 drains it, and its next start re-stages it"
+}
+restage_unreadable_ticks() {
+  local n; n="$(head -1 "$CONFIG_DIR/store/restage-unreadable/$1" 2>/dev/null)"
+  case "$n" in ''|*[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
+}
+# May-pass failures in a row before the alert that says so; repeated at most
+# once a day while it lasts (#1028 r8 C).
+RESTAGE_ALERT_AFTER="${CREW_RESTAGE_ALERT_AFTER:-3}"
+RESTAGE_ALERT_EVERY_S="${CREW_RESTAGE_ALERT_EVERY_S:-86400}"
+# The tick's period, and the cap of the admit's back-off after may-pass
+# failures: 1 tick, then 2, 4 … up to an hour (#1028 r8 C).
+RESTAGE_TICK_S="${CREW_RESTAGE_TICK_S:-300}"
+RESTAGE_BACKOFF_MAX_S="${CREW_RESTAGE_BACKOFF_MAX_S:-3600}"
+# restage_backoff MEMBER — rc 0 (and the time it waits until, said) while an
+# owed member's may-pass failures keep its admit back.
+restage_backoff() {
+  local n at wait now
+  [ "$(restage_owed_state "$1")" = owed ] || return 1
+  n="$(restage_owed_fails "$1")"; at="$(restage_owed_num "$1" 4)"
+  [ "$n" -gt 0 ] && [ "$at" -gt 0 ] || return 1
+  wait=$RESTAGE_TICK_S; while [ "$n" -gt 1 ] && [ "$wait" -lt "$RESTAGE_BACKOFF_MAX_S" ]; do wait=$((wait * 2)); n=$((n - 1)); done
+  [ "$wait" -le "$RESTAGE_BACKOFF_MAX_S" ] || wait=$RESTAGE_BACKOFF_MAX_S
+  now="$(date +%s)"
+  # Half a tick of slack: the tick that falls on the boundary waits too.
+  [ "$now" -lt $((at + wait + RESTAGE_TICK_S / 2)) ] || return 1
+  date -u -d "@$((at + wait + RESTAGE_TICK_S / 2))" +%H:%MZ 2>/dev/null || echo later
+}
+# THE FLEET'S REPOSITORY EPOCH (#1014). A count the migration raises when it
+# moves something (FLEET_REPO written, repos.txt or a scope set aside), in
+# store/fleet-repo-epoch, written whole and moved into place. A fleet that
+# never migrated has none, and so owes nothing on a restore. A member's
+# strict re-stage records "<fleet>:<epoch>" host-wide, so a record follows a
+# member moved to another fleet (restage_owed); a cut copies it into the
+# checkpoint (CHECKPOINT_REPO_EPOCH): a disk put back to a checkpoint of
+# another fleet, or older than the fleet's epoch, owes a re-stage. A file
+# that is there but cannot be read as a count reads "corrupt", and a restore
+# then owes (r8 G); no file is a fleet that never migrated, whatever a record
+# says (r9 2). The next migrate-repo rewrites a corrupt one above every
+# epoch a record or a checkpoint of the fleet names (fleet_repo_epoch_bump).
+fleet_repo_epoch_file() { printf '%s/store/fleet-repo-epoch' "$CONFIG_DIR"; }
+restage_epoch_file() { printf '%s/restage-epoch/%s' "$HOST_STATE_DIR" "$1"; }
+# fleet_id_warm — FLEET_ID_CACHED set for this CONFIG_DIR. Called where it
+# is not inside $(…), so the cache outlives the call (#1028 r9 6).
+fleet_id_warm() {
+  [ "${FLEET_ID_CACHED_FOR:-}" = "$CONFIG_DIR" ] || { FLEET_ID_CACHED="$(this_fleet_id)"; FLEET_ID_CACHED_FOR="$CONFIG_DIR"; }
+}
+fleet_id_cached() {
+  fleet_id_warm
+  printf '%s\n' "$FLEET_ID_CACHED"
+}
+# fleet_repo_epoch_traces — the epochs this fleet's records and checkpoints
+# name, one a line.
+fleet_repo_epoch_traces() {
+  local id f v
+  id="$(fleet_id_cached)"
+  for f in "$HOST_STATE_DIR"/restage-epoch/* "$(checkpoint_dir)"/*.conf; do
+    [ -f "$f" ] || continue
+    case "$f" in *.conf) v="$(sed -n 's/^CHECKPOINT_REPO_EPOCH=//p' "$f" 2>/dev/null | tail -1)" ;; *) v="$(head -1 "$f" 2>/dev/null)" ;; esac
+    [ "${v%:*}" = "$id" ] || continue
+    case "${v##*:}" in ''|*[!0-9]*) ;; *) printf '%s\n' "${v##*:}" ;; esac
+  done
+}
+fleet_repo_epoch() {
+  local f v
+  f="$(fleet_repo_epoch_file)"
+  if [ -e "$f" ]; then
+    v="$(head -1 "$f" 2>/dev/null)"
+    case "$v" in ''|*[!0-9]*) echo corrupt ;; *) echo "$v" ;; esac
+  fi
+  # No file: never migrated, whatever any record says (#1028 r9 2).
+  return 0
+}
+# fleet_repo_epoch_bump — above every epoch the fleet ever had, whatever the
+# file says now: monotonic across a lost or corrupt file.
+fleet_repo_epoch_bump() {
+  local e max=0 f
+  e="$(fleet_repo_epoch)"
+  case "$e" in ''|corrupt) ;; *) max="$e" ;; esac
+  while read -r e; do [ -z "$e" ] || [ "$e" -le "$max" ] || max="$e"; done < <(fleet_repo_epoch_traces)
+  f="$(fleet_repo_epoch_file)"
+  if ! { mkdir -p "$CONFIG_DIR/store" && printf '%s\n' "$((max + 1))" >"$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"; }; then
+    rm -f "$f.tmp.$$"; return 1
+  fi
+}
+restage_epoch_of() { head -1 "$(restage_epoch_file "$1")" 2>/dev/null || true; }
+restage_epoch_set() { # MEMBER RECORD (empty: none)
+  if [ -z "$2" ]; then rm -f "$(restage_epoch_file "$1")"; return 0; fi
+  mkdir -p "$HOST_STATE_DIR/restage-epoch" && printf '%s\n' "$2" >"$(restage_epoch_file "$1")"
+}
+# restage_done MEMBER — a strict re-stage made: the debt cleared, the epoch
+# it took recorded, as this fleet's.
+restage_done() {
+  restage_owed_clear "$1"
+  local e; e="$(fleet_repo_epoch)"
+  case "$e" in ''|corrupt) ;; *) restage_epoch_set "$1" "$(fleet_id_cached):$e" ;; esac
+}
+# restage_save MEMBER / restage_putback MEMBER — the marker and the record as
+# they were, put back when the restore they were changed for did not happen
+# (#1028 r8 H).
+restage_save() {
+  RS_SAVED_MARK=""; RS_SAVED_HAD=0
+  if [ -f "$(restage_owed_file "$1")" ]; then RS_SAVED_HAD=1; RS_SAVED_MARK="$(cat "$(restage_owed_file "$1")"; printf x)"; fi
+  RS_SAVED_REC="$(restage_epoch_of "$1")"
+}
+restage_putback() {
+  if [ "$RS_SAVED_HAD" -eq 1 ]; then printf '%s' "${RS_SAVED_MARK%x}" >"$(restage_owed_file "$1")"
+  else rm -f "$(restage_owed_file "$1")"; fi
+  restage_epoch_set "$1" "$RS_SAVED_REC"
+}
+# restage_owed_after_restore MEMBER — its disk is going back to its
+# checkpoint: owed when that checkpoint is another fleet's, older than the
+# fleet's epoch, or the epoch cannot be read; its record follows the disk.
+# Nothing on a fleet that never migrated. restage_save first, so a restore
+# that fails puts both back.
+restage_owed_after_restore() {
+  local fe ce n
+  restage_save "$1"
+  fe="$(fleet_repo_epoch)"
+  [ -n "$fe" ] || return 0
+  ce="$(checkpoint_field CHECKPOINT_REPO_EPOCH "$1")"
+  restage_epoch_set "$1" "$ce"
+  n=""
+  if [ "${ce%:*}" = "$(fleet_id_cached)" ]; then
+    case "${ce##*:}" in ''|*[!0-9]*) ;; *) n="${ce##*:}" ;; esac
+  fi
+  if [ "$fe" != corrupt ] && [ -n "$n" ] && [ "$n" -ge "$fe" ]; then return 0; fi
+  [ -f "$(restage_owed_file "$1")" ] || restage_owed_set "$1" owed
+}
+
+# restage_alert MEMBER ID TEXT — the may-pass alert, at most once a day.
+restage_alert() {
+  local f last now
+  f="$CONFIG_DIR/store/restage-alerted/$1"; now="$(date +%s)"
+  last="$(head -1 "$f" 2>/dev/null)"; case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  [ $((now - last)) -ge "$RESTAGE_ALERT_EVERY_S" ] || return 0
+  mkdir -p "${f%/*}" && printf '%s\n' "$now" >"$f"
+  mkdir -p "$(dirname "$(fleet_repo_hold_stamp)")" && printf '%s\trestage %s\n' "$2" "$1" >"$(fleet_repo_hold_stamp)"
+  echo "ALERT: fleet $2: $1 could not be re-staged with its fleet's repository $(restage_owed_fails "$1") times in a row" >&2
+  sentinel_alert "$2" "⚠️ $(hostname): fleet $2: $3"
+}
+
+# restage_lock_take MEMBER — its box's duty lock taken, and held by a holder
+# of its own, for an in-place re-stage (#1028 r10 F3a): a cron tick.sh that
+# had started before its crontab was commented — still in its vitals, not
+# yet at the lock — cannot begin a duty on a half-made staging. rc 0 when
+# held; released by restage_lock_drop (the stop hold's own release,
+# sleep_hold_release_sh), and by the box going down.
+RESTAGE_LOCK_HELD=""
+restage_lock_take() {
+  local out
+  # shellcheck disable=SC2016  # expands inside the box
+  out="$(bxn "$1" '# crew-restage-lock
+DUTY_DIR="${DUTY_DIR:-$HOME/duty}"; hold="${TMPDIR:-/tmp}/.crew-stop-hold"
+command -v flock >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1 || { echo "held 0"; exit 0; }
+flock -n "$DUTY_DIR/.duty.lock" true 2>/dev/null || { echo "held 0"; exit 0; }
+rm -f "$hold"
+setsid flock -n "$DUTY_DIR/.duty.lock" sh -c '"'"'echo $$ >"$1"; exec sleep "$2"'"'"' _ "$hold" 600 </dev/null >/dev/null 2>&1 &
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ -s "$hold" ] && { echo "held 1"; exit 0; }
+  kill -0 "$!" 2>/dev/null || break
+  sleep 0.2
+done
+# Not taken in time: its spawn, and a holder it may have started late, are
+# ended — no hold outlives this answer (#1028 r11).
+kill "$!" 2>/dev/null
+sleep 0.2
+p="$(cat "$hold" 2>/dev/null)"
+case "$p" in ""|*[!0-9]*) ;; *) kill "$p" 2>/dev/null ;; esac
+rm -f "$hold"
+echo "held 0"' </dev/null 2>/dev/null | tr -d '\r' | tail -1)"
+  [ "$out" = "held 1" ] || return 1
+  RESTAGE_LOCK_HELD="$1"
+  # Dropped on every way out (#1028 r11): an exit, die, or a signal between
+  # here and restage_lock_drop lets it go too.
+  trap 'restage_lock_drop' EXIT
+  trap 'restage_lock_drop; exit 130' INT
+  trap 'restage_lock_drop; exit 143' TERM
+}
+restage_lock_drop() {
+  [ -n "$RESTAGE_LOCK_HELD" ] || return 0
+  local b="$RESTAGE_LOCK_HELD"
+  RESTAGE_LOCK_HELD=""
+  trap - EXIT INT TERM
+  drain_hold_release "$b"
+}
+
+# restage_busy_said PSTATE — why a held box was not taken down at once.
+restage_busy_said() {
+  case "$1" in
+    busy) echo "a duty is running: it finishes" ;;
+    unreadable) echo "its duty lock could not be read, so it is not stopped under a run that may be going" ;;
+    *) echo "its stop did not take" ;;
+  esac
+}
+
+# restage_hold MEMBER REASON RC — a member its strict re-stage failed for.
+# Its crontab commented and its box taken down: at once when idle, and when a
+# duty may be running, drained first as crew stop would — a busy one is left
+# to finish, crontab commented (#1028 F6).
+#   RC 1 (may pass): not started this time and still owed, the failures
+#   counted and timed; its next start tries again (the tick's after a
+#   back-off), and from the RESTAGE_ALERT_AFTER-th in a row it alerts, once a
+#   day at most.
+#   RC 2: held — "failed", the reason recorded, the alert raised. The
+#   operator's own intent (off duty, paused, stopped) is kept; only one on
+#   duty is stopped, by the host, and the tick stops a busy one once idle.
+restage_hold() { # MEMBER REASON RC
+  local name="$1" reason="$2" rc="${3:-2}" id intent pstate="" down=1 fails advice
+  # The lift's own hold on the duty lock (restage_lock_take) is let go
+  # first: the probe below would read it as a run.
+  [ "$RESTAGE_LOCK_HELD" != "$name" ] || restage_lock_drop
+  id="$(this_fleet_id)"; intent="$(intent_of "$name")"
+  bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
+  if [ "$(box_state "$name")" != stopped ]; then
+    read -r pstate _ <<<"$(drain_probe "$name")"
+    if [ "$pstate" = idle ]; then member_stop_now "$name" >/dev/null || down=0
+    else down=0; fi
+  fi
+  if [ "$rc" -ne 2 ]; then
+    fails=$(( $(restage_owed_fails "$name") + 1 ))
+    restage_owed_set "$name" owed "$reason" "$fails" "$(date +%s)"
+    echo "  $name: not started this time — it could not be re-staged with its fleet's repository ($reason); it still owes the re-stage, and its next start tries again"
+    [ "$down" -eq 1 ] || echo "  $name: $(restage_busy_said "$pstate"): its crontab commented; its next wake tries the re-stage again"
+    [ "$fails" -lt "$RESTAGE_ALERT_AFTER" ] ||
+      restage_alert "$name" "$id" "$name could not be re-staged with its fleet's repository $fails times in a row ($reason); it is not started until it is"
     return 0
   fi
-  echo "  $name: its fleet definition could not be re-staged on this wake — it keeps what it was last staged with"
+  [ "$down" -eq 1 ] || echo "  $name: $(restage_busy_said "$pstate"): its crontab commented, and the host tick stops it once idle"
+  case "$intent" in
+    off-duty|paused|stopped) : ;;
+    *) if [ "$down" -eq 1 ]; then CREW_ACTOR="$FLEET_REPO_HOLD_ACTOR" intent_set "$name" stopped
+       else CREW_ACTOR="$FLEET_REPO_HOLD_ACTOR" intent_set "$name" stopped stopping; fi ;;
+  esac
+  restage_owed_set "$name" failed "$reason"
+  case "$intent" in
+    off-duty) advice="crew hire $name puts it back on duty as it is" ;;
+    paused) advice="fix that, then crew start $name — or crew start $name starts it as it is" ;;
+    *) advice="crew start $name starts it as it is" ;;
+  esac
+  mkdir -p "$(dirname "$(fleet_repo_hold_stamp)")" && printf '%s\trestage %s\n' "$id" "$name" >"$(fleet_repo_hold_stamp)"
+  echo "  $name: held — it could not be re-staged with its fleet's repository, so it does not go on duty ($reason); $advice"
+  echo "ALERT: fleet $id: $name is held — it could not be re-staged with its fleet's repository" >&2
+  sentinel_alert "$id" "⚠️ $(hostname): fleet $id: $name is held — it could not be re-staged with its fleet's repository: $reason; crew --fleet $id ${advice#crew }"
+}
+
+# member_restage_gate MEMBER [operator] — THE gate before anything puts
+# MEMBER on duty, resumes its crontab or leaves its box up with one live
+# (#1014): rc 0 at once when no re-stage is owed. Owed, its box (up, and
+# answering) has its crontab commented and is re-staged strictly; done, the
+# debt is cleared and, on duty, its crontab is live again. Failed: rc 1
+# (restage_hold) — unless the operator's own start asked, which goes ahead,
+# said, the debt dropped with the warning (and a record of another fleet's
+# made this one's, so the drop holds).
+member_restage_gate() { # MEMBER [operator]
+  local name="$1" op="${2:-}" out rc=0 reason rec
+  restage_owed "$name" || return 0
+  bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
+  out="$(tick_restage "$name" strict)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    [ -z "$out" ] || printf '%s\n' "$out"
+    restage_done "$name"
+    echo "  $name: re-staged with its fleet's repository — the re-stage it owed is done"
+    [ "$(intent_of "$name")" != on-duty ] || bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1 || true
+    return 0
+  fi
+  reason="$(printf '%s\n' "$out" | tail -1 | sed "s/^  $name: //")"
+  if [ -n "$op" ]; then
+    printf '%s\n' "$out"
+    echo "  $name: started as it is, by the operator — it was not re-staged with its fleet's repository ($reason); the re-stage it owed is dropped"
+    restage_owed_clear "$name"
+    # Taken as it is, as of the fleet's epoch now — or restage_owed would
+    # read it owed again at once (no record, another fleet's, older).
+    rec="$(fleet_repo_epoch)"
+    case "$rec" in ''|corrupt) ;; *) restage_epoch_set "$name" "$(fleet_id_cached):$rec" ;; esac
+    [ "$(intent_of "$name")" != on-duty ] || bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1 || true
+    return 0
+  fi
+  restage_hold "$name" "$reason" "$rc"
   return 1
+}
+
+# tick_restage_for_duty MEMBER — the tick's re-stage before it sets MEMBER
+# to work: the gate when a re-stage is owed, the ordinary one otherwise.
+tick_restage_for_duty() {
+  if restage_owed "$1"; then member_restage_gate "$1"; return; fi
+  tick_restage "$1" || true
 }
 
 # tick_unstaged_repo MEMBER REASON — prints the repository when REASON names
@@ -6060,7 +6588,11 @@ tick_wake() {
     || echo "  $name: woke, but the tick could not be launched (its own cron will)"
 }
 
+FLEET_REPO_LIFT_DUE=""
 tick_run() { # DRY_RUN
+  # The host's hold lifted, and owed members re-staged, under this run's lock
+  # (#1028 r10 F1, fleet_repo_gate).
+  [ "$1" -eq 1 ] || [ -z "$FLEET_REPO_LIFT_DUE" ] || fleet_repo_hold_lift ""
   local dry="$1" repo rows prev name _agent roles _rest login reasons surviving why state idle line miss WAKE_LEDGER_LIVE held_repos
   local WAKE_STATES_LIVE WAKE_STATES_LIVE_READ mem_held mem_frozen auth_dead unstaged intent loggedout nodigest _sl_since _sl_why
   local running=0 started=0 stopped=0 held=0 woke=0 vetoed=0 quiet=0 blind=0 pstate
@@ -6180,9 +6712,37 @@ tick_run() { # DRY_RUN
       # finish what the operator asked: a stopping member, or one going off
       # duty, is stopped once its run ends.
       state="$(box_state "$name")"
+      local by="the operator"
+      [ "$(intent_line "$name" | awk '{print $3}')" != "$FLEET_REPO_HOLD_ACTOR" ] || by="the host's hold (#1014)"
       case "$intent:$state" in
         paused:frozen) echo "  $name: paused since $(intent_line "$name" | awk '{print $2}') — left frozen" ;;
-        paused:running) echo "  $name: paused, but running (thawed outside crew?) — left alone; crew pause or crew resume says which" ;;
+        paused:running)
+          if restage_owed_tried "$name"; then
+            # Its resume's re-stage failed (#1028 r8 D): the pause is kept,
+            # and the box goes down once its run ends.
+            read -r pstate _ <<<"$(drain_probe "$name")"
+            if [ "$pstate" != idle ]; then
+              echo "  $name: paused, its re-stage failed — finishing the run it is in ($pstate); taken down once idle"
+            elif [ "$dry" -eq 1 ]; then
+              echo "  $name: paused, its re-stage failed — would be drained and stopped"
+            elif member_stop_now "$name" >/dev/null; then
+              echo "  $name: paused, its re-stage failed — drained and stopped; fix that, then crew start $name"
+              stopped=$((stopped + 1)); running=$((running - 1))
+            else
+              echo "  $name: paused, its re-stage failed — stop FAILED"
+            fi
+          else
+            echo "  $name: paused, but running (thawed outside crew?) — left alone; crew pause or crew resume says which"
+          fi ;;
+        paused:stopped)
+          if restage_owed_failed "$name"; then
+            echo "  $name: paused, its box down: its re-stage with the fleet's repository failed ($(restage_owed_reason "$name")) — fix that, then crew start $name"
+          elif restage_owed_tried "$name"; then
+            echo "  $name: paused, its box down: its re-stage with the fleet's repository failed this time ($(restage_owed_reason "$name")) — crew resume $name tries it again"
+          else
+            [ "$dry" -eq 1 ] || intent_set "$name" stopped
+            echo "  $name: paused, but the box is $state — its frozen state did not survive (a host restart?); held as stopped"
+          fi ;;
         paused:*)
           # A freeze lives in the host's memory: after a host restart the box
           # is stopped and its session gone. Held, and said, never read asleep.
@@ -6197,16 +6757,18 @@ tick_run() { # DRY_RUN
           elif [ "$intent" = off-duty ]; then
             if unhire_finish "$name"; then stopped=$((stopped + 1)); running=$((running - 1)); fi
           elif ! ( CREW_DRAIN_HOLD=1 cmd_drain "$name" ) >/dev/null 2>&1; then
-            echo "  $name: stopped by the operator — drain failed; not stopping a box whose evidence the store does not hold"
+            echo "  $name: stopped by $by — drain failed; not stopping a box whose evidence the store does not hold"
           elif box down "$name" </dev/null; then
             sleep_note_stop "$name" 1
-            intent_set "$name" stopped
-            echo "  $name: stopped by the operator — drained and stopped"; stopped=$((stopped + 1)); running=$((running - 1))
+            # The stop stays whose it was: the operator's, or the host's
+            # hold (#1014), which only the host lifts.
+            CREW_ACTOR="$(intent_line "$name" | awk '{print $3}')" intent_set "$name" stopped
+            echo "  $name: stopped by $by — drained and stopped"; stopped=$((stopped + 1)); running=$((running - 1))
           else
             drain_hold_release "$name"
-            echo "  $name: stopped by the operator — stop FAILED"
+            echo "  $name: stopped by $by — stop FAILED"
           fi ;;
-        *) echo "  $name: $intent by the operator — left alone" ;;
+        *) echo "  $name: $intent by $by — left alone" ;;
       esac
       continue
     fi
@@ -6322,11 +6884,19 @@ tick_run() { # DRY_RUN
     if [ -n "$why" ]; then
       case "$state" in
         running)
+          # One that owes a re-stage is the lift's (#1028 r10 F2): it ran
+          # first, this tick, and left it owed because a run is going, its
+          # back-off has not passed, or it failed — not gated again here.
+          if [ "$dry" -eq 0 ] && [ -f "$(restage_owed_file "$name")" ]; then
+            echo "  $name: not woken (running) why=$why — it owes a re-stage, which the tick's lift makes once its run ends or its back-off passes"
+            nodigest=1
+          else
           echo "  $name: woke (running) why=$why"
-          [ "$dry" -eq 1 ] || { tick_restage "$name" || true; tick_wake "$name" "$why"; tick_woken_record "$name" "$surviving" "$idle" "$login"
+          if [ "$dry" -eq 0 ] && tick_restage_for_duty "$name"; then tick_wake "$name" "$why"; tick_woken_record "$name" "$surviving" "$idle" "$login"
             sched_awake_note "$name" "$fleet_id" "$(sched_why_class "$why")" "$(tick_member_prio "$surviving")" "$why"
-            printf '%s\n' "$name" >>"$run/woke"; planner_plan_mark "$name" "$why"; }
-          woke=$((woke + 1)) ;;
+            printf '%s\n' "$name" >>"$run/woke"; planner_plan_mark "$name" "$why"
+            woke=$((woke + 1)); fi
+          fi ;;
         stopped)
           # A candidate (#935): ranked by the host pass with every fleet's,
           # and started there if the host has room. Its digest and its woken
@@ -6472,6 +7042,13 @@ tick_admit() {
   why="$(sed -n 's/^why //p' "$p" | head -1)"
   echo "  $name: starting why=$why"
   if sleep_diverged "$name"; then echo "  $name: not started — its last wake diverged (crew disk restore-superseded $name)"; sched_awake_drop "$name"; return 1; fi
+  # Backed off after may-pass re-stage failures (#1028 r8 C): not booted,
+  # staged, drained and stopped again on every tick.
+  local backoff
+  if backoff="$(restage_backoff "$name")"; then
+    echo "  $name: not started — its re-stage failed $(restage_owed_fails "$name") time(s) in a row; tried again from $backoff"
+    sched_awake_drop "$name"; return 1
+  fi
   local boot0; boot0="$(date +%s)"
   # The box's sleep lock across the start (#993): a deep sleep of it that is
   # under way finishes first, and one that comes after reads it running.
@@ -6481,6 +7058,13 @@ tick_admit() {
   if ! tick_box_ready "$name" "$HOST_TICK_READY_S"; then
     echo "  $name: started, but its guest did not answer within ${HOST_TICK_READY_S}s — next tick"
     printf '%s %s\n' "$name" "$(( $(date +%s) - boot0 ))" >>"$run/boots"
+    # One that owes a re-stage is not left up unstaged (#1028 F3), and the
+    # timeout counts toward its back-off (#1028 r9 6): not booted every tick.
+    if restage_owed "$name"; then
+      box down "$name" </dev/null >/dev/null 2>&1 || true
+      [ "$(restage_owed_state "$name")" != owed ] ||
+        restage_owed_set "$name" owed "its guest did not answer within ${HOST_TICK_READY_S}s" "$(( $(restage_owed_fails "$name") + 1 ))" "$(date +%s)"
+    fi
     return 1
   fi
   # Boot overhead (#946): from `box start` to a guest that answers.
@@ -6494,13 +7078,17 @@ tick_admit() {
     return 1
   fi
   sleep_note_woke "$name"
+  # Its fleet definition as the host holds it now (#886), BEFORE its crontab
+  # is live: one that owes a re-stage goes on duty only re-staged (#1014).
+  if ! tick_restage_for_duty "$name"; then
+    sched_awake_drop "$name"
+    return 1
+  fi
   # A crontab a pause left commented, on a box resumed while it was stopped,
   # comes back live here; "nothing to resume" is the ordinary answer.
   bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1 || true
   # A pool entry rotated while this member slept reaches it now (#774).
   pool_fanout "$name" stale "tick" || true
-  # Its fleet definition as the host holds it now (#886).
-  tick_restage "$name" || true
   tick_wake "$name" "$why"
   planner_plan_mark "$name" "$why"
   sed -n 's/^woken //p' "$p" | tick_woken_commit "$name"
@@ -6586,6 +7174,9 @@ tick_sleep_locked() {
       echo "  $name: not deep-slept — its guest did not answer to be drained; stopped again, as it was"
       return 1
     fi
+    # Owing a re-stage (#1028 r8 K), its crontab is commented while it is up
+    # for the drain; the gate at its next start makes it live again.
+    ! restage_owed "$name" || bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
     # One hold from the first tree read to the stop (#993 r3): the
     # preservation keeps the duty lock and hands it on, the drain reuses it,
     # and the stop ends it. No duty runs in between.
@@ -6653,10 +7244,15 @@ $(cat "$CREW_ROOT/shared/lib/host/sleep-preserve.sh")" 2>&1 | tr -d '\r')" || rc
     echo "  $name: not deep-slept — its box is $st now (started meanwhile); its memory released"
     return 1
   fi
+  # Its checkpoint's staging comes back with the disk, as on a reset (#1014):
+  # one cut before the fleet's repository last changed owes a re-stage, which
+  # its wake makes strictly (member_restage_gate), or it is not put on duty.
+  restage_owed_after_restore "$name"
   # Not asked of the disk guard: a restore only shrinks a disk, so a sleep
   # runs past the critical mark too.
   if ! box restore "$name" "$RESET_LABEL" --force </dev/null >/dev/null 2>&1; then
     store_py memory-release --box "$name" >/dev/null 2>&1 || true
+    restage_putback "$name"
     echo "  $name: deep sleep FAILED — the restore to $RESET_LABEL did not take; the box is stopped and as it was, its memory released"
     return 1
   fi
@@ -6778,8 +7374,13 @@ sleep_restore_superseded() {
   st="$(box_state "$name")"
   [ "$st" = stopped ] || { echo "  $name: REFUSED — its box is $st; crew stop $name first"; return 1; }
   sleep_lock "$name" 120 || { echo "  $name: REFUSED — a deep sleep or a start of it holds its lock; try again in a minute"; return 1; }
+  # Its checkpoint's staging comes back with the disk, as on a reset (#1014):
+  # owed when cut before the fleet's repository last changed, the bring-up
+  # below re-stages it strictly, or it is not put on duty.
+  restage_owed_after_restore "$name"
   if ! box restore "$name" "$RESET_LABEL" --force </dev/null >/dev/null 2>&1; then
     sleep_unlock
+    restage_putback "$name"
     echo "  $name: the restore to $RESET_LABEL did not take — nothing changed; still diverged"
     return 1
   fi
@@ -6788,7 +7389,7 @@ sleep_restore_superseded() {
   echo "  $name: its disk is back to $RESET_LABEL; waking it with the store's memory"
   # As `crew start` wakes it: on duty again, or held if it does not come up.
   intent_clear "$name"
-  member_bring_up "$name" || { intent_set "$name" stopped; echo "  $name: held again — it did not come up"; return 1; }
+  member_bring_up "$name" || { restage_owed_failed "$name" || intent_set "$name" stopped; echo "  $name: held again — it did not come up"; return 1; }
   echo "  $name: on duty — the host tick wakes it when its board has work"
 }
 
@@ -6999,8 +7600,8 @@ member_apply_logouts() {
 # its crontab live again (a hold commented it), owed removals, rotated pool
 # entries, its fleet definition. No session is started: the tick, or its own
 # cron, does that when there is work.
-member_bring_up() {
-  local b="$1" st
+member_bring_up() { # BOX [operator]
+  local b="$1" op="${2:-}" st
   st="$(box_state "$b")"
   case "$st" in
     frozen) member_thaw "$b" || { echo "  $b: it was frozen, and the thaw FAILED"; return 1; } ;;
@@ -7020,14 +7621,38 @@ member_bring_up() {
       sleep_lock "$b" "${SLEEP_START_LOCK_WAIT_S:-120}" || { echo "  $b: not started — a deep sleep of it is in progress; try again in a minute"; return 1; }
       box start "$b" </dev/null || { sleep_unlock; echo "  $b: start FAILED"; return 1; }
       sleep_unlock
-      tick_box_ready "$b" "$HOST_TICK_READY_S" || { echo "  $b: started, but its guest did not answer within ${HOST_TICK_READY_S}s"; return 1; } ;;
+      if ! tick_box_ready "$b" "$HOST_TICK_READY_S"; then
+        # One that owes a re-stage is not left up half-made (#1028 F3): its
+        # crontab may be live, unstaged. Any other is left as on main.
+        if restage_owed "$b"; then
+          box down "$b" </dev/null >/dev/null 2>&1 || true
+          echo "  $b: started, but its guest did not answer within ${HOST_TICK_READY_S}s — taken down again: it owes a re-stage"
+        else
+          echo "  $b: started, but its guest did not answer within ${HOST_TICK_READY_S}s"
+        fi
+        return 1
+      fi ;;
   esac
   # A deep sleeper (#993): its memory back before its first duty.
   sleep_wake_finish "$b" || return 1
+  # Re-staged before its crontab is live (#1014): owed, through the gate
+  # (the operator's crew start goes ahead when it fails, said).
+  # defer (crew hire): the install comes first, and the hire's own gate after.
+  local staged=0
+  if [ "$op" = defer ] && restage_owed "$b"; then
+    staged=1
+  elif [ "$op" = defer ]; then
+    :
+  elif restage_owed "$b"; then
+    member_restage_gate "$b" "$op" || return 1
+    staged=1
+  fi
   member_apply_logouts "$b"
-  bxn "$b" "$(host_resume_sh)" >/dev/null 2>&1 || true
+  if [ "$op" != defer ] || ! restage_owed "$b"; then
+    bxn "$b" "$(host_resume_sh)" >/dev/null 2>&1 || true
+  fi
   pool_fanout "$b" stale "start" || true
-  tick_restage "$b" || true
+  [ "$staged" -eq 1 ] || tick_restage "$b" || true
 }
 
 cmd_stop() {
@@ -7086,7 +7711,7 @@ cmd_start() {
     off-duty) die "$b is off duty — 'crew hire $b' puts it back on duty" ;;
   esac
   intent_clear "$b"
-  member_bring_up "$b" || { intent_set "$b" stopped; echo "  $b: held again — it did not come up"; return 1; }
+  member_bring_up "$b" operator || { restage_owed_failed "$b" || intent_set "$b" stopped; echo "  $b: held again — it did not come up"; return 1; }
   echo "  $b: on duty — the host tick wakes it when its board has work"
 }
 
@@ -7110,18 +7735,49 @@ cmd_pause() {
 
 cmd_resume() {
   max_args resume 1 "$@"
-  local b="${1:-}" st
+  local b="${1:-}" st was_owed=0
   member_guard resume "$b"
   st="$(box_state "$b")"
   case "$(intent_of "$b")" in
     paused)
+      # Through the gate (#1028 F2): owed, it is re-staged before it goes on
+      # with its session; one that cannot be keeps its pause, its box down.
       if [ "$st" = frozen ]; then
         member_thaw "$b" >/dev/null 2>&1 || die "$b could not be thawed (box incus $b -- start) — it stays paused"
+        ! restage_owed "$b" || was_owed=1
+        member_restage_gate "$b" || return 1
         intent_clear "$b"
+        [ "$was_owed" -eq 0 ] || bxn "$b" "$(host_resume_sh)" >/dev/null 2>&1 || true
         echo "  $b: resumed — its session continues where it was"
       elif [ "$st" = running ]; then
+        ! restage_owed "$b" || was_owed=1
+        member_restage_gate "$b" || return 1
         intent_clear "$b"
+        [ "$was_owed" -eq 0 ] || bxn "$b" "$(host_resume_sh)" >/dev/null 2>&1 || true
         echo "  $b: resumed (it was already running)"
+      elif restage_owed_failed "$b"; then
+        # Its last resume could not re-stage it (#1028 r8 D): the box went
+        # down, the pause kept. Said for what it is.
+        echo "  $b: paused, and its box is down: its re-stage with the fleet's repository failed ($(restage_owed_reason "$b")) — fix that, then crew start $b"
+        return 1
+      elif restage_owed_tried "$b"; then
+        # Its last resume's re-stage failed, but may pass (#1028 r9 4): the box
+        # went down, the pause kept. Said, and tried again — its session is
+        # gone with the box.
+        echo "  $b: paused, and its box is down: its last re-stage with the fleet's repository failed ($(restage_owed_reason "$b")); its session did not survive — starting it again, re-staged"
+        if ! member_bring_up "$b"; then
+          if restage_owed_failed "$b"; then echo "  $b: still paused, its box down — fix that, then crew start $b"
+          else echo "  $b: still paused, its box down — crew resume $b tries again"; fi
+          return 1
+        fi
+        intent_clear "$b"
+        # The disk guard's answer (member_bring_up rc 0, not started): on
+        # duty, and the host tick starts it, re-staged, once there is room.
+        if [ "$(box_state "$b")" != running ]; then
+          echo "  $b: on duty — not started now (the disk guard); the host tick starts it, re-staged, once the pool is back under"
+        else
+          echo "  $b: on duty again — re-staged with its fleet's repository"
+        fi
       else
         # The freeze is in the host's memory; a host restart drops it and the
         # box comes back stopped. Said, and held, rather than read as asleep.
@@ -7136,6 +7792,7 @@ cmd_resume() {
     *)
       # A crontab a pre-#898 pause left commented, on a member on duty.
       if [ "$st" = running ]; then
+        member_restage_gate "$b" || return 1
         bxn "$b" "$(host_resume_sh)" 2>&1 || { echo "  $b: its crontab did not take the resume"; return 1; }
       else
         echo "  $b: on duty and not paused — nothing to resume"
@@ -7164,6 +7821,10 @@ unhire_finish() {
   fi
   member_stop_now "$b" || return 1
   intent_set "$b" off-duty "$wants_logout"
+  # Off duty, it owes no re-stage (#1014): hire stages it afresh, and
+  # records the epoch it takes (#1028 r9 2).
+  restage_owed_clear "$b"
+  restage_epoch_set "$b" ""
   echo "  $b: off duty — disarmed and stopped, the box kept; 'crew hire $b' puts it back"
 }
 
@@ -7689,6 +8350,7 @@ cmd_status() {
       read -r _sl_since _sl_why _sl_idle <<<"$(sleep_line "$b")"
       echo "deep sleep: asleep since $(date -u -d "@$_sl_since" +%Y-%m-%dT%H:%MZ 2>/dev/null || echo '?') ($_sl_why, idle $(sleep_human "${_sl_idle:-0}") then) — its disk is back to $RESET_LABEL and its memory held in the store; it wakes on its next work"
     fi
+    [ -z "$(restage_note "$b")" ] || echo "re-stage: $(restage_note "$b")"
     if sleep_diverged "$b"; then
       echo "deep sleep: DIVERGED — its last wake found it had run without its memory (the store's is kept and held); crew disk restore-superseded $b"
     fi
@@ -8245,6 +8907,18 @@ cmd_status() {
     # shellcheck disable=SC2059
     printf "$fmt" "$name" "$state" "$host" "$hired" "$edisplay" "$ghs_d" "$vs_d" "$note"
   done < <(read_roster)
+  # Each member's re-stage with its fleet's repository (#1014, #1028 r8 C),
+  # whatever its intent: owed with its failures in a row, or failed and why.
+  local rs_name rs_note rs_any=0
+  while read -r rs_name _; do
+    [ -n "$rs_name" ] || continue
+    rs_note="$(restage_note "$rs_name")"
+    [ -n "$rs_note" ] || continue
+    [ "$rs_any" -eq 1 ] || { echo; echo "re-stage (#1014):"; rs_any=1; }
+    echo "  $rs_name: $rs_note"
+    [ "$(restage_unreadable_ticks "$rs_name")" -lt "$RESTAGE_UNREADABLE_AFTER" ] ||
+      echo "  $rs_name: its duty lock could not be read for $(restage_unreadable_ticks "$rs_name") ticks — not re-staged while a run may be going"
+  done < <(read_roster 2>/dev/null)
   # The disk (#993): the pool against its marks, the gap no instance accounts
   # for, and each member's disk, snapshots and last trim. A read: nothing
   # is written.
@@ -8364,6 +9038,15 @@ cmd_upgrade() {
     else
       armed=0; flags=""
     fi
+    # Woken for the upgrade and owing a re-stage (#1028 r8 K): its crontab
+    # commented while it is up — it is read armed or not first, above — and
+    # left so after the install; the gate at its next start re-stages it and
+    # makes it live again.
+    local owed_paused=0
+    if [ "$woken" -eq 1 ] && restage_owed "$b"; then
+      bxn "$b" "$(host_pause_sh)" >/dev/null 2>&1 || true
+      owed_paused=1
+    fi
     line="$(roster_line "$b")"
     if [ -n "$line" ]; then
       read -r agent role _ <<<"$line"
@@ -8402,6 +9085,7 @@ cmd_upgrade() {
     if [ "$armed" -eq 0 ]; then
       echo "  note: $b was NOT cron-armed; left disarmed (arm it with: crew hire $b)"
     fi
+    [ "$owed_paused" -eq 0 ] || bxn "$b" "$(host_pause_sh)" >/dev/null 2>&1 || true
     [ "$woken" -eq 0 ] || upgrade_back_to_sleep "$b"
   done
   if [ -n "$skipped" ]; then
@@ -8589,7 +9273,9 @@ cmd_init() {
   local target="" repo="" file name _agent _role _from
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --repo) need_value "$@"; repo="$2"; shift 2 ;;
+      --repo) need_value "$@"
+              [ -z "$repo" ] || usage_error "one fleet, one repository (#1014): --repo is given once — make a new fleet for $2 (crew init --fleet <id> --repo $2)"
+              repo="$2"; shift 2 ;;
       -*) usage_error "unknown argument '$1' (usage: crew init [config-dir] | crew init --fleet <id> [--repo <owner/repo>])" ;;
       *) [ -z "$target" ] || usage_error "usage: crew init [config-dir] | crew init --fleet <id> [--repo <owner/repo>]"
          target="$1"; shift ;;
@@ -8598,7 +9284,7 @@ cmd_init() {
   if [ -n "$FLEET_INIT_ID" ]; then
     [ -z "$target" ] || usage_error "crew init --fleet <id> takes no directory: the fleet lives in $(fleets_dir)/<id>"
     if [ -n "$repo" ]; then
-      [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$ ]] || usage_error "--repo is owner/repo, not '$repo'"
+      fleet_repo_valid "$repo" || usage_error "--repo is owner/repo, not '$repo'"
     fi
     init_fleet "$FLEET_INIT_ID" "$repo"
     return 0
@@ -8612,7 +9298,7 @@ cmd_init() {
     die "refusing to overwrite existing operator config '$target'"
 
   mkdir -p "$target/agents"
-  for file in fleet.roster fleet.conf repos.txt notify-repos.txt doctrine.conf; do
+  for file in fleet.roster fleet.conf notify-repos.txt doctrine.conf; do
     cp "$CREW_ROOT/examples/$file" "$target/$file"
   done
 
@@ -8629,8 +9315,9 @@ cmd_init() {
 # `crew init`, whose roster is the shipped seven-box example to read and edit,
 # a fleet made here (by hand or by the floor's "New fleet") starts with no
 # member at all: its roster keeps the example's header and nothing below it,
-# and repos.txt ships empty as it always has. Nothing can be created or armed
-# from it until somebody adds a line.
+# and it works no repository until one is named (--repo, or FLEET_REPO in its
+# fleet.conf, #1014). Nothing can be created or armed from it until somebody
+# adds a member.
 init_fleet() { # ID [REPO]
   local id="$1" target file
   target="$(fleets_dir)/$id"
@@ -8638,12 +9325,12 @@ init_fleet() { # ID [REPO]
   mkdir -p "$target/agents"
   awk '/^[[:space:]]*#/ || /^[[:space:]]*$/ {print; next} {exit}' \
     "$CREW_ROOT/examples/fleet.roster" >"$target/fleet.roster"
-  for file in fleet.conf repos.txt notify-repos.txt doctrine.conf; do
+  for file in fleet.conf notify-repos.txt doctrine.conf; do
     cp "$CREW_ROOT/examples/$file" "$target/$file"
   done
   if [ -n "${2:-}" ]; then
-    # One fleet, one repository (#932): the work registry names it alone.
-    printf '# %s works one repository (#932): its issues and pull requests are its board.\n%s\n' "$id" "$2" >"$target/repos.txt"
+    # One fleet, one repository (#932, #1014): FLEET_REPO names it.
+    fleet_repo_write "$target" "$2" "$id works one repository: its issues and pull requests are its board"
     echo "fleet '$id' works $2"
   fi
   echo "initialized fleet '$id': $target (no members yet)"
@@ -8771,19 +9458,297 @@ one_role_check() {
 # fleet_rules_report — the legacy lines and registries #932's rules name, as
 # warnings: what to fix, never a refusal.
 fleet_rules_report() {
+  local name _agent roles problem
+  problem="$(fleet_repo_problem "$CONFIG_DIR" "$FLEET_CONF")"
+  if [ -n "$problem" ]; then
+    echo "warning: $problem"
+  elif [ "$CONFIG_IS_OPERATOR" -eq 1 ] && [ -z "$(fleet_repo)" ]; then
+    echo "warning: this fleet names no repository (FLEET_REPO in $FLEET_CONF) — one fleet, one repository (#1014)"
+  fi
   project_fleet || return 0
-  local name _agent roles n
   while read -r name _agent roles _rest; do
     case "$roles" in *,*)
       echo "warning: $name names several roles ($roles) — one role per member: give it one, or split it into two members" ;;
     esac
   done < <(read_roster)
-  n="$(registry_entries "$CONFIG_DIR/repos.txt" | wc -l | tr -d ' ')"
-  case "$n" in
-    1) : ;;
-    0) echo "warning: the work registry ($CONFIG_DIR/repos.txt) names no repository — one fleet, one repository" ;;
-    *) echo "warning: the work registry names $n repositories — one fleet, one repository: keep one, and make a fleet for each of the others" ;;
+}
+
+# fleet_repo_gate VERB ARGS... — refuse a verb that starts, stages or arms
+# work while this fleet's repository is not settled (#1014, operator
+# 2026-12-12): a fleet still listing several repositories in repos.txt does
+# not run until it is split, and one still naming a single one there runs once
+# it is migrated. Verbs that only read, take a fleet down or migrate it are
+# not gated, nor a dry run (it reports the problem instead), nor the host's
+# protective hands — the disk guard's sleep, the memory eviction and the
+# mechanic's hold (internal, CREW_SCHED_INTERNAL only): a refused fleet must
+# stay under the host's control. A refused TICK does not leave the fleet
+# working unsupervised either: fleet_repo_hold stops its members.
+fleet_repo_gate() { # VERB ARGS...
+  local verb="$1" problem a
+  shift
+  case "$verb" in
+    new|create-all|hire|hire-all|up|restart|resize|reset|tick|start|resume|upgrade|maintain|gold) ;;
+    # crew disk's one start, restore-superseded, wakes a member (its reads
+    # and the floor's disk gate stay open to an unsettled fleet).
+    disk) [ "${1:-}" = restore-superseded ] || return 0 ;;
+    *) return 0 ;;
   esac
+  for a in "$@"; do [ "$a" != --dry-run ] || return 0; done
+  # `crew maintain` with no fleet named walks every fleet (the crew-maintain
+  # unit): the walk skips, and names, each fleet not settled; gating it on
+  # whichever fleet resolved first would silence maintenance host-wide.
+  if [ "$verb" = maintain ] && [ -z "$FLEET_ID" ] && [ -z "$CONFIG_DIR_GIVEN" ]; then return 0; fi
+  if [ "$verb" = tick ] && [ "${CREW_SCHED_INTERNAL:-}" = 1 ]; then
+    case "${1:-}" in --sleep|--evict|--hold) return 0 ;; esac
+  fi
+  problem="$(fleet_repo_problem "$CONFIG_DIR" "$FLEET_CONF")"
+  # The lift and the hold touch boxes, so each runs under the host
+  # maintenance lock (#1028 r10 F1): the lift inside the tick's own host_job
+  # (tick_run), the hold in one of its own. A lock held elsewhere skips them
+  # with the tick, and "no box was touched" stays true.
+  if [ -z "$problem" ]; then
+    [ "$verb" != tick ] || [ -n "${CREW_SCHED_INTERNAL:-}" ] || FLEET_REPO_LIFT_DUE=1
+    return 0
+  fi
+  if [ "$verb" = tick ] && [ -z "${CREW_SCHED_INTERNAL:-}" ]; then
+    host_job tick fleet_repo_hold "$problem" >&2 || true
+  fi
+  die "$verb refuses: $problem"
+}
+
+# THE HOST'S HOLD ON A REFUSED FLEET (#1028 review H1). A fleet whose tick is
+# refused still has boxes up, each with its own cron and its old work
+# registry: refusing alone would leave them working every repository the fleet
+# listed, with nothing watching. So the refused tick stops each running member
+# gracefully — `crew stop`'s own path: its crontab commented at once, so it
+# claims nothing new, and drained and stopped once the run it is in ends (a
+# later tick finishes what an earlier one began). The intent it writes names
+# the host as the actor (FLEET_REPO_HOLD_ACTOR), and only those are lifted,
+# by fleet_repo_hold_lift, once the fleet is settled: an operator's own stop
+# is never lifted. One alert per problem, through the sentinel's channel, never
+# a tick's worth of repeats; another when it clears.
+FLEET_REPO_HOLD_ACTOR='host(#1014)'
+fleet_repo_hold_stamp() {
+  printf '%s/fleet-repo-held/%s' "$HOST_STATE_DIR" "$(printf '%s' "$CONFIG_DIR" | cksum | cut -d' ' -f1)"
+}
+fleet_repo_hold() { # PROBLEM
+  local name _rest st intent actor id stamp pstate
+  id="$(this_fleet_id)"
+  echo "fleet $id is held: its members are stopped until its repository is settled — $1" >&2
+  while read -r name _rest; do
+    [ -n "$name" ] || continue
+    st="$(box_state "$name")"; intent="$(intent_of "$name")"
+    case "$intent:$st" in
+      on-duty:running|on-duty:frozen)
+        CREW_ACTOR="$FLEET_REPO_HOLD_ACTOR" cmd_stop "$name" >&2 || true ;;
+      stopped:running)
+        # A stop under way, the host's or the operator's: the tick that would
+        # finish it is the one refused, so it is finished here, as its own.
+        actor="$(intent_line "$name" | awk '{print $3}')"
+        CREW_ACTOR="${actor:-$FLEET_REPO_HOLD_ACTOR}" cmd_stop "$name" >&2 || true ;;
+      off-duty:running)
+        # An unhire under way is protective too: finished once idle, as the
+        # tick it stands in for would.
+        read -r pstate _ <<<"$(drain_probe "$name")"
+        if [ "$pstate" = idle ]; then unhire_finish "$name" >&2 || true
+        else echo "  $name: off duty — finishing the run it is in ($pstate); stopped once it is idle" >&2; fi ;;
+      on-duty:*) : ;;
+      *) echo "  $name: $intent by the operator — left as it is" >&2 ;;
+    esac
+  done < <(read_roster)
+  stamp="$(fleet_repo_hold_stamp)"
+  [ "$(cat "$stamp" 2>/dev/null)" != "$id	$1" ] || return 0
+  mkdir -p "${stamp%/*}" && printf '%s\t%s\n' "$id" "$1" >"$stamp"
+  echo "ALERT: fleet $id is held, its members stopped — $1" >&2
+  sentinel_alert "$id" "⚠️ $(hostname): fleet $id is held, its members stopped — $1"
+}
+# fleet_repo_hold_lift — the fleet is settled: the members the HOST stopped are
+# on duty again (the tick wakes them when their board has work), and the
+# alert clears. Run by a tick that passes the gate and by migrate-repo.
+# fleet_repo_hold_lift [all] — the host's hold let go, each member it held
+# re-staged first (#1014); `all` (the migration): every running member on
+# duty too, re-staged now rather than at its next wake.
+fleet_repo_hold_lift() { # [all]
+  local all="${1:-}" name _rest stamp id lifted="" kept="" running held out rc reason pstate
+  stamp="$(fleet_repo_hold_stamp)"
+  while read -r name _rest; do
+    [ -n "$name" ] || continue
+    held=0
+    if [ "$(intent_of "$name")" = stopped ] && [ "$(intent_line "$name" | awk '{print $3}')" = "$FLEET_REPO_HOLD_ACTOR" ]; then held=1; fi
+    # Every member the hold lets go owes a re-stage, written BEFORE its hold
+    # is cleared; a migrated fleet's every member owes one already.
+    [ "$held" -eq 0 ] || restage_owed "$name" || restage_owed_set "$name" owed
+    # A debt is derived (and marked, for the floor) only for one on duty or
+    # held by the host (#1028 r10 F5): one the operator holds — stopped,
+    # paused, off duty — is asked at its own start, which gates.
+    [ "$held" -eq 1 ] || [ "$(intent_of "$name")" = on-duty ] || continue
+    restage_owed "$name" || continue
+    # A member the operator holds (stopped, paused, off duty) is theirs: its
+    # start makes the re-stage, when they start it. One on duty is re-staged
+    # here only by the migration; after it, by the gate at its next wake.
+    running=0; [ "$(box_state "$name")" != running ] || running=1
+    if [ "$held" -eq 0 ] && [ -z "$all" ]; then
+      # On duty and up, owing a re-stage (#1028 r9 1): no run starts on its
+      # old staging — its crontab commented — and once its run ends it is
+      # re-staged in place, through the gate, which makes the crontab live
+      # again (a failure is the gate's: counted, backed off, or held).
+      if [ "$running" -eq 1 ] && [ "$(intent_of "$name")" = on-duty ]; then
+        bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
+        read -r pstate _ <<<"$(drain_probe "$name")"
+        restage_unreadable_note "$name" "$pstate"
+        if [ "$pstate" != idle ]; then
+          echo "  $name: owes a re-stage — its crontab commented; re-staged once the run it is in ends"
+          kept="$kept $name"
+        elif restage_backoff "$name" >/dev/null; then
+          kept="$kept $name"
+        elif ! restage_lock_take "$name"; then
+          echo "  $name: owes a re-stage — its duty lock could not be taken (a run may be starting); re-staged at a later tick"
+          kept="$kept $name"
+        else
+          member_restage_gate "$name" || kept="$kept $name"
+          restage_lock_drop
+        fi
+      fi
+      continue
+    fi
+    [ "$held" -eq 1 ] || [ "$(intent_of "$name")" = on-duty ] || continue
+    if [ "$running" -eq 1 ]; then
+      # Up: re-staged now, strictly (a veto that LEFT UNCHANGED its
+      # repos.txt, or a box with no registry-sync, fails), before its crontab
+      # is live; one that fails is held, its run finished first, and the
+      # next lift tries again.
+      # Never under a duty that is running (#1028 r8 B): it is tried once the
+      # run ends, by the next lift.
+      read -r pstate _ <<<"$(drain_probe "$name")"
+      restage_unreadable_note "$name" "$pstate"
+      # Anything but idle, or a lock a run took first (#1028 r11), is treated
+      # as a run going: nothing staged under it.
+      if [ "$pstate" != idle ] || ! restage_lock_take "$name"; then
+        # Its crontab commented now (#1028 r9 1), so the run it is in is its
+        # last on the old staging: held, it is re-staged by the lift once it
+        # ends; on duty, by its next wake's gate, or its admit's once the
+        # tick stops it idle.
+        bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
+        case "$pstate" in
+          busy) echo "  $name: a duty is running — it finishes, its crontab commented; re-staged once it ends" ;;
+          idle) echo "  $name: its duty lock could not be taken (a run may be starting) — its crontab commented; re-staged at a later tick" ;;
+          *) echo "  $name: its duty lock could not be read — its crontab commented; not re-staged under a run that may be going" ;;
+        esac
+        kept="$kept $name"
+        continue
+      fi
+      rc=0; out="$(tick_restage "$name" strict)" || rc=$?
+      restage_lock_drop
+      if [ "$rc" -eq 0 ]; then
+        [ -z "$out" ] || printf '%s\n' "$out"
+        restage_done "$name"
+        if [ "$held" -eq 1 ]; then
+          intent_clear "$name" || continue
+          lifted="$lifted $name"
+          if bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1; then
+            echo "  $name: re-staged, and its crontab is live again"
+          else
+            echo "  $name: on duty again, but its crontab could not be made live — crew start $name"
+          fi
+        else
+          echo "  $name: re-staged with its fleet's repository"
+        fi
+        continue
+      fi
+      printf '%s\n' "$out"
+      reason="$(printf '%s\n' "$out" | tail -1 | sed "s/^  $name: //")"
+      if [ "$held" -eq 1 ]; then
+        # A veto stays failed (rc 2, #1028 r8 B): held until the operator's
+        # start; one that may pass is counted and tried again.
+        if [ "$rc" -eq 2 ]; then restage_owed_set "$name" failed "$reason"
+        else restage_owed_set "$name" owed "$reason" "$(( $(restage_owed_fails "$name") + 1 ))" "$(date +%s)"; fi
+        echo "  $name: still held — it could not be re-staged with the fleet's repository, so its crontab stays commented; $([ "$rc" -eq 2 ] && echo "crew start $name starts it as it is" || echo "the next tick tries again")"
+      else
+        restage_hold "$name" "$reason" "$rc"
+      fi
+      kept="$kept $name"
+      continue
+    fi
+    # Down: its start makes the re-stage (member_restage_gate). One whose
+    # last start could not is held until the operator starts it.
+    [ "$held" -eq 1 ] || continue
+    if restage_owed_failed "$name"; then
+      echo "  $name: still held — its last start could not re-stage it with the fleet's repository ($(restage_owed_reason "$name")); crew start $name starts it as it is"
+      kept="$kept $name"
+      continue
+    fi
+    intent_clear "$name" || continue
+    lifted="$lifted $name"
+    echo "  $name: on duty again; its box is down, and is re-staged with the fleet's repository when it next starts"
+  done < <(read_roster 2>/dev/null)
+  [ -z "$lifted" ] || echo "  on duty again, the host's hold lifted:$lifted"
+  # The hold stands, and its alert with it, while any member is still held —
+  # or still owes its re-stage (#1028 F8).
+  [ -z "$kept" ] || return 0
+  [ -e "$stamp" ] || return 0
+  while read -r name _rest; do
+    [ -n "$name" ] || continue
+    if [ "$(intent_of "$name")" = on-duty ]; then restage_owed "$name" && return 0
+    else [ ! -f "$(restage_owed_file "$name")" ] || return 0; fi
+  done < <(read_roster 2>/dev/null)
+  id="$(this_fleet_id)"
+  rm -f -- "$stamp"
+  echo "  fleet $id: its repository is settled — the host's hold is lifted"
+  sentinel_alert "$id" "✅ $(hostname): fleet $id: its repository is settled — the host's hold is lifted"
+}
+
+# registry_scope_leftovers DIR — the pre-#1014 per-member scope directories a
+# definition still holds (repos.d/, notify-repos.d/), which nothing reads now.
+registry_scope_leftovers() { # DIR
+  local d out=""
+  for d in repos.d notify-repos.d; do
+    [ ! -d "$1/$d" ] || out="${out:+$out and }$d"
+  done
+  [ -z "$out" ] || printf '%s\n' "$out"
+}
+
+# fleet_repo_locked DIR CMD... — CMD under the fleet's .config.lock
+# (fleetconf_with_lock: the one lock every writer of a fleet's definition
+# takes, the floor's too), its descriptor closed for CMD: bash keeps its own
+# copy close-on-exec while CMD runs, so the lock is held and no child CMD
+# starts inherits it.
+fleet_repo_locked() { # DIR CMD...
+  fleetconf_with_lock "$1" fleet_repo_unheld "${@:2}"
+}
+fleet_repo_unheld() { # CMD...
+  "$@" {FLEETCONF_LOCK_FD}<&-
+}
+# fleet_repo_write DIR REPO [NOTE] — set FLEET_REPO in DIR/fleet.conf, under
+# its lock: every FLEET_REPO line (an `export` one too) above the managed
+# block replaced by one, in the place of the first, every other line kept;
+# when there is none, inserted (under NOTE) just above the managed block's
+# mark, or at the end of a file without one. A FLEET_REPO inside the managed
+# block is `crew config`'s to change: refused, nothing written. One
+# validated key; REPO empty clears it.
+fleet_repo_write() { # DIR REPO [NOTE]
+  [ -z "$2" ] || fleet_repo_valid "$2" || die "FLEET_REPO is one owner/name repository, not '$2'"
+  fleet_repo_locked "$1" fleet_repo_write_locked "$@" || die "cannot write $1/fleet.conf"
+}
+fleet_repo_write_locked() { # DIR REPO [NOTE]
+  local conf="$1/fleet.conf" tmp rc=0
+  # Beside the file a symlinked fleet.conf points to; installed there with its
+  # mode, owner and group, fsynced (fleetconf_install).
+  tmp="$(fleetconf_temp "$conf")" || return 1
+  LC_ALL=C awk -v line="FLEET_REPO=$2" -v note="${3:-}" -v mark="$FLEETCONF_MARK" '
+    function put() { if (note != "") print "# " note " (#1014)."; print line; done = 1 }
+    mark != "" && $0 == mark && !below { if (!done) put(); below = 1; print; next }
+    /^[ \t]*(export[ \t]+)?FLEET_REPO=/ {
+      if (below) { managed = 1; exit 3 }
+      if (!done) print line; done = 1; next
+    }
+    { print }
+    END { if (managed) exit 3; if (!done) put() }' "$conf" >"$tmp" 2>/dev/null || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$tmp"
+    [ "$rc" -ne 3 ] || echo "crew: FLEET_REPO in $conf is set inside the managed block, which crew config keeps and does not set it in — edit fleet.conf by hand and move it above the marker; nothing written" >&2
+    return 1
+  fi
+  fleetconf_install "$tmp" "$conf"
 }
 
 # confirm_typed WHAT NAME — a destructive verb's confirmation: --yes, or the
@@ -8919,12 +9884,15 @@ box_rm_forget() {
   printf '%s roster box-rm actor=cli:%s removed=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${USER:-?}" "$b" \
     >>"$CONFIG_DIR/.roster-journal.log" 2>/dev/null || echo "  $b: NOTE — the roster journal could not be appended to"
   echo "  $b: its roster line removed"
-  for f in "$CONFIG_DIR/repos.d/$b.txt" "$CONFIG_DIR/notify-repos.d/$b.txt" \
-           "$CONFIG_DIR/store/staged/$b.bench" "$(pool_dir)/delivered/$b" "$(pool_dir)/verdicts/$b"; do
+  for f in "$CONFIG_DIR/store/staged/$b.bench" "$(pool_dir)/delivered/$b" "$(pool_dir)/verdicts/$b"; do
     rm -f -- "$f"
   done
   rm -f -- "$CONFIG_DIR/store/logout/$b".*
   mirror_box_reset "$b"
+  # Its re-stage debt and the epoch it took (#1014): a new box of the name
+  # starts from neither.
+  restage_owed_clear "$b"
+  restage_epoch_set "$b" ""
   intent_clear "$b"
   echo "  $b: its overrides, pool records, intent and staging cleared — its sessions and spend stay in the store"
 }
@@ -8937,8 +9905,189 @@ box_rm_forget() {
 cmd_fleet() {
   case "${1:-}" in
     rm) shift; fleet_rm "$@" ;;
+    migrate-repo) shift; fleet_migrate_repo "$@" ;;
     *) usage_error "usage: crew $(synopsis_of fleet)" ;;
   esac
+}
+
+# crew fleet migrate-repo [--keep <owner/name>] [--accept-widen] — the
+# operator's step for #1014 (upgrade convergence is off, so nothing does it
+# for them): the fleet's repos.txt becomes FLEET_REPO in its fleet.conf.
+#   - One entry moves as it is; a fleet listing several is refused, naming
+#     them, until --keep picks the one it keeps — the others are a fleet each,
+#     made by hand.
+#   - A FLEET_REPO already set wins: a repos.txt that agrees with it is put
+#     aside; one that names anything else is refused until --keep names
+#     FLEET_REPO, and what it drops is journalled.
+#   - A member with its own scope (repos.d/<box>.txt, notify-repos.d/<box>.txt)
+#     other than what the fleet now names — an empty one included — would be
+#     widened to the fleet's: refused, naming the members, unless
+#     --accept-widen (or split them into a fleet of their own first).
+#   - repos.txt, repos.d/ and notify-repos.d/ are kept beside it with a
+#     .pre-1014 suffix, never deleted.
+# Everything is checked before anything is written; the writes are made under
+# the fleet's .config.lock. With no fleet named on a host with fleets, every
+# fleet is walked; --keep needs --fleet. Idempotent. The members the host
+# stopped for this fleet (fleet_repo_hold) are on duty again after it.
+fleet_migrate_repo() {
+  local keep="" widen_ok=0 id dir rc=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --keep) need_value "$@"; keep="$2"; shift 2 ;;
+      --accept-widen) widen_ok=1; shift ;;
+      *) usage_error "unknown argument '$1' (usage: crew $(synopsis_of fleet))" ;;
+    esac
+  done
+  [ -z "$keep" ] || fleet_repo_valid "$keep" || usage_error "--keep is one owner/name repository, not '$keep'"
+  if [ -z "${CREW_FLEET_WALK:-}" ] && [ -z "$FLEET_ID" ] && [ -z "$CONFIG_DIR_GIVEN" ] && [ -n "$(fleet_dirs)" ]; then
+    [ -z "$keep" ] || usage_error "--keep names the repository ONE fleet keeps: name it with --fleet <id>"
+    while IFS=$'\t' read -r id dir; do
+      echo "== fleet $id ($dir)"
+      if [ "$widen_ok" -eq 1 ]; then
+        CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$dir" "$CREW_ROOT/cli/crew" fleet migrate-repo --accept-widen </dev/null || rc=1
+      else
+        CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$dir" "$CREW_ROOT/cli/crew" fleet migrate-repo </dev/null || rc=1
+      fi
+    done < <(fleet_dirs)
+    return "$rc"
+  fi
+  require_operator_config "crew fleet migrate-repo"
+  # Checked before the lock, so a refusal is said at once; checked again
+  # under it (fleet_migrate_apply), so nothing changed in between is written
+  # over.
+  fleet_migrate_plan "$keep" "$widen_ok"
+  fleet_repo_locked "$CONFIG_DIR" fleet_migrate_apply "$keep" "$widen_ok" ||
+    die "the migration of $CONFIG_DIR did not complete — see above"
+  # Under the host maintenance lock (#1028 r10 F1); held elsewhere, the
+  # next tick's lift does it.
+  local lrc=0
+  host_job migrate-repo fleet_repo_hold_lift all || lrc=$?
+  [ "$lrc" -ne "$EXIT_NOTHING_TO_DO" ] || echo "the host maintenance lock is held — its members are re-staged, and the host's hold lifted, by the next tick"
+  [ -z "$MIG_KEPT" ] || echo "the next staging (the tick's wake, crew upgrade) gives each member a work registry of that one repository"
+}
+# fleet_migrate_plan KEEP WIDEN_OK — every check of a migration, before any
+# write: dies with the refusal, or sets MIG_RAW MIG_KEPT MIG_LEGACY
+# MIG_DROPPED MIG_WIDEN MIG_MOVING for fleet_migrate_apply.
+fleet_migrate_plan() { # KEEP WIDEN_OK
+  local keep="$1" widen_ok="$2" legacy n raw kept dropped="" d f sel nsel nfleet widen="" moving=""
+  ! fleet_repo_in_managed "$FLEET_CONF" || die "$(fleet_repo_problem "$CONFIG_DIR" "$FLEET_CONF")"
+  legacy="$(fleet_legacy_entries "$CONFIG_DIR/repos.txt")"
+  n=0; [ -z "$legacy" ] || n="$(wc -l <<<"$legacy" | tr -d ' ')"
+  raw="$(fleet_repo_raw "$FLEET_CONF")"
+  # 1. What the fleet keeps. Every refusal is made here, before any write.
+  if [ -n "$raw" ]; then
+    fleet_repo_valid "$raw" || die "FLEET_REPO=$raw in $FLEET_CONF is not one owner/name repository — correct it by hand"
+    [ -z "$keep" ] || [ "$keep" = "$raw" ] ||
+      die "this fleet already works $raw (FLEET_REPO in $FLEET_CONF) — change it there, not with --keep"
+    kept="$raw"
+    if [ "$n" -gt 0 ] && [ "$legacy" != "$raw" ]; then
+      [ -n "$keep" ] || die "this fleet works $raw (FLEET_REPO in $FLEET_CONF), but its repos.txt names $(paste -sd' ' - <<<"$legacy")
+  One fleet, one repository (#1014): repos.txt is put aside only when it agrees.
+  Keep FLEET_REPO, dropping the rest: crew$(fleet_flag "$CONFIG_DIR") fleet migrate-repo --keep $raw
+  and make a fleet for each repository it drops: crew init --fleet <id> --repo <owner/name>"
+      dropped="$(grep -Fxv -- "$raw" <<<"$legacy" || true)"
+    fi
+  elif [ "$n" -eq 0 ]; then
+    [ -z "$keep" ] || die "repos.txt names no repository to keep — set FLEET_REPO=$keep in $FLEET_CONF, or crew init a fleet for it"
+    kept=""
+  elif [ "$n" -eq 1 ] && { [ -z "$keep" ] || [ "$keep" = "$legacy" ]; }; then
+    fleet_repo_valid "$legacy" || die "repos.txt names '$legacy', which is not one owner/name repository — set FLEET_REPO in $FLEET_CONF by hand"
+    kept="$legacy"
+  else
+    [ -n "$keep" ] || die "this fleet works $n repositories in repos.txt: $(paste -sd' ' - <<<"$legacy")
+  One fleet, one repository (#1014): it does not run until it is split.
+  Keep one:   crew$(fleet_flag "$CONFIG_DIR") fleet migrate-repo --keep <owner/name>
+  then make a fleet for each of the others, and move their members to it:
+              crew init --fleet <id> --repo <owner/name>"
+    grep -Fxq -- "$keep" <<<"$legacy" || die "$keep is not in repos.txt ($(paste -sd' ' - <<<"$legacy")) — --keep picks one of them"
+    kept="$keep"
+    dropped="$(grep -Fxv -- "$keep" <<<"$legacy")"
+  fi
+  # 2. No member widened unawares: a selection of its own other than what the
+  # fleet names now (an empty one included) is said, by member.
+  for f in "$CONFIG_DIR"/repos.d/*.txt; do
+    [ -f "$f" ] || continue
+    sel="$(fleet_legacy_entries "$f")"
+    [ "$sel" = "$kept" ] || widen="$widen
+    $(basename "$f" .txt): worked $(paste -sd' ' - <<<"${sel:-}" | sed 's/^$/nothing/') (repos.d) — would work ${kept:-nothing}"
+  done
+  nfleet="$(fleet_legacy_entries "$NOTIFY_REPOS_SEED" | sort -u)"
+  for f in "$CONFIG_DIR"/notify-repos.d/*.txt; do
+    [ -f "$f" ] || continue
+    nsel="$(fleet_legacy_entries "$f" | sort -u)"
+    [ "$nsel" = "$nfleet" ] || widen="$widen
+    $(basename "$f" .txt): notified $(paste -sd' ' - <<<"${nsel:-}" | sed 's/^$/nothing/') (notify-repos.d) — would be notified $(paste -sd' ' - <<<"$nfleet" | sed 's/^$/nothing/')"
+  done
+  if [ -n "$widen" ] && [ "$widen_ok" -eq 0 ]; then
+    die "these members have a scope of their own, which this migration would replace by the fleet's (#1014):$widen
+  Split them into a fleet of their own first (crew init --fleet <id> --repo <owner/name>, and move them),
+  or accept it: crew$(fleet_flag "$CONFIG_DIR") fleet migrate-repo${keep:+ --keep $keep} --accept-widen"
+  fi
+  # 3. Every target free before anything moves.
+  for d in repos.txt repos.d notify-repos.d; do
+    [ -e "$CONFIG_DIR/$d" ] || continue
+    [ ! -e "$CONFIG_DIR/$d.pre-1014" ] || die "$CONFIG_DIR/$d.pre-1014 already exists — move $CONFIG_DIR/$d aside by hand; nothing was changed"
+    moving="$moving $d"
+  done
+  MIG_RAW="$raw" MIG_KEPT="$kept" MIG_LEGACY="$legacy" MIG_DROPPED="$dropped" MIG_WIDEN="$widen" MIG_MOVING="$moving"
+}
+# fleet_migrate_apply KEEP WIDEN_OK — a migration's writes, under the fleet's
+# lock, from a plan made again under it.
+fleet_migrate_apply() { # KEEP WIDEN_OK
+  local d
+  fleet_migrate_plan "$1" "$2"
+  if [ -n "$MIG_RAW" ]; then
+    echo "FLEET_REPO=$MIG_RAW already — nothing to move"
+  elif [ -z "$MIG_KEPT" ]; then
+    echo "no repository in repos.txt — this fleet names none (set FLEET_REPO in $FLEET_CONF)"
+  else
+    fleet_repo_write_locked "$CONFIG_DIR" "$MIG_KEPT" "the fleet's one repository, moved from repos.txt" || return 1
+    if [ -z "$MIG_DROPPED" ]; then echo "FLEET_REPO=$MIG_KEPT — moved from repos.txt"; else echo "FLEET_REPO=$MIG_KEPT — kept from repos.txt"; fi
+  fi
+  [ -z "$MIG_DROPPED" ] || echo "not this fleet's any more, each to a fleet of its own (crew init --fleet <id> --repo <owner/name>): $(paste -sd' ' - <<<"$MIG_DROPPED")"
+  [ -z "$MIG_LEGACY" ] || [ -z "$MIG_KEPT" ] || migrate_repo_journal "$MIG_KEPT" "$MIG_DROPPED"
+  if [ -n "$MIG_WIDEN" ]; then
+    echo "widened to the fleet's scope (--accept-widen):$MIG_WIDEN"
+    migrate_repo_widen_journal "$MIG_WIDEN"
+  fi
+  for d in $MIG_MOVING; do
+    mv -- "$CONFIG_DIR/$d" "$CONFIG_DIR/$d.pre-1014" || return 1
+    echo "kept $CONFIG_DIR/$d as $d.pre-1014 — it is no longer read"
+  done
+  # Every member owes a re-stage with the fleet's one repository, whatever
+  # its state: nothing puts it on duty before it is made (member_restage_gate).
+  # Only when something moved (#1028 r8 A): FLEET_REPO written, or repos.txt
+  # or a scope set aside. A fleet already migrated is left as it is.
+  # An epoch file that cannot be read is rewritten above every epoch the
+  # fleet's records and checkpoints name (#1028 r9 2), even with nothing to
+  # move: restores then read it again as on a migrated fleet.
+  if [ "$(fleet_repo_epoch)" = corrupt ] && ! { [ -n "$MIG_KEPT" ] && { [ -z "$MIG_RAW" ] || [ -n "$MIG_MOVING" ]; }; }; then
+    fleet_repo_epoch_bump || return 1
+    echo "its repository epoch could not be read — rewritten as $(fleet_repo_epoch)"
+  fi
+  if [ -n "$MIG_KEPT" ] && { [ -z "$MIG_RAW" ] || [ -n "$MIG_MOVING" ]; }; then
+    local name _rest n=0
+    fleet_repo_epoch_bump || return 1
+    while read -r name _rest; do
+      [ -n "$name" ] || continue
+      restage_owed "$name" || restage_owed_set "$name" owed
+      n=$((n + 1))
+    done < <(read_roster 2>/dev/null)
+    [ "$n" -eq 0 ] || echo "each of its $n member(s) is re-staged with $MIG_KEPT before it goes on duty again"
+  fi
+}
+# migrate_repo_journal KEPT DROPPED — one line in the registry journal the
+# floor keeps (floor/registry.py), so the move is attributable like any other
+# change to the fleet's repository.
+migrate_repo_journal() { # KEPT DROPPED
+  printf '%s registry migrate-repo file=fleet.conf box=- actor=cli:%s entries=%s added=%s removed=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${USER:-?}" "$1" "$1" "$(paste -sd, - <<<"$2" | sed 's/^$/-/')" \
+    >>"$CONFIG_DIR/.registry-journal.log" 2>/dev/null || true
+}
+migrate_repo_widen_journal() { # WIDEN
+  printf '%s registry migrate-repo:accept-widen file=fleet.conf box=- actor=cli:%s members=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${USER:-?}" "$(sed -n 's/^ *\([^:]*\):.*/\1/p' <<<"$1" | sort -u | paste -sd, -)" \
+    >>"$CONFIG_DIR/.registry-journal.log" 2>/dev/null || true
 }
 fleet_rm() {
   local id="" chair=0 yes=0 dir later members busy
@@ -8976,6 +10125,13 @@ fleet_rm() {
 fleet_rm_run() { # ID DIR
   rm -rf -- "$2" || { echo "fleet $1: $2 could not be deleted whole — what is left is listed by: ls $2"; return 1; }
   mirror_forget "$1"
+  # The epoch records that name it (#1028 r9 2): members moved away left
+  # theirs, and a fleet made again under the id starts from none.
+  local f
+  for f in "$HOST_STATE_DIR"/restage-epoch/*; do
+    [ -f "$f" ] || continue
+    case "$(head -1 "$f" 2>/dev/null)" in "$1":*) rm -f -- "$f" ;; esac
+  done
   host_job_log "fleet $1 deleted by cli:${USER:-?}"
   echo "fleet $1: deleted ($2) — its building comes down from the world's layout"
 }
@@ -9087,4 +10243,5 @@ if [ -n "$FLEET_AUTO_MANY" ]; then
     *) usage_error "$FLEET_AUTO_MANY fleets on this host ($(fleet_dirs | cut -f1 | paste -sd' ' -)): name one with --fleet <id>" ;;
   esac
 fi
+fleet_repo_gate "$cmd" "$@"
 "$fn" "$@"

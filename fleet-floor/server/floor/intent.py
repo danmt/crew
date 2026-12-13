@@ -47,7 +47,31 @@ def read(box, config_dir=None):
     rec["actor"] = words[2] if len(words) > 2 else ""
     rec["stopping"] = "stopping" in words[3:]
     rec["logout"] = "logout" in words[3:]
+    rec["restage_failed"] = ""
+    rec["restage"] = ""
+    rec["restage_fails"] = 0
+    try:
+        with open(os.path.join(d, "store", "restage-owed", box), encoding="utf-8") as f:
+            lines = f.read().split("\n") + ["", "", ""]
+        rec["restage"] = lines[0].strip()
+        rec["restage_failed"] = lines[1].strip()
+        rec["restage_fails"] = int(lines[2]) if lines[2].strip().isdigit() else 0
+    except OSError:
+        pass
     return rec
+
+
+def restage_note(rec):
+    """Its re-stage with its fleet's repository (#1014) in one phrase, word
+    for word the CLI's `restage_note` (shared/lib/host/intent.sh), or ""."""
+    st, why, n = rec.get("restage", ""), rec.get("restage_failed", ""), rec.get("restage_fails", 0)
+    if st == "failed":
+        return "re-stage failed — %s" % why
+    if st == "owed":
+        if n > 0:
+            return "re-stage owed — failed %d time(s) in a row: %s" % (n, why)
+        return "re-stage owed — made at its next start"
+    return ""
 
 
 def held(box, config_dir=None):
@@ -56,8 +80,27 @@ def held(box, config_dir=None):
 
 
 def note(rec):
-    """The hold in one sentence, or "" when on duty."""
+    """The hold in one sentence, or "" when on duty; a re-stage it owes is
+    added (#1028 r8 C), whatever the hold — the CLI's `intent_note`."""
+    base = _note_base(rec)
+    if not base:
+        return ""
+    rn = restage_note(rec)
+    if not rn or base.startswith("held by the host: not re-staged"):
+        return base
+    return "%s · %s" % (base, rn)
+
+
+def _note_base(rec):
     w = rec["intent"]
+    if w == "stopped" and rec["actor"] == "host(#1014)":
+        # The host's hold (#1014), and a re-stage that failed, with its reason.
+        why = rec.get("restage_failed", "")
+        if why:
+            return "held by the host: not re-staged with its fleet's repository — %s" % why
+        if rec["stopping"]:
+            return "stopping, held by the host until its fleet's repository is settled (#1014)"
+        return "held by the host until its fleet's repository is settled (#1014)"
     if w == "stopped":
         if rec["stopping"]:
             return "stopping by operator — finishing its run, then stopped"

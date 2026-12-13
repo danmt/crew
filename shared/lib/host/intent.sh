@@ -113,16 +113,49 @@ logout_owed() {
   printf '%s' "${out# }"
 }
 
+# restage_note BOX — its re-stage with its fleet's repository (#1014) in one
+# phrase, word for word the floor's (floor/intent.py restage_note()), or
+# nothing: owed with its may-pass failures in a row, or failed and why.
+restage_note() {
+  local f st n why
+  f="${CONFIG_DIR:-.}/store/restage-owed/$1"
+  [ -f "$f" ] || return 0
+  st="$(sed -n '1p' "$f" 2>/dev/null)"; why="$(sed -n '2p' "$f" 2>/dev/null)"; n="$(sed -n '3p' "$f" 2>/dev/null)"
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  case "$st" in
+    failed) echo "re-stage failed — $why" ;;
+    owed)
+      if [ "$n" -gt 0 ]; then echo "re-stage owed — failed $n time(s) in a row: $why"
+      else echo "re-stage owed — made at its next start"; fi ;;
+  esac
+}
+
 # intent_note BOX — the operator's hold in one sentence, word for word the
-# floor's (floor/intent.py note()), or nothing when on duty. The two consoles
-# describing one member differently is the defect, not the wording.
+# floor's (floor/intent.py note()), or nothing when on duty; a re-stage it
+# owes is added (#1028 r8 C), whatever the hold. The two consoles describing
+# one member differently is the defect, not the wording.
 intent_note() {
+  local base rn
+  base="$(intent_note_base "$1")"
+  [ -n "$base" ] || return 0
+  rn="$(restage_note "$1")"
+  case "$base" in "held by the host: not re-staged"*) rn="" ;; esac
+  printf '%s\n' "$base${rn:+ · $rn}"
+}
+intent_note_base() {
   local w ts
   w="$(intent_of "$1")"
   ts="$(intent_line "$1" | awk '{print $2}')"
   case "$w" in
     stopped)
-      if intent_stopping "$1"; then echo "stopping by operator — finishing its run, then stopped"
+      if [ "$(intent_line "$1" | awk '{print $3}')" = "host(#1014)" ]; then
+        # The host's hold (#1014), and a re-stage that failed, with its reason.
+        local why
+        why="$(sed -n '2p' "${CONFIG_DIR:-.}/store/restage-owed/$1" 2>/dev/null)"
+        if [ -n "$why" ]; then echo "held by the host: not re-staged with its fleet's repository — $why"
+        elif intent_stopping "$1"; then echo "stopping, held by the host until its fleet's repository is settled (#1014)"
+        else echo "held by the host until its fleet's repository is settled (#1014)"; fi
+      elif intent_stopping "$1"; then echo "stopping by operator — finishing its run, then stopped"
       else echo "stopped by operator — Start lifts it"; fi ;;
     paused) echo "paused by operator${ts:+ since $ts} — Resume continues it" ;;
     off-duty)

@@ -2453,8 +2453,8 @@ var REGKINDS=[["work","WORK REGISTRY","the boards this box works: issues, review
 
    NOTHING NEW ON THE WIRE. Every write is an action the collector already
    has — roster-set (whole, etag-checked: adding or removing a member is the
-   roster read fresh, plus or minus that line), registry-set /
-   registry-override / registry-inherit, credentials-set, the pool actions,
+   roster read fresh, plus or minus that line), registry-set (a member has
+   no scope of its own since #1014), credentials-set, the pool actions,
    the jobs and the box actions — so the refusals and journals are the ones
    the overlays had.
 
@@ -3074,20 +3074,16 @@ function sizeRequest(box){
   var rs=sec.querySelector('[data-k="sz-restart"]');if(rs&&rs.checked)body.restart=true;
   return body;
 }
+/* A member works its fleet's own lists (#1014): no per-member scope, so the
+   tab says what the fleet works and offers nothing to change here. */
 function memberScope(box,regs){
-  if(!regs||!regs.boxes||!regs.boxes[box])return '<div class="regnote">the registries could not be read for '+esc(box)+'</div>';
+  if(!regs||!regs.fleet)return '<div class="regnote">the registries could not be read for '+esc(box)+'</div>';
   return REGKINDS.map(function(k){
-    var kind=k[0],cell=regs.boxes[box][kind],fleet=regs.fleet[kind];
-    var head='<div class="regblk" data-kind="'+kind+'"><div class="wt">'+k[1]
-      +'<span class="regsrc '+(cell.inherited?"inherit":"override")+'">'+(cell.inherited?"inherited":"selected")+'</span></div>';
-    if(!fleet.entries.length)return head+'<div class="regempty">the fleet\'s list names no repositories — there is nothing to select. <a href="#/repositories">Repositories</a> adds them.</div></div>';
-    var on={};cell.entries.forEach(function(e){on[e]=1;});
-    return head+'<div class="regsel">'+fleet.entries.map(function(e){
-        return '<label class="regopt"><input type="checkbox" value="'+esc(e)+'"'+(on[e]?' checked':'')+'><span>'+esc(e)+'</span></label>';
-      }).join('')+'</div>'
-      +'<div class="regacts"><button class="lbtn" data-pg="scope-save">Save selection</button>'
-      +'<button class="lbtn" data-pg="scope-inherit"'+(cell.inherited?' style="opacity:.5"':'')+'>Inherit the fleet\'s list</button></div></div>';
-  }).join('');
+    var kind=k[0],fleet=regs.fleet[kind]||{entries:[]};
+    var head='<div class="regblk" data-kind="'+kind+'"><div class="wt">'+k[1]+'<span class="regsrc inherit">the fleet\'s</span></div>';
+    if(!fleet.entries.length)return head+'<div class="regempty">'+(kind==="work"?"the fleet has no repository (FLEET_REPO) yet":"the fleet\'s list names no repositories")+' — <a href="#/repositories">Repositories</a> sets it.</div></div>';
+    return head+'<div class="regsel">'+fleet.entries.map(function(e){return '<span class="repo">'+esc(e)+'</span>';}).join(' ')+'</div></div>';
+  }).join('')+'<div class="regnote">A member works its fleet\'s one repository (FLEET_REPO); it has no scope of its own.</div>';
 }
 /* ---- #/repositories ------------------------------------------------------------ */
 function renderRepositories(){
@@ -3105,7 +3101,7 @@ function renderRepositories(){
       return o.ok?'<span class="mcred ok">engine ✓</span>':'<span class="mcred" title="'+esc(o.error)+'">engine ✗ not installed on '+esc(o.owner)+'</span>';
     };
     var h='<div class="pgtitle">Repositories <span class="rosst">this fleet\'s — '+esc(r.config_dir||"")+'</span></div>'
-      +'<div class="regnote">What this fleet works on. Each fleet has its own lists; only the engine\'s GitHub App is the host\'s (<a href="#/credentials">Credentials</a>). A member can narrow its scope to some of them on its own page. A change reaches each member at its next wake, when the host tick re-stages it.</div>';
+      +'<div class="regnote">What this fleet works on. Each fleet has its own lists; only the engine\'s GitHub App is the host\'s (<a href="#/credentials">Credentials</a>). Every member works the fleet\'s own. A change reaches each member at its next wake, when the host tick re-stages it.</div>';
     h+='<div class="pgsec prsec" id="reposum">'+hxRepoSum(r,eng)+'</div>';
     h+=REGKINDS.map(function(k){
       var kind=k[0],f=r.fleet[kind],note="";
@@ -3217,17 +3213,6 @@ function onPageClick(e){
     var sb=sizeRequest(box);if(sb)startJob(sb);return;
   }
   if(what==="logs")return openLogs(box,"");
-  if(what==="scope-save"||what==="scope-inherit"){
-    var blk=b.closest(".regblk"),kind=blk.dataset.kind;
-    if(what==="scope-inherit"){
-      if(!confirm("Clear "+box+"'s "+kind+" selection? It goes back to following the fleet's list, including any later widening."))return;
-      return act("ov:reg","registry-inherit",{box:box,kind:kind}).then(function(r){
-        return pgAfter(r,blk,'#pagebody .regblk[data-kind="'+kind+'"]',"saved — "+kind+" follows the fleet's list again");});
-    }
-    var entries=[].map.call(blk.querySelectorAll(".regopt input:checked"),function(i){return i.value;});
-    return act("ov:reg","registry-override",{box:box,kind:kind,entries:entries}).then(function(r){
-      return pgAfter(r,blk,'#pagebody .regblk[data-kind="'+kind+'"]',"saved — "+entries.length+" selected");});
-  }
   if(what==="ed-save"){
     var sel=document.querySelector('#pagebody [data-k="ed-roles"]');
     var written=(sel.dataset.written||"").split(",").filter(Boolean);

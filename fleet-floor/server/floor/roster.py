@@ -69,7 +69,7 @@ def fleet_config_dir():
     # i.e. BEFORE the operator-config refusal in main(), so an incomplete
     # directory reports incomplete in both processes whoever owns it — the
     # same order the CLI has.
-    missing = [f for f in ("fleet.conf", "repos.txt")
+    missing = [f for f in ("fleet.conf",)
                if not os.path.isfile(os.path.join(chosen, f))]
     if missing:
         sys.exit("crew floor: fleet definition '%s' is incomplete; missing: %s"
@@ -102,7 +102,7 @@ def require_operator_config():
   Nobody configured this host, so there is nothing here to create or arm: the
   examples are a scaffold to read, not a fleet to run. Scaffold your own —
     crew init
-  then edit the generated files (repos.txt ships EMPTY: name your repos) and
+  then edit the generated files (FLEET_REPO ships EMPTY: name the fleet's one repository) and
   run again. 'crew status', 'crew profiles' and 'crew up --dry-run' keep
   working here, which is how you inspect a host in this state.""" % CONFIG_DIR)
 
@@ -500,6 +500,27 @@ def roster_set(members, actor="", etag=None):
         return None, e
 
 
+def _forget_restage_epochs(removed):
+    """A member taken off the roster leaves no record of the epoch its
+    staging took for this fleet (#1028 r9 2): `<state>/restage-epoch/<box>`,
+    "<fleet>:<epoch>", host-wide, as the CLI keeps it. One that names another
+    fleet is that fleet's, and kept."""
+    if not removed:
+        return
+    from floor.fleets import fleet_id_of
+    from floor.jobs import host_state_dir
+    fid = fleet_id_of(CONFIG_DIR) or CONFIG_DIR
+    for box in removed:
+        path = os.path.join(host_state_dir(), "restage-epoch", box)
+        try:
+            with open(path, encoding="utf-8") as f:
+                rec = f.readline().strip()
+            if rec.rpartition(":")[0] == fid:
+                os.remove(path)
+        except OSError:
+            pass
+
+
 def _roster_set_locked(members, actor="", etag=None):
     """Rewrite fleet.roster. Returns (result, error) with the registry writers'
     three outcomes: `(result, "")` landed and recorded; `(None, error)` refused
@@ -616,6 +637,7 @@ def _roster_set_locked(members, actor="", etag=None):
                                      "durable record of it exists — reconcile the journal by hand."
                                      % (ROSTER_JOURNAL, e, ROSTER))
         log(line.strip())
+        _forget_restage_epochs(removed)
         return {"path": ROSTER, "etag": roster_etag(), "members": clean, "added": added,
                 "removed": removed, "changed": changed, "recorded": recorded}, jerr
 
