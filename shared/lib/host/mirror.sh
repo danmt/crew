@@ -72,16 +72,20 @@
 # is a pass of one box with its own MIRROR_PASS_BUDGET_S, so the seeds one
 # tick sends on wakes are bounded by (FLEET_MAX_RUNNING + 1) x
 # MIRROR_SEED_CEIL_S of time (480 s each by default), on top of the pass.
-# A DEFERRAL IS NOT FREE (rounds 5, 6): an exec is put off for the box's
-# budget only when this tick's earlier execs into that box used it up (it
-# was given less than it would have had at the start of the box's turn); one
-# that runs out of its own deadline is the box's failure. The streak is the
-# BOX's, across its repositories (<fleet>/boxes/<box>.deferred): only a
-# clean tick — every repository fed, none put off, none slow — ends it, and
-# after MIRROR_DEFER_MAX ticks with a deferral the next deferral is a
-# failure. A deferral after the box's own execs used half its budget or more
-# sets a wait, and its seed is not put first in line. A box that stays slow
-# waits longer each time ($m.slow/<box>), until a feed that is not slow.
+# TIME IS THE BUDGET TOO (round 7): every second of a box's OWN execs — its
+# tips, its sends, its seed: the time inside mirror_box_in, never a lock's
+# wait, a fetch or the host building a seed — is counted in
+# <fleet>/boxes/<box>.time, and a box is given no more than MIRROR_BOX_TIME_S
+# of them in MIRROR_TIME_WINDOW_S. Past it the box is not fed until the
+# window frees; over it in MIRROR_TIME_WINDOWS windows in a row is the
+# sentinel's `mirror-unfed` (reason: time; <box>.overtime), and `crew mirror
+# feed --force <box>` starts its count over. Within a tick a box has
+# MIRROR_BOX_BUDGET_S of its own execs: an exec given less than its own
+# deadline because the box's earlier execs used the budget is cut, and one
+# that runs out of it is put off; one that runs out of its own deadline is
+# the box's failure. A seed put off after the box's own execs used half its
+# budget is not put first in line. A box has one turn a tick, fed or not:
+# a wake's turn is the pass's too.
 # A TICK IS NOT HELD by one fleet's copy (mirror_pass): its fetches start
 # while the pass's MIRROR_PASS_BUDGET_S lasts, the stalest copy first, and
 # then its feeds start while a budget of their own lasts, from where the last
@@ -127,25 +131,27 @@ MIRROR_BYTES_MIN="${CREW_MIRROR_BYTES_MIN:-1048576}"
 MIRROR_BYTES_WINDOW_S=86400
 # The repack starts only with this much of the pass's budget left.
 MIRROR_GC_MIN_S=60
-# Put off this many feeds in a row, the next is a failure (mirror_feed).
-MIRROR_DEFER_MAX=3
+# Seconds of its own execs a box may use in a window, and the windows in a
+# row over it that are Needs you.
+MIRROR_BOX_TIME_S="${CREW_MIRROR_BOX_TIME_S:-600}"
+MIRROR_TIME_WINDOW_S=3600
+MIRROR_TIME_WINDOWS=3
 # How long a feed waits for the copy a fetch or the repack holds.
 MIRROR_LOCK_WAIT_S="${CREW_MIRROR_LOCK_WAIT_S:-300}"
 # A feed put off to the next tick (a seed past the pass's quota): no wait, no
 # unfed count.
 MIRROR_DEFER=75
 MIRROR_FORCE=0
-# Where a box's turn this tick began (SECONDS; mirror_feed_member), and
-# whether the last mirror_feed was slow.
-MIRROR_TURN_AT="" MIRROR_FEED_SLOW=0
+# The seconds of the box's own execs this turn, a line each (a file:
+# mirror_feed_member's), and whether this exec is held to the turn's budget
+# (a seed's send is not: it has its own deadline).
+MIRROR_TURN_FILE="" MIRROR_TURN_CAP=1
 # How long a writer waits for a box's byte ledger.
 MIRROR_LEDGER_WAIT_S="${CREW_MIRROR_LEDGER_WAIT_S:-30}"
 # The pass's seed ledger (a file, a line a seed sent; set by mirror_pass, or
 # by mirror_feed_member for a wake), and the pass's end (SECONDS).
 MIRROR_PASS_SEEDS="" MIRROR_PASS_DEADLINE_AT=""
-# The time left for the box being fed this tick (SECONDS), and where an exec
-# that took over half its deadline is said: set by mirror_feed_member/mirror_feed.
-MIRROR_DEADLINE_AT="" MIRROR_SLOW_MARK=""
+# A box's turn this tick, taken (fed or not): a wake's turn is the pass's.
 declare -gA MIRROR_FED=()
 
 mirror_conf() { # KEY — the last assignment wins, fleet.conf after the defaults
@@ -301,30 +307,33 @@ mirror_manifest() { # COPY — every ref the copy holds, `<sha> <ref>`, then `HE
 # box's budget for this tick, an exec that runs out is put off (MIRROR_DEFER),
 # not failed; slow is judged against its own full deadline.
 mirror_box_in() {
-  local out rc=0 LC_ALL=C s="$MIRROR_EXEC_S" cut=0 t0="$SECONDS"
-  # Never past the box's budget for this tick (mirror_feed_member). What it
-  # would have had at the start of the box's turn is its own deadline within
-  # that budget; only less than that — the box's earlier execs this tick
-  # used the budget up — is cut, and running out of it put off.
-  if [ -n "$MIRROR_DEADLINE_AT" ]; then
+  local out rc=0 LC_ALL=C s="$MIRROR_EXEC_S" cut=0 used t0 dt
+  # Within the box's budget for this turn, counted in its own execs' time
+  # (mirror_feed_member). What it would have had at the start of the turn is
+  # its own deadline within that budget; only less than that — the box's
+  # earlier execs this turn used the budget up — is cut, and running out of
+  # it put off.
+  if [ -n "$MIRROR_TURN_FILE" ] && [ "$MIRROR_TURN_CAP" = 1 ]; then
     [ "$s" -le "$MIRROR_BOX_BUDGET_S" ] || s="$MIRROR_BOX_BUDGET_S"
-    if [ $((MIRROR_DEADLINE_AT - SECONDS)) -lt "$s" ]; then s=$((MIRROR_DEADLINE_AT - SECONDS)); cut=1; fi
-  fi
-  if [ "$cut" -eq 1 ]; then
+    used="$(_mirror_turn_used)"
+    if [ $(( (MIRROR_BOX_BUDGET_S * 1000 - used) / 1000 )) -lt "$s" ]; then s=$(( (MIRROR_BOX_BUDGET_S * 1000 - used) / 1000 )); cut=1; fi
     if [ "$s" -le 0 ]; then
       echo "mirror: $1: its ${MIRROR_BOX_BUDGET_S}s for this tick are spent; the rest waits for the next" >&2
       return "$MIRROR_DEFER"
     fi
   fi
-  # The `.` keeps a last newline that $( ) would strip, so the size is the bytes read.
+  t0="${EPOCHREALTIME/./}"
+  # The `.` keeps a last newline that $( ) would strip, so the size is the
+  # bytes read. The box's client holds none of the host's lock fds.
   # shellcheck disable=SC2317 # box() is called by box_in
-  out="$( (box() { timeout -k 5 "$s" box "$@"; }; box_in "$@") 2> >(head -c 4096 >&2) \
+  out="$( (box() { timeout -k 5 "$s" box "$@" 5>&- 6>&- 7>&- 8>&- 9>&-; }; box_in "$@") 2> >(head -c 4096 >&2) \
           | head -c "$((MIRROR_TIPS_MAX + 1))"; r="${PIPESTATUS[0]}"; printf .; exit "$r")" || rc=$?
   out="${out%.}"
-  # Slow is a soft failure: the box waits before its next feed (mirror_feed).
-  if [ -n "$MIRROR_SLOW_MARK" ] && [ $(( (SECONDS - t0) * 2 )) -gt "$MIRROR_EXEC_S" ]; then
-    echo "$1 took $((SECONDS - t0))s of ${MIRROR_EXEC_S}s" >>"$MIRROR_SLOW_MARK"
-  fi
+  # Its own time, in ms: the turn's, and the window's.
+  dt=$(( (${EPOCHREALTIME/./} - t0) / 1000 ))
+  [ -z "$MIRROR_TURN_FILE" ] || echo "$dt" >>"$MIRROR_TURN_FILE"
+  _mirror_time_charge "$1" "$dt"
+  [ "$dt" -le $((MIRROR_EXEC_S * 500)) ] || echo "mirror: $1: answered slowly ($((dt / 1000))s of its ${MIRROR_EXEC_S}s)" >&2
   if [ "${#out}" -gt "$MIRROR_TIPS_MAX" ]; then
     echo "mirror: $1 printed more than $MIRROR_TIPS_MAX bytes; not read" >&2
     return 1
@@ -338,6 +347,52 @@ mirror_box_in() {
   fi
   [ -z "$out" ] || printf '%s' "$out"
   return "$rc"
+}
+
+_mirror_turn_used() { # ms of the box's own execs this turn
+  awk '{ s += $1 } END { print s + 0 }' "$MIRROR_TURN_FILE" 2>/dev/null || echo 0
+}
+
+# THE TIME LEDGER: <fleet>/boxes/<box>.time, `<epoch> <ms>` an exec,
+# under <box>.time.lock, written beside and renamed (_mirror_write).
+_mirror_time_kept() { # FILE NOW — the ledger's lines inside the window
+  awk -v now="$2" -v w="$MIRROR_TIME_WINDOW_S" '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && now - $1 < w' "$1" 2>/dev/null
+}
+_mirror_time_charge() { # BOX MS
+  local d
+  [ "$2" -gt 0 ] 2>/dev/null || return 0
+  d="$(_mirror_box_dir)" && mkdir -p "$d" || return 0
+  (
+    flock -w "$MIRROR_LEDGER_WAIT_S" 5 || exit 0
+    now="$(date +%s)"
+    _mirror_write "$d/$1.time" "$(_mirror_time_kept "$d/$1.time" "$now")
+$now $2"
+  ) 5>"$d/$1.time.lock"
+}
+mirror_time_used() { # BOX — seconds of its own execs inside the window
+  local d
+  d="$(_mirror_box_dir)" || { echo 0; return; }
+  _mirror_time_kept "$d/$1.time" "$(date +%s)" | awk '{ s += $2 } END { print int(s / 1000) }'
+}
+
+# _mirror_time_over BOX — 0, said, when BOX has used its time in the window;
+# each window it is over in is counted in <box>.overtime (`<windows in a
+# row> <since> <window>`), which the sentinel reads (floor/mirror.py).
+_mirror_time_over() {
+  local box="$1" d used n=0 since w last
+  used="$(mirror_time_used "$box")"
+  [ "$used" -ge "$MIRROR_BOX_TIME_S" ] || return 1
+  echo "mirror: $box: its execs took ${used}s of the last $((MIRROR_TIME_WINDOW_S / 60)) min, all it may use ($MIRROR_BOX_TIME_S); fed when that frees (crew mirror feed --force $box)" >&2
+  d="$(_mirror_box_dir)" || return 0
+  w=$(( $(date +%s) / MIRROR_TIME_WINDOW_S ))
+  read -r n since last 2>/dev/null <"$d/$box.overtime" || true
+  if ! [[ "${n:-}" =~ ^[0-9]+$ && "${since:-}" =~ ^[0-9]+$ && "${last:-}" =~ ^[0-9]+$ ]]; then n=0 last=-2; fi
+  if [ "$last" -ne "$w" ]; then
+    if [ "$last" -eq $((w - 1)) ]; then n=$((n + 1)); else n=1 since="$(date +%s)"; fi
+    _mirror_write "$d/$box.overtime" "$n $since $w"
+  fi
+  [ "$n" -lt "$MIRROR_TIME_WINDOWS" ] || echo "mirror: $box: over its time $n windows in a row; Needs you" >&2
+  return 0
 }
 
 mirror_send() {
@@ -516,22 +571,11 @@ _mirror_backoff_set() { # M BOX
   mkdir -p "$(dirname "$f")" && printf '%s %s\n' "$(( $(date +%s) + wait ))" "$wait" >"$f"
 }
 
-# _mirror_slow_wait M BOX — a feed that landed slowly: its wait doubles each
-# slow feed in a row ($M.slow/BOX keeps the last), to MIRROR_BACKOFF_MAX_S.
-_mirror_slow_wait() {
-  local f="$1.slow/$2" wait=0
-  read -r wait 2>/dev/null <"$f" || wait=0
-  [[ "${wait:-}" =~ ^[0-9]+$ ]] && [ "$wait" -gt 0 ] && wait=$((wait * 2)) || wait="$MIRROR_BACKOFF_S"
-  [ "$wait" -le "$MIRROR_BACKOFF_MAX_S" ] || wait="$MIRROR_BACKOFF_MAX_S"
-  mkdir -p "$1.slow" "$1.backoff" && echo "$wait" >"$f" \
-    && printf '%s %s\n' "$(( $(date +%s) + wait ))" "$wait" >"$(_mirror_backoff_file "$1" "$2")"
-}
-
 # _mirror_turn_spent — 0 when the box being fed has used half its budget
-# for this tick or more, its own execs (MIRROR_TURN_AT; never on a wake's
-# or an operator's feed outside a turn).
+# for this turn or more, in its own execs' time (never a lock's wait, a
+# fetch or the host building a seed).
 _mirror_turn_spent() {
-  [ -n "$MIRROR_TURN_AT" ] && [ $(( (SECONDS - MIRROR_TURN_AT) * 2 )) -ge "$MIRROR_BOX_BUDGET_S" ]
+  [ -n "$MIRROR_TURN_FILE" ] && [ "$(_mirror_turn_used)" -ge $((MIRROR_BOX_BUDGET_S * 500)) ]
 }
 
 # _mirror_box_dir — the fleet's per-box state, across its copies.
@@ -542,15 +586,15 @@ _mirror_box_dir() {
 }
 
 mirror_feed() {
-  local box="$1" repo="$2" m tips left rc=0 slow
+  local box="$1" repo="$2" m tips left rc=0
   m="$(mirror_path "$repo")" || return 2
   [[ "$box" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$ ]] || { echo "mirror: '$box' is not a box name" >&2; return 2; }
   mkdir -p "$m.bytes" && _mirror_overbudget_clear "$m" "$box"
   if [ "$MIRROR_FORCE" = 1 ]; then
-    # The operator's: the wait, the byte count, the refs last sent, the slow
-    # streak and the box's deferrals in a row, over.
-    rm -f -- "$(_mirror_backoff_file "$m" "$box")" "$m.bytes/$box" "$m.overbudget/$box" "$m.sent/$box" "$m.slow/$box" \
-      "$(_mirror_box_dir)/$box.deferred"
+    # The operator's: the wait, the byte count, the refs last sent and the
+    # box's time, over.
+    rm -f -- "$(_mirror_backoff_file "$m" "$box")" "$m.bytes/$box" "$m.overbudget/$box" "$m.sent/$box" \
+      "$(_mirror_box_dir)/$box.time" "$(_mirror_box_dir)/$box.overtime"
   else
     left="$(mirror_backoff_left "$m" "$box")"
     if [ "$left" -gt 0 ]; then
@@ -558,22 +602,11 @@ mirror_feed() {
       return 1
     fi
   fi
+  # Not past its time (the operator's --force reset it above).
+  if _mirror_time_over "$box"; then return 1; fi
   mirror_fresh "$repo" || return 1
-  slow="$(mktemp)" || return 1
-  MIRROR_SLOW_MARK="$slow" _mirror_feed_tips "$box" "$repo" "$m" || rc=$?
-  MIRROR_FEED_SLOW=0
-  if [ "$rc" -ne "$MIRROR_DEFER" ] && [ -s "$slow" ]; then
-    MIRROR_FEED_SLOW=1
-    echo "mirror: $box: answered slowly ($(paste -sd';' "$slow")); its next feed waits" >&2
-    # A failure set its wait already; a feed that landed slowly waits
-    # longer each time in a row.
-    [ "$rc" -ne 0 ] || _mirror_slow_wait "$m" "$box"
-  elif [ "$rc" -eq 0 ]; then
-    rm -f -- "$m.slow/$box"
-  fi
-  rm -f -- "$slow"
-  # Put off is not a failure here (no wait, no unfed count): the box's
-  # streak is mirror_feed_member's.
+  _mirror_feed_tips "$box" "$repo" "$m" || rc=$?
+  # Put off is not a failure (no wait, no unfed count): its time is counted.
   [ "$rc" -eq "$MIRROR_DEFER" ] || _mirror_unfed "$m" "$box" "$rc"
   return "$rc"
 }
@@ -608,8 +641,8 @@ _mirror_unfed() {
   mkdir -p "$1.unfed" && printf '%s %s\n' "$((n + 1))" "$since" >"$f"
 }
 
-# mirror_box_reset BOX — BOX's seeds, wait, unfed count, bytes and refs last
-# sent, in every copy of
+# mirror_box_reset BOX — BOX's seeds, wait, unfed count, bytes, refs last
+# sent and time, in every copy of
 # this fleet, forgotten: a box removed, or hired again, starts over.
 mirror_box_reset() {
   local box="$1" fleet d
@@ -619,7 +652,7 @@ mirror_box_reset() {
   [ -d "$d" ] || return 0
   rm -f -- "$d"/*/*.git.seeds-sent/"$box" "$d"/*/*.git.backoff/"$box" "$d"/*/*.git.unfed/"$box" \
     "$d"/*/*.git.bytes/"$box" "$d"/*/*.git.bytes/"$box".lock "$d"/*/*.git.overbudget/"$box" \
-    "$d"/*/*.git.sent/"$box" "$d"/*/*.git.slow/"$box" "$d/boxes/$box.deferred"
+    "$d"/*/*.git.sent/"$box" "$d/boxes/$box.time" "$d/boxes/$box.time.lock" "$d/boxes/$box.overtime"
 }
 
 _mirror_feed_locked() {
@@ -736,7 +769,7 @@ _mirror_seed_send() {
       s=$((MIRROR_EXEC_S + sz / MIRROR_SEED_RATE))
       [ "$s" -le "$MIRROR_SEED_CEIL_S" ] || s="$MIRROR_SEED_CEIL_S"
     fi
-    lim="${MIRROR_PASS_DEADLINE_AT:-$MIRROR_DEADLINE_AT}"
+    lim="$MIRROR_PASS_DEADLINE_AT"
     if [ -n "$lim" ] && [ $((lim - SECONDS)) -lt "$s" ]; then
       echo "mirror: $box: its seed of $repo ($sz bytes, up to ${s}s) does not fit in the $((lim - SECONDS))s this tick has left; put off" >&2
       # First in line next pass — unless the box's own time put it off.
@@ -748,7 +781,7 @@ _mirror_seed_send() {
     _mirror_bytes_take "$m" "$box" "$((sz + ${#refs}))" || exit $?
     [ -z "$MIRROR_PASS_SEEDS" ] || printf '%s\n' "$box" >>"$MIRROR_PASS_SEEDS"
     # Its own deadline, inside the pass's time, not cut by the box's budget.
-    MIRROR_BYTES_TAKEN=1 MIRROR_SEND_DEADLINE="$s" MIRROR_DEADLINE_AT="" mirror_send "$box" "$repo" "$(cat "$d/refs")" "$d/bundle" >/dev/null \
+    MIRROR_BYTES_TAKEN=1 MIRROR_SEND_DEADLINE="$s" MIRROR_TURN_CAP=0 mirror_send "$box" "$repo" "$(cat "$d/refs")" "$d/bundle" >/dev/null \
       || { echo "mirror: $box: the seed of $repo was refused" >&2; exit 1; }
     echo "$sz" >"$dir/seed.sent"
   ) 6>"$m.seed.lock" || rc=$?
@@ -774,54 +807,27 @@ mirror_forget() {
 # excepted, on a deadline scaled to it): a slow box costs the tick that, then
 # waits (mirror_feed). rc 1 when any repository was not fed, or put off.
 mirror_feed_member() {
-  local name="$1" repo rc=0 r m bdir n0=0 clean=1 deferred=0 converted=0
+  local name="$1" repo rc=0 own="" turn
   mirror_enabled || return 0
   [ -z "${MIRROR_FED[$name]:-}" ] || return 0
-  local MIRROR_TURN_AT="$SECONDS" MIRROR_DEADLINE_AT=$((SECONDS + MIRROR_BOX_BUDGET_S)) own=""
-  bdir="$(_mirror_box_dir)" || bdir=""  # Decision-path empty fallback: no fleet named means no per-box streak is kept; each repository's own waits and unfed counts still apply
-  if [ -n "$bdir" ]; then
-    read -r n0 2>/dev/null <"$bdir/$name.deferred" || n0=0
-    [[ "${n0:-}" =~ ^[0-9]+$ ]] || n0=0
-  fi
+  # One turn a tick, fed or not.
+  MIRROR_FED[$name]=1
+  # Past its time it is not fed (--force: mirror_feed starts it over).
+  if [ "$MIRROR_FORCE" != 1 ] && _mirror_time_over "$name"; then return 1; fi
+  turn="$(mktemp)" || return 1
+  local MIRROR_TURN_FILE="$turn"
   # A wake (no pass) is a pass of one box: its own seed quota and its own
   # MIRROR_PASS_BUDGET_S for a seed to fit in, the same as a pass's.
   if [ -z "$MIRROR_PASS_SEEDS" ]; then
-    own="$(mktemp)" || return 1
+    own="$(mktemp)" || { rm -f -- "$turn"; return 1; }
     local MIRROR_PASS_SEEDS="$own" MIRROR_PASS_DEADLINE_AT=$((SECONDS + MIRROR_PASS_BUDGET_S))
   fi
   while IFS= read -r repo; do
     [ -n "$repo" ] || continue
-    r=0
-    mirror_feed "$name" "$repo" || r=$?
-    [ "$r" -eq 0 ] && [ "$MIRROR_FEED_SLOW" -eq 0 ] || clean=0
-    [ "$r" -eq 0 ] || rc=1
-    [ "$r" -eq "$MIRROR_DEFER" ] || continue
-    m="$(mirror_path "$repo" 2>/dev/null)" || continue
-    if [ "$n0" -ge "$MIRROR_DEFER_MAX" ]; then
-      # MIRROR_DEFER_MAX ticks in a row put something off: this is a failure.
-      echo "mirror: $name: put off $n0 ticks in a row; $repo this time is counted a failed feed" >&2
-      _mirror_backoff_set "$m" "$name"
-      _mirror_unfed "$m" "$name" 1
-      converted=1
-    else
-      deferred=1
-      if _mirror_turn_spent; then
-        # Its own execs used the budget that cut it short: it waits.
-        echo "mirror: $name: $repo put off after its own execs used $((SECONDS - MIRROR_TURN_AT))s of its ${MIRROR_BOX_BUDGET_S}s; it waits" >&2
-        _mirror_backoff_set "$m" "$name"
-      fi
-    fi
+    mirror_feed "$name" "$repo" || rc=1
   done < <(mirror_repos)
+  rm -f -- "$turn"
   [ -z "$own" ] || rm -f -- "$own" "$own.deferred"
-  # The box's streak: a clean tick ends it, and so does the failure it led to.
-  if [ -n "$bdir" ]; then
-    if [ "$clean" -eq 1 ] || [ "$converted" -eq 1 ]; then
-      rm -f -- "$bdir/$name.deferred"
-    elif [ "$deferred" -eq 1 ]; then
-      mkdir -p "$bdir" && echo "$((n0 + 1))" >"$bdir/$name.deferred"
-    fi
-  fi
-  [ "$rc" -ne 0 ] || MIRROR_FED[$name]=1
   return "$rc"
 }
 

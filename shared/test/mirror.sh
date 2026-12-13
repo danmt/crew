@@ -560,7 +560,9 @@ echo 3 >"$STUB_BOXES/w1.sleep"
 out="$(MIRROR_TIPS_S=5 within 60 mirror_feed w1 acme/app 2>&1)"; rc=$?
 t r3-f5-slow-still-fed 0 "$rc"
 t r3-f5-slow-said yes "$(grep -q 'answered slowly' <<<"$out" && echo yes || echo "no: $out")"
-t r3-f5-slow-waits yes "$([ "$(mirror_backoff_left "$COPY" w1)" -gt 0 ] && echo yes || echo no)"
+# Round 7: slow is no wait of its own; its time is counted (the time ledger).
+t r7-5-slow-no-wait 0 "$(mirror_backoff_left "$COPY" w1)"
+t r7-1-slow-time-counted yes "$(u="$(mirror_time_used w1)"; [ "$u" -ge 3 ] && echo yes || echo "no: ${u}s")"
 rm -f "$COPY.backoff/w1"
 echo 5 >"$STUB_BOXES/w1.sleep"
 start="$(date +%s)"
@@ -691,55 +693,65 @@ t r4-4-no-wait yes "$([ "$(mirror_backoff_left "$COPY" w2)" -eq 0 ] && echo yes 
 rm -f "$STUB_BOXES/w2.recv"
 
 # Round 5: put off only when the box's earlier execs this tick used its
-# budget up. Its tips take 3 s of a 4 s budget, so its send has 1 s left of
-# the 30 s it would have had: that is put off, not failed (no unfed count).
-# Round 6: its own execs used the budget, so it waits.
+# budget up. Round 7: counted in its own execs' time. Its tips take 2 s of a
+# 6 s budget, so its send has 3 s left of the 30 s it would have had: that is
+# cut, runs out and is put off — no unfed count, no wait — and the 2 + 3 s
+# are in its time ledger.
 prev="$(git -C "$COPY" rev-parse main~1)"
+BOXES_DIR="$HOST_STATE_DIR/mirrors/fleet-a/boxes"
 cat >"$STUB_BOXES/w3.recv" <<R
 #!/usr/bin/env bash
-if [ "\$1" = --tips ]; then sleep 3; echo "$prev refs/heads/main"; exit 0; fi
+if [ "\$1" = --tips ]; then sleep 2; echo "$prev refs/heads/main"; exit 0; fi
 cat >/dev/null; sleep 60
 R
 chmod +x "$STUB_BOXES/w3.recv"
 MIRROR_FED=()
-MIRROR_BOX_BUDGET_S=4 MIRROR_SEND_S=30 MIRROR_EXEC_S=30 within 60 mirror_feed_member w3 >"$TMP/w3.1" 2>&1
-t r4-4-budget-out-said yes "$(grep -q 'w3: its 4s for this tick ran out; the rest waits for the next' "$TMP/w3.1" && echo yes || echo "no: $(cat "$TMP/w3.1")")"
+MIRROR_BOX_BUDGET_S=6 MIRROR_SEND_S=30 MIRROR_EXEC_S=30 within 60 mirror_feed_member w3 >"$TMP/w3.1" 2>&1
+t r4-4-budget-out-said yes "$(grep -q 'w3: its 6s for this tick ran out; the rest waits for the next' "$TMP/w3.1" && echo yes || echo "no: $(cat "$TMP/w3.1")")"
 t r4-4-budget-out-not-unfed absent "$([ -e "$COPY.unfed/w3" ] && echo present || echo absent)"
-t r6-1-self-cut-said yes "$(grep -q 'w3: acme/app put off after its own execs used [0-9]*s of its 4s; it waits' "$TMP/w3.1" && echo yes || echo "no: $(cat "$TMP/w3.1")")"
-t r6-1-self-cut-waits yes "$([ "$(mirror_backoff_left "$COPY" w3)" -gt 0 ] && echo yes || echo no)"
+t r7-3-cut-no-wait 0 "$(mirror_backoff_left "$COPY" w3)"
+t r7-1-cut-time-counted yes "$(u="$(mirror_time_used w3)"; [ "$u" -ge 5 ] && [ "$u" -le 7 ] && echo yes || echo "no: ${u}s")"
+t r7-1-ledger-lock present "$([ -e "$BOXES_DIR/w3.time.lock" ] && echo present || echo absent)"
+t r7-1-ledger-no-temp 0 "$(find "$BOXES_DIR" -name 'w3.time.??????' | wc -l)"
 rm -f "$STUB_BOXES/w3.recv"
 
 # Round 6 (4): a box's byte ledger is written under its lock — a writer
 # waits for it and, past MIRROR_LEDGER_WAIT_S, puts the feed off, sending
-# nothing. (1): the box's streak — MIRROR_DEFER_MAX ticks in a row with a
-# deferral, and the next deferral is a failed feed.
-BOXES_DIR="$HOST_STATE_DIR/mirrors/fleet-a/boxes"
+# nothing. Round 7 (2): the wait is the host's, not the box's: never a
+# failure, and not in its time.
 fake_recv l4 "$prev"
 mkdir -p "$COPY.bytes"
-flock "$COPY.bytes/l4.lock" sleep 60 &
+( exec 9>"$COPY.bytes/l4.lock"; flock 9; exec sleep 60 ) &  # the holder is the sleep: killed, the lock goes
 holder=$!
 for _ in $(seq 1 50); do flock -n "$COPY.bytes/l4.lock" true 2>/dev/null || break; done
 for i in 1 2 3 4; do
   MIRROR_FED=()
   MIRROR_LEDGER_WAIT_S=1 within 60 mirror_feed_member l4 >"$TMP/l4.$i" 2>&1
-  [ "$i" -ne 3 ] || l4_streak="$(cat "$BOXES_DIR/l4.deferred" 2>/dev/null)"
-  [ "$i" -ne 1 ] || l4_first="$([ -e "$COPY.unfed/l4" ] || [ -e "$COPY.backoff/l4" ] && echo present || echo absent)"
 done
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 t r6-4-ledger-held-said yes "$(grep -q 'l4: its byte count is held; fed later' "$TMP/l4.1" && echo yes || echo "no: $(cat "$TMP/l4.1")")"
 t r6-4-ledger-held-nothing-sent absent "$([ -e "$STUB_BOXES/l4.bytes" ] && echo present || echo absent)"
-t r6-4-ledger-held-put-off absent "$l4_first"
-t r6-1-box-streak-counts 3 "$l4_streak"
-t r6-1-fourth-is-a-failure yes "$(grep -q 'l4: put off 3 ticks in a row; acme/app this time is counted a failed feed' "$TMP/l4.4" && echo yes || echo "no: $(cat "$TMP/l4.4")")"
-t r6-1-fourth-unfed 1 "$(awk '{print $1}' "$COPY.unfed/l4" 2>/dev/null)"
-t r6-1-fourth-waits yes "$([ "$(mirror_backoff_left "$COPY" l4)" -gt 0 ] && echo yes || echo no)"
-t r6-1-streak-over absent "$([ -e "$BOXES_DIR/l4.deferred" ] && echo present || echo absent)"
+t r6-4-ledger-held-put-off absent "$([ -e "$COPY.unfed/l4" ] || [ -e "$COPY.backoff/l4" ] && echo present || echo absent)"
+t r7-2-ledger-wait-not-counted 0 "$(mirror_time_used l4)"
 rm -f "$STUB_BOXES/l4.recv"
+# The copy held by a fetch: the same.
+fake_recv c7 "$prev"
+( exec 9>"$COPY.lock"; flock 9; exec sleep 60 ) &  # the holder is the sleep: killed, the lock goes
+holder=$!
+for _ in $(seq 1 50); do flock -n "$COPY.lock" true 2>/dev/null || break; done
+MIRROR_FED=()
+MIRROR_LOCK_WAIT_S=3 within 60 mirror_feed_member c7 >"$TMP/c7.1" 2>&1
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+t r7-2-copy-held-said yes "$(grep -q 'the copy is held by a fetch or its repack; c7 is fed later' "$TMP/c7.1" && echo yes || echo "no: $(cat "$TMP/c7.1")")"
+t r7-2-copy-held-put-off absent "$([ -e "$COPY.unfed/c7" ] || [ -e "$COPY.backoff/c7" ] && echo present || echo absent)"
+t r7-2-copy-wait-not-counted 0 "$(mirror_time_used c7)"
+rm -f "$STUB_BOXES/c7.recv"
 
-# Round 6 (1, sc_selfcut2): two repositories. A box answers app just under
-# the slow mark and stalls lib's cut-short send: that deferral is its own
-# doing, so lib waits (no free deferral every tick), and the streak is the
-# box's — a tick with app fed and lib waiting is not clean and ends nothing.
+# Round 7 (1, alt.sh and rot.sh): a box that stalls one repository's cut
+# send, then is clean, then stalls the other: each tick's deferral costs it
+# no wait, but its time does — past MIRROR_BOX_TIME_S in the window it is
+# not fed at all until the window frees (or --force), and what it took is
+# bounded by its time and one tick's budget.
 app_main_before="$(git -C "$W" rev-parse main)"
 git init -q --bare -b main "$GH/acme/lib.git"
 git -C "$W" push -q "$GH/acme/lib.git" main
@@ -753,35 +765,56 @@ cat >"$STUB_BOXES/x1.recv" <<R
 #!/usr/bin/env bash
 repo="\${*: -1}"
 if [ "\$1" = --tips ]; then sleep 1; exec "$SHARED/bin/crew-mirror-recv.sh" "\$@"; fi
-if [ "\$repo" = acme/app ]; then sleep 3; exec "$SHARED/bin/crew-mirror-recv.sh" "\$@"; fi
-[ ! -e "$STUB_BOXES/x1.good" ] || exec "$SHARED/bin/crew-mirror-recv.sh" "\$@"
-cat >/dev/null; sleep 60
+if [ "\$repo" = "\$(cat "$STUB_BOXES/x1.bad" 2>/dev/null)" ]; then cat >/dev/null; sleep 60; fi
+sleep 1; exec "$SHARED/bin/crew-mirror-recv.sh" "\$@"
 R
 chmod +x "$STUB_BOXES/x1.recv"
-x1_tick() { # N — a push to both, then one tick of x1 with an 8 s budget
+rm -f "$BOXES_DIR/x1.time" "$BOXES_DIR/x1.overtime"
+x1_tick() { # N BAD — a push to both, then one tick of x1 with a 6 s budget, BAD's send stalling
   local r
   for r in app lib; do
     printf '%s\n' "$1$r" >"$W/x1.txt"; git -C "$W" add x1.txt; git -C "$W" commit -qm "x1 $1 $r"; git -C "$W" push -q "$GH/acme/$r.git" main
     mirror_sync "acme/$r" >/dev/null 2>&1
   done
+  printf '%s\n' "$2" >"$STUB_BOXES/x1.bad"
   MIRROR_FED=()
   : >"$STUB_BOXES/exec.log"
-  MIRROR_BOX_BUDGET_S=8 MIRROR_SEND_S=8 MIRROR_TIPS_S=8 within 60 mirror_feed_member x1 >"$TMP/x1.$1" 2>&1
+  MIRROR_BOX_BUDGET_S=6 MIRROR_SEND_S=8 MIRROR_TIPS_S=8 MIRROR_BOX_TIME_S=14 within 60 mirror_feed_member x1 >"$TMP/x1.$1" 2>&1
 }
-x1_tick 1
-t r6-1-selfcut-app-fed "$(refs_of "$COPY")" "$(refs_of "$(replica x1 acme/app)")"
-t r6-1-selfcut-lib-put-off yes "$(grep -q 'x1: acme/lib put off after its own execs used' "$TMP/x1.1" && echo yes || echo "no: $(cat "$TMP/x1.1")")"
-t r6-1-selfcut-lib-waits yes "$([ "$(mirror_backoff_left "$LIB" x1)" -gt 0 ] && echo yes || echo no)"
-t r6-1-selfcut-lib-not-unfed absent "$([ -e "$LIB.unfed/x1" ] && echo present || echo absent)"
-t r6-1-selfcut-streak-is-the-box 1 "$(cat "$BOXES_DIR/x1.deferred" 2>/dev/null)"
-x1_tick 2
-t r6-1-selfcut-next-tick-no-lib-send 0 "$(grep -c "^x1 .*crew-mirror-recv.sh\" acme/lib$" "$STUB_BOXES/exec.log")"
-t r6-1-selfcut-not-clean-keeps-streak 1 "$(cat "$BOXES_DIR/x1.deferred" 2>/dev/null)"
-# A clean tick — every repository fed, none put off, none slow — ends it.
-touch "$STUB_BOXES/x1.good"; rm -f "$LIB.backoff/x1"
-x1_tick 3
-t r6-1-clean-tick-ends-streak absent "$([ -e "$BOXES_DIR/x1.deferred" ] && echo present || echo absent)"
-rm -f "$STUB_BOXES/x1.recv" "$STUB_BOXES/x1.good"
+x1_tick 1 acme/lib
+t r7-1-alt-app-fed "$(refs_of "$COPY")" "$(refs_of "$(replica x1 acme/app)")"
+t r7-1-alt-lib-cut yes "$(grep -q 'x1: its 6s for this tick ran out' "$TMP/x1.1" && echo yes || echo "no: $(cat "$TMP/x1.1")")"
+t r7-1-alt-lib-no-wait 0 "$(mirror_backoff_left "$LIB" x1)"
+x1_tick 2 none
+t r7-1-alt-clean-fed "$(refs_of "$LIB")" "$(refs_of "$(replica x1 acme/lib)")"
+x1_tick 3 acme/app
+t r7-1-rot-app-cut yes "$(grep -q 'x1: its 6s for this tick ran out' "$TMP/x1.3" && echo yes || echo "no: $(cat "$TMP/x1.3")")"
+x1_used="$(mirror_time_used x1)"
+x1_tick 4 none
+t r7-1-over-said yes "$(grep -q 'x1: its execs took [0-9]*s of the last 60 min, all it may use (14)' "$TMP/x1.4" && echo yes || echo "no: $(cat "$TMP/x1.4")")"
+t r7-1-over-not-fed 0 "$(execs x1)"
+t r7-1-bounded yes "$([ "$x1_used" -ge 14 ] && [ "$x1_used" -le $((14 + 6)) ] && echo yes || echo "no: ${x1_used}s")"
+t r7-1-overtime-counted 1 "$(awk '{print $1}' "$BOXES_DIR/x1.overtime" 2>/dev/null)"
+# MIRROR_TIME_WINDOWS windows in a row is the sentinel's; a window since not
+# over is stale.
+x1_floor() {
+  (cd "$ROOT/fleet-floor/server" && python3 -c '
+import json, sys
+from floor import mirror
+print(json.dumps([f["evidence"].get("reason") for f in mirror.findings(sys.argv[1], {"fleet-a": "x"}) if f["subject"] == "x1"]))' "$HOST_STATE_DIR")
+}
+cp "$BOXES_DIR/x1.overtime" "$TMP/x1.overtime"
+echo "3 $(date +%s) $(( $(date +%s) / 3600 ))" >"$BOXES_DIR/x1.overtime"
+t r7-1-floor-time-finding '["time"]' "$(x1_floor)"
+echo "3 $(date +%s) $(( $(date +%s) / 3600 - 2 ))" >"$BOXES_DIR/x1.overtime"
+t r7-1-floor-stale-overtime '[]' "$(x1_floor)"
+cp "$TMP/x1.overtime" "$BOXES_DIR/x1.overtime"
+# --force starts its time over.
+: >"$STUB_BOXES/exec.log"
+MIRROR_FED=(); MIRROR_FORCE=1 MIRROR_BOX_TIME_S=14 within 60 mirror_feed_member x1 >"$TMP/x1.f" 2>&1
+t r7-1-force-feeds "$(refs_of "$COPY")" "$(refs_of "$(replica x1 acme/app)")"
+t r7-1-force-resets-time yes "$(u="$(mirror_time_used x1)"; [ "$u" -lt 14 ] && [ ! -e "$BOXES_DIR/x1.overtime" ] && echo yes || echo "no: ${u}s")"
+rm -f "$STUB_BOXES/x1.recv" "$STUB_BOXES/x1.bad"
 sed -i '/^acme\/lib$/d' "$CONFIG_DIR/repos.txt"
 rm -rf "$LIB" "$LIB".*
 # acme/app as it was before, for the tests after.
@@ -789,9 +822,30 @@ git -C "$W" checkout -q main && git -C "$W" reset -q --hard "$app_main_before"
 git -C "$W" push -qf "$GH/acme/app.git" main
 within 60 mirror_sync acme/app >/dev/null 2>&1
 
+# Round 7 (M3): mirror_box_reset takes the box's time with it.
+mkdir -p "$BOXES_DIR"
+for f in rs.time rs.time.lock rs.overtime; do : >"$BOXES_DIR/$f"; done
+mirror_box_reset rs >/dev/null 2>&1
+t r7-1-reset-takes-time 0 "$(find "$BOXES_DIR" -name 'rs.*' | wc -l)"
+
+# Round 7 (4): one turn a box a tick — a wake's turn, fed or not, is the pass's.
+fake_recv t1 "$prev"
+one_turn() {
+  MIRROR_FED=()
+  mirror_feed_member t1 >/dev/null 2>&1
+  : >"$STUB_BOXES/exec.log"
+  mirror_pass 0 >/dev/null 2>&1
+  execs t1
+}
+cp "$CONFIG_DIR/fleet.roster" "$TMP/roster.saved"
+printf 't1 claude builder\n' >"$CONFIG_DIR/fleet.roster"
+t r7-4-one-turn-a-tick 0 "$(within 60 one_turn)"
+mv "$TMP/roster.saved" "$CONFIG_DIR/fleet.roster"
+rm -f "$STUB_BOXES/t1.recv"
+
 # Round 6 (2): a seed put off after the box's own time use is not put first
-# in line next pass (it waits instead). z1 takes the pass's seed; z2 spends
-# 2 s of its 3 s on its tips, then its seed is put off.
+# in line next pass. z1 takes the pass's seed; z2 spends 2 s of its 3 s on
+# its tips, then its seed is put off.
 cat >"$STUB_BOXES/z2.recv" <<R
 #!/usr/bin/env bash
 [ "\$1" != --tips ] || sleep 2
@@ -805,33 +859,29 @@ MIRROR_FED=()
 MIRROR_BOX_BUDGET_S=3 within 120 mirror_pass 0 >"$TMP/pass.out" 2>&1
 t r6-2-seed-put-off yes "$(grep -q 'z2: its seed of acme/app waits for the next tick' "$TMP/pass.out" && echo yes || echo "no: $(cat "$TMP/pass.out")")"
 t r6-2-self-put-off-not-first absent "$([ -e "$HOST_STATE_DIR/mirrors/fleet-a/pass.next" ] && echo "present: $(cat "$HOST_STATE_DIR/mirrors/fleet-a/pass.next")" || echo absent)"
-t r6-2-self-put-off-waits yes "$([ "$(mirror_backoff_left "$COPY" z2)" -gt 0 ] && echo yes || echo no)"
-mv "$TMP/roster.saved" "$CONFIG_DIR/fleet.roster"
-rm -f "$STUB_BOXES/z2.recv"
-
-# Round 6 (3): a box always slow but always fed waits longer each time,
-# until a feed that is not slow.
-cat >"$STUB_BOXES/v1.recv" <<R
+# Round 7 (M2): the same for a seed that does not fit the pass's time — z3's
+# own tips spent its turn, so it is not first in line; z4's did not, so it is.
+cat >"$STUB_BOXES/z3.recv" <<R
 #!/usr/bin/env bash
-[ "\$1" != --tips ] || sleep "\$(cat "$STUB_BOXES/v1.sleep")"
+[ "\$1" != --tips ] || sleep 2
 exec "$SHARED/bin/crew-mirror-recv.sh" "\$@"
 R
-chmod +x "$STUB_BOXES/v1.recv"
-echo 0 >"$STUB_BOXES/v1.sleep"
-within 60 mirror_feed v1 acme/app >/dev/null 2>&1
-echo 2 >"$STUB_BOXES/v1.sleep"
-waits=""
-for i in 1 2 3; do
-  rm -f "$COPY.backoff/v1"
-  MIRROR_TIPS_S=3 within 60 mirror_feed v1 acme/app >/dev/null 2>&1
-  read -r _ w <"$COPY.backoff/v1"; waits="$waits $w"
-done
-t r6-3-slow-streak-doubles " $MIRROR_BACKOFF_S $((MIRROR_BACKOFF_S * 2)) $((MIRROR_BACKOFF_S * 4))" "$waits"
-echo 0 >"$STUB_BOXES/v1.sleep"
-rm -f "$COPY.backoff/v1"
-within 60 mirror_feed v1 acme/app >/dev/null 2>&1
-t r6-3-not-slow-ends-streak absent "$([ -e "$COPY.slow/v1" ] && echo present || echo absent)"
-rm -f "$STUB_BOXES/v1.recv"
+chmod +x "$STUB_BOXES/z3.recv"
+z_pass() { # Z — a pass of Z alone, whose seed cannot fit; prints who is first in line next
+  printf '%s claude builder\n' "$1" >"$CONFIG_DIR/fleet.roster"
+  rm -f "$HOST_STATE_DIR/mirrors/fleet-a/pass.next"
+  MIRROR_FED=()
+  MIRROR_BOX_BUDGET_S=3 MIRROR_PASS_BUDGET_S=10 MIRROR_SEED_EXEC_S=20 within 120 mirror_pass 0 >"$TMP/pass.$1" 2>&1
+  cat "$HOST_STATE_DIR/mirrors/fleet-a/pass.next" 2>/dev/null || echo absent
+}
+z3_next="$(z_pass z3)"
+z4_next="$(z_pass z4)"
+t r7-m2-unfit-said yes "$(grep -q 'z3: its seed of acme/app .* does not fit' "$TMP/pass.z3" && echo yes || echo "no: $(cat "$TMP/pass.z3")")"
+t r7-m2-self-unfit-not-first absent "$z3_next"
+t r7-m2-unfit-first z4 "$z4_next"
+rm -f "$HOST_STATE_DIR/mirrors/fleet-a/pass.next"
+mv "$TMP/roster.saved" "$CONFIG_DIR/fleet.roster"
+rm -f "$STUB_BOXES/z2.recv" "$STUB_BOXES/z3.recv"
 # (sc_stall) A box that names HEAD~1 and stalls every send on its own
 # deadline: a failure each time — a wait, the slow mark, an unfed count —
 # never a free deferral.
@@ -852,7 +902,7 @@ t r5-1-stall-fails yes "$(grep -q 'w4 did not answer within 2s' "$TMP/w4.1" && g
 t r5-1-stall-bounded yes "$(awk -F'took=' '/^rc=/ { if ($2 > 15) bad = 1 } END { print bad ? "no" : "yes" }' "$TMP"/w4.[12])"
 t r5-1-stall-slow-said yes "$(grep -q 'w4: answered slowly' "$TMP/w4.1" && echo yes || echo "no: $(cat "$TMP/w4.1")")"
 t r5-1-stall-unfed-counts 3 "$(awk '{print $1}' "$COPY.unfed/w4" 2>/dev/null)"
-t r5-1-stall-never-deferred absent "$([ -e "$COPY.deferred/w4" ] && echo present || echo absent)"
+t r5-1-stall-time-counted yes "$(u="$(mirror_time_used w4)"; [ "$u" -ge 6 ] && echo yes || echo "no: ${u}s")"
 t r5-1-stall-waits yes "$([ "$(mirror_backoff_left "$COPY" w4)" -gt 0 ] && echo yes || echo no)"
 # The defaults keep a delta's send inside the box's budget.
 t r5-1-default-send-within-budget yes "$(env -u CREW_MIRROR_SEND_S -u CREW_MIRROR_BOX_BUDGET_S bash -c 'source "$1"; [ "$MIRROR_SEND_S" -lt "$MIRROR_BOX_BUDGET_S" ] && echo yes || echo "no: $MIRROR_SEND_S / $MIRROR_BOX_BUDGET_S"' _ "$SHARED/lib/host/mirror.sh")"
