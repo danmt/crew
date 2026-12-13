@@ -900,6 +900,8 @@ t sleep-a-member-idle-under-its-threshold-stays 0 "$(grep -c 'a-build: would be 
 
 capture tick
 t sleep-restores-armed 1 "$(calls 'restore a-tri armed')"
+# Its checkpoint's staging comes back with the disk (#1014): owed from here.
+t sleep-owes-a-restage owed "$(head -1 "$FLEETS/a/store/restage-owed/a-tri" 2>/dev/null)"
 t sleep-fresh-drain-starts-nothing 0 "$(calls 'start a-tri')"
 t sleep-fresh-drain-spends-its-proof 0 "$([ -e "$STATE/sleep/clean/a-tri" ] && echo 1 || echo 0)"
 t sleep-says-what-it-did 1 "$(grep -c '^  a-tri: deep-slept (idle, idle 10d) — its disk back to armed (crew@9.9.9), its memory held in the store; it wakes on its next work$' <<<"$OUT")"
@@ -956,6 +958,10 @@ t sleep-wake-says-so 1 "$(grep -c '^  a-tri: awake from deep sleep (asleep since
 t sleep-wake-clears-the-record 0 "$([ -e "$STATE/sleep/asleep/a-tri" ] && echo 1 || echo 0)"
 t sleep-wake-releases-the-memory "" "$(CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" memory-held --box a-tri)"
 t sleep-wake-notes-the-wake 1 "$([ -s "$STATE/sleep/woke/a-tri" ] && echo 1 || echo 0)"
+# ...and re-staged strictly before its first duty, the debt cleared (#1014).
+t sleep-wake-restages-strictly 1 "$(grep -c "^  a-tri: re-staged with its fleet's repository — the re-stage it owed is done$" <<<"$OUT")"
+t sleep-wake-restages-before-the-first-duty 1 "$(awk '/^registry-sync a-tri/{r=NR} /^wake a-tri/{k=NR} END{print (r && k && r < k) ? 1 : 0}' "$DS/calls")"
+t sleep-wake-restage-debt-cleared 0 "$([ -e "$FLEETS/a/store/restage-owed/a-tri" ] && echo 1 || echo 0)"
 
 # A write-back that fails keeps it asleep, and stops the box again rather
 # than let its cron run a duty with none of its ledgers.

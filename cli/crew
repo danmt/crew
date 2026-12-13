@@ -6860,6 +6860,9 @@ $(cat "$CREW_ROOT/shared/lib/host/sleep-preserve.sh")" 2>&1 | tr -d '\r')" || rc
     echo "  $name: not deep-slept — its box is $st now (started meanwhile); its memory released"
     return 1
   fi
+  # Its checkpoint's staging comes back with the disk, as on a reset (#1014):
+  # its wake re-stages it strictly (member_restage_gate), or holds it.
+  restage_owed "$name" || restage_owed_set "$name" owed
   # Not asked of the disk guard: a restore only shrinks a disk, so a sleep
   # runs past the critical mark too.
   if ! box restore "$name" "$RESET_LABEL" --force </dev/null >/dev/null 2>&1; then
