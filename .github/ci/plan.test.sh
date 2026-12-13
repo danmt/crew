@@ -40,7 +40,7 @@ t plan-everything-is-every-suite "$ALL_N" "$(grep '^suites=' <<<"$out" | cut -d=
 out="$(plan shared/lib/common/ledger.sh shared/test/lib.sh)"
 t plan-full-wins-the-union 1 "$(full_of "$out")"
 out="$(plan shared/lib/duty-review.sh shared/lib/duty-reaper.sh)"
-t plan-two-paths-union-their-suites "reaper,review" "$(suites_of "$out")"
+t plan-two-paths-union-their-suites "mirror,reaper,review" "$(suites_of "$out")"
 out="$(plan .github/ci/suites.map)"
 t plan-the-map-itself-runs-everything 1 "$(full_of "$out")"
 out="$(plan fleet-floor/src/app.js)"
