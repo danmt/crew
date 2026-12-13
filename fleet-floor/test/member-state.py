@@ -238,6 +238,41 @@ try:
     old = store.health("mm-a", now + 86400 * 2)
     t("a status older than the window runs from the window's start", ({"idle": 86400}, 86400), (old["totals"], old["covered_s"]))
     t("a box with no rows is an empty window", (0, []), (store.health("nobody", now)["covered_s"], store.health("nobody", now)["segments"]))
+    # Round 4: the floor's own wakes never resume a crontab the orders hold.
+    # wake-silent reaches a stopped paused member through wake_start and a
+    # running one through wake_resume; under task_hold neither sends RESUME_SH
+    # (read by its un-comment: the floor sends the block without its markers).
+    from floor import actions  # noqa: E402
+    sent = []
+
+    def fake_run(argv, _timeout, _stdin_data=None, env=None):
+        sent.append(" ".join(str(a) for a in argv))
+        return 0, "floor-ready", ""
+
+    class WakeFleet:
+        def get(self):
+            return {"units": [{"box": b, "state": "offline", "paused": True, "disarmed": True}
+                              for b in ("mm-a", "mm-b")]}
+
+        def request_refresh(self):
+            pass
+
+    real_hold, real_run, real_states, real_log = intent.task_hold, actions.run, actions.box_states, actions.log
+    actions.run, actions.log = fake_run, (lambda _m: None)
+    actions.box_states = lambda: {"mm-a": "stopped", "mm-b": "running"}
+    try:
+        intent.task_hold = lambda b: "the park of o/r#9 is under way"
+        status, payload = actions.do_command(WakeFleet(), {"action": "wake-silent"})
+        t("wake-silent under task_hold: both reached", ["mm-a", "mm-b"], [r["box"] for r in payload["results"]])
+        t("wake_start starts it", True, any("start mm-a" in c for c in sent))
+        t("wake_start and wake_resume send no RESUME_SH", 0, sum("s|^#CREW-FLOOR-PAUSED ||" in c for c in sent))
+        t("...and each row says why", [True, True], ["the park of o/r#9" in r["out"] for r in payload["results"]])
+        del sent[:]
+        intent.task_hold = lambda b: ""
+        actions.do_command(WakeFleet(), {"action": "wake-silent"})
+        t("unheld, both are resumed (the guard is the hold alone)", 2, sum("s|^#CREW-FLOOR-PAUSED ||" in c for c in sent))
+    finally:
+        intent.task_hold, actions.run, actions.box_states, actions.log = real_hold, real_run, real_states, real_log
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

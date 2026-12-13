@@ -2364,4 +2364,41 @@ t reset-unstaged-orders-keep-the-crontab-paused "1|0" "$(calls_of 'pause alpha')
 t reset-unstaged-is-flagged yes "$([ -e "$CONF/store/tasks/alpha.unstaged" ] && echo yes || echo no)"
 rm -rf "$CONF/store/tasks" "$CONF/store/hold"
 
+# --- #1013 round 4: the other paths that make a crontab live ----------------
+# M-A (a): a hire's install arms the crontab over any pause; an on-duty member
+# then goes through the one crontab resume — staged, an order's pause kept.
+reset_case
+arm alpha
+mkdir -p "$CONF/store/tasks"
+printf 'park o/r#50 2026-10-23T12:00:00Z op 0\n' >"$CONF/store/tasks/alpha.order"
+capture hire alpha
+t r4-hire-installs "0 1" "$RC $(calls_of 'install alpha')"
+t r4-hire-then-stages-and-keeps-the-pause yes "$(awk '/^install alpha/ { i = NR } /^stage alpha/ && i && !s { s = NR } /^pause alpha/ && s { p = NR } /^resume alpha/ && i { r = NR } END { print (i && s && p && !r) ? "yes" : "i=" i " s=" s " p=" p " r=" r }' "$STATE/calls")"
+t r4-hire-says-why 1 "$(grep -c 'alpha: its crontab stays paused — the park of o/r#50 is under way' <<<"$OUT")"
+# M-A (b): `crew up` starting a stopped on-duty member stages its orders before
+# anything else makes its crontab live.
+reset_case
+echo stopped >"$STATE/state-alpha"
+capture up
+t r4-up-starts-it 1 "$(calls_of 'start alpha')"
+t r4-up-stages-it-after-the-start yes "$(awk '/^start alpha/ { a = NR } /^stage alpha/ && a && !s { s = NR } /^pause alpha/ && s && !p { p = NR } /^resume alpha/ && a { r = NR } END { print (a && s && p && !r) ? "yes" : "a=" a " s=" s " p=" p " r=" r }' "$STATE/calls")"
+rm -rf "$CONF/store/tasks" "$CONF/store/intent"
+# L4: a reset owing a re-stage (#1014) with orders: its crontab is paused before
+# its memory is restored, the orders staged after the re-stage, never resumed
+# under the park — and a memory that does not come back leaves it paused.
+rm -rf "$HOSTSTATE/restage-epoch" "$CONF/store/restage-owed"; mkdir -p "$CONF/store/tasks"; echo 1 >"$CONF/store/fleet-repo-epoch"
+printf 'park o/r#50 2026-10-23T12:00:00Z op 0\n' >"$CONF/store/tasks/alpha.order"
+reset_case
+arm alpha "$BOX_STAMP_VERSION"
+capture reset alpha
+t r4-owed-reset-pauses-before-its-memory yes "$(awk '/^pause alpha/ && !p { p = NR } /^memory-unpack alpha/ { m = NR } END { print (p && m && p < m) ? "yes" : "p=" p " m=" m }' "$STATE/calls")"
+t r4-owed-reset-stages-after-the-restage yes "$(awk '/^registry-sync alpha/ { r = NR } /^stage alpha/ && r { s = NR } END { print (r && s) ? "yes" : "r=" r " s=" s }' "$STATE/calls")"
+t r4-owed-reset-never-resumes 0 "$(calls_of 'resume alpha')"
+rm -rf "$HOSTSTATE/restage-epoch" "$CONF/store/restage-owed" "$CONF/store/intent"
+reset_case
+arm alpha "$BOX_STAMP_VERSION"
+RST_UNPACK_FAIL=alpha capture reset alpha
+t r4-owed-reset-memory-failed-stays-paused "1 0" "$([ "$(calls_of 'pause alpha')" -ge 1 ] && echo 1 || echo 0) $(calls_of 'resume alpha')"
+rm -rf "$CONF/store/tasks" "$CONF/store/hold" "$CONF/store/intent" "$CONF/store/restage-owed" "$HOSTSTATE/restage-epoch" "$CONF/store/fleet-repo-epoch"
+
 suite_finish

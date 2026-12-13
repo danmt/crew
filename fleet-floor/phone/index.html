@@ -2181,6 +2181,7 @@ function actFire(el,extra){
   var scope=el.dataset.scope||"fleet",action=el.dataset.act,box=scope.indexOf("box:")===0?scope.slice(4):"";
   var u=box?unitOf(box):null;
   if(action==="pause"&&u&&(u.intent==="paused"||u.paused))action="resume";
+  if(action==="resume"&&u&&u.paused&&u.task_hold){actVerdict(actSlot(el),{ok:false,error:"held by the host: "+u.task_hold+" — the host tick resumes it once its task orders are done"});return Promise.resolve(null);}
   var held=inflightOf(scope);
   if(held){actVerdict(actSlot(el),{ok:false,error:"busy: "+busyWhat(held)+" — wait for it to finish"});return Promise.resolve(null);}
   var ask=ACT_ASK[action]?ACT_ASK[action](box,extra||{}):null;
@@ -3388,7 +3389,7 @@ function paintPhone(){
     }
     var pp=document.getElementById("ppill");pp.textContent=document.getElementById("modelabel").textContent;pp.style.color=stateDot(fleetState(ROSTER[cellIndex(BOX)]||{state:STATE}));
     document.getElementById("ptop").innerHTML='<div class="pcard">'+document.getElementById("w-bars").outerHTML.replace('id="w-bars"','')+document.getElementById("w-fx").outerHTML.replace('id="w-fx"','')+'</div>'
-      +'<div class="pacts2"><button data-ph="pause"'+(LIVE?'':' disabled')+'>'+(d.paused?'▶ Resume':'❚❚ Pause')+'</button><button data-ph="stop"'+(LIVE?'':' disabled')+'>■ Stop</button><button data-ph="restart"'+(LIVE?'':' disabled')+'>↻ Restart</button><button data-ph="logs"'+(LIVE?'':' disabled')+'>▤ Logs</button></div>';
+      +'<div class="pacts2"><button data-ph="pause"'+(LIVE?'':' disabled')+'>'+(d.paused&&d.taskHold?'Held':d.paused?'▶ Resume':'❚❚ Pause')+'</button><button data-ph="stop"'+(LIVE?'':' disabled')+'>■ Stop</button><button data-ph="restart"'+(LIVE?'':' disabled')+'>↻ Restart</button><button data-ph="logs"'+(LIVE?'':' disabled')+'>▤ Logs</button></div>';
     document.getElementById("pquest").innerHTML=document.getElementById("cellquest").innerHTML;
     paintThread();
     return;
@@ -4131,7 +4132,10 @@ function liveHTML(what,box,agent){
   if(what==="state")return liveState(u);
   if(what==="creds")return liveCreds(u,agent,box);
   if(what==="next")return rosterJobButtons({box:box},u,true);
-  if(what==="pause")return (u&&(u.intent==="paused"||u.paused))?"▶ Resume":"⏸ Pause";
+  /* Held by the host for its task orders (#1013): no Resume to offer — the
+     host tick lifts it once they are done — and the reason, as the rail says. */
+  if(what==="pause")return (u&&u.paused&&u.task_hold)?'<span title="Held by the host: '+esc(u.task_hold)+'">Held — '+esc(u.task_hold)+'</span>'
+    :(u&&(u.intent==="paused"||u.paused))?"▶ Resume":"⏸ Pause";
   if(what==="health")return "";
   return "";
 }

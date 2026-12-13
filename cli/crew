@@ -3231,6 +3231,10 @@ hire_box() {
   elif [ -n "$(fleet_repo_epoch)" ] && tick_restage "$name" strict >/dev/null 2>&1; then
     restage_done "$name"
   fi
+  # Its task orders (#1013 r4): the install armed its crontab over any
+  # pause, so an on-duty member goes through the one crontab resume — its
+  # orders staged, an order's pause kept.
+  [ "$(intent_of "$name")" != on-duty ] || task_cron_arm "$name" || true
   # The pool's assigned credentials, carried at hire (#774): a member hired
   # with `creds=` on its roster line is logged in by the system, not by hand.
   pool_fanout "$name" all "hire" || true
@@ -3623,6 +3627,18 @@ cmd_up() {
               continue
             fi
             member_restage_gate "$name" || continue
+          fi
+          # Its task orders (#1013 r4): the disk it starts from may hold old
+          # ones and a live crontab — staged, and an order's pause kept,
+          # through the one crontab resume.
+          if task_has_orders "$name" || [ -e "$(task_dir)/$name.unstaged" ]; then
+            [ -n "${HOST_TICK_READY_S:-}" ] || tick_conf_knobs
+            if ! tick_box_ready "$name" "$HOST_TICK_READY_S" >/dev/null 2>&1; then
+              echo "$name: its guest did not answer within ${HOST_TICK_READY_S}s — taken down again: its task orders are staged at its next start"
+              box down "$name" </dev/null >/dev/null 2>&1 || true
+              continue
+            fi
+            task_cron_arm "$name" || true
           fi
         fi
       fi
@@ -5437,8 +5453,14 @@ restore_box() { # NAME
   # the member — a stale copy would resume a parked claim, or claim under a
   # no-new-claims hold. One that owes a re-stage (#1014) is left to the gate
   # below: it pauses the crontab, re-stages, and arms through the same resume
-  # only once that is done — a veto is never resumed.
-  restage_owed "$name" || task_cron_arm "$name" || true
+  # only once that is done — a veto is never resumed. Its crontab is paused
+  # now if it has orders (#1013 r4): a step that fails before the gate (its
+  # memory) must not leave the checkpoint's stale copy live.
+  if ! restage_owed "$name"; then
+    task_cron_arm "$name" || true
+  elif task_has_orders "$name" || [ -e "$(task_dir)/$name.unstaged" ]; then
+    bxn "$name" "$(host_pause_sh)" >/dev/null 2>&1 || true
+  fi
   if [ "$creds_read" -eq 1 ] && [ -n "$creds" ]; then
     local carried
     if carried="$(bxpipe "$name" "$(host_credentials_import_sh)" "$creds" 2>/dev/null | tr -d '\r' | tail -1)" \
@@ -8026,10 +8048,19 @@ task_stage() {
   rm -f "$f"
   if [ "$rc" -eq 0 ]; then
     rm -f "$flag"
-  elif task_has_orders "$1" && [ ! -e "$flag" ]; then
-    mkdir -p "$(task_dir)" && echo 0 >"$flag"
+  elif task_has_orders "$1"; then
+    task_unstaged_mark "$1"
   fi
   return "$rc"
+}
+
+# task_unstaged_mark BOX — its box does not hold the orders the host does:
+# every start stages them before its crontab is live (task_cron_arm), and the
+# tick re-stages a running one. Its count of tries is kept when already set.
+task_unstaged_mark() {
+  local flag
+  flag="$(task_dir)/$1.unstaged"
+  [ -e "$flag" ] || { mkdir -p "$(task_dir)" && echo 0 >"$flag"; }
 }
 
 # task_unstaged_ticks BOX — the ticks its orders have failed to stage on (0).
@@ -8121,14 +8152,28 @@ task_grace_s() {
   printf '%s\n' "$g"
 }
 
+# task_fleet_unsettled — prints why this fleet's repository is not settled
+# (#1014, fleet_repo_gate); nothing when it is. A verb of #1013 that would
+# START a member there does not: the gate holds every start, and its own tick
+# (gated too) takes the member up once the fleet is settled (#1013 r4).
+task_fleet_unsettled() {
+  fleet_repo_problem "$CONFIG_DIR" "$FLEET_CONF" 2>/dev/null || true
+}
+
 # task_box_up BOX — the member's box running, starting a sleeping one once (as
 # its own wake does): the board half of an order is done as itself, in it.
+# Not on a fleet whose repository is not settled: nothing changed, said.
 task_box_up() {
-  local b="$1" st
+  local b="$1" st problem
   st="$(box_state "$b")"
   case "$st" in
     running) return 0 ;;
     stopped)
+      problem="$(task_fleet_unsettled)"
+      if [ -n "$problem" ]; then
+        echo "  $b: asleep, and not started while this fleet's repository is not settled ($problem) — nothing changed"
+        return 1
+      fi
       echo "  $b: asleep — starting it, to carry the order out as itself"
       member_bring_up "$b" || return 1
       [ "$(box_state "$b")" = running ] || { echo "  $b: it did not start — nothing changed"; return 1; } ;;
@@ -8241,6 +8286,9 @@ task_order_progress() {
     if [ "$ORDER_DEADLINE" -eq 0 ] || [ "$now" -lt "$ORDER_DEADLINE" ]; then
       [ "$ORDER_DEADLINE" -eq 0 ] || by=", by $(date -u -d "@$ORDER_DEADLINE" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || echo "$ORDER_DEADLINE") at the latest — then the run is ended and its work saved"
       echo "  $name: $(task_verb_ing "$ORDER_VERB") $ORDER_REF — the run it is in ends first ($pstate)$by"
+      # Its box answered and the order waits as it should: a step done, so
+      # only failures in a row count toward Needs you.
+      [ "$dry" -eq 1 ] || task_order_fails_reset "$name"
       return 2
     fi
     if [ "$dry" -eq 1 ]; then
@@ -8253,6 +8301,7 @@ task_order_progress() {
       task_order_attempt_failed "$name" "the hard stop FAILED: $(printf '%s' "$out" | tr -d '\r' | tail -1)"
       return 1
     fi
+    task_order_fails_reset "$name"
   fi
   if [ "$dry" -eq 1 ]; then
     echo "  $name: would finish the $ORDER_VERB of $ORDER_REF"
@@ -8370,6 +8419,9 @@ task_order_cmd() {
   else
     deadline=$(( $(date +%s) + $(task_grace_s) ))
   fi
+  # An unpark of it whose board half is still owed is superseded (#1013 r4):
+  # run later, it would strip the `set-aside` this park or cancel relies on.
+  task_list_drop "$b" unboard "$ref" || die "could not drop the unpark of $ref still owed — nothing changed"
   task_order_set "$b" "$verb" "$ref" "$deadline" || die "could not write $b's task order"
   if [ "$verb" = park ]; then task_list_add "$b" parked "$ref" || die "could not record $ref as parked"; fi
   task_list_drop "$b" next "$ref" || true
@@ -8458,6 +8510,14 @@ cmd_unpark() {
     return 0
   fi
   st="$(box_state "$b")"
+  # Not started, nor woken, on a fleet whose repository is not settled
+  # (#1013 r4, fleet_repo_gate): recorded on the host, it waits for the gate.
+  local problem; problem="$(task_fleet_unsettled)"
+  if [ -n "$problem" ]; then
+    [ "$st" != running ] || task_stage "$b" || echo "  $b: its task orders could not be staged now — its next wake stages them"
+    echo "  $b: unparked $ref — its next work, recorded on the host; not $([ "$st" = running ] && echo woken || echo started) while this fleet's repository is not settled ($problem) — the host tick takes it up once it is"
+    return 0
+  fi
   if [ "$st" = stopped ]; then member_bring_up "$b" >/dev/null || true; st="$(box_state "$b")"; fi
   if [ "$st" != running ]; then
     echo "  $b: unparked $ref — its next work; its box is $st, so it is taken up on its next wake"
@@ -8483,6 +8543,10 @@ cmd_finish() {
   claims_hold_set "$b" || die "could not write $b's hold"
   if [ "$(box_state "$b")" = running ]; then
     task_stage "$b" || echo "  $b: its hold could not be staged now — its next wake stages it, before any claim"
+  else
+    # Down (or asleep): its disk holds the old orders. Marked, so whatever
+    # starts it stages the hold before its crontab is live (#1013 r4).
+    task_unstaged_mark "$b"
   fi
   echo "  $b: no new claims — it stays on duty, finishes what it holds and claims nothing new; 'crew start $b' lifts it"
 }
@@ -10265,12 +10329,16 @@ fleet_repo_hold_lift() { # [all]
         if [ "$held" -eq 1 ]; then
           intent_clear "$name" || continue
           lifted="$lifted $name"
-          if task_cron_arm "$name" >/dev/null; then
+          local arc=0
+          task_cron_arm "$name" >/dev/null || arc=$?
+          if [ "$arc" -eq 0 ]; then
             if task_order_holds "$name"; then
               echo "  $name: re-staged; its crontab stays paused while the $ORDER_VERB of $ORDER_REF is under way (#1013)"
             else
               echo "  $name: re-staged, and its crontab is live again"
             fi
+          elif [ "$arc" -eq 1 ]; then
+            echo "  $name: re-staged, on duty again; its task orders could not be staged, so its crontab stays paused — the host tick stages them and makes it live (#1013)"
           else
             echo "  $name: on duty again, but its crontab could not be made live — crew start $name"
           fi

@@ -166,6 +166,9 @@ task_order_failed() {
   printf '%s\n' "$n" >"$(task_dir)/$1.fails" 2>/dev/null || true
   printf '%s\n' "$n"
 }
+# task_order_fails_reset BOX — a step of the order went as it should (#1013
+# r4): only failures in a row reach the cap.
+task_order_fails_reset() { rm -f "$(task_dir)/$1.fails"; }
 # task_order_max_fails — the failures after which an order is the operator's.
 task_order_max_fails() {
   local m="${TASK_ORDER_MAX_FAILS:-3}"
@@ -210,8 +213,6 @@ task_next_prune() {
   return 0
 }
 
-# task_forget BOX — every task record of BOX, and its hold: an unhire hands
-# its claims back and a removal forgets the member.
 # task_unboard_add BOX REF TS ACTOR — an unpark's board half owed (#1013 round
 # 3): its comment, then the `set-aside` label off, as the member, in its box.
 # Recorded so it is retried until it lands, its failures counted on the line.
@@ -243,6 +244,8 @@ task_unboard_failed() {
   printf '%s\n' "$n"
 }
 
+# task_forget BOX — every task record of BOX, and its hold: an unhire hands
+# its claims back and a removal forgets the member.
 task_forget() {
   rm -f "$(task_dir)/$1".parked "$(task_dir)/$1".next "$(task_dir)/$1".order "$(task_dir)/$1".fails \
     "$(task_dir)/$1".cancelled "$(task_dir)/$1".unstaged "$(task_dir)/$1".checked "$(task_dir)/$1".unboard

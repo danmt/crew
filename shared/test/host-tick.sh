@@ -346,7 +346,7 @@ case "$cmd" in
       # The live ledger read a running box answers (#763 round 4).
       *'.seen-'*) echo "ledger $name" >>"$HT_STATE/calls"; cat "$HT_STATE/$name.ledger" 2>/dev/null ;;
       # The busy probe the stop path makes: `<box>.lock` names a held lock.
-      *'flock -n "$lock" true'*) echo "probe $name" >>"$HT_STATE/calls"; if [ -s "$HT_STATE/$name.lock" ]; then echo "busy $(cat "$HT_STATE/$name.lock")"; else echo "idle 0"; fi ;;
+      *'flock -n "$lock" true'*) echo "probe $name" >>"$HT_STATE/calls"; [ ! -e "$HT_STATE/$name.probe-mute" ] || exit 0; if [ -s "$HT_STATE/$name.lock" ]; then echo "busy $(cat "$HT_STATE/$name.lock")"; else echo "idle 0"; fi ;;
       *'CREW-FLOOR-PAUSED'*)
         echo "crontab $name" >>"$HT_STATE/calls"
         # Which way, for the tests that need it (#1013): its own log line.
@@ -955,6 +955,122 @@ printf '\nexport TASK_ORDER_MAX_FAILS="5"\n' >>"$CONF/fleet.conf"
 # shellcheck disable=SC2034  # read by the evaluated tick_conf_value
 t r3-export-settings-are-read 5 "$( (CONFIG_DIR="$CONF"; CREW_ROOT="$ROOT"; eval "$(sed -n '/^tick_conf_value() {/,/^}/p' "$ROOT/cli/crew")"; tick_conf_value TASK_ORDER_MAX_FAILS) )"
 cp "$STATE/fleet.conf.r3" "$CONF/fleet.conf"
+# --- review round 4 (#1013) -------------------------------------------------
+# L2: the guards, each a function of a tree, so an evasion can be shown to
+# red it. What runs a member: the CLI, the host libraries, the box's scripts,
+# the installer and the floor's server (the drill arms and disarms its own
+# rehearsal boxes by hand, and is not a path a member's crontab takes).
+r4_shipped() { printf '%s\n' "$1/cli" "$1/shared/lib" "$1/shared/bin" "$1/shared/install.sh" "$1/fleet-floor/server"; }
+# The raw resume outside cli/crew (whose one caller the r3 test pins): its
+# definition alone, in pause.sh.
+r4_raw_resume_mentions() { # ROOT
+  # shellcheck disable=SC2046  # the list is paths without spaces
+  grep -rn '_host_resume_raw_sh' $(r4_shipped "$1") 2>/dev/null | grep -v "^$1/cli/crew:" \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' | sed -E "s|^$1/||; s|:[0-9]+:|:|"
+}
+# Every crontab written from what ships, by file: the install's arm, and
+# pause.sh's pause and resume. Any other — a raw
+# un-comment of the paused line, piped into `crontab -` — reds.
+r4_crontab_writes() { # ROOT
+  # shellcheck disable=SC2046
+  grep -rnE 'crontab[[:space:]]+(-([^[:alpha:]]|$)|["$~/])' $(r4_shipped "$1") 2>/dev/null \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' | sed -E "s|^$1/||; s|:.*||" | sort | uniq -c | awk '{ printf "%s:%s ", $2, $1 }'
+}
+# --arm-cron outside the installer: hire_box's install (which arms through
+# task_cron_arm after it) and the upgrade's (which keeps the armed state it read).
+r4_arm_cron_sites() { # ROOT
+  # shellcheck disable=SC2046
+  grep -rn -- '--arm-cron' $(r4_shipped "$1") 2>/dev/null | grep -v "^$1/shared/install.sh:" \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' | sed -E "s|^$1/||; s|:.*||" | sort | uniq -c | awk '{ printf "%s:%s ", $2, $1 }'
+}
+t r4-the-raw-resume-is-only-defined "shared/lib/host/pause.sh:_host_resume_raw_sh() {" "$(r4_raw_resume_mentions "$ROOT")"
+t r4-no-other-crontab-write "shared/install.sh:1 shared/lib/host/pause.sh:2 " "$(r4_crontab_writes "$ROOT")"
+t r4-no-other-arm-cron "cli/crew:2 " "$(r4_arm_cron_sites "$ROOT")"
+t r4-a-hire-arms-through-the-one-resume 1 "$(sed -n '/^hire_box() {/,/^}/p' "$ROOT/cli/crew" | awk '/--arm-cron/ && !a { a = NR } /task_cron_arm/ && a { r = 1 } END { print r + 0 }')"
+# The evasions the review named, each in a copy of the tree, red their guard.
+r4ev="$TMP/r4ev"; mkdir -p "$r4ev/shared/lib/host" "$r4ev/cli"
+cp "$ROOT/shared/lib/host/pause.sh" "$r4ev/shared/lib/host/"; : >"$r4ev/cli/crew"
+printf 'host_resume_again() { _host_resume_raw_sh; }\n' >>"$r4ev/shared/lib/host/pause.sh"
+t r4-a-second-raw-resume-in-pause-sh-reds 0 "$([ "$(r4_raw_resume_mentions "$r4ev")" = "shared/lib/host/pause.sh:_host_resume_raw_sh() {" ] && echo 1 || echo 0)"
+cp "$ROOT/shared/lib/host/pause.sh" "$r4ev/shared/lib/host/"
+# shellcheck disable=SC2016  # the evasion's own text
+printf '%s\n' 'bxn "$b" '"'"'crontab -l | sed "s|^#CREW-FLOOR-PAUSED ||" | crontab -'"'" >"$r4ev/cli/crew"
+t r4-a-raw-uncomment-reds 0 "$([ "$(r4_crontab_writes "$r4ev")" = "shared/lib/host/pause.sh:2 " ] && echo 1 || echo 0)"
+# shellcheck disable=SC2016  # the evasion's own text
+printf 'install_staged_engine "$b" "--arm-cron"\n' >"$r4ev/cli/crew"
+t r4-a-new-arm-cron-reds "cli/crew:1 " "$(r4_arm_cron_sites "$r4ev")"
+rm -rf "$r4ev"
+rm -rf "$CONF/store/tasks" "$CONF/store/hold"; mkdir -p "$CONF/store/tasks"
+rm -f "$STATE/alpha.lock" "$STATE/alpha.order-rc" "$STATE/alpha.order-out" "$STATE/alpha.putfail" "$STATE/alpha.stoprun-rc"
+echo running >"$STATE/alpha.state"; printf 'o/r#50\n' >"$STATE/alpha.claims"
+# M-B (probe P1): a park of a claim whose unpark's board half is still owed
+# drops that half — run later, it would strip the `set-aside` the park put on.
+printf 'o/r#50 2026-10-23T12:00:00Z op\n' >"$CONF/store/tasks/alpha.parked"; echo 1 >"$STATE/alpha.order-rc"
+capture unpark alpha o/r#50
+t r4-p1-the-unpark-is-owed 1 "$(grep -c '^o/r#50 ' "$CONF/store/tasks/alpha.unboard" 2>/dev/null)"
+rm -f "$STATE/alpha.order-rc"; : >"$STATE/calls"
+capture park alpha o/r#50
+t r4-p1-the-park-is-done 1 "$(grep -c 'alpha: o/r#50: done park' <<<"$OUT")"
+t r4-p1-the-owed-unpark-is-dropped no "$([ -s "$CONF/store/tasks/alpha.unboard" ] && echo yes || echo no)"
+capture tick
+t r4-p1-the-tick-unparks-nothing 0 "$(grep -c '^order alpha unpark' "$STATE/calls")"
+t r4-p1-it-stays-parked 1 "$(grep -c '^o/r#50 ' "$CONF/store/tasks/alpha.parked")"
+# ...and a cancel the same.
+rm -rf "$CONF/store/tasks"; mkdir -p "$CONF/store/tasks"
+printf 'o/r#50 2026-10-23T12:00:00Z op\n' >"$CONF/store/tasks/alpha.parked"; echo 1 >"$STATE/alpha.order-rc"
+capture unpark alpha o/r#50
+rm -f "$STATE/alpha.order-rc"; : >"$STATE/calls"
+capture cancel alpha o/r#50
+t r4-a-cancel-drops-the-owed-unpark-too no "$([ -s "$CONF/store/tasks/alpha.unboard" ] && echo yes || echo no)"
+# L1: an unreadable lock probe is a failed attempt, counted; a step that goes
+# as it should (the box answers, the order waits) starts the count again.
+rm -rf "$CONF/store/tasks"; mkdir -p "$CONF/store/tasks"
+printf 'park o/r#50 2026-10-23T12:00:00Z op 0\n' >"$CONF/store/tasks/alpha.order"
+: >"$STATE/alpha.probe-mute"
+capture tick
+t r4-an-unreadable-probe-is-counted 1 "$(cat "$CONF/store/tasks/alpha.fails" 2>/dev/null)"
+t r4-and-said 1 "$(grep -c 'alpha: the park of o/r#50: its box could not say whether a run holds its lock (1 of 3)' <<<"$OUT")"
+capture tick
+t r4-twice-in-a-row-is-two 2 "$(cat "$CONF/store/tasks/alpha.fails" 2>/dev/null)"
+rm -f "$STATE/alpha.probe-mute"; printf 'held 40\n' >"$STATE/alpha.lock"
+capture tick
+t r4-a-step-that-goes-well-starts-again no "$([ -e "$CONF/store/tasks/alpha.fails" ] && echo yes || echo no)"
+rm -f "$CONF/store/tasks/alpha.order"; : >"$STATE/alpha.lock"
+# M-A (c): finish on a box that is down marks its orders unstaged — any start
+# stages the hold before its crontab is live.
+rm -rf "$CONF/store/tasks" "$CONF/store/hold"; mkdir -p "$CONF/store/tasks"
+echo stopped >"$STATE/alpha.state"; : >"$STATE/calls"
+capture finish alpha
+t r4-finish-on-a-stopped-box-is-unstaged yes "$([ -e "$CONF/store/tasks/alpha.unstaged" ] && echo yes || echo no)"
+# `crew up` starts it (a `crew start` would lift the hold): staged on the way.
+rm -f "$STATE/alpha.task-orders"
+capture up
+t r4-up-starts-it-and-stages-the-hold "1 yes no" "$(calls 'start alpha') $([ "$(calls 'stage alpha')" -ge 1 ] && echo yes || echo no) $([ -e "$CONF/store/tasks/alpha.unstaged" ] && echo yes || echo no)"
+t r4-the-hold-is-in-the-box 1 "$(grep -c '^hold no-new-claims' "$STATE/alpha.task-orders" 2>/dev/null)"
+t r4-staged-before-its-crontab-is-live yes "$(awk '/^start alpha/ { a = NR } /^stage alpha/ && a && !s { s = NR } /^cron-resume alpha/ && s && !r { r = NR } END { print (a && s && r && s < r) ? "yes" : "a=" a " s=" s " r=" r }' "$STATE/calls")"
+rm -rf "$CONF/store/hold"
+# M-C: on a fleet whose repository is not settled, park, cancel and unpark
+# start no box — the gate holds every start; an unpark is recorded on the host.
+rm -rf "$CONF/store/tasks"; mkdir -p "$CONF/store/tasks"
+printf 'x/one\ny/two\n' >"$CONF/repos.txt"
+echo stopped >"$STATE/alpha.state"; : >"$STATE/calls"
+capture park alpha o/r#50
+t r4-unsettled-park-starts-nothing "1 0" "$([ "$RC" -ne 0 ] && echo 1 || echo 0) $(calls 'start alpha')"
+t r4-unsettled-park-says-why 1 "$(grep -c "alpha: asleep, and not started while this fleet's repository is not settled" <<<"$OUT")"
+t r4-unsettled-park-records-nothing no "$([ -e "$CONF/store/tasks/alpha.order" ] && echo yes || echo no)"
+capture cancel alpha o/r#50
+t r4-unsettled-cancel-starts-nothing 0 "$(calls 'start alpha')"
+printf 'o/r#50 2026-10-23T12:00:00Z op\n' >"$CONF/store/tasks/alpha.parked"
+capture unpark alpha o/r#50
+t r4-unsettled-unpark-starts-nothing "0 0" "$RC $(calls 'start alpha')"
+t r4-unsettled-unpark-is-recorded "1 1" "$(grep -c '^o/r#50 ' "$CONF/store/tasks/alpha.next") $(grep -c '^o/r#50 ' "$CONF/store/tasks/alpha.unboard")"
+t r4-unsettled-unpark-says-it-waits 1 "$(grep -c "alpha: unparked o/r#50 — its next work, recorded on the host; not started while this fleet's repository is not settled" <<<"$OUT")"
+# A running member is not woken for it either: the board half waits too.
+echo running >"$STATE/alpha.state"; rm -rf "$CONF/store/tasks"; mkdir -p "$CONF/store/tasks"; : >"$STATE/calls"
+printf 'o/r#50 2026-10-23T12:00:00Z op\n' >"$CONF/store/tasks/alpha.parked"
+capture unpark alpha o/r#50
+t r4-unsettled-running-not-woken "0 0" "$(grep -c '^wake alpha' "$STATE/calls") $(grep -c '^order alpha unpark' "$STATE/calls")"
+rm -f "$CONF/repos.txt"; rm -rf "$CONF/store/tasks"
 rm -rf "$CONF/store/tasks" "$CONF/store/hold" "$CONF/store/intent"/* "$STATE/alpha.claims" "$STATE/alpha.lock" "$STATE/alpha.unparked-done"
 echo stopped >"$STATE/alpha.state"
 ht_board 'I 13 2026-10-23T13:00:00Z ready -' '' ''
