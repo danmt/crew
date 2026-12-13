@@ -1163,6 +1163,28 @@ hold's own sentence. A member paused before #898 (the old
 hire-all` leave every held member alone. `crew tick --dry-run` prints every
 decision and changes nothing.
 
+### A member's task: park, unpark, cancel, finish (#1013)
+
+These act on **one claim** and leave the member on duty. A claim is still an
+issue labelled `claimed` and assigned to the member; what is parked, next and
+under way is kept on the host, `<config>/store/tasks/<box>.{parked,next,order}`,
+and staged whole into the box as `~/duty/task-orders.txt`.
+
+| verb | what happens |
+| --- | --- |
+| `crew park <box> [<owner/repo>#<n>] [--force]` | The current claim is set aside. The run it is in ends at its next safe point — the end of the run, as a graceful stop's does — or, past `TASK_ORDER_GRACE_S` (900 s; `--force`: now), by a hard stop. Then, in the box as the member: leftover work goes to a `wip/<branch>` ref through the secrets gate, the PR goes back to draft, the issue gets the `parked` label (where the repository defines it) and one comment. It stays claimed and reserved to the member, which takes other work on its next tick. Any number of claims may be parked; none expires. |
+| `crew unpark <box> [<owner/repo>#<n>]` | The parked claim becomes the member's next work: the box is woken and resumes it from its handoff note. |
+| `crew cancel <box> [<owner/repo>#<n>] [--force]` | The current claim (or a parked one, named) is handed back: its run ends as a park's does, its work is saved the same way, the handoff note goes on the issue, the PR is returned to draft and left open for whoever continues it (the member never resumes it; the engine closes no PR), and the issue goes back to `ready`, unassigned. The member stays on duty and claims something else. |
+| `crew finish <box>` | No new claims ("off the job"): the box stays up, its current task finishes, and nothing new is claimed; the work it holds still wakes it. `crew start <box>` lifts it. |
+
+While a park or cancel is under way the member's crontab is paused, as a
+graceful stop pauses it, and the host tick wakes it for nothing else; the tick
+finishes the order. A parked PR is out of the build slot, rounds, red checks,
+rebases and the CI gate's hold, so nothing reads it as stuck; Needs you names
+a claim parked for more than 3 days, with Unpark and Cancel. The floor's
+`/api/command` takes `park`, `unpark`, `cancel` (with an optional `ref` and
+`force`) and `finish`.
+
 ## The disk guard (#993)
 
 A stopped box keeps its whole disk, and a full btrfs pool takes every box on

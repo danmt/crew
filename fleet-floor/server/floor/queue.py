@@ -23,11 +23,15 @@ sentinel finding is acknowledged as Dismiss does. A fourth source, `world`,
 is a stopped training queue (floor/world.py): Retry or Remove. A fifth, `ask`
 (#1016, floor/ask.py), is a judgment role's open question with its options:
 Answer, with an option or the operator's own words (`answer`). Asks sit
-beside the approve/reject items; none of those becomes one.
+beside the approve/reject items; none of those becomes one. A sixth,
+`parked` (#1013), is a claim a member has kept parked for more than
+PARKED_DAYS: a park has no expiry, so the operator is asked instead — Unpark
+or Cancel, the CLI's own verbs through /api/command.
 Every read and write goes through the CLI or the engine's App, as the rest of
 the floor does; nothing here decides anything.
 """
 
+import calendar
 import json
 import os
 import subprocess
@@ -230,6 +234,54 @@ def retry_service(actor, role="mechanic"):
     return 200, {"ok": True, "message": out, "by": actor}
 
 
+PARKED_DAYS = 3
+
+
+def parked_items(now=None, fleets=None):
+    """Needs you's parked claims (#1013): each claim a member has kept parked
+    longer than PARKED_DAYS, read from every fleet's
+    `store/tasks/<box>.parked` (`<repo>#<n> <ts> <actor>`, written by the CLI,
+    shared/lib/host/tasks.sh). Nothing expires a park: it stays reserved to
+    its member, and is named here until the operator unparks or cancels it."""
+    now = time.time() if now is None else now
+    out = []
+    for fid, d in (list_fleets() if fleets is None else fleets):
+        tdir = os.path.join(d, "store", "tasks")
+        try:
+            names = sorted(os.listdir(tdir))
+        except OSError:
+            continue
+        for fn in names:
+            if not fn.endswith(".parked"):
+                continue
+            box = fn[:-len(".parked")]
+            try:
+                with open(os.path.join(tdir, fn), encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                w = line.split()
+                if len(w) < 2 or "#" not in w[0]:
+                    continue
+                ref, ts = w[0], w[1]
+                try:
+                    at = calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
+                except ValueError:
+                    continue
+                days = int((now - at) // 86400)
+                if now - at <= PARKED_DAYS * 86400:
+                    continue
+                repo, num = ref.rsplit("#", 1)
+                out.append({"source": "parked", "kind": "parked", "ref": "%s:%s" % (box, ref), "repo": repo,
+                            "fleet": fid, "box": box, "claim": ref,
+                            "title": "%s has kept %s parked for %d days — unpark it (crew unpark %s %s) "
+                                     "or hand it back (crew cancel %s %s)" % (box, ref, days, box, ref, box, ref),
+                            "url": "https://github.com/%s/issues/%s" % (repo, num), "at": ts,
+                            "actions": ["unpark", "cancel"]})
+    return out
+
+
 def snapshot():
     items, errors = [], []
     pl = host_planner.snapshot()
@@ -268,6 +320,10 @@ def snapshot():
     except (Exception, SystemExit) as e:                    # noqa: BLE001
         # SystemExit: a fleet's store newer than this crew (store.connect).
         errors.append("ask: %s: %s" % (type(e).__name__, e))
+    try:
+        items.extend(parked_items())
+    except Exception as e:                                  # noqa: BLE001
+        errors.append("parked: %s" % e)
     try:
         from floor import world
         items.extend(world.needs_items())

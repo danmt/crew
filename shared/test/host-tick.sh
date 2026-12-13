@@ -283,10 +283,23 @@ case "$cmd" in
     esac ;;
   exec)
     name="$1"; script="${*: -1}"
-    case "$script" in *'---CREDENTIALS_SH---'*|*'---CREDENTIALS_REMOVE_SH---'*|*'---RELEASE_CLAIMS_SH---'*) ;; *) cat >/dev/null ;; esac
+    case "$script" in *'---CREDENTIALS_SH---'*|*'---CREDENTIALS_REMOVE_SH---'*|*'---RELEASE_CLAIMS_SH---'*|*'duty/task-orders.txt'*) ;; *) cat >/dev/null ;; esac
     [ "$(state_of "$name")" = running ] || { echo "Error: instance is not running" >&2; exit 1; }
     case "$script" in
       true) exit 0 ;;
+      # The task orders (#1013): the staged file is kept, the member's claims
+      # answered from <box>.claims, each order recorded with its arguments
+      # and answered with <box>.order-rc; a hard stop frees the lock.
+      *'duty/task-orders.txt'*) cat >"$HT_STATE/$name.task-orders"; exit 0 ;;
+      *'task-order.sh claims'*)
+        echo "claims $name" >>"$HT_STATE/calls"
+        [ ! -e "$HT_STATE/$name.claims-rc" ] || exit "$(cat "$HT_STATE/$name.claims-rc")"
+        cat "$HT_STATE/$name.claims" 2>/dev/null; exit 0 ;;
+      *'task-order.sh stop-run'*) echo "stoprun $name" >>"$HT_STATE/calls"; : >"$HT_STATE/$name.lock"; echo "run ended (hard stop)" ;;
+      *'task-order.sh '*)
+        args="${script#*task-order.sh }"; echo "order $name $args" >>"$HT_STATE/calls"
+        set -- $args; echo "  $2#$3: done $1"
+        exit "$(cat "$HT_STATE/$name.order-rc" 2>/dev/null || echo 0)" ;;
       # A login removed (#898): the service arrives as stdin.
       *'---CREDENTIALS_REMOVE_SH---'*)
         IFS= read -r svc; echo "logout $name $svc" >>"$HT_STATE/calls"; echo "$svc: removed — the box has no login" ;;
@@ -563,6 +576,129 @@ capture start alpha
 t start-applies-an-owed-logout-first 1 "$(calls 'logout alpha gh')"
 t start-marks-the-owed-logout-applied applied "$(cut -d' ' -f2 "$CONF/store/logout/alpha.gh")"
 rm -f "$CONF/store/logout"/alpha.* "$CONF/store/intent"/*
+echo stopped >"$STATE/alpha.state"
+ht_board 'I 13 2026-10-23T13:00:00Z ready -' '' ''
+
+# (4b) a member's task (#1013): park, unpark, cancel, finish — the member on duty.
+rm -f "$CONF/store/intent"/* "$STATE/alpha.lock" "$STATE/alpha.order-rc" "$STATE/alpha.claims-rc"
+echo running >"$STATE/alpha.state"; : >"$STATE/calls"
+printf 'o/r#12\n' >"$STATE/alpha.claims"
+CREW_ACTOR=op capture park alpha
+t park-exits-0 0 "$RC"
+t park-reads-the-members-claims-in-its-box 1 "$(calls 'claims alpha')"
+t park-an-idle-member-finishes-at-once "order alpha park o/r 12 op alpha" "$(grep '^order alpha' "$STATE/calls")"
+t park-records-the-claim-parked "o/r#12 op" "$(cut -d' ' -f1,3 "$CONF/store/tasks/alpha.parked")"
+t park-leaves-no-order-standing no "$([ -e "$CONF/store/tasks/alpha.order" ] && echo yes || echo no)"
+t park-stages-the-parked-claim 1 "$(grep -cx 'parked o/r#12' "$STATE/alpha.task-orders")"
+t park-pauses-then-rearms-the-crontab 2 "$(calls 'crontab alpha')"
+t park-says-the-member-takes-other-work 1 "$(grep -c "alpha: parked o/r#12 — set aside, still its own; it takes other work on its next tick" <<<"$OUT")"
+t park-keeps-the-member-on-duty no "$([ -e "$CONF/store/intent/alpha" ] && echo yes || echo no)"
+capture park alpha o/r#12
+t park-a-parked-claim-is-a-no-op 1 "$(grep -c 'alpha: o/r#12 is parked already' <<<"$OUT")"
+# A new claim beside the parked one is the current one; a busy run is let end.
+printf 'o/r#12\no/r#14\n' >"$STATE/alpha.claims"; printf '40\n' >"$STATE/alpha.lock"; : >"$STATE/calls"
+capture park alpha
+t park-a-busy-member-exits-0 0 "$RC"
+t park-takes-the-claim-not-parked "park o/r#14" "$(cut -d' ' -f1,2 "$CONF/store/tasks/alpha.order")"
+t park-a-busy-member-waits-for-its-run 1 "$(grep -c 'alpha: parking o/r#14 — the run it is in ends first (busy), by .* at the latest' <<<"$OUT")"
+t park-a-busy-member-is-not-finished-yet 0 "$(calls 'order alpha')"
+t park-under-way-is-staged-parked "parked o/r#12|parked o/r#14" "$(grep '^parked' "$STATE/alpha.task-orders" | paste -sd'|' -)"
+capture park alpha
+t park-a-second-order-is-refused 1 "$RC"
+t park-a-second-order-names-the-first 1 "$(grep -c 'a park of o/r#14 is already under way' <<<"$OUT")"
+: >"$STATE/calls"
+capture tick
+t tick-an-order-under-way-is-said 1 "$(grep -c 'alpha: parking o/r#14 — the run it is in ends first' <<<"$OUT")"
+t tick-an-order-under-way-wakes-nothing-else 0 "$(calls 'wake alpha')"
+t tick-an-order-under-way-is-not-ended-before-its-deadline 0 "$(calls 'stoprun alpha')"
+# Past its deadline the run is ended (the hard stop), and the order finished.
+read -r v r ts a _ <"$CONF/store/tasks/alpha.order"; printf '%s %s %s %s 1\n' "$v" "$r" "$ts" "$a" >"$CONF/store/tasks/alpha.order"
+: >"$STATE/calls"
+capture tick
+t tick-past-the-deadline-is-a-hard-stop-then-the-finish "stoprun alpha|order alpha park o/r 14" "$(grep -E '^(stoprun|order) alpha' "$STATE/calls" | cut -d' ' -f1-5 | paste -sd'|' -)"
+t tick-the-hard-stop-is-said 1 "$(grep -c 'alpha: the park of o/r#14 is past its deadline — ending the run it is in (a hard stop); its work is saved' <<<"$OUT")"
+t tick-two-claims-parked "o/r#12 o/r#14" "$(cut -d' ' -f1 "$CONF/store/tasks/alpha.parked" | paste -sd' ' -)"
+# With every claim parked there is no current one to cancel or park.
+: >"$STATE/calls"
+capture cancel alpha
+t cancel-with-no-current-claim-is-refused 1 "$RC"
+t cancel-names-the-parked-ones 1 "$(grep -c 'alpha holds no current claim to cancel — its parked claims: o/r#12 o/r#14' <<<"$OUT")"
+# Two current claims: the operator names one.
+printf 'o/r#12\no/r#14\no/r#20\no/r#21\n' >"$STATE/alpha.claims"
+capture park alpha
+t park-two-current-claims-asks-which 1 "$(grep -c 'alpha holds 2 claims: o/r#20 o/r#21 — name the one' <<<"$OUT")"
+capture park alpha o/r#99
+t park-a-claim-not-its-own-is-refused 1 "$(grep -c 'o/r#99 is not alpha.s claim' <<<"$OUT")"
+capture park alpha nonsense
+t park-a-malformed-claim-is-a-usage-error 2 "$RC"
+# Cancelling a PARKED claim ends no run: it has no deadline, and waits for one.
+printf 'o/r#12\no/r#14\n' >"$STATE/alpha.claims"; printf '40\n' >"$STATE/alpha.lock"; : >"$STATE/calls"
+capture cancel alpha o/r#12 --force
+t cancel-a-parked-claim-never-hard-stops "cancel o/r#12 0" "$(cut -d' ' -f1,2,5 "$CONF/store/tasks/alpha.order")"
+: >"$STATE/alpha.lock"
+capture tick
+t tick-finishes-the-cancel-once-idle "order alpha cancel o/r 12" "$(grep '^order alpha' "$STATE/calls" | cut -d' ' -f1-5)"
+t cancel-drops-the-claim-from-the-parked "o/r#14" "$(cut -d' ' -f1 "$CONF/store/tasks/alpha.parked" | paste -sd' ' -)"
+# A board step that fails leaves the order standing; the tick tries again.
+printf 'o/r#14\no/r#30\n' >"$STATE/alpha.claims"; printf '1\n' >"$STATE/alpha.order-rc"; : >"$STATE/calls"
+capture cancel alpha
+t cancel-a-failed-finish-exits-1 1 "$RC"
+t cancel-a-failed-finish-is-said 1 "$(grep -c 'alpha: the cancel of o/r#30 did not finish — the host tick tries again' <<<"$OUT")"
+t cancel-a-failed-finish-keeps-the-order "cancel o/r#30" "$(cut -d' ' -f1,2 "$CONF/store/tasks/alpha.order")"
+t cancel-under-way-is-staged-parked 1 "$(grep -cx 'parked o/r#30' "$STATE/alpha.task-orders")"
+rm -f "$STATE/alpha.order-rc"; : >"$STATE/calls"
+capture tick
+t tick-retries-a-failed-finish 1 "$(calls 'order alpha cancel o/r 30')"
+t tick-a-finished-cancel-is-said 1 "$(grep -c 'alpha: cancelled o/r#30 — handed back to the board; it stays on duty' <<<"$OUT")"
+# Unpark: the next work, staged, said on the board, woken for.
+: >"$STATE/calls"
+capture unpark alpha
+t unpark-exits-0 0 "$RC"
+t unpark-takes-the-one-parked "o/r#14" "$(cut -d' ' -f1 "$CONF/store/tasks/alpha.next")"
+t unpark-empties-the-parked no "$([ -e "$CONF/store/tasks/alpha.parked" ] && echo yes || echo no)"
+t unpark-stages-the-next-work 1 "$(grep -c '^next o/r#14 ' "$STATE/alpha.task-orders")"
+t unpark-tells-the-board 1 "$(calls 'order alpha unpark o/r 14')"
+t unpark-wakes-the-member-for-it 1 "$(calls 'wake alpha unpark#o/r#14')"
+capture unpark alpha
+t unpark-with-nothing-parked-is-refused 1 "$RC"
+# Parking it again drops the unpark.
+printf 'o/r#14\n' >"$STATE/alpha.claims"
+capture park alpha
+t park-again-drops-the-next no "$([ -e "$CONF/store/tasks/alpha.next" ] && echo yes || echo no)"
+# An engine that predates park: nothing stays changed.
+printf 'o/r#14\no/r#40\n' >"$STATE/alpha.claims"; printf '127\n' >"$STATE/alpha.order-rc"
+capture park alpha
+t park-an-old-engine-is-rolled-back "o/r#14" "$(cut -d' ' -f1 "$CONF/store/tasks/alpha.parked" | paste -sd' ' -)"
+t park-an-old-engine-says-upgrade 1 "$(grep -c 'crew upgrade alpha' <<<"$OUT")"
+t park-an-old-engine-leaves-no-order no "$([ -e "$CONF/store/tasks/alpha.order" ] && echo yes || echo no)"
+rm -f "$STATE/alpha.order-rc"
+# A held member's task is not ordered: lift the hold first.
+printf 'stopped 2026-10-23T12:00:00Z op\n' >"$CONF/store/intent/alpha"
+capture cancel alpha
+t cancel-a-held-member-is-refused 1 "$RC"
+t cancel-a-held-member-names-start 1 "$(grep -c "crew start alpha" <<<"$OUT")"
+rm -f "$CONF/store/intent/alpha"
+# finish: no new claims — staged, a ready issue is no wake, start lifts it.
+capture finish alpha
+t finish-exits-0 0 "$RC"
+t finish-records-the-hold no-new-claims "$(cut -d' ' -f1 "$CONF/store/hold/alpha")"
+t finish-stages-the-hold 1 "$(grep -cx 'hold no-new-claims' "$STATE/alpha.task-orders")"
+t finish-keeps-the-member-on-duty no "$([ -e "$CONF/store/intent/alpha" ] && echo yes || echo no)"
+ht_board 'I 41 2026-10-23T18:00:00Z ready -' '' ''
+rm -f "$CONF/store/wake"/alpha.*; echo stopped >"$STATE/alpha.state"; printf '0\n' >"$STATE/alpha.idle"; : >"$STATE/calls"
+capture tick
+t tick-a-ready-issue-does-not-wake-a-finishing-member 0 "$(grep -c 'alpha: .*why=.*ready#o/r#41' <<<"$OUT")"
+rm -f "$CONF/store/hold/alpha"
+rm -f "$CONF/store/wake"/alpha.*; : >"$STATE/calls"
+capture tick
+t tick-without-the-hold-it-wakes-for-ready 1 "$(grep -c 'alpha: .*why=.*ready#o/r#41' <<<"$OUT")"
+echo running >"$STATE/alpha.state"
+capture finish alpha
+capture start alpha
+t start-lifts-no-new-claims no "$([ -e "$CONF/store/hold/alpha" ] && echo yes || echo no)"
+t start-says-it-claims-again 1 "$(grep -c 'alpha: it claims new work again' <<<"$OUT")"
+t start-restages-without-the-hold 0 "$(grep -c 'hold no-new-claims' "$STATE/alpha.task-orders")"
+rm -rf "$CONF/store/tasks" "$CONF/store/hold" "$CONF/store/intent"/* "$STATE/alpha.claims" "$STATE/alpha.lock"
 echo stopped >"$STATE/alpha.state"
 ht_board 'I 13 2026-10-23T13:00:00Z ready -' '' ''
 

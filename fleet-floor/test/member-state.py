@@ -88,6 +88,28 @@ try:
     t("Unhire with logout", ["unhire", "mm-a", "--logout"], member.argv_for("unhire", "mm-a", {"logout": True})[0])
     t("Logout names its service", ["logout", "mm-a", "agent"], member.argv_for("logout", "mm-a", {"service": "agent"})[0])
     t("...and refuses another", (None, "the service is gh, agent or tg"), member.argv_for("logout", "mm-a", {"service": "x; rm"}))
+    # #1013: the orders on one task, and the no-new-claims hold.
+    t("Park is crew park", ["park", "mm-a"], member.argv_for("park", "mm-a", {})[0])
+    t("Park names its claim", ["park", "mm-a", "o/r#5"], member.argv_for("park", "mm-a", {"ref": "o/r#5"})[0])
+    t("Cancel with force", ["cancel", "mm-a", "o/r#5", "--force"], member.argv_for("cancel", "mm-a", {"ref": "o/r#5", "force": True})[0])
+    t("Unpark never forces", ["unpark", "mm-a", "o/r#5"], member.argv_for("unpark", "mm-a", {"ref": "o/r#5", "force": True})[0])
+    t("Finish is crew finish", ["finish", "mm-a"], member.argv_for("finish", "mm-a", {})[0])
+    t("...a claim that is not owner/repo#N is refused", (None, "the claim is owner/repo#N"), member.argv_for("cancel", "mm-a", {"ref": "o/r#5; rm"}))
+    t("...an order runs under the member deadline", member.MEMBER_TIMEOUT_S, member._deadline("cancel"))
+    from floor import queue as fqueue
+    tdir = os.path.join(CONF, "store", "tasks")
+    os.makedirs(tdir, exist_ok=True)
+    with open(os.path.join(tdir, "mm-a.parked"), "w") as f:
+        f.write("o/r#5 2026-12-01T00:00:00Z op\no/r#6 2026-12-03T12:00:00Z op\nbroken\n")
+    import calendar as _cal
+    now = _cal.timegm((2026, 12, 5, 0, 0, 0))
+    items = fqueue.parked_items(now=now, fleets=[("f1", CONF)])
+    t("Needs you names a claim parked over 3 days, only it", ["mm-a:o/r#5"], [i["ref"] for i in items])
+    t("...with its days and both ways out", True, "for 4 days" in items[0]["title"] and "crew unpark mm-a o/r#5" in items[0]["title"]
+      and "crew cancel mm-a o/r#5" in items[0]["title"])
+    t("...offering Unpark and Cancel", ["unpark", "cancel"], items[0]["actions"])
+    t("...linking the issue", "https://github.com/o/r/issues/5", items[0]["url"])
+    t("...and nothing for a fleet with none parked", [], fqueue.parked_items(now=now, fleets=[("f2", os.path.join(TMP, "none"))]))
 
     # --- the state laid over a unit -------------------------------------------
     base = dict(units.unit_defaults(), box="mm-a", state="idle", note="")

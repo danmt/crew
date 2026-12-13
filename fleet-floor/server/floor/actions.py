@@ -303,7 +303,8 @@ def registry_command(action, box, body, actor):
 # What claims what (#766). A box action holds its box for its duration; a
 # fleet action holds the fleet slot, and each box only while its own call runs.
 BOX_CLAIMED = {"pause", "resume", "restart", "power-on", "power-off", "force-stop",
-               "credentials-set", "pool-assign", "pool-unassign", "unhire", "logout"}
+               "credentials-set", "pool-assign", "pool-unassign", "unhire", "logout",
+               "park", "unpark", "cancel", "finish"}
 # A message does not hold its box — concurrent messages are each their own
 # session, by design (a token per prompt file) — but it is refused while an
 # action that changes the box holds it: a prompt fired into a restart lands
@@ -578,10 +579,12 @@ def _do_command(fleet, body, actor=""):
             results.append(in_box(box, MESSAGE_SH.replace("__TOK__", token),
                                   stdin_data=operator_conf_for(box)))
 
-    elif action in ("pause", "resume", "unhire", "logout"):
+    elif action in ("pause", "resume", "unhire", "logout", "park", "unpark", "cancel", "finish"):
         # A member's lifecycle is the CLI's own verb (#898, floor/member.py):
         # Pause freezes it where it is, Resume continues it, Unhire hands its
         # claims back and stops it, Logout removes one login from its box.
+        # Park, Unpark and Cancel act on one task and Finish stops new claims,
+        # the member staying on duty (#1013).
         INFLIGHT.step(box, action, action)
         results.append(member_row(action, box, body, actor, run))
     elif action == "restart":

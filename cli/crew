@@ -66,6 +66,8 @@ source "$CREW_ROOT/shared/lib/host/pause.sh"
 source "$CREW_ROOT/shared/lib/host/intent.sh"
 # shellcheck source=shared/lib/host/claims.sh
 source "$CREW_ROOT/shared/lib/host/claims.sh"
+# shellcheck source=shared/lib/host/tasks.sh
+source "$CREW_ROOT/shared/lib/host/tasks.sh"
 # A member's box size and the host's room (#922).
 # shellcheck source=shared/lib/host/size.sh
 source "$CREW_ROOT/shared/lib/host/size.sh"
@@ -910,6 +912,10 @@ CMDS=(
   "pause^<box>^Freeze a running member exactly where it is; resume continues the same session, however long from now^cmd_pause"
   "resume^<box>^Continue a paused member's session (on a stopped member, the same as start)^cmd_resume"
   "unhire^<box> [--logout]^Take a member off duty: its claims go back to the board, its box is disarmed, stopped and kept^cmd_unhire"
+  "park^<box> [<owner/repo>#<n>] [--force]^Set a member's current task aside, still its own: its run ends, its work is saved, and it takes other work^cmd_park"
+  "unpark^<box> [<owner/repo>#<n>]^Make a parked task the member's next work^cmd_unpark"
+  "cancel^<box> [<owner/repo>#<n>] [--force]^Hand a member's current task back to ready: its run ends, its work and handoff note are kept; it stays on duty^cmd_cancel"
+  "finish^<box>^No new claims: the member stays on duty and finishes what it holds; start lifts it^cmd_finish"
   "logout^<box> gh|agent|tg^Remove a member's login from its box; it cannot work until one is set again^cmd_logout"
   "login^<box> gh|agent [<kind>]^Set a member's GitHub or agent credential from stdin: write-only, never read back^cmd_login"
   "creds^list [--json] | add gh <name> | add agent <name> <agent> [<kind>] | add tg <name> | chat [<chat-id>] | rotate <entry> | rm <entry> | assign <box> <entry>[,<entry>] | unassign <box> [<entry>] | push <box> [--entries <entry>,...]^The host credential pool: set once, assigned per member, carried to every box by the system; write-only^cmd_creds"
@@ -1993,6 +1999,8 @@ stage_fleet_definition() { # BOX
     fi
     registry_seed_discard work "$work_seed"
     registry_seed_discard notify "$notify_seed"
+    # The operator's task orders (#1013), whole, as the host holds them now.
+    task_stage "$box_name" || true
     return 0
   fi
   rm -f "$runtime_conf" "$carried_seed"
@@ -6774,6 +6782,14 @@ tick_run() { # DRY_RUN
       esac
       continue
     fi
+    # A park or cancel under way (#1013): finishing it is the tick's whole
+    # business with a running member — the run it landed in ends first, or at
+    # the deadline — so it is woken for nothing else and never stopped idle.
+    # One whose box is not running is said, and woken as any member is.
+    if task_order_get "$name"; then
+      task_order_progress "$name" "$dry" || true
+      if task_order_get "$name" && [ "$(box_state "$name")" = running ]; then continue; fi
+    fi
     login="$(store_py state --box "$name" --name .identity 2>/dev/null | head -1 | tr -d '\r')"
     reasons=""
     state="$(box_state "$name")"
@@ -6789,6 +6805,11 @@ tick_run() { # DRY_RUN
       [ "${DIGEST[$repo]}" != "$prev" ] || continue
       reasons="$reasons$(WAKE_PLANNER_HOME="$planner_home" wake_reasons "$roles" "$login" "$repo" "${ROWS[$repo]}")"$'\n'
     done
+    # No new claims (#1013): a ready issue is not this member's wake; the work
+    # it holds still is.
+    if [ -n "$(claims_hold_of "$name")" ] && [ -n "$reasons" ]; then
+      reasons="$(printf '%s' "$reasons" | grep -v '^ready#' || true)"$'\n'
+    fi
     # The planner's daily planning pass (#938), by the host's clock: due once a
     # day from PLANNER_PLAN_HOUR until a wake carries it.
     case " $roles " in *" planner "*) ! planner_plan_due "$name" || reasons="$reasons"$'plan#daily -\n' ;; esac
@@ -7653,6 +7674,9 @@ member_bring_up() { # BOX [operator]
   if [ "$op" != defer ] || ! restage_owed "$b"; then
     bxn "$b" "$(host_resume_sh)" >/dev/null 2>&1 || true
   fi
+  # A park or cancel under way keeps its crontab paused until it is finished
+  # (#1013): no run of its own may start in between.
+  ! task_order_get "$b" || bxn "$b" "$(host_pause_sh)" >/dev/null 2>&1 || true
   pool_fanout "$b" stale "start" || true
   [ "$staged" -eq 1 ] || tick_restage "$b" || true
 }
@@ -7713,7 +7737,11 @@ cmd_start() {
     off-duty) die "$b is off duty — 'crew hire $b' puts it back on duty" ;;
   esac
   intent_clear "$b"
+  # Start is the one verb back to full duty: it lifts no-new-claims too (#1013).
+  local held_claims; held_claims="$(claims_hold_of "$b")"
+  claims_hold_clear "$b"
   member_bring_up "$b" operator || { restage_owed_failed "$b" || intent_set "$b" stopped; echo "  $b: held again — it did not come up"; return 1; }
+  [ -z "$held_claims" ] || echo "  $b: it claims new work again (the no-new-claims hold is lifted)"
   echo "  $b: on duty — the host tick wakes it when its board has work"
 }
 
@@ -7870,6 +7898,272 @@ cmd_unhire() {
     return 0
   fi
   unhire_finish "$b"
+}
+
+# --- a member's task: park / unpark / cancel, and finish (#1013) ---------------
+# The lifecycle verbs above act on the whole MEMBER. These act on ONE CLAIM and
+# leave the member on duty (shared/lib/host/tasks.sh keeps the orders):
+#
+#   park    the current claim is set aside: the run it is in ends at its next
+#           safe point — the end of the run, as a graceful stop's does, or a
+#           hard stop at TASK_ORDER_GRACE_S (--force: now) — its work is saved
+#           to a wip/ ref through the secrets gate, its PR goes back to draft,
+#           and it stays claimed and reserved to this member. The member takes
+#           other work on its next tick; any number of claims may be parked.
+#   unpark  a parked claim becomes the member's next work.
+#   cancel  the current claim (or a parked one, named) is handed back: the run
+#           ends the same way, the work is saved, the handoff note goes on the
+#           issue, the PR is left a draft for whoever continues it, and the issue goes
+#           back to ready. The member stays on duty.
+#   finish  no new claims: the box stays up, the current task finishes, and
+#           nothing new is claimed. `crew start` lifts it, as it lifts a stop.
+#
+# While a park or cancel is under way the member's crontab is paused (as a
+# graceful stop pauses it) and the host tick wakes it for nothing else; the
+# tick finishes the order once the run has ended, or ends the run at the
+# deadline. The board half is the member's own act, in its box, under its duty
+# lock (shared/bin/task-order.sh).
+
+# task_stage BOX — the box's task-orders.txt, whole, as the host holds it now.
+task_stage() {
+  local f rc=0
+  f="$(mktemp)" || return 1
+  task_orders_text "$1" >"$f"
+  bxput "$1" "$f" 'duty/task-orders.txt' >/dev/null 2>&1 || rc=1
+  rm -f "$f"
+  return "$rc"
+}
+
+# task_grace_s — how long a park or cancel lets the run it lands in go on.
+task_grace_s() {
+  local g
+  g="$(tick_conf_value TASK_ORDER_GRACE_S)"
+  case "$g" in ''|*[!0-9]*) g=900 ;; esac
+  printf '%s\n' "$g"
+}
+
+# task_box_up BOX — the member's box running, starting a sleeping one once (as
+# its own wake does): the board half of an order is done as itself, in it.
+task_box_up() {
+  local b="$1" st
+  st="$(box_state "$b")"
+  case "$st" in
+    running) return 0 ;;
+    stopped)
+      echo "  $b: asleep — starting it, to carry the order out as itself"
+      member_bring_up "$b" || return 1
+      [ "$(box_state "$b")" = running ] || { echo "  $b: it did not start — nothing changed"; return 1; } ;;
+    *) echo "  $b: its box is $st — nothing changed"; return 1 ;;
+  esac
+}
+
+# task_claims BOX — the member's claims on its fleet's boards, `<repo>#<n>` per
+# line, read in its box as its login. rc is task-order.sh's.
+task_claims() {
+  # shellcheck disable=SC2016  # HOME expands inside the box
+  bxpipe "$1" '"$HOME"/duty/bin/task-order.sh claims' "$(production_registry)"$'\n' 2>&1 | tr -d '\r'
+  return "${PIPESTATUS[0]}"
+}
+
+task_verb_ing() { case "$1" in park) echo parking ;; cancel) echo cancelling ;; *) echo "$1" ;; esac; }
+
+# task_order_finish BOX — the order's board half, in the box, as the member;
+# then the host's record, the staging and the crontab. rc 0 finished · 2
+# deferred (a run took the lock) · 1 failed (the order stands, retried).
+task_order_finish() {
+  local name="$1" verb="$ORDER_VERB" ref="$ORDER_REF" repo num out rc=0
+  repo="${ref%#*}"; num="${ref##*#}"
+  out="$(bxn "$name" "\"\$HOME\"/duty/bin/task-order.sh $verb $repo $num $ORDER_ACTOR $name" 2>&1)" || rc=$?
+  printf '%s\n' "$out" | tr -d '\r' | sed '/^[[:space:]]*$/d; s/^[[:space:]]*//' | sed "s/^/  $name: /"
+  case "$rc" in
+    0) ;;
+    199) echo "  $name: a run took its lock first — the host tick finishes the $verb of $ref"; return 2 ;;
+    127)
+      task_order_clear "$name"
+      [ "$verb" != park ] || task_list_drop "$name" parked "$ref"
+      task_stage "$name" || true
+      bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1 || true
+      echo "  $name: its engine predates park and cancel — nothing changed; upgrade it first: crew upgrade $name"
+      return 1 ;;
+    *) echo "  $name: the $verb of $ref did not finish — the host tick tries again"; return 1 ;;
+  esac
+  [ "$verb" != cancel ] || task_list_drop "$name" parked "$ref"
+  task_order_clear "$name"
+  task_stage "$name" || echo "  $name: its task orders could not be staged — its next wake stages them"
+  bxn "$name" "$(host_resume_sh)" >/dev/null 2>&1 || echo "  $name: its crontab could not be re-armed — 'crew resume $name' re-arms it"
+  case "$verb" in
+    park) echo "  $name: parked $ref — set aside, still its own; it takes other work on its next tick ('crew unpark $name $ref' makes it its next work)" ;;
+    cancel) echo "  $name: cancelled $ref — handed back to the board; it stays on duty and claims something else on its next tick" ;;
+  esac
+}
+
+# task_order_progress BOX DRY — one step of the order under way, if any: wait
+# for the run it landed in to end, end it at the deadline, then finish it.
+# rc 0 none or finished · 2 still under way · 1 failed this step.
+task_order_progress() {
+  local name="$1" dry="$2" st pstate now by="" out
+  task_order_get "$name" || return 0
+  st="$(box_state "$name")"
+  if [ "$st" != running ]; then
+    echo "  $name: the $ORDER_VERB of $ORDER_REF waits for its box ($st) — it is finished once the box runs"
+    return 2
+  fi
+  read -r pstate _ <<<"$(drain_probe "$name")"
+  if [ "$pstate" != idle ]; then
+    now="$(date +%s)"
+    if [ "$ORDER_DEADLINE" -eq 0 ] || [ "$now" -lt "$ORDER_DEADLINE" ]; then
+      [ "$ORDER_DEADLINE" -eq 0 ] || by=", by $(date -u -d "@$ORDER_DEADLINE" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || echo "$ORDER_DEADLINE") at the latest — then the run is ended and its work saved"
+      echo "  $name: $(task_verb_ing "$ORDER_VERB") $ORDER_REF — the run it is in ends first ($pstate)$by"
+      return 2
+    fi
+    if [ "$dry" -eq 1 ]; then
+      echo "  $name: the $ORDER_VERB of $ORDER_REF is past its deadline — would end the run (a hard stop) and finish it"
+      return 2
+    fi
+    echo "  $name: the $ORDER_VERB of $ORDER_REF is past its deadline — ending the run it is in (a hard stop); its work is saved"
+    # shellcheck disable=SC2016  # HOME expands inside the box
+    if ! out="$(bxn "$name" '"$HOME"/duty/bin/task-order.sh stop-run' 2>&1)"; then
+      echo "  $name: the hard stop FAILED ($(printf '%s' "$out" | tr -d '\r' | tail -1)) — the host tick tries again"
+      return 1
+    fi
+  fi
+  if [ "$dry" -eq 1 ]; then
+    echo "  $name: would finish the $ORDER_VERB of $ORDER_REF"
+    return 2
+  fi
+  task_order_finish "$name"
+}
+
+# task_order_cmd VERB ARGS — crew park | crew cancel.
+task_order_cmd() {
+  local verb="$1" b="" ref="" force=0 claims rc=0 cands parked active n deadline
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --force) force=1; shift ;;
+      -*) usage_error "unknown argument '$1' (usage: $(synopsis_of "$verb"))" ;;
+      *)
+        if [ -z "$b" ]; then b="$1"; elif [ -z "$ref" ]; then ref="$1"; else usage_error "usage: $(synopsis_of "$verb")"; fi
+        shift ;;
+    esac
+  done
+  member_guard "$verb" "$b"
+  [ -z "$ref" ] || task_ref_valid "$ref" || usage_error "'$ref' is not <owner/repo>#<n> (usage: $(synopsis_of "$verb"))"
+  case "$(intent_of "$b")" in
+    on-duty) ;;
+    off-duty) die "$b is off duty — it holds no claims ('crew hire $b' puts it back on duty)" ;;
+    *) die "$b is $(intent_of "$b") by the operator — a $verb sets one task aside for a member on duty; 'crew start $b' first" ;;
+  esac
+  if task_order_get "$b"; then
+    die "$b: a $ORDER_VERB of $ORDER_REF is already under way (since $ORDER_TS) — the host tick finishes it"
+  fi
+  task_box_up "$b" || return 1
+  claims="$(task_claims "$b")" || rc=$?
+  case "$rc" in
+    0) ;;
+    127) die "$b's engine predates park and cancel — upgrade it first: crew upgrade $b" ;;
+    *) die "$b's claims could not be read — nothing changed: $(printf '%s\n' "$claims" | tail -1)" ;;
+  esac
+  cands="$(printf '%s\n' "$claims" | grep -E '^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+#[0-9]+$' || true)"
+  parked="$(task_list_refs "$b" parked)"
+  if [ -n "$ref" ]; then
+    grep -qxF -- "$ref" <<<"$cands" \
+      || die "$ref is not $b's claim — its claims: $(printf '%s\n' "$cands" | paste -sd' ' - | sed 's/^$/none/')"
+    if [ "$verb" = park ] && grep -qxF -- "$ref" <<<"$parked"; then
+      echo "  $b: $ref is parked already — 'crew unpark $b $ref' makes it its next work"
+      return 0
+    fi
+  else
+    # The current claim: the one not parked. One active claim is the rule; a
+    # member holding more is asked which, never guessed for.
+    active="$(grep -vxF -f <(printf '%s\n' "$parked" | sed '/^$/d') <<<"$cands" || true)"
+    [ -n "$parked" ] || active="$cands"
+    n="$(printf '%s\n' "$active" | awk 'NF' | wc -l | tr -d ' ')"
+    case "$n" in
+      0) die "$b holds no current claim to $verb${parked:+ — its parked claims: $(printf '%s\n' "$parked" | paste -sd' ' -) (name one: crew $verb $b <owner/repo>#<n>)}" ;;
+      1) ref="$(printf '%s\n' "$active" | awk 'NF')" ;;
+      *) die "$b holds $n claims: $(printf '%s\n' "$active" | paste -sd' ' -) — name the one: crew $verb $b <owner/repo>#<n>" ;;
+    esac
+  fi
+  # A parked claim has no run on it: cancelling one waits for whatever run is
+  # in, and never ends that run (its deadline is 0 — no hard stop).
+  if [ "$verb" = cancel ] && grep -qxF -- "$ref" <<<"$parked"; then
+    deadline=0
+  elif [ "$force" -eq 1 ]; then
+    deadline="$(date +%s)"
+  else
+    deadline=$(( $(date +%s) + $(task_grace_s) ))
+  fi
+  task_order_set "$b" "$verb" "$ref" "$deadline" || die "could not write $b's task order"
+  if [ "$verb" = park ]; then task_list_add "$b" parked "$ref" || die "could not record $ref as parked"; fi
+  task_list_drop "$b" next "$ref" || true
+  task_stage "$b" || echo "  $b: its task orders could not be staged now — its next wake stages them"
+  bxn "$b" "$(host_pause_sh)" >/dev/null 2>&1 || echo "  $b: its crontab could not be paused — a run of its own may start before the $verb finishes"
+  rc=0; task_order_progress "$b" 0 || rc=$?
+  [ "$rc" -ne 1 ] || return 1
+  return 0
+}
+
+cmd_park() { task_order_cmd park "$@"; }
+cmd_cancel() { task_order_cmd cancel "$@"; }
+
+cmd_unpark() {
+  max_args unpark 2 "$@"
+  local b="${1:-}" ref="${2:-}" refs n st out
+  member_guard unpark "$b"
+  [ -z "$ref" ] || task_ref_valid "$ref" || usage_error "'$ref' is not <owner/repo>#<n> (usage: $(synopsis_of unpark))"
+  refs="$(task_list_refs "$b" parked)"
+  if task_order_get "$b" && [ "$ORDER_VERB" = park ]; then
+    # A park still under way is not parked yet: it finishes first.
+    refs="$(grep -vxF -- "$ORDER_REF" <<<"$refs" || true)"
+    [ "$ref" != "$ORDER_REF" ] || die "$b: the park of $ref is still under way — unpark it once the host tick has finished it"
+  fi
+  if [ -n "$ref" ]; then
+    grep -qxF -- "$ref" <<<"$refs" || die "$ref is not parked for $b — its parked claims: $(printf '%s\n' "$refs" | awk 'NF' | paste -sd' ' - | sed 's/^$/none/')"
+  else
+    n="$(printf '%s\n' "$refs" | awk 'NF' | wc -l | tr -d ' ')"
+    case "$n" in
+      0) die "$b has no parked claim" ;;
+      1) ref="$(printf '%s\n' "$refs" | awk 'NF')" ;;
+      *) die "$b has $n parked claims: $(printf '%s\n' "$refs" | awk 'NF' | paste -sd' ' -) — name the one: crew unpark $b <owner/repo>#<n>" ;;
+    esac
+  fi
+  task_list_drop "$b" parked "$ref" || die "could not update $b's parked claims"
+  task_list_add "$b" next "$ref" || die "could not record $ref as $b's next work"
+  if [ "$(intent_of "$b")" != on-duty ]; then
+    echo "  $b: unparked $ref — its next work once it is back on duty ($(intent_of "$b") by the operator)"
+    return 0
+  fi
+  st="$(box_state "$b")"
+  if [ "$st" = stopped ]; then member_bring_up "$b" >/dev/null || true; st="$(box_state "$b")"; fi
+  if [ "$st" != running ]; then
+    echo "  $b: unparked $ref — its next work; its box is $st, so it is taken up on its next wake"
+    return 0
+  fi
+  task_stage "$b" || echo "  $b: its task orders could not be staged now — its next wake stages them"
+  if out="$(bxn "$b" "\"\$HOME\"/duty/bin/task-order.sh unpark ${ref%#*} ${ref##*#} $(_task_actor) $b" 2>&1)"; then
+    printf '%s\n' "$out" | tr -d '\r' | sed '/^[[:space:]]*$/d; s/^[[:space:]]*//' | grep -v '^unparked ' | sed "s/^/  $b: /" || true
+  else
+    echo "  $b: the board was not told (its parked label and comment) — the unpark stands regardless"
+  fi
+  task_order_get "$b" || tick_wake "$b" "unpark#$ref"
+  echo "  $b: unparked $ref — its next work; woken for it now"
+}
+
+cmd_finish() {
+  max_args finish 1 "$@"
+  local b="${1:-}"
+  member_guard finish "$b"
+  [ "$(intent_of "$b")" != off-duty ] || die "$b is off duty — it claims nothing already ('crew hire $b' puts it back on duty)"
+  if [ -n "$(claims_hold_of "$b")" ]; then
+    echo "  $b: no new claims already — 'crew start $b' lifts it"
+    return 0
+  fi
+  claims_hold_set "$b" || die "could not write $b's hold"
+  if [ "$(box_state "$b")" = running ]; then
+    task_stage "$b" || echo "  $b: its hold could not be staged now — its next wake stages it, before any claim"
+  fi
+  echo "  $b: no new claims — it stays on duty, finishes what it holds and claims nothing new; 'crew start $b' lifts it"
 }
 
 # --- logout (#898) ----------------------------------------------------------------

@@ -368,6 +368,51 @@ fleet_counts_agree() { # VERB SUMMARY
   printf 'agree\n'
 }
 
+# fleet_task_order_outcome VERB NAME — `crew park|cancel|unpark` output on
+# stdin (#1013), with stderr: a refusal is `crew: …` there.
+#   park:   parked · under-way · failed · unknown
+#   cancel: cancelled · under-way · failed · unknown
+#   unpark: unparked · failed · unknown
+#
+# `under-way` is the order accepted while the run it landed in goes on — the
+# host tick finishes it. A leg that forced it (--force) expects the finished
+# word; a refusal or a step that says it failed is `failed`, worst-first.
+fleet_task_order_outcome() { # VERB NAME
+  local verb="$1" name="$2" line outcome=unknown
+  while IFS= read -r line; do
+    case "$line" in
+      "crew: "*) outcome=failed; continue ;;
+      "  $name: "*) ;;
+      *) continue ;;
+    esac
+    case "$line" in
+      *" did not finish"*|*" FAILED"*|*"could NOT"*|*" nothing changed"*) printf 'failed\n'; return 0 ;;
+    esac
+    case "$verb:$line" in
+      park:*": parked "*" — set aside, still its own;"*) [ "$outcome" = failed ] || outcome=parked ;;
+      cancel:*": cancelled "*" — handed back to the board;"*) [ "$outcome" = failed ] || outcome=cancelled ;;
+      unpark:*": unparked "*" — its next work"*) [ "$outcome" = failed ] || outcome=unparked ;;
+      park:*": parking "*|cancel:*": cancelling "*) [ "$outcome" != unknown ] || outcome=under-way ;;
+    esac
+  done
+  printf '%s\n' "$outcome"
+}
+
+# fleet_claim_reading JSON LOGIN [CLAIMED] [READY] — one issue as the board
+# holds it (`gh issue view --json state,labels,assignees`), for the member
+# LOGIN: claimed (labelled CLAIMED and assigned to LOGIN) · ready (labelled
+# READY, nobody assigned) · claimed-by-other · closed · other · unreadable. A
+# parked claim reads `claimed`: parking keeps the claim, which is the point.
+fleet_claim_reading() { # JSON LOGIN [CLAIMED] [READY]
+  jq -r --arg me "$2" --arg c "${3:-claimed}" --arg r "${4:-ready}" '
+    ([.labels[]?.name]) as $l | ([.assignees[]?.login]) as $a
+    | if (.state // "OPEN") != "OPEN" then "closed"
+      elif ($l | index($c)) != null and ($a | index($me)) != null then "claimed"
+      elif ($l | index($r)) != null and ($a | length) == 0 then "ready"
+      elif ($l | index($c)) != null then "claimed-by-other"
+      else "other" end' <<<"$1" 2>/dev/null | grep -E '^(claimed|ready|claimed-by-other|closed|other)$' || echo unreadable
+}
+
 # fleet_worst_verdict — fold the leg's own per-case verdicts, newline separated,
 # `<verdict> <why>` per line. Same partition and same precedence as every other
 # leg's fold: FAIL beats skip beats ok, and nothing beats an empty input, which
