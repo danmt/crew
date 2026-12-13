@@ -112,6 +112,23 @@ t selected-loser-rc 1 "$rc"
 t selected-loser-one-read 1 "$(cat "$TMP/calls")"
 t selected-loser-no-mutation 0 "$(wc -l <"$TMP/log" | tr -d ' ')"
 
+# #1013: the claim gate holds the operator's orders — the no-new-claims hold,
+# and an issue cancelled on this member lately — before any read or write.
+mkdir -p "$TMP/duty1013"
+echo 'hold no-new-claims' >"$TMP/duty1013/task-orders.txt"
+DUTY_DIR="$TMP/duty1013" run_claim success; rc=$?
+t t1013-hold-refuses-the-claim 1 "$rc"
+t t1013-hold-writes-nothing 0 "$(wc -l <"$TMP/log" | tr -d ' ')"
+t t1013-hold-is-said 1 "$(grep -c "no-new-claims hold stands" "$TMP/err")"
+printf 'cancelled o/r#7 %s\n' "$(date +%s)" >"$TMP/duty1013/task-orders.txt"
+DUTY_DIR="$TMP/duty1013" run_claim success; rc=$?
+t t1013-a-cancelled-issue-is-not-reclaimed 1 "$rc"
+t t1013-cancelled-writes-nothing 0 "$(wc -l <"$TMP/log" | tr -d ' ')"
+printf 'o/r#7 %s\n' "$(( $(date +%s) - 8 * 86400 ))" >"$TMP/duty1013/.cancelled"
+: >"$TMP/duty1013/task-orders.txt"
+DUTY_DIR="$TMP/duty1013" run_claim success; rc=$?
+t t1013-an-old-cancel-claims-again 0 "$rc"
+
 run_claim assigned; rc=$?
 t assigned-loser-rc 1 "$rc"
 t assigned-loser-no-mutation 0 "$(wc -l <"$TMP/log" | tr -d ' ')"

@@ -7246,31 +7246,143 @@ t t1013-dropped-prs-leave-the-rest "21 22" "$(task_drop_prs "$T1013_PRS" "20 23"
 t t1013-nothing-to-drop-is-the-listing-unchanged "$T1013_PRS" "$(task_drop_prs "$T1013_PRS" "")"
 t t1013-an-unreadable-listing-is-kept-whole "not json" "$(task_drop_prs "not json" "20" 2>/dev/null)"
 t t1013-drop-nums "1 3" "$(task_drop_nums "1 2 3 4" "2 4")"
-# Every builder lane that could buy a session for a parked claim reads it out:
-# resume, the waits, the orphans, the build slot and its rounds, the rebase.
-# shellcheck disable=SC2016  # the engine's source text, $ included
-t t1013-the-builder-reads-the-parked-claims 1 "$(grep -c 'parked_nums="$(task_orders_parked "$R")"' "$SHARED/lib/duty-builder.sh")"
-# shellcheck disable=SC2016  # the engine's source text, $ included
-t t1013-resume-drops-the-parked-prs 1 "$(grep -c 'resume_json="$(task_drop_prs "$resume_json" "$parked_prs")"' "$SHARED/lib/duty-builder.sh")"
-# shellcheck disable=SC2016  # the engine's source text, $ included
-t t1013-the-slot-drops-the-parked-prs 1 "$(grep -c 'mine_json="$(task_drop_prs "$mine_json" "$_pk_prs")"' "$SHARED/lib/duty-builder.sh")"
-# shellcheck disable=SC2016  # the engine's source text, $ included
-t t1013-orphans-drop-the-parked-claims 1 "$(grep -c 'claimed_nums="$(task_drop_nums' "$SHARED/lib/duty-builder.sh")"
-t t1013-the-hold-claims-nothing 1 "$(grep -c 'if task_orders_no_new_claims && ' "$SHARED/lib/duty-builder.sh")"
-# The cancel's ORDER: the work saved and the PR back to draft before the hand-back, the
-# hand-back last, and a step that fails stops it with the claim still ours.
+
+# The builder's reading of the orders against my claims (task_builder_orders):
+# one active claim — an unpark is dispatched only for a claim still mine, and
+# only when no other claim of mine is under way; otherwise it waits, set aside.
+T1013B="$TMP/t1013b"; mkdir -p "$T1013B"
+printf '%s\n' 'parked o/r#5' 'next o/r#8 2026-12-01T00:00:00Z' >"$T1013B/task-orders.txt"
+t1013_orders() { DUTY_DIR="$T1013B" task_builder_orders o/r "$1"; printf '%s|%s|%s|%s' "$TASK_PARKED" "$TASK_ASIDE" "$TASK_NEXT" "$TASK_QUEUED"; }
+t t1013-an-unpark-of-my-claim-is-next "5|5|8|" "$(t1013_orders "$(printf '5\n8\n')")"
+t t1013-an-unpark-no-longer-mine-is-nothing "5|5||" "$(t1013_orders "5")"
+t t1013-an-unpark-beside-an-active-claim-waits "5|5 8||8" "$(t1013_orders "5 8 9")"
+t t1013-unknown-claims-dispatch-no-unpark "5|5 8||8" "$(t1013_orders err)"
+printf 'cancelled o/r#11 %s\n' "$(date +%s)" >>"$T1013B/task-orders.txt"
+t t1013-a-cancelled-claim-not-mine-is-aside "5|5 11|8|" "$(t1013_orders "5 8")"
+t t1013-a-cancelled-claim-mine-again-is-active-work "5|5 8||8" "$(t1013_orders "5 8 11")"
+
+# The builder's own #1013 blocks, run as written (sed out of duty-builder.sh
+# between their markers), against hand-made state: a line deleted from one is
+# a test that fails here, not a grep that still finds the rest.
+t1013_block() { sed -n "/# >>> 1013:$1\$/,/# <<< 1013:$1\$/p" "$SHARED/lib/duty-builder.sh"; }
+t t1013-every-block-is-marked 8 "$(grep -c '# >>> 1013:' "$SHARED/lib/duty-builder.sh")"
+t1013_eval() { # BLOCK TAIL — the block, then TAIL, in one function
+  eval "t1013_fn() {
+$(t1013_block "$1")
+$2
+}"
+  t1013_fn 2>&1
+}
+T1013_LISTING='[{"number":20,"isDraft":true,"headRefName":"build/5-a"},{"number":21,"isDraft":true,"headRefName":"build/8-b"},{"number":23,"isDraft":false,"headRefName":"build/9-c"}]'
+# shellcheck disable=SC2034  # read by the evaluated blocks
+{
+  R=o/r; LABEL_CLAIMED=claimed
+  resume_json="$T1013_LISTING"; aside_nums="5"; next_nums="8"; wait_nums="20 30"; wait_why="wait#o/r#20,wait#o/r#30"
+  parked_prs=""; next_prs=""
+}
+# shellcheck disable=SC2016  # the tail runs inside the evaluated function
+T1013_OUT="$(DUTY_DIR="$T1013/none" t1013_eval resume 'printf "\nCLAUSE %s\n%s|%s|%s|%s|%s" "$task_clause" "$(jq -r "[.[].number] | join(\" \")" <<<"$resume_json")" "$wait_nums" "$wait_why" "$parked_prs" "$next_prs"')"
+t t1013-resume-drops-the-parked-pr "21 23|30|wait#o/r#30|20|21" "$(tail -1 <<<"$T1013_OUT")"
+t t1013-the-sessions-are-told-of-the-aside 1 "$(grep -c '^CLAUSE THE OPERATOR SET THESE CLAIMS ASIDE (#1013): o/r#5, with their pull request(s) #20 ' <<<"$T1013_OUT")"
+t t1013-resume-says-what-it-left-alone 1 "$(grep -c 'parked or cancelled by the operator — left alone: issue(s) 5 (PR 20)' <<<"$T1013_OUT")"
+# shellcheck disable=SC2034
+claimed_nums="$(printf '5\n6\n7\n')"
+# shellcheck disable=SC2016
+t t1013-claimed-drops-the-aside "6 7" "$(t1013_eval claimed 'printf "%s" "$claimed_nums"')"
+# shellcheck disable=SC2034
+{ draft_nums="20"; orphan_nums=""; resume_json="$T1013_LISTING"; next_nums="8 9"; next_prs="21"; }
+T1013_LISTING2='[{"number":21,"isDraft":true,"headRefName":"build/8-b"}]'
+# shellcheck disable=SC2034
+resume_json="$T1013_LISTING2"
+# shellcheck disable=SC2016
+T1013_OUT="$(t1013_eval next 'printf "\n%s|%s" "$draft_nums" "${orphan_nums# }"')"
+t t1013-an-unpark-dispatches-its-pr-and-its-orphan "20 21|9" "$(tail -1 <<<"$T1013_OUT")"
+t t1013-and-says-it 1 "$(grep -c 'unparked by the operator — its next work: issue(s) 8, 9 (PR 21)' <<<"$T1013_OUT")"
+rm -f "$T1013B/.unparked-done"
+# shellcheck disable=SC2034
+{ RUN_SESSION_RC=1; next_nums="8"; }
+DUTY_DIR="$T1013B" t1013_eval 'done' ':' >/dev/null
+t t1013-a-failed-session-owes-the-unpark-still no "$([ -e "$T1013B/.unparked-done" ] && echo yes || echo no)"
+# shellcheck disable=SC2034
+RUN_SESSION_RC=0
+DUTY_DIR="$T1013B" t1013_eval 'done' ':' >/dev/null
+t t1013-a-finished-session-has-dispatched-it "o/r#8 2026-12-01T00:00:00Z" "$(cat "$T1013B/.unparked-done")"
+# shellcheck disable=SC2034
+{ mine_json="$T1013_LISTING"; aside_nums="5 9"; }
+# shellcheck disable=SC2016,SC2317,SC2329  # the stub is the block's, in this subshell
+T1013_OUT="$(_builder_forget_drafts() { printf 'FORGOT %s\n' "$(jq -r '[.[] | "\(.number):\(.isDraft)"] | join(" ")' <<<"$2")"; }
+  t1013_eval mine 'printf "\nMINE %s" "$(jq -r "[.[].number] | join(\" \")" <<<"$mine_json")"')"
+t t1013-the-slot-drops-the-aside "MINE 21" "$(grep '^MINE' <<<"$T1013_OUT")"
+t t1013-and-forgets-their-ci-gate "FORGOT 20:true 23:true" "$(grep '^FORGOT' <<<"$T1013_OUT")"
+printf '%s\n' 'hold no-new-claims' >"$T1013B/task-orders.txt"
+# shellcheck disable=SC2034
+{ ready_items="$(printf 'o/r#40 t\no/r#41 t\n')"; ready_board=2; }
+# shellcheck disable=SC2016
+T1013_OUT="$(DUTY_DIR="$T1013B" t1013_eval ready 'printf "\n[%s]" "$ready_items"')"
+t t1013-the-hold-claims-nothing "[]" "$(tail -1 <<<"$T1013_OUT")"
+t t1013-the-hold-is-said 1 "$(grep -c 'no new claims (the operator.s hold) — 2 ready issue(s) left for other members' <<<"$T1013_OUT")"
+printf 'cancelled o/r#41 %s\n' "$(date +%s)" >"$T1013B/task-orders.txt"
+# shellcheck disable=SC2016
+T1013_OUT="$(DUTY_DIR="$T1013B" t1013_eval ready 'printf "\n[%s]" "$ready_items"')"
+t t1013-a-cancelled-issue-is-not-claimed-again "[o/r#40 t]" "$(tail -1 <<<"$T1013_OUT")"
+# shellcheck disable=SC2034
+{ conflict_prs="$(printf '20\n23\n')"; parked_prs="20"; }
+# shellcheck disable=SC2016
+t t1013-a-parked-pr-is-not-rebased "23" "$(t1013_eval conflict 'printf "%s" "$conflict_prs"')"
+# The orders block reads my claims once, for itself and the orphans.
+printf '%s\n' 'parked o/r#5' 'next o/r#8 2026-12-03T00:00:00Z' >"$T1013B/task-orders.txt"
+# shellcheck disable=SC2016,SC2317,SC2329  # the stub is the block's, in this subshell
+T1013_OUT="$(gh() { case "$*" in "issue list -R o/r --state open --label claimed --assignee me "*) printf '5\n8\n' ;; *) return 1 ;; esac; }
+  ME=me DUTY_DIR="$T1013B" t1013_eval orders 'printf "\n%s|%s|%s" "$(printf "%s" "$claimed_nums" | paste -sd" " -)" "$aside_nums" "$next_nums"')"
+t t1013-the-orders-block-reads-the-claims "5 8|5|8" "$(tail -1 <<<"$T1013_OUT")"
+
+# The session is told: the claims set aside and their PRs are not its work.
+T1013_CLAUSE="$(DUTY_DIR="$T1013/none" task_prompt_clause o/r "5 6" "20")"
+t t1013-the-session-is-told-whats-aside 1 "$(grep -c 'THE OPERATOR SET THESE CLAIMS ASIDE (#1013): o/r#5, o/r#6, with their pull request(s) #20 — parked or cancelled on you. They are NOT your open PRs' <<<"$T1013_CLAUSE")"
+t t1013-nothing-aside-says-nothing "" "$(DUTY_DIR="$T1013/none" task_prompt_clause o/r "" "")"
+t t1013-the-hold-is-told 1 "$(DUTY_DIR="$T1013" task_prompt_clause o/r "" "" | grep -c "NO-NEW-CLAIMS HOLD STANDS (crew finish): claim NO ready issue")"
+t t1013-build-carries-the-clause 1 "$(grep -c '{{SET_ASIDE}}' "$SHARED/prompts/build.txt")"
+t t1013-resume-carries-the-clause 1 "$(grep -c '{{SET_ASIDE}}' "$SHARED/prompts/resume.txt")"
+
+# Unpushed commits go to wip/<branch> through the push gate — never the build
+# branch — and a secret in them is refused there: real git, the real gate.
+T1013G="$TMP/t1013g"; mkdir -p "$T1013G"
+git init -q --bare "$T1013G/remote.git"
+git -C "$T1013G" clone -q "$T1013G/remote.git" wt 2>/dev/null
+git -C "$T1013G/wt" checkout -q -b build/5-x
+echo one >"$T1013G/wt/a.txt"; git -C "$T1013G/wt" add a.txt
+git -C "$T1013G/wt" -c user.name=t -c user.email=t@t commit -qm one
+git -C "$T1013G/wt" push -q origin build/5-x 2>/dev/null
+echo two >>"$T1013G/wt/a.txt"; git -C "$T1013G/wt" -c user.name=t -c user.email=t@t commit -qam two
+T1013_OUT="$(_task_save_commits "$T1013G/wt" build/5-x)"
+t t1013-unpushed-commits-are-saved-to-wip 1 "$(grep -c '^saved origin wip/build/5-x ' <<<"$T1013_OUT")"
+t t1013-the-wip-ref-holds-them "$(git -C "$T1013G/wt" rev-parse HEAD)" "$(git -C "$T1013G/remote.git" rev-parse refs/heads/wip/build/5-x)"
+t t1013-the-build-branch-is-never-pushed "$(git -C "$T1013G/wt" rev-parse HEAD~1)" "$(git -C "$T1013G/remote.git" rev-parse refs/heads/build/5-x)"
+printf 'token=ghp_%s\n' "$(printf 'Ab3%.0s' $(seq 1 12))" >"$T1013G/wt/cfg.txt"
+git -C "$T1013G/wt" add cfg.txt; git -C "$T1013G/wt" -c user.name=t -c user.email=t@t commit -qm three
+T1013_OUT="$(_task_save_commits "$T1013G/wt" build/5-x; echo "rc=$?")"
+t t1013-a-secret-is-refused-by-the-gate 1 "$(grep -c '^unsaved build/5-x: the secrets gate refused its unpushed commits' <<<"$T1013_OUT")"
+t t1013-a-refusal-is-rc-1 1 "$(grep -c '^rc=1$' <<<"$T1013_OUT")"
+t t1013-and-pushes-nothing "$(git -C "$T1013G/wt" rev-parse HEAD~1)" "$(git -C "$T1013G/remote.git" rev-parse refs/heads/wip/build/5-x)"
+git -C "$T1013G/wt" reset -q --hard HEAD~1
+git -C "$T1013G/wt" push -q origin build/5-x 2>/dev/null
+t t1013-a-pushed-branch-is-clean "clean build/5-x" "$(_task_save_commits "$T1013G/wt" build/5-x)"
+
+# The board half (task-order.sh's functions), against a gh stub.
 T1013_GH="$T1013/gh"; mkdir -p "$T1013_GH"
 cat >"$T1013_GH/gh" <<'GH'
 #!/usr/bin/env bash
 echo "gh $*" >>"$T1013_LOG"
+mine='{"state":"OPEN","labels":[{"name":"claimed"}],"assignees":[{"login":"bot"}]}'
 case "$*" in
+  "issue view 5 -R o/r --json state,labels,assignees") echo "${T1013_ISSUE:-$mine}" ;;
   "pr list -R o/r --state open --author bot --json number,isDraft,headRefName") echo '[{"number":7,"isDraft":false,"headRefName":"build/5-x"}]' ;;
   "pr view 7 -R o/r --json body,headRefOid"*) printf 'h1\n## Worklog\n- [x] step one\n## Other\nno\n' ;;
   "pr view 7 -R o/r --json id"*) echo PR_id7 ;;
   "api graphql"*) exit "${T1013_DRAFT_RC:-0}" ;;
-  "issue list -R o/r --state open --label claimed --assignee bot"*) printf '%s\n' ${T1013_MINE:-} ;;
   "api repos/o/r/labels/parked") exit 0 ;;
   "issue view 5 -R o/r --json labels"*) printf 'claimed\nparked\n' ;;
+  "issue edit 5 -R o/r --remove-assignee bot") exit "${T1013_UNASSIGN_RC:-0}" ;;
   "issue edit"*) exit "${T1013_EDIT_RC:-0}" ;;
 esac
 exit 0
@@ -7278,51 +7390,69 @@ GH
 # shellcheck disable=SC2016  # the stub's own source, read by the shell that runs it
 printf '#!/usr/bin/env bash\necho "post $2 $3" >>"$T1013_LOG"\n' >"$T1013/bin/post-once.sh"
 chmod +x "$T1013_GH/gh" "$T1013/bin/post-once.sh"
-t1013_cancel() { # [env…] — task_order_cancel o/r 5, its log one call per line
+t1013_order() { # VERB [env…] — task_order_VERB o/r 5, its gh log one call per line
+  local verb="$1"; shift
   : >"$T1013/log"
   # shellcheck disable=SC2030  # the stub PATH is this subshell's alone
   (export T1013_LOG="$T1013/log" PATH="$T1013_GH:$PATH"
    for kv in "$@"; do export "${kv?}"; done
-   ME=bot BIN_DIR="$T1013/bin" WORK_DIR="$T1013/work" DUTY_DIR="$T1013" task_order_cancel o/r 5 op b1) 2>&1
+   ME=bot BIN_DIR="$T1013/bin" WORK_DIR="$T1013/work" DUTY_DIR="$T1013" "task_order_$verb" o/r 5 op b1; echo "rc=$?") 2>&1
 }
-T1013_OUT="$(t1013_cancel)"
+T1013_OUT="$(t1013_order cancel)"
 t t1013-cancel-says-it-went-back 1 "$(grep -c '^cancelled o/r#5 — back to ready' <<<"$T1013_OUT")"
-t t1013-cancel-order "draft|post 7|post 5|edit --remove-label parked|edit --remove-assignee" \
-  "$(grep -oE 'convertPullRequestToDraft|^post [57]|issue edit 5 -R o/r --remove-label parked$|issue edit 5 -R o/r --remove-assignee' "$T1013/log" \
-     | sed -E 's/^convertPullRequestToDraft$/draft/; s/^issue edit 5 -R o\/r /edit /' | paste -sd'|' -)"
+t t1013-cancel-order "check|draft|post 7|post 5|edit --remove-label parked|edit --remove-label claimed|edit --remove-assignee bot|edit --add-label ready" \
+  "$(grep -oE 'issue view 5 -R o/r --json state|convertPullRequestToDraft|^post [57]|issue edit 5 -R o/r .*$' "$T1013/log" \
+     | sed -E 's/^issue view .*/check/; s/^convertPullRequestToDraft$/draft/; s/^issue edit 5 -R o\/r /edit /' | paste -sd'|' -)"
 t t1013-cancel-closes-no-pr 0 "$(grep -cE 'pr close|closePullRequest' "$T1013/log")"
-t t1013-cancel-hands-back-to-ready 1 "$(grep -c 'issue edit 5 -R o/r --remove-assignee bot --remove-label claimed --add-label ready' "$T1013/log")"
 # shellcheck disable=SC2016  # the engine's source text, $ included
 t t1013-cancel-carries-the-handoff-note 1 "$(grep -c -- '^- \[x\] step one$' "$T1013/log")"
+t t1013-a-finished-hand-back-leaves-no-mark no "$([ -e "$T1013/.cancelling-o_r-5" ] && echo yes || echo no)"
 t t1013-cancel-is-remembered-by-the-member "5" "$(DUTY_DIR="$T1013" task_cancelled_recent o/r)"
 printf 'o/r#9 %s\n' "$(( $(date +%s) - 8 * 86400 ))" >>"$T1013/.cancelled"
 t t1013-an-old-cancel-is-forgotten "5" "$(DUTY_DIR="$T1013" task_cancelled_recent o/r)"
-# The cancelled drafts stay open, and are set aside for good — until claimed again.
-# shellcheck disable=SC2031  # the stub PATH is this substitution's alone
-t t1013-cancelled-drafts-are-set-aside "5 9" "$(PATH="$T1013_GH:$PATH" T1013_LOG=/dev/null ME=bot DUTY_DIR="$T1013" task_cancelled_unclaimed o/r)"
-# shellcheck disable=SC2031  # the stub PATH is this substitution's alone
-t t1013-a-reclaimed-issue-is-its-own-again "9" "$(PATH="$T1013_GH:$PATH" T1013_LOG=/dev/null T1013_MINE=5 ME=bot DUTY_DIR="$T1013" task_cancelled_unclaimed o/r)"
-t t1013-no-cancel-no-call "" "$(PATH="/nonexistent" ME=bot DUTY_DIR="$T1013/none" task_cancelled_unclaimed o/r)"
-# shellcheck disable=SC2016  # the engine's source text, $ included
-t t1013-the-builder-sets-the-cancelled-aside 1 "$(grep -c 'task_cancelled_unclaimed "$R"' "$SHARED/lib/duty-builder.sh")"
+t t1013-cancelled-drafts-are-set-aside "5 9" "$(ME=bot DUTY_DIR="$T1013" task_cancelled_unclaimed o/r "")"
+t t1013-a-reclaimed-issue-is-its-own-again "9" "$(ME=bot DUTY_DIR="$T1013" task_cancelled_unclaimed o/r "5")"
 t t1013-the-member-does-not-reclaim-a-cancelled-issue "o/r#4 t|x/y#5 t" \
   "$(printf 'o/r#4 t\no/r#5 t\nx/y#5 t\n' | task_drop_ready_lines o/r "5" | paste -sd'|' -)"
-# shellcheck disable=SC2016  # the engine's source text, $ included
-t t1013-the-ready-lines-drop-the-cancelled 1 "$(grep -c 'task_drop_ready_lines "$R" "$_cx_nums"' "$SHARED/lib/duty-builder.sh")"
-T1013_OUT="$(t1013_cancel T1013_DRAFT_RC=1)"
-t t1013-a-pr-left-ready-stops-the-cancel 0 "$(grep -c 'issue edit 5 -R o/r --remove-assignee' "$T1013/log")"
+rm -f "$T1013/.cancelled"
+# A hand-back that fails half-way: not ready for anyone, still reserved, and
+# the retry — which now reads an issue no longer labelled claimed — finishes it.
+T1013_OUT="$(t1013_order cancel T1013_UNASSIGN_RC=1)"
+t t1013-a-half-hand-back-is-rc-1 1 "$(grep -c '^rc=1$' <<<"$T1013_OUT")"
+t t1013-a-half-hand-back-never-adds-ready 0 "$(grep -c -- '--add-label ready' "$T1013/log")"
+t t1013-a-half-hand-back-is-said 1 "$(grep -c 'could NOT be handed back whole — not ready for anyone yet' <<<"$T1013_OUT")"
+T1013_OUT="$(t1013_order cancel 'T1013_ISSUE={"state":"OPEN","labels":[],"assignees":[{"login":"bot"}]}')"
+t t1013-its-retry-finishes-it 1 "$(grep -c '^cancelled o/r#5' <<<"$T1013_OUT")"
+T1013_OUT="$(t1013_order cancel T1013_DRAFT_RC=1)"
+t t1013-a-pr-left-ready-stops-the-cancel 0 "$(grep -c -- '--remove-assignee' "$T1013/log")"
 t t1013-and-says-the-claim-stays 1 "$(grep -c 'could NOT be returned to draft — the claim stays @bot' <<<"$T1013_OUT")"
-T1013_OUT="$(t1013_cancel T1013_EDIT_RC=1)"
-t t1013-a-failed-hand-back-is-said 1 "$(grep -c 'could NOT be handed back — still claimed by @bot' <<<"$T1013_OUT")"
-# The park: draft, label, one comment; the claim is never touched.
-: >"$T1013/log"
-# shellcheck disable=SC2031  # the stub PATH is this substitution's alone
-T1013_OUT="$(export T1013_LOG="$T1013/log" PATH="$T1013_GH:$PATH"; ME=bot BIN_DIR="$T1013/bin" WORK_DIR="$T1013/work" DUTY_DIR="$T1013" task_order_park o/r 5 op b1 2>&1)"
+# Every order checks the claim is still mine first; gone is rc 3, said.
+T1013_OUT="$(t1013_order cancel 'T1013_ISSUE={"state":"CLOSED","labels":[],"assignees":[]}')"
+t t1013-a-closed-issue-is-gone "gone o/r#5: it is closed|rc=3" "$(grep -E '^gone|^rc=' <<<"$T1013_OUT" | paste -sd'|' -)"
+t t1013-gone-writes-nothing 0 "$(grep -c 'issue edit\|^post' "$T1013/log")"
+T1013_OUT="$(t1013_order park 'T1013_ISSUE={"state":"OPEN","labels":[{"name":"claimed"}],"assignees":[{"login":"other"}]}')"
+t t1013-a-claim-handed-on-is-gone 1 "$(grep -c '^gone o/r#5: it is no longer assigned to @bot (now: other)' <<<"$T1013_OUT")"
+T1013_OUT="$(t1013_order unpark 'T1013_ISSUE={"state":"OPEN","labels":[],"assignees":[{"login":"bot"}]}')"
+t t1013-an-unclaimed-issue-is-gone-for-unpark 1 "$(grep -c '^gone o/r#5: it is no longer labelled claimed' <<<"$T1013_OUT")"
+# The park: draft, waits dropped, label, one comment; the claim never touched.
+: >"$T1013/.wait-o_r-7"
+T1013_OUT="$(t1013_order park)"
 t t1013-park-returns-the-pr-to-draft 1 "$(grep -c 'convertPullRequestToDraft' "$T1013/log")"
+t t1013-park-names-its-pr "parked o/r#5 pr=7" "$(grep '^parked' <<<"$T1013_OUT")"
+t t1013-park-drops-the-prs-waits no "$([ -e "$T1013/.wait-o_r-7" ] && echo yes || echo no)"
 t t1013-park-labels-it-parked 1 "$(grep -c 'issue edit 5 -R o/r --add-label parked' "$T1013/log")"
 t t1013-park-names-the-unpark 1 "$(grep -c 'crew unpark b1 o/r#5' "$T1013/log")"
 t t1013-park-never-unassigns 0 "$(grep -c -- '--remove-assignee' "$T1013/log")"
+# A PR that will not go back to draft: the park fails (retried), says so, and
+# labels and comments nothing — a parked PR is never left ready.
+: >"$T1013/.wait-o_r-7"
+T1013_OUT="$(t1013_order park T1013_DRAFT_RC=1)"
+t t1013-a-park-left-ready-is-rc-1 1 "$(grep -c '^rc=1$' <<<"$T1013_OUT")"
+t t1013-a-park-left-ready-is-said 1 "$(grep -c 'could NOT be returned to draft — the park is retried' <<<"$T1013_OUT")"
+t t1013-a-park-left-ready-labels-nothing 0 "$(grep -c -- '--add-label parked' "$T1013/log")"
+t t1013-a-park-left-ready-posts-nothing 0 "$(grep -c '^post' "$T1013/log")"
 t t1013-task-order-usage-is-2 2 "$(bash "$SHARED/bin/task-order.sh" park o/r >/dev/null 2>&1; echo $?)"
 t t1013-task-order-refuses-a-bad-repo 2 "$(bash "$SHARED/bin/task-order.sh" park '../x' 5 op b1 >/dev/null 2>&1; echo $?)"
+t t1013-task-order-says-its-protocol "task-order 1" "$(bash "$SHARED/bin/task-order.sh" version)"
 
 suite_finish

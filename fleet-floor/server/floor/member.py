@@ -49,7 +49,8 @@ VERBS = {
     "pause": "pause", "resume": "resume", "unhire": "unhire", "logout": "logout",
     "park": "park", "unpark": "unpark", "cancel": "cancel", "finish": "finish",
 }
-TASK_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+#[0-9]+$")
+# Matched whole (fullmatch): `$` would also take a trailing newline.
+TASK_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+#[0-9]+")
 SERVICES = ("gh", "agent", "tg")
 
 
@@ -66,10 +67,12 @@ def argv_for(action, box, body):
     if action in ("park", "unpark", "cancel"):
         ref = str(body.get("ref") or "")
         if ref:
-            if not TASK_REF.match(ref):
+            if not TASK_REF.fullmatch(ref):
                 return None, "the claim is owner/repo#N"
             args.append(ref)
-        if action != "unpark" and body.get("force") is True:
+        if action != "unpark" and body.get("abort") is True:
+            args.append("--abort")
+        elif action != "unpark" and body.get("force") is True:
             args.append("--force")
     if action == "logout":
         svc = str(body.get("service", ""))

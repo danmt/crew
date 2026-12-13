@@ -296,9 +296,15 @@ case "$cmd" in
         [ ! -e "$HT_STATE/$name.claims-rc" ] || exit "$(cat "$HT_STATE/$name.claims-rc")"
         cat "$HT_STATE/$name.claims" 2>/dev/null; exit 0 ;;
       *'task-order.sh stop-run'*) echo "stoprun $name" >>"$HT_STATE/calls"; : >"$HT_STATE/$name.lock"; echo "run ended (hard stop)" ;;
+      # The engine's protocol, asked explicitly; <box>.noengine is an older one.
+      *'task-order.sh" version'*)
+        echo "version $name" >>"$HT_STATE/calls"
+        if [ -e "$HT_STATE/$name.noengine" ]; then echo absent; else echo "task-order 1"; fi; exit 0 ;;
+      *'.unparked-done'*) cat "$HT_STATE/$name.unparked-done" 2>/dev/null; exit 0 ;;
       *'task-order.sh '*)
         args="${script#*task-order.sh }"; echo "order $name $args" >>"$HT_STATE/calls"
-        set -- $args; echo "  $2#$3: done $1"
+        set -- $args
+        if [ -e "$HT_STATE/$name.order-out" ]; then cat "$HT_STATE/$name.order-out"; else echo "  $2#$3: done $1"; fi
         exit "$(cat "$HT_STATE/$name.order-rc" 2>/dev/null || echo 0)" ;;
       # A login removed (#898): the service arrives as stdin.
       *'---CREDENTIALS_REMOVE_SH---'*)
@@ -333,7 +339,11 @@ case "$cmd" in
       *'.seen-'*) echo "ledger $name" >>"$HT_STATE/calls"; cat "$HT_STATE/$name.ledger" 2>/dev/null ;;
       # The busy probe the stop path makes: `<box>.lock` names a held lock.
       *'flock -n "$lock" true'*) echo "probe $name" >>"$HT_STATE/calls"; if [ -s "$HT_STATE/$name.lock" ]; then echo "busy $(cat "$HT_STATE/$name.lock")"; else echo "idle 0"; fi ;;
-      *'CREW-FLOOR-PAUSED'*) echo "crontab $name" >>"$HT_STATE/calls"; echo "paused 1" ;;
+      *'CREW-FLOOR-PAUSED'*)
+        echo "crontab $name" >>"$HT_STATE/calls"
+        # Which way, for the tests that need it (#1013): its own log line.
+        case "$script" in *'---PAUSE_SH---'*) echo "cron-pause $name" >>"$HT_STATE/calls" ;; *) echo "cron-resume $name" >>"$HT_STATE/calls" ;; esac
+        echo "paused 1" ;;
       # The wake's re-stage (#886): bxput's writes, the seed sweep, then the
       # in-box convergence, which says a diverged copy when told to.
       *'.crew-stage.XXXXXX'*) cat >/dev/null; exit 0 ;;
@@ -529,7 +539,12 @@ printf 'FLEET_MAX_RUNNING=2\n' >>"$CONF/fleet.conf"
 rm -f "$CONF/store/intent/alpha"; echo stopped >"$STATE/alpha.state"
 # Unhire: claims back as the member, disarmed, stopped, kept; hire brings it back.
 echo running >"$STATE/alpha.state"; : >"$STATE/calls"
+# Its task orders and hold go with its claims (#1013).
+mkdir -p "$CONF/store/tasks" "$CONF/store/hold"
+printf 'o/r#12 2026-10-23T12:00:00Z op\n' >"$CONF/store/tasks/alpha.parked"; printf 'no-new-claims x op\n' >"$CONF/store/hold/alpha"
 capture unhire alpha
+t unhire-forgets-its-task-orders 0 "$(find "$CONF/store/tasks" -name 'alpha.*' | wc -l | tr -d ' ')"
+t unhire-lifts-its-hold no "$([ -e "$CONF/store/hold/alpha" ] && echo yes || echo no)"
 t unhire-exits-0 0 "$RC"
 t unhire-hands-the-claims-back 1 "$(calls 'release alpha')"
 t unhire-reads-the-fleets-repositories-and-labels "o/r|--|claimed ready" "$(paste -sd'|' "$STATE/alpha.release-input")"
@@ -643,7 +658,7 @@ t cancel-drops-the-claim-from-the-parked "o/r#14" "$(cut -d' ' -f1 "$CONF/store/
 printf 'o/r#14\no/r#30\n' >"$STATE/alpha.claims"; printf '1\n' >"$STATE/alpha.order-rc"; : >"$STATE/calls"
 capture cancel alpha
 t cancel-a-failed-finish-exits-1 1 "$RC"
-t cancel-a-failed-finish-is-said 1 "$(grep -c 'alpha: the cancel of o/r#30 did not finish — the host tick tries again' <<<"$OUT")"
+t cancel-a-failed-finish-is-said 1 "$(grep -c 'alpha: the cancel of o/r#30 did not finish (1 of 3) — the host tick tries again' <<<"$OUT")"
 t cancel-a-failed-finish-keeps-the-order "cancel o/r#30" "$(cut -d' ' -f1,2 "$CONF/store/tasks/alpha.order")"
 t cancel-under-way-is-staged-parked 1 "$(grep -cx 'parked o/r#30' "$STATE/alpha.task-orders")"
 rm -f "$STATE/alpha.order-rc"; : >"$STATE/calls"
@@ -665,12 +680,24 @@ t unpark-with-nothing-parked-is-refused 1 "$RC"
 printf 'o/r#14\n' >"$STATE/alpha.claims"
 capture park alpha
 t park-again-drops-the-next no "$([ -e "$CONF/store/tasks/alpha.next" ] && echo yes || echo no)"
-# An engine that predates park: nothing stays changed.
-printf 'o/r#14\no/r#40\n' >"$STATE/alpha.claims"; printf '127\n' >"$STATE/alpha.order-rc"
+# An engine without the orders, asked explicitly: nothing is changed.
+printf 'o/r#14\no/r#40\n' >"$STATE/alpha.claims"; : >"$STATE/alpha.noengine"; : >"$STATE/calls"
 capture park alpha
-t park-an-old-engine-is-rolled-back "o/r#14" "$(cut -d' ' -f1 "$CONF/store/tasks/alpha.parked" | paste -sd' ' -)"
+t park-an-old-engine-is-refused 1 "$RC"
+t park-an-old-engine-asks-its-version 1 "$(calls 'version alpha')"
+t park-an-old-engine-changes-nothing "o/r#14" "$(cut -d' ' -f1 "$CONF/store/tasks/alpha.parked" | paste -sd' ' -)"
 t park-an-old-engine-says-upgrade 1 "$(grep -c 'crew upgrade alpha' <<<"$OUT")"
 t park-an-old-engine-leaves-no-order no "$([ -e "$CONF/store/tasks/alpha.order" ] && echo yes || echo no)"
+t park-an-old-engine-is-not-read-for-claims 0 "$(calls 'claims alpha')"
+rm -f "$STATE/alpha.noengine"
+# An exit 127 from a current engine is a failure like any other, never "old".
+printf '127\n' >"$STATE/alpha.order-rc"
+capture park alpha
+t park-127-is-a-failure-not-an-old-engine 0 "$(grep -c 'crew upgrade alpha' <<<"$OUT")"
+t park-127-keeps-the-order "park o/r#40" "$(cut -d' ' -f1,2 "$CONF/store/tasks/alpha.order")"
+capture park alpha --abort
+t park-abort-withdraws-it no "$([ -e "$CONF/store/tasks/alpha.order" ] && echo yes || echo no)"
+t park-abort-leaves-it-unparked "o/r#14" "$(cut -d' ' -f1 "$CONF/store/tasks/alpha.parked" | paste -sd' ' -)"
 rm -f "$STATE/alpha.order-rc"
 # A held member's task is not ordered: lift the hold first.
 printf 'stopped 2026-10-23T12:00:00Z op\n' >"$CONF/store/intent/alpha"
@@ -698,7 +725,97 @@ capture start alpha
 t start-lifts-no-new-claims no "$([ -e "$CONF/store/hold/alpha" ] && echo yes || echo no)"
 t start-says-it-claims-again 1 "$(grep -c 'alpha: it claims new work again' <<<"$OUT")"
 t start-restages-without-the-hold 0 "$(grep -c 'hold no-new-claims' "$STATE/alpha.task-orders")"
-rm -rf "$CONF/store/tasks" "$CONF/store/hold" "$CONF/store/intent"/* "$STATE/alpha.claims" "$STATE/alpha.lock"
+# --- review round 1 (#1013) -------------------------------------------------
+rm -rf "$CONF/store/tasks" "$CONF/store/hold"; rm -f "$STATE/alpha.lock" "$STATE/alpha.order-rc" "$STATE/alpha.order-out"
+echo running >"$STATE/alpha.state"; : >"$STATE/calls"
+# The park names its pull requests; the host keeps them, so their wakes go.
+printf 'o/r#50\n' >"$STATE/alpha.claims"; printf '  o/r#51: returned to draft\nparked o/r#50 pr=51\n' >"$STATE/alpha.order-out"
+capture park alpha
+t r1-park-records-its-prs "pr=51" "$(awk '$1 == "o/r#50" { print $4 }' "$CONF/store/tasks/alpha.parked")"
+rm -f "$STATE/alpha.order-out"
+ht_filter() { ( CONFIG_DIR="$CONF"; source "$ROOT/shared/lib/host/intent.sh"; source "$ROOT/shared/lib/host/tasks.sh"; task_wake_filter "$1" ); }
+t r1-a-parked-prs-wakes-go "attention#o/r#50 -|pr#o/r#52 t|ready#o/r#53 t" \
+  "$(printf 'pr#o/r#51 t\nwait#o/r#51 -\nreview#o/r#51 t\nattention#o/r#50 -\npr#o/r#52 t\nready#o/r#53 t\n' | ht_filter alpha | paste -sd'|' -)"
+printf 'o/r#53 %s\n' "$(date +%s)" >"$CONF/store/tasks/alpha.cancelled"
+t r1-a-cancelled-issue-wakes-nothing "" "$(printf 'ready#o/r#53 t\n' | ht_filter alpha)"
+printf 'o/r#53 %s\n' "$(( $(date +%s) - 8 * 86400 ))" >"$CONF/store/tasks/alpha.cancelled"
+t r1-an-old-cancel-wakes-again "ready#o/r#53 t" "$(printf 'ready#o/r#53 t\n' | ht_filter alpha)"
+rm -f "$CONF/store/tasks/alpha.cancelled"
+# A finished cancel is remembered on the host and staged.
+printf 'o/r#50\no/r#60\n' >"$STATE/alpha.claims"; : >"$STATE/calls"
+capture cancel alpha o/r#60
+t r1-a-cancel-is-kept-on-the-host "o/r#60" "$(cut -d' ' -f1 "$CONF/store/tasks/alpha.cancelled")"
+t r1-a-cancel-is-staged 1 "$(grep -c '^cancelled o/r#60 [0-9]' "$STATE/alpha.task-orders")"
+# A claim gone from the member (closed, or handed on): the order goes, said.
+printf 'o/r#50\no/r#61\n' >"$STATE/alpha.claims"; printf '3\n' >"$STATE/alpha.order-rc"
+printf 'gone o/r#61: it is closed\n' >"$STATE/alpha.order-out"
+capture park alpha
+t r1-a-gone-claim-exits-0 0 "$RC"
+t r1-a-gone-claim-withdraws-the-order no "$([ -e "$CONF/store/tasks/alpha.order" ] && echo yes || echo no)"
+t r1-a-gone-claim-is-not-parked "o/r#50" "$(cut -d' ' -f1 "$CONF/store/tasks/alpha.parked" | paste -sd' ' -)"
+t r1-a-gone-claim-is-said 1 "$(grep -c 'alpha: the park of o/r#61 is withdrawn — it is closed' <<<"$OUT")"
+rm -f "$STATE/alpha.order-out"
+# A failing order: counted, and at the third the operator's — the member
+# works on (its crontab live again, its wakes read) while the tick retries.
+printf '1\n' >"$STATE/alpha.order-rc"; : >"$STATE/calls"
+capture park alpha
+t r1-a-failure-is-counted 1 "$(cat "$CONF/store/tasks/alpha.fails")"
+capture tick
+capture tick
+t r1-the-third-failure-is-the-operators 1 "$(grep -c 'alpha: the park of o/r#61 failed 3 times — it is in Needs you; the member works on meanwhile' <<<"$OUT")"
+t r1-the-member-works-on 1 "$(calls 'cron-resume alpha')"
+t r1-its-status-says-so 1 "$(run_crew status 2>&1 | grep -c 'parking o/r#61 since .* — 3 failed attempt(s); crew park alpha --abort withdraws it')"
+: >"$STATE/calls"
+capture tick
+t r1-a-stuck-order-no-longer-holds-the-tick 1 "$(grep -c 'alpha: idle\|alpha: woke\|alpha: stopping after' <<<"$OUT")"
+capture cancel alpha --abort
+t r1-abort-names-the-order-under-way 1 "$(grep -c "the order under way is a park of o/r#61 — 'crew park alpha --abort' withdraws it" <<<"$OUT")"
+capture park alpha --abort
+t r1-abort-withdraws-the-park no "$([ -e "$CONF/store/tasks/alpha.order" ] && echo yes || echo no)"
+t r1-abort-clears-the-count no "$([ -e "$CONF/store/tasks/alpha.fails" ] && echo yes || echo no)"
+rm -f "$STATE/alpha.order-rc"
+# An order on a sleeping box: the tick starts it for the order, through its
+# own admission, finishes it, and starts no session.
+echo stopped >"$STATE/alpha.state"; : >"$STATE/calls"
+printf 'cancel o/r#50 2026-10-23T12:00:00Z op 0\n' >"$CONF/store/tasks/alpha.order"
+capture tick
+t r1-an-order-start-is-held-by-the-cap-as-any 1 "$(grep -c 'alpha: held — 2 of 2 boxes running; why=order#o/r#50' <<<"$OUT")"
+t r1-and-says-it-is-pending 1 "$(grep -c 'alpha: the cancel of o/r#50 waits for its box (stopped) — the tick starts it for the order' <<<"$OUT")"
+echo stopped >"$STATE/beta.state"; : >"$STATE/calls"
+capture tick
+echo running >"$STATE/beta.state"
+t r1-a-sleeping-box-is-started-for-its-order 1 "$(grep -c 'alpha: starting why=order#o/r#50' <<<"$OUT")"
+t r1-the-order-is-finished-at-once 1 "$(calls 'order alpha cancel o/r 50')"
+t r1-no-session-is-started-for-it 0 "$(calls 'wake alpha')"
+# member_bring_up keeps a pending order's crontab paused.
+printf 'park o/r#50 2026-10-23T12:00:00Z op 0\n' >"$CONF/store/tasks/alpha.order"
+echo stopped >"$STATE/alpha.state"; : >"$STATE/calls"
+capture start alpha
+t r1-a-start-keeps-an-orders-crontab-paused "cron-resume alpha|cron-pause alpha" "$(grep -E '^cron-(pause|resume) alpha' "$STATE/calls" | paste -sd'|' -)"
+rm -f "$CONF/store/tasks/alpha.order"
+# Unparks the box dispatched leave the host's record.
+echo running >"$STATE/alpha.state"
+printf 'o/r#70 2026-10-23T12:00:00Z op\no/r#71 2026-10-23T12:00:00Z op\n' >"$CONF/store/tasks/alpha.next"
+printf 'o/r#70 2026-10-23T12:00:00Z\no/r#71 2026-10-01T00:00:00Z\n' >"$STATE/alpha.unparked-done"
+capture tick
+t r1-a-dispatched-unpark-leaves-next "o/r#71" "$(cut -d' ' -f1 "$CONF/store/tasks/alpha.next")"
+# A parked claim no longer the member's leaves the parked list, said.
+printf 'o/r#50\n' >"$STATE/alpha.claims"
+printf 'o/r#50 2026-10-23T12:00:00Z op\no/r#80 2026-10-23T12:00:00Z op\n' >"$CONF/store/tasks/alpha.parked"
+rm -f "$CONF/store/tasks/alpha.checked"
+capture tick
+t r1-a-gone-parked-claim-is-dropped "o/r#50" "$(cut -d' ' -f1 "$CONF/store/tasks/alpha.parked")"
+t r1-and-said 1 "$(grep -c 'alpha: o/r#80 is no longer its claim (closed, or handed on) — dropped from its parked list' <<<"$OUT")"
+capture unpark alpha o/r#80
+t r1-unparking-a-dropped-claim-is-refused 1 "$RC"
+# Staging that fails while the host holds orders holds the member.
+: >"$CONF/store/tasks/alpha.unstaged"; printf 'no-new-claims x op\n' >"$CONF/store/hold/alpha" 2>/dev/null || { mkdir -p "$CONF/store/hold"; printf 'no-new-claims x op\n' >"$CONF/store/hold/alpha"; }
+capture tick
+t r1-a-restaging-clears-the-flag no "$([ -e "$CONF/store/tasks/alpha.unstaged" ] && echo yes || echo no)"
+t r1-and-is-said 1 "$(grep -c 'alpha: its task orders are staged again' <<<"$OUT")"
+capture status
+t r1-status-shows-the-hold-and-parked 1 "$(grep -c 'alpha .*no new claims since .* · parked: o/r#50' <<<"$OUT")"
+rm -rf "$CONF/store/tasks" "$CONF/store/hold" "$CONF/store/intent"/* "$STATE/alpha.claims" "$STATE/alpha.lock" "$STATE/alpha.unparked-done"
 echo stopped >"$STATE/alpha.state"
 ht_board 'I 13 2026-10-23T13:00:00Z ready -' '' ''
 

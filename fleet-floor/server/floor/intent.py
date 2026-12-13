@@ -133,6 +133,49 @@ def unstaged(box, config_dir=None):
         return ""
 
 
+def tasks(box, config_dir=None):
+    """The operator's orders on BOX's tasks (#1013), as the CLI keeps them
+    (shared/lib/host/tasks.sh): {"hold": the no-new-claims hold stands,
+    "parked": [refs], "order": "park o/r#5" under way or "", "fails": n}."""
+    d = config_dir or _config_dir()
+    tdir = os.path.join(d, "store", "tasks")
+    rec = {"hold": os.path.exists(os.path.join(d, "store", "hold", box)), "parked": [], "order": "", "fails": 0}
+    try:
+        with open(os.path.join(tdir, box + ".parked"), encoding="utf-8") as f:
+            rec["parked"] = [w[0] for w in (ln.split() for ln in f.read().splitlines()) if w and "#" in w[0]]
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(tdir, box + ".order"), encoding="utf-8") as f:
+            w = (f.readline() or "").split()
+        if len(w) >= 2 and w[0] in ("park", "cancel"):
+            rec["order"] = "%s %s" % (w[0], w[1])
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(tdir, box + ".fails"), encoding="utf-8") as f:
+            rec["fails"] = int((f.readline() or "0").strip() or 0)
+    except (OSError, ValueError):
+        pass
+    return rec
+
+
+def tasks_note(t):
+    """The orders in one line, as `crew status` says them (task_note), or ""."""
+    parts = []
+    if t.get("hold"):
+        parts.append("no new claims — it finishes what it holds; Start lifts it")
+    order = t.get("order") or ""
+    if order:
+        verb, ref = order.split(" ", 1)
+        parts.append("%s %s%s" % ("parking" if verb == "park" else "cancelling", ref,
+                                  " — %d failed attempt(s)" % t["fails"] if t.get("fails") else ""))
+    parked = [r for r in t.get("parked") or [] if not order or r != order.split(" ", 1)[1]]
+    if parked:
+        parts.append("parked: " + " ".join(parked))
+    return " · ".join(parts)
+
+
 def waiting(box, config_dir=None):
     """The issues assigned to BOX's member that wait on a person (labelled
     LABEL_NEEDS_HUMAN), `repo#num` space-separated, as the host tick last

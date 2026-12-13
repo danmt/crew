@@ -8,6 +8,9 @@
 #                             a red check or a rebase this member owes
 #   next <repo>#<n> <ts>      unparked: dispatched as this member's next work,
 #                             once per <ts> (.unparked-done keeps which)
+#   cancelled <repo>#<n> <e>  cancelled on this member at epoch <e>: not taken
+#                             again for TASK_CANCEL_AVOID_DAYS, its draft PR
+#                             never resumed (the box keeps .cancelled too)
 #   hold no-new-claims        claim no ready issue; everything else goes on
 #
 # The builder reads it every tick (duty-builder.sh); task-order.sh carries out
@@ -53,14 +56,22 @@ task_orders_next_done() {
   done < <(_task_orders_lines next "$1")
 }
 
+# _task_cancelled_rows — `<repo>#<n> <epoch>` per cancel: the host's, staged,
+# and the box's own .cancelled (written the moment the hand-back lands).
+_task_cancelled_rows() {
+  { awk '$1 == "cancelled" { print $2, $3 }' "$(task_orders_file)" 2>/dev/null
+    cat "$DUTY_DIR/.cancelled" 2>/dev/null; } | awk 'NF >= 2'
+}
+
 # task_cancelled_recent REPO — the issue numbers of REPO this member had
 # cancelled within TASK_CANCEL_AVOID_DAYS (7): the operator handed them back
 # for ANOTHER member, so this one does not claim them again meanwhile.
 task_cancelled_recent() {
-  local cutoff
-  cutoff=$(( $(date +%s) - ${TASK_CANCEL_AVOID_DAYS:-7} * 86400 ))
-  awk -v r="$1" -v c="$cutoff" '
-    { n = split($1, a, "#"); if (n == 2 && a[1] == r && $2 + 0 >= c) print a[2] }' "$DUTY_DIR/.cancelled" 2>/dev/null \
+  local cutoff days="${TASK_CANCEL_AVOID_DAYS:-7}"
+  case "$days" in ''|*[!0-9]*) days=7 ;; esac
+  cutoff=$(( $(date +%s) - days * 86400 ))
+  _task_cancelled_rows | awk -v r="$1" -v c="$cutoff" '
+    { n = split($1, a, "#"); if (n == 2 && a[1] == r && $2 + 0 >= c) print a[2] }' \
     | sort -un | paste -sd' ' -
 }
 
@@ -70,13 +81,50 @@ task_cancelled_recent() {
 # person does), and this member never resumes them. Unknown claims read as
 # none, so a re-claimed issue's PR is left alone for one tick, never resumed
 # by mistake.
-task_cancelled_unclaimed() {
-  local all mine
-  all="$(awk -v r="$1" '{ n = split($1, a, "#"); if (n == 2 && a[1] == r) print a[2] }' "$DUTY_DIR/.cancelled" 2>/dev/null | sort -un | paste -sd' ' -)"
+task_cancelled_unclaimed() { # REPO [MY_CLAIMS — already read; `err` is unknown]
+  local all mine="${2-}"
+  all="$(_task_cancelled_rows | awk -v r="$1" '{ n = split($1, a, "#"); if (n == 2 && a[1] == r) print a[2] }' | sort -un | paste -sd' ' -)"
   [ -n "$all" ] || return 0
-  mine="$(gh issue list -R "$1" --state open --label "${LABEL_CLAIMED:-claimed}" --assignee "$ME" \
-    --json number --jq '.[].number' 2>/dev/null | paste -sd' ' -)"
-  task_drop_nums "$all" "$mine"
+  if [ "$#" -lt 2 ]; then
+    mine="$(gh issue list -R "$1" --state open --label "${LABEL_CLAIMED:-claimed}" --assignee "$ME" \
+      --json number --jq '.[].number' 2>/dev/null | paste -sd' ' -)"
+  fi
+  [ "$mine" != err ] || mine="" # Decision-path empty fallback: unknown claims set every cancelled draft aside — never resumed on a guess.
+  task_drop_nums "$all" "$(printf '%s' "$mine" | tr '\n' ' ')"
+}
+
+# task_builder_orders REPO MY_CLAIMS — the builder's reading of the orders
+# for one repository, against the claims this member holds there (`err`
+# when they could not be read). Sets:
+#   TASK_PARKED  the parked issue numbers
+#   TASK_ASIDE   every issue whose PRs nothing may touch this tick: parked,
+#                cancelled and not claimed again, and unparks queued
+#   TASK_NEXT    the unparks to dispatch now: still my claim, and no other
+#                claim of mine active — ONE active claim (#1013), so an unpark
+#                beside a claim under way waits its turn (TASK_QUEUED)
+#   TASK_QUEUED  the unparks waiting for the active claim to end
+# shellcheck disable=SC2034  # TASK_* are the builder's (duty-builder.sh)
+task_builder_orders() {
+  local repo="$1" claims="$2" due n active
+  TASK_PARKED="$(task_orders_parked "$repo")"
+  TASK_NEXT=""; TASK_QUEUED=""
+  due="$(task_orders_next_due "$repo" | awk 'NF { print $1 }' | paste -sd' ' -)"
+  if [ "$claims" = err ]; then
+    # Unknown claims: nothing is dispatched for an unpark, and it is held
+    # aside rather than resumed by the ordinary lanes on a guess.
+    TASK_QUEUED="$due"
+  else
+    claims="$(printf '%s' "$claims" | tr '\n' ' ')"
+    for n in $due; do
+      case " $claims " in *" $n "*) TASK_NEXT="${TASK_NEXT:+$TASK_NEXT }$n" ;; esac
+    done
+    active="$(task_drop_nums "$(task_drop_nums "$claims" "$TASK_PARKED")" "$TASK_NEXT")"
+    if [ -n "$TASK_NEXT" ] && [ -n "${active// /}" ]; then
+      TASK_QUEUED="$TASK_NEXT"; TASK_NEXT=""
+    fi
+  fi
+  TASK_ASIDE="$(printf '%s %s %s' "$TASK_PARKED" "$(task_cancelled_unclaimed "$repo" "$claims")" "$TASK_QUEUED" \
+    | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd' ' -)"
 }
 
 # _task_redraft REPO PR — the pull request back to draft (#1018), as the
@@ -89,6 +137,23 @@ _task_redraft() {
   gh api graphql -f query='mutation($id:ID!){
     convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{isDraft}}
   }' -f id="$id" >/dev/null 2>&1
+}
+
+# task_prompt_clause REPO ASIDE_NUMS ASIDE_PRS — the sentence a builder
+# session is handed about the operator's orders (#1013), or nothing: the claims
+# set aside and their pull requests are not its work and not "its open PRs",
+# and under the no-new-claims hold it claims nothing.
+task_prompt_clause() {
+  local repo="$1" nums="$2" prs="$3" out="" list
+  if [ -n "${nums// /}" ]; then
+    # shellcheck disable=SC2086  # the numbers split on purpose
+    list="$(printf "$repo#%s\n" $nums | paste -sd, - | sed 's/,/, /g')"
+    out="THE OPERATOR SET THESE CLAIMS ASIDE (#1013): $list${prs:+, with their pull request(s) $(printf '%s' "$prs" | sed -E 's/([0-9]+)/#\1/g; s/ /, /g')} — parked or cancelled on you. They are NOT your open PRs and NOT work this session: do not resume, push to, answer a round on, rebase, mark ready or comment on any of them, and do not claim them; the operator unparks one when it is yours again."
+  fi
+  if task_orders_no_new_claims; then
+    out="${out:+$out }THE OPERATOR'S NO-NEW-CLAIMS HOLD STANDS (crew finish): claim NO ready issue this session — finish only what you already hold."
+  fi
+  printf '%s' "$out"
 }
 
 # task_drop_ready_lines REPO NUMS — stdin the builder's ready lines
@@ -239,6 +304,33 @@ _task_issue_has_label() {
   grep -qxF "$3" <<<"$names"
 }
 
+# _task_cancelling_mark REPO NUM — the hand-back under way: written before its
+# first board write, gone after its last, so a retry after a write that landed
+# half-way knows the claim was its own (it may no longer read as claimed).
+_task_cancelling_mark() { printf '%s/.cancelling-%s-%s' "$DUTY_DIR" "${1//\//_}" "$2"; }
+
+# task_order_check REPO NUM VERB — rc 0 when the order may act on the issue:
+# open, labelled LABEL_CLAIMED and assigned to me (a cancel whose hand-back
+# is under way: whatever it left). Otherwise one line, `gone <repo>#<n>:
+# <why>`, and rc 3: the host clears the order and says so. rc 1 when the
+# issue could not be read (retried).
+task_order_check() {
+  local repo="$1" num="$2" verb="$3" json why
+  if ! json="$(gh issue view "$num" -R "$repo" --json state,labels,assignees 2>/dev/null)"; then
+    echo "  $repo#$num: could not be read — the order is retried"; return 1
+  fi
+  if [ "$verb" = cancel ] && [ -e "$(_task_cancelling_mark "$repo" "$num")" ]; then return 0; fi
+  why="$(jq -r --arg me "$ME" --arg c "${LABEL_CLAIMED:-claimed}" '
+    if .state != "OPEN" then "it is closed"
+    elif ([.assignees[]?.login] | index($me)) == null then
+      "it is no longer assigned to @\($me)" + (if (.assignees | length) > 0 then " (now: " + ([.assignees[].login] | join(", ")) + ")" else "" end)
+    elif ([.labels[]?.name] | index($c)) == null then "it is no longer labelled \($c)"
+    else "" end' <<<"$json" 2>/dev/null)" || { echo "  $repo#$num: could not be read — the order is retried"; return 1; }
+  [ -n "$why" ] || return 0
+  echo "gone $repo#$num: $why"
+  return 3
+}
+
 # task_order_claims — stdin: the repositories. This member's claims,
 # `<repo>#<n>` per line; rc 1 when a repository could not be read (said).
 task_order_claims() {
@@ -259,14 +351,20 @@ task_order_claims() {
 # and nobody is building it now), the `parked` label where the repository
 # defines one, and one comment saying what was kept and how it comes back.
 task_order_park() {
-  local repo="$1" num="$2" actor="$3" box="$4" pr="" draft="" head="" saved body pr_line label="${LABEL_PARKED:-parked}"
+  local repo="$1" num="$2" actor="$3" box="$4" pr="" draft="" head="" saved body pr_line label="${LABEL_PARKED:-parked}" rc=0
+  task_order_check "$repo" "$num" park || return
   read -r pr draft head <<<"$(_task_pr "$repo" "$num")"
   saved="$(_task_save_work "$repo" "$num")" || true
   [ -z "$saved" ] || printf '%s\n' "$saved" | sed 's/^/  /'
   if [ -n "$pr" ] && [ "$draft" = false ]; then
+    # A parked PR left ready would stay the panel's, and its CI gate's: the
+    # park is not done until it is a draft (retried).
     if _task_redraft "$repo" "$pr"; then echo "  $repo#$pr: returned to draft"
-    else echo "  $repo#$pr: could NOT be returned to draft — it is still ready for review"; fi
+    else echo "  $repo#$pr: could NOT be returned to draft — the park is retried"; return 1; fi
   fi
+  # Its waits go: a parked PR's concluded wait would otherwise wake the member
+  # every tick (the builder never resumes it, so never clears it).
+  [ -z "$pr" ] || rm -f "$DUTY_DIR/.wait-${repo//\//_}-$pr"
   if _task_label_exists "$repo" "$label"; then
     gh issue edit "$num" -R "$repo" --add-label "$label" >/dev/null 2>&1 \
       || echo "  $repo#$num: the \`$label\` label could not be added"
@@ -282,7 +380,8 @@ task_order_park() {
     "$(_task_saved_text "$saved")")"
   "$BIN_DIR/post-once.sh" "$repo" "$num" "$body" >/dev/null 2>&1 \
     || echo "  $repo#$num: the park comment could not be posted"
-  echo "parked $repo#$num"
+  echo "parked $repo#$num${pr:+ pr=$pr}"
+  return "$rc"
 }
 
 # task_order_cancel REPO NUM ACTOR BOX — hand the claim back to the board: its
@@ -293,7 +392,9 @@ task_order_park() {
 # failure anywhere before it leaves the claim this member's and the order
 # standing; every write before it is idempotent, so the retry repeats nothing.
 task_order_cancel() {
-  local repo="$1" num="$2" actor="$3" pr="" draft="" head="" saved note body pr_line label="${LABEL_PARKED:-parked}"
+  local repo="$1" num="$2" actor="$3" pr="" draft="" head="" saved note body pr_line label="${LABEL_PARKED:-parked}" mark
+  task_order_check "$repo" "$num" cancel || return
+  mark="$(_task_cancelling_mark "$repo" "$num")"
   read -r pr draft head <<<"$(_task_pr "$repo" "$num")"
   saved="$(_task_save_work "$repo" "$num")" || true
   [ -z "$saved" ] || printf '%s\n' "$saved" | sed 's/^/  /'
@@ -318,14 +419,22 @@ task_order_cancel() {
   fi
   "$BIN_DIR/post-once.sh" "$repo" "$num" "$body" >/dev/null 2>&1 \
     || { echo "  $repo#$num: the handoff note could not be posted — the claim stays @$ME's; the order is retried"; return 1; }
+  # The hand-back, one write at a time (`gh issue edit` is several API calls,
+  # not one): the claim's labels off while it is still assigned to me, then
+  # the assignee, and `ready` LAST — so no other member can claim it before
+  # the whole hand-back has landed, and a write that fails half-way leaves it
+  # reserved and the order retried (the mark says it was mine).
+  : >"$mark" || { echo "  $repo#$num: could not mark the hand-back — the order is retried"; return 1; }
   if _task_issue_has_label "$repo" "$num" "$label"; then
     gh issue edit "$num" -R "$repo" --remove-label "$label" >/dev/null 2>&1 || true
   fi
-  if ! gh issue edit "$num" -R "$repo" --remove-assignee "$ME" --remove-label "${LABEL_CLAIMED:-claimed}" \
-      --add-label "${LABEL_READY:-ready}" >/dev/null 2>&1; then
-    echo "  $repo#$num: could NOT be handed back — still claimed by @$ME; the order is retried"
+  if ! gh issue edit "$num" -R "$repo" --remove-label "${LABEL_CLAIMED:-claimed}" >/dev/null 2>&1 \
+     || ! gh issue edit "$num" -R "$repo" --remove-assignee "$ME" >/dev/null 2>&1 \
+     || ! gh issue edit "$num" -R "$repo" --add-label "${LABEL_READY:-ready}" >/dev/null 2>&1; then
+    echo "  $repo#$num: could NOT be handed back whole — not ready for anyone yet; the order is retried"
     return 1
   fi
+  rm -f "$mark"
   printf '%s#%s %s\n' "$repo" "$num" "$(date +%s)" >>"$DUTY_DIR/.cancelled"
   echo "cancelled $repo#$num — back to ${LABEL_READY:-ready}"
 }
@@ -335,6 +444,7 @@ task_order_cancel() {
 # makes it the next work.
 task_order_unpark() {
   local repo="$1" num="$2" actor="$3" label="${LABEL_PARKED:-parked}"
+  task_order_check "$repo" "$num" unpark || return
   if _task_issue_has_label "$repo" "$num" "$label"; then
     gh issue edit "$num" -R "$repo" --remove-label "$label" >/dev/null 2>&1 \
       || echo "  $repo#$num: the \`$label\` label could not be removed"

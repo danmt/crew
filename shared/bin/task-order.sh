@@ -8,7 +8,11 @@
 #   task-order.sh cancel <owner/repo> <n> <actor> <box>
 #   task-order.sh unpark <owner/repo> <n> <actor> <box>
 #   task-order.sh stop-run                            the hard stop
+#   task-order.sh version                             `task-order <protocol>`
 #
+# `version` is how the host knows this engine carries the orders at all (an
+# older one has no task-order.sh): asked explicitly, never inferred from an
+# exit code.
 # park and cancel run UNDER THE DUTY LOCK, taken as duty.sh takes it (`flock
 # -n` on $DUTY_DIR/.duty.lock): the host asks only once its probe read the box
 # idle, so a lock held here means a run started in between, and the answer is
@@ -16,15 +20,22 @@
 # a running session (#766's rule: one writer per member at a time). The work
 # they read is in shared/lib/duty-tasks.sh.
 #
-# Exit 0 done · 1 failed (said) · 2 usage · 199 a duty run holds the lock.
+# Exit 0 done · 1 failed (said; retried) · 2 usage · 3 the claim is gone (closed,
+# or no longer this member's: said as `gone <repo>#<n>: <why>`; the host
+# clears the order) · 199 a duty run holds the lock.
 set -uo pipefail
 
 DUTY_DIR="${DUTY_DIR:-$HOME/duty}"
 verb="${1:-}"
 
-usage() { echo "usage: task-order.sh claims | park|cancel|unpark <owner/repo> <n> <actor> <box> | stop-run" >&2; exit 2; }
+# The protocol the host speaks to this script; bumped when a verb's meaning
+# or an exit code changes.
+TASK_ORDER_PROTOCOL=1
+
+usage() { echo "usage: task-order.sh claims | park|cancel|unpark <owner/repo> <n> <actor> <box> | stop-run | version" >&2; exit 2; }
 
 case "$verb" in
+  version) [ "$#" -eq 1 ] || usage; echo "task-order $TASK_ORDER_PROTOCOL"; exit 0 ;;
   claims|stop-run) [ "$#" -eq 1 ] || usage ;;
   park|cancel|unpark)
     [ "$#" -eq 5 ] || usage

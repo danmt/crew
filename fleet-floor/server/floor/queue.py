@@ -235,6 +235,7 @@ def retry_service(actor, role="mechanic"):
 
 
 PARKED_DAYS = 3
+ORDER_MAX_FAILS = 3
 
 
 def parked_items(now=None, fleets=None):
@@ -282,6 +283,42 @@ def parked_items(now=None, fleets=None):
     return out
 
 
+def order_items(fleets=None):
+    """Needs you's stuck task orders (#1013): a park or cancel whose finish has
+    failed TASK_ORDER_MAX_FAILS (3) times — `store/tasks/<box>.order` with its
+    `<box>.fails` count, written by the CLI. The member works on meanwhile;
+    the operator decides: look at it, or withdraw it with --abort."""
+    out = []
+    for fid, d in (list_fleets() if fleets is None else fleets):
+        tdir = os.path.join(d, "store", "tasks")
+        try:
+            names = sorted(os.listdir(tdir))
+        except OSError:
+            continue
+        for fn in names:
+            if not fn.endswith(".order"):
+                continue
+            box = fn[:-len(".order")]
+            try:
+                with open(os.path.join(tdir, fn), encoding="utf-8") as f:
+                    w = (f.readline() or "").split()
+                with open(os.path.join(tdir, box + ".fails"), encoding="utf-8") as f:
+                    fails = int((f.readline() or "0").strip() or 0)
+            except (OSError, ValueError):
+                continue
+            if len(w) < 3 or w[0] not in ("park", "cancel") or "#" not in w[1] or fails < ORDER_MAX_FAILS:
+                continue
+            verb, ref, ts = w[0], w[1], w[2]
+            repo, num = ref.rsplit("#", 1)
+            out.append({"source": "order", "kind": "order", "ref": "%s:%s" % (box, ref), "repo": repo,
+                        "fleet": fid, "box": box, "claim": ref,
+                        "title": "the %s of %s on %s has failed %d times — its log says why; it is retried "
+                                 "each tick, or withdraw it (crew %s %s --abort)" % (verb, ref, box, fails, verb, box),
+                        "url": "https://github.com/%s/issues/%s" % (repo, num), "at": ts,
+                        "actions": []})
+    return out
+
+
 def snapshot():
     items, errors = [], []
     pl = host_planner.snapshot()
@@ -322,6 +359,7 @@ def snapshot():
         errors.append("ask: %s: %s" % (type(e).__name__, e))
     try:
         items.extend(parked_items())
+        items.extend(order_items())
     except Exception as e:                                  # noqa: BLE001
         errors.append("parked: %s" % e)
     try:

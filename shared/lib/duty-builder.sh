@@ -3355,13 +3355,15 @@ _builder_repo() {
   # dispatch: a parked claim is still mine on the board, and nothing below may
   # buy a session for it — not a resume, a wait, a round, a red check, a
   # rebase or the build slot. Its pull request is matched by its build branch.
-  local parked_nums aside_nums parked_prs="" next_rows next_nums="" next_prs=""
-  parked_nums="$(task_orders_parked "$R")"
-  # ...and the cancelled ones this member does not claim again: their draft
-  # PRs stay open for whoever continues them, and are never resumed here.
-  aside_nums="$(printf '%s %s' "$parked_nums" "$(task_cancelled_unclaimed "$R")" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd' ' -)"
-  next_rows="$(task_orders_next_due "$R")"
-  next_nums="$(printf '%s\n' "$next_rows" | awk 'NF { print $1 }' | paste -sd' ' -)"
+  # My claims are read here, once, for these and for the orphans below.
+  # >>> 1013:orders
+  local claimed_nums aside_nums parked_prs="" next_nums next_prs="" task_clause=""
+  claimed_nums="$(gh issue list -R "$R" --state open --label "$LABEL_CLAIMED" \
+    --assignee "$ME" --json number --jq '.[].number' 2>/dev/null || echo err)"
+  task_builder_orders "$R" "$claimed_nums"
+  aside_nums="$TASK_ASIDE"; next_nums="$TASK_NEXT"
+  [ -z "$TASK_QUEUED" ] || log "$R: unparked by the operator, queued behind the claim under way — one active claim: issue(s) ${TASK_QUEUED// /, } (#1013)"
+  # <<< 1013:orders
 
   # panel_for_repo deliberately falls back to FLEET_BENCH when neither the
   # local clone nor the contents API yields a roster. Resolve this author-aware
@@ -3383,7 +3385,7 @@ _builder_repo() {
   local stranded_due_nums="" stranded_due_keys="" _stranded_key _stranded_num
   local near_miss_rows="" near_miss_nums="" near_miss_keys="" near_miss_desc="" _nm_num
   local green_head_rows="" green_head_nums="" flip_owed_nums=""
-  local claimed_nums open_heads merged_heads
+  local open_heads merged_heads
   # `comments` and `reviews` are deliberately NOT requested: those nested
   # connections are generated as `first: 100` and never paginate, so reading the
   # foreign half from here caps it at the oldest hundred (_resume_pr_fingerprints).
@@ -3399,6 +3401,7 @@ _builder_repo() {
   # last conclude", "what did it conclude", and "has anyone been asked".
   resume_json="$(gh pr list -R "$R" --state open --author "$ME" \
     --json number,isDraft,headRefOid,body,statusCheckRollup,reviewRequests,headRefName 2>/dev/null || echo err)"
+  # >>> 1013:resume
   if [ "$resume_json" != "err" ]; then
     parked_prs="$(task_prs_for_issues "$resume_json" "$aside_nums")"
     next_prs="$(task_prs_for_issues "$resume_json" "$next_nums")"
@@ -3407,7 +3410,13 @@ _builder_repo() {
   if [ -n "$aside_nums" ]; then
     log "$R: parked or cancelled by the operator — left alone: issue(s) ${aside_nums// /, }${parked_prs:+ (PR ${parked_prs// /, })} (#1013)"
     wait_nums="$(task_drop_nums "$wait_nums" "$parked_prs")"
+    # shellcheck disable=SC2086  # the numbers split into lines on purpose
+    wait_why="$([ -z "$wait_nums" ] || printf '%s\n' $wait_nums | sed "s|^|wait#$R#|" | paste -sd, -)"
   fi
+  # What every builder session is told of them (build.txt, resume.txt).
+  task_clause="$(task_prompt_clause "$R" "$aside_nums" "$parked_prs")"
+  [ -z "$task_clause" ] || task_clause="$task_clause "
+  # <<< 1013:resume
   if [ "$resume_json" = "err" ]; then
     draft_nums=err
     stranded_keys=err
@@ -3431,9 +3440,9 @@ _builder_repo() {
     _flip_owed_resume_rows "$R" "$ME" "$MARK_ANSWERED" "$panel_json" "$resume_json"
     flip_owed_nums="$(printf '%s' "$FLIP_OWED_ROWS" | tr '\n' ' ')"
   fi
-  claimed_nums="$(gh issue list -R "$R" --state open --label "$LABEL_CLAIMED" \
-    --assignee "$ME" --json number --jq '.[].number' 2>/dev/null || echo err)"
-  [ "$claimed_nums" = err ] || claimed_nums="$(task_drop_nums "$(printf '%s' "$claimed_nums" | tr '\n' ' ')" "$parked_nums")"
+  # >>> 1013:claimed
+  [ "$claimed_nums" = err ] || claimed_nums="$(task_drop_nums "$(printf '%s' "$claimed_nums" | tr '\n' ' ')" "$aside_nums")"
+  # <<< 1013:claimed
   open_heads="$(gh pr list -R "$R" --state open --author "$ME" \
     --json headRefName --jq '.[].headRefName' 2>/dev/null || echo err)"
   # A merged build/* branch is NOT interrupted work: its PR landed, and the
@@ -3524,9 +3533,9 @@ _builder_repo() {
     # is dispatched past the doable-work gate, whose fingerprint did not move
     # while it was parked; a claim with no pull request yet joins the orphans,
     # branch or not. Only a claim still mine, and once per unpark.
+    # >>> 1013:next
     local _nx_num _nx_pr
     for _nx_num in $next_nums; do
-      case " $claimed_nums " in *" $_nx_num "*) ;; *) continue ;; esac
       _nx_pr="$(task_prs_for_issues "$resume_json" "$_nx_num")"
       if [ -n "$_nx_pr" ]; then
         draft_nums="$(printf '%s %s' "${draft_nums:-}" "$_nx_pr" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd' ' -)"
@@ -3535,6 +3544,7 @@ _builder_repo() {
       fi
     done
     [ -z "$next_nums" ] || log "$R: unparked by the operator — its next work: issue(s) ${next_nums// /, }${next_prs:+ (PR ${next_prs// /, })} (#1013)"
+    # <<< 1013:next
   fi
 
   # --- The round cap, counted before any session is dispatched (#502). Placed
@@ -3566,13 +3576,16 @@ _builder_repo() {
         STRANDED="${stranded_nums:-none}" NEAR_MISS="${near_miss_desc:-none}" \
         GREEN_HEAD="${green_head_nums:-none}" FLIP_OWED="${flip_owed_nums:-none}" \
         MARK_RESUME="$MARK_RESUME" \
+        SET_ASIDE="$task_clause" \
         WT_RULES="$wt_rules" ROUND_RULES="$round_rules" \
         HANDOFF_BLOCK="$handoff_block" WAIT_RULES="$wait_rules")"
     # The checkpoint: the copy the host and a re-minted box read is the
     # session's own last word, refreshed only when it ran to completion.
     [ "${RUN_SESSION_RC:-1}" -ne 0 ] || _handoff_block "$R" "${draft_nums:-} ${stranded_nums:-}" >/dev/null
     [ "${RUN_SESSION_RC:-1}" -ne 0 ] || _builder_waits_clear "$R" "$wait_nums"
+    # >>> 1013:done
     [ "${RUN_SESSION_RC:-1}" -ne 0 ] || [ -z "$next_nums" ] || task_orders_next_done "$R" "$next_nums"
+    # <<< 1013:done
     # Committed only on rc 0, exactly as .seen-build and .seen-ci-red are: a
     # crashed or timed-out session must re-dispatch next tick, never lose the
     # wake it never got to act on.
@@ -3598,6 +3611,7 @@ _builder_repo() {
   mine_json="$(gh pr list -R "$R" --state open --author "$ME" \
     --json number,isDraft,reviewRequests,updatedAt,headRefOid,statusCheckRollup,headRefName \
     2>/dev/null || echo err)"
+  # >>> 1013:mine
   if [ "$mine_json" != "err" ] && [ -n "$aside_nums" ]; then
     # A parked PR is out of every count below — the build slot, rounds, red
     # checks, the handoff — and its CI gate's hold and alert end as a
@@ -3609,6 +3623,7 @@ _builder_repo() {
       mine_json="$(task_drop_prs "$mine_json" "$_pk_prs")"
     fi
   fi
+  # <<< 1013:mine
   if [ "$mine_json" = "err" ]; then
     mine_rows=err
   else
@@ -3774,6 +3789,7 @@ _builder_repo() {
     ready_board="$(printf '%s\n' "$ready_items" | awk 'NF{c++} END{print c+0}')"
     # The operator's no-new-claims hold (#1013): the board is read and said,
     # and nothing on it is claimed. Rounds owed on my own PRs still wake.
+    # >>> 1013:ready
     if task_orders_no_new_claims && [ -n "${ready_items//[[:space:]]/}" ]; then
       log "$R: no new claims (the operator's hold) — $ready_board ready issue(s) left for other members"
       ready_items=""
@@ -3785,6 +3801,7 @@ _builder_repo() {
     if [ -n "$_cx_nums" ] && [ -n "${ready_items//[[:space:]]/}" ]; then
       ready_items="$(printf '%s\n' "$ready_items" | task_drop_ready_lines "$R" "$_cx_nums")"
     fi
+    # <<< 1013:ready
     ready_count="$(printf '%s\n' "$ready_items" \
       | ledger_filter "$DUTY_DIR/.seen-build" | awk 'NF{c++} END{print c+0}')"
     # ready+assigned is a board anomaly (a claim swaps ready→claimed); it
@@ -3904,6 +3921,7 @@ _builder_repo() {
         DECLINE_MARK="$_DECLINE_MARK" DECLINE_REASONS="$_DECLINE_REASONS" \
         OPERATOR_CLAUSE="$operator_clause" \
         HEAD_CHECKS="$head_checks" \
+        SET_ASIDE="$task_clause" \
         WT_RULES="$wt_rules" ROUND_RULES="$round_rules" ONESHOT_RULES="$oneshot_rules" \
         WAIT_RULES="$wait_rules")"
     # Record what this session SAW, at the state it saw it in — but only if the
@@ -4117,7 +4135,9 @@ _builder_repo() {
   conflict_prs="$(gh pr list -R "$R" --state open --author "$ME" \
     --json number,mergeable,isDraft \
     --jq '.[] | select((.isDraft | not) and .mergeable == "CONFLICTING") | .number' 2>/dev/null || echo err)"
+  # >>> 1013:conflict
   [ "$conflict_prs" = err ] || [ -z "$parked_prs" ] || conflict_prs="$(task_drop_nums "$(printf '%s' "$conflict_prs" | tr '\n' ' ')" "$parked_prs")"
+  # <<< 1013:conflict
   if [ "$conflict_prs" = "err" ]; then
     warn "$R: rebase detection failed; skipping"
   elif [ -n "$conflict_prs" ]; then

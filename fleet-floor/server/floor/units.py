@@ -831,6 +831,7 @@ def apply_member_state(u, rec, state):
         u["logout"] = member_intent.logged_out(box)
         u["unstaged"] = member_intent.unstaged(box)
         u["waiting"] = member_intent.waiting(box)
+        u["tasks"] = member_intent.tasks(box)
     except Exception:                                       # noqa: BLE001
         pass
     held_note = member_intent.note(rec)
@@ -865,6 +866,10 @@ def apply_member_state(u, rec, state):
         rn = member_intent.restage_note(rec)
         if rn:
             u["note"] = "%s · %s" % (u["note"], rn) if u.get("note") else rn
+    # The operator's orders on its tasks (#1013), said beside the rest.
+    tn = member_intent.tasks_note(u.get("tasks") or {})
+    if tn:
+        u["note"] = "%s · %s" % (u["note"], tn) if u.get("note") else tn
     u["status"] = health_status(u)
     return u
 

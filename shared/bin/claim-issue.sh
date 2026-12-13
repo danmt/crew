@@ -11,6 +11,27 @@ REPO="$1"
 NUM="$2"
 ME="$3"
 
+# The operator's orders on this member (#1013), as the host staged them: under
+# the no-new-claims hold nothing is claimed, and an issue the operator
+# cancelled on this member went back for ANOTHER one — not taken again for
+# TASK_CANCEL_AVOID_DAYS. The gate every claim passes, so a session cannot
+# claim past them.
+DUTY_DIR="${DUTY_DIR:-$HOME/duty}"
+TASK_LIB="$(cd "$(dirname "$0")/../lib" 2>/dev/null && pwd)/duty-tasks.sh"
+if [ -r "$TASK_LIB" ]; then
+  # shellcheck source=shared/lib/duty-tasks.sh
+  source "$TASK_LIB"
+  if task_orders_no_new_claims; then
+    echo "$REPO#$NUM: the operator's no-new-claims hold stands for this member (crew finish); not claiming" >&2
+    exit 1
+  fi
+  case " $(task_cancelled_recent "$REPO") " in
+    *" $NUM "*)
+      echo "$REPO#$NUM: the operator cancelled it on this member — it went back for another member; not claiming" >&2
+      exit 1 ;;
+  esac
+fi
+
 issue_json() {
   gh issue view "$NUM" -R "$REPO" --json state,labels,assignees
 }
