@@ -212,16 +212,47 @@ task_next_prune() {
 
 # task_forget BOX — every task record of BOX, and its hold: an unhire hands
 # its claims back and a removal forgets the member.
+# task_unboard_add BOX REF TS ACTOR — an unpark's board half owed (#1013 round
+# 3): its comment, then the `set-aside` label off, as the member, in its box.
+# Recorded so it is retried until it lands, its failures counted on the line.
+task_unboard_add() {
+  local box="$1" ref="$2" ts="$3" actor="$4" dir tmp
+  dir="$(task_dir)"; mkdir -p "$dir" || return 1
+  tmp="$(mktemp "$dir/.task.XXXXXX")" || return 1
+  if { _task_list "$box" unboard | awk -v r="$ref" 'NF && $1 != r'
+       printf '%s %s %s 0\n' "$ref" "$ts" "$actor"; } >"$tmp" \
+     && mv -f "$tmp" "$dir/$box.unboard"; then
+    return 0
+  fi
+  rm -f "$tmp"; return 1
+}
+
+# task_unboard_failed BOX REF — one more failure of REF's board half; prints
+# the count.
+task_unboard_failed() {
+  local box="$1" ref="$2" dir tmp n
+  dir="$(task_dir)"
+  n="$(_task_list "$box" unboard | awk -v r="$ref" '$1 == r { print $4 + 1; exit }')"
+  [ -n "$n" ] || n=1
+  tmp="$(mktemp "$dir/.task.XXXXXX")" || { printf '%s\n' "$n"; return 0; }
+  if _task_list "$box" unboard | awk -v r="$ref" -v n="$n" 'NF { if ($1 == r) $4 = n; print }' >"$tmp"; then
+    mv -f "$tmp" "$dir/$box.unboard" || rm -f "$tmp"
+  else
+    rm -f "$tmp"
+  fi
+  printf '%s\n' "$n"
+}
+
 task_forget() {
   rm -f "$(task_dir)/$1".parked "$(task_dir)/$1".next "$(task_dir)/$1".order "$(task_dir)/$1".fails \
-    "$(task_dir)/$1".cancelled "$(task_dir)/$1".unstaged "$(task_dir)/$1".checked
+    "$(task_dir)/$1".cancelled "$(task_dir)/$1".unstaged "$(task_dir)/$1".checked "$(task_dir)/$1".unboard
   claims_hold_clear "$1"
 }
 
 # task_has_orders BOX — rc 0 when the host holds anything the box must read.
 task_has_orders() {
   local f
-  for f in parked next order cancelled; do [ ! -s "$(task_dir)/$1.$f" ] || return 0; done
+  for f in parked next order cancelled unboard; do [ ! -s "$(task_dir)/$1.$f" ] || return 0; done
   [ -z "$(claims_hold_of "$1")" ] || return 0
   return 1
 }

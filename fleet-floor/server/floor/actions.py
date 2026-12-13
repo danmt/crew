@@ -537,6 +537,10 @@ def _do_command(fleet, body, actor=""):
                     "out": "started, but its guest did not answer within %ds — paused again "
                            "(the host's marker is back, so the host tick will stop it); "
                            "Resume it from the console once it answers" % WAKE_READY_S}
+        hold = member_intent.task_hold(name)
+        if hold:
+            return {"box": name, "ok": True, "step": "resume",
+                    "out": "started; its crontab is not resumed — %s" % hold}
         resumed = in_box(name, RESUME_SH, step="resume")
         if not resumed["ok"]:
             _paused_marker(name, True)
@@ -547,6 +551,12 @@ def _do_command(fleet, body, actor=""):
             return restage_refused(name, "resume")
         if unpause:
             _paused_marker(name, False)
+        # The one crontab resume is the host's (#1013, task_cron_arm): a
+        # crontab its task orders hold paused is not resumed here.
+        hold = member_intent.task_hold(name)
+        if hold:
+            return {"box": name, "ok": True, "step": "resume",
+                    "out": "not resumed — %s" % hold}
         row = in_box(name, RESUME_SH, step="resume")
         if unpause and not row["ok"]:
             _paused_marker(name, True)

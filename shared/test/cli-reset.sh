@@ -243,6 +243,12 @@ case "$cmd" in
       printf '::statefiles .seen-build .session-continue.build.o_r_1\n::filestart .seen-build\no/r#1 2026-10-23T00:00:00Z\n::fileend\n'
       printf '::filestart .session-continue.build.o_r_1\nsid-1 2026-10-23T00:00:00Z\n::fileend\n'
       printf '::logfrom 1\n::logtotal 1\n::filestart duty.log\n2026-10-23T11:00:00Z duty run start\n::fileend\n'
+    elif [[ "$script" == *'duty/task-orders.txt'* ]]; then
+      # The host's task orders (#1013), staged ahead of the write-back arm
+      # below (bxput's script names a destination too). RST_STAGE_FAIL breaks it.
+      cat >"$state_dir/task-orders-$name"
+      printf 'stage %s\n' "$name" >>"$calls"
+      [ "$name" != "${RST_STAGE_FAIL:-}" ] || exit 1
     elif [[ "$script" == *'gh auth status'* ]]; then
       printf 'login-probe %s\n' "$name" >>"$calls"
       case " ${RST_LOGGED_IN:-} " in *" $name "*) exit 0 ;; *) exit 1 ;; esac
@@ -2335,5 +2341,27 @@ arm alpha "$BOX_STAMP_VERSION"
 RST_RESTAGE_VETO=alpha RST_RESTAGE_VETO_FILE=notify-repos.txt capture reset alpha
 t restage-notify-veto-names-its-file 1 "$(grep -c "^  alpha: held — .*its box's ~/duty/notify-repos.txt was changed in the box" <<<"$OUT")"
 rm -rf "$CONF/store/restage-owed" "$CONF/store/intent" "$HOSTSTATE/restage-epoch" "$CONF/store/fleet-repo-epoch"
+
+# --- #1013: a reset stages the host's task orders before cron runs ----------
+# The restored disk holds the checkpoint's task-orders.txt and a live crontab:
+# the orders go in first, and a park under way keeps the crontab paused.
+reset_case
+arm alpha "$BOX_STAMP_VERSION"
+mkdir -p "$CONF/store/tasks"
+printf 'park o/r#50 2026-10-23T12:00:00Z op 0\n' >"$CONF/store/tasks/alpha.order"
+capture reset alpha
+t reset-stages-the-task-orders 1 "$(calls_of 'stage alpha')"
+t reset-the-orders-are-the-hosts 1 "$(grep -cx 'parked o/r#50' "$STATE/task-orders-alpha")"
+t reset-stages-before-its-memory-and-settle yes "$(awk '/^stage alpha/{s=NR} /^memory-unpack alpha/{m=NR} END{print (s && m && s < m) ? "yes" : "s=" s " m=" m}' "$STATE/calls")"
+t reset-an-order-keeps-the-crontab-paused "1|0" "$(calls_of 'pause alpha')|$(calls_of 'resume alpha')"
+# ...and orders it cannot stage hold the crontab paused the same way.
+rm -f "$CONF/store/tasks/alpha.order"
+mkdir -p "$CONF/store/hold"; printf 'no-new-claims 2026-10-23T12:00:00Z op\n' >"$CONF/store/hold/alpha"
+reset_case
+arm alpha "$BOX_STAMP_VERSION"
+RST_STAGE_FAIL=alpha capture reset alpha
+t reset-unstaged-orders-keep-the-crontab-paused "1|0" "$(calls_of 'pause alpha')|$(calls_of 'resume alpha')"
+t reset-unstaged-is-flagged yes "$([ -e "$CONF/store/tasks/alpha.unstaged" ] && echo yes || echo no)"
+rm -rf "$CONF/store/tasks" "$CONF/store/hold"
 
 suite_finish

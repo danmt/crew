@@ -303,10 +303,22 @@ _task_handoff_text() {
 
 _task_label_exists() { gh api "repos/$1/labels/$2" >/dev/null 2>&1; }
 
-_task_issue_has_label() {
+_task_issue_has_label() { # REPO NUM LABEL — rc 0 has it · 1 not · 2 unreadable
   local names
-  names="$(gh issue view "$2" -R "$1" --json labels --jq '.labels[].name' 2>/dev/null)" || return 1
+  names="$(gh issue view "$2" -R "$1" --json labels --jq '.labels[].name' 2>/dev/null)" || return 2
   grep -qxF "$3" <<<"$names"
+}
+
+# _task_label_off REPO NUM LABEL — LABEL off the issue if it is on; rc 1 when
+# that could not be read or done.
+_task_label_off() {
+  local rc=0
+  _task_issue_has_label "$1" "$2" "$3" || rc=$?
+  case "$rc" in
+    0) gh issue edit "$2" -R "$1" --remove-label "$3" >/dev/null 2>&1 ;;
+    1) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # _task_cancelling_mark REPO NUM — the hand-back under way: written before its
@@ -440,8 +452,11 @@ task_order_cancel() {
   # the whole hand-back has landed, and a write that fails half-way leaves it
   # reserved and the order retried (the mark says it was mine).
   : >"$mark" || { echo "  $repo#$num: could not mark the hand-back — the order is retried"; return 1; }
-  if _task_issue_has_label "$repo" "$num" "$label"; then
-    gh issue edit "$num" -R "$repo" --remove-label "$label" >/dev/null 2>&1 || true
+  # A claim handed back as ready with `set-aside` still on is not handed back:
+  # the label goes first, or the order is retried.
+  if ! _task_label_off "$repo" "$num" "$label"; then
+    echo "  $repo#$num: the \`$label\` label could not be removed — not handed back yet; the order is retried"
+    return 1
   fi
   if ! gh issue edit "$num" -R "$repo" --remove-label "${LABEL_CLAIMED:-claimed}" >/dev/null 2>&1 \
      || ! gh issue edit "$num" -R "$repo" --remove-assignee "$ME" >/dev/null 2>&1 \
@@ -454,22 +469,25 @@ task_order_cancel() {
   echo "cancelled $repo#$num — back to ${LABEL_READY:-ready}${pr:+ pr=$pr}"
 }
 
-# task_order_unpark REPO NUM ACTOR BOX — the board half of an unpark: one
+# task_order_unpark REPO NUM ACTOR BOX [TS] — the board half of an unpark: one
 # comment, THEN the `set-aside` label off. The comment is the claim clock's
 # activity (ceremony's 48 h reclaim reads comments, not label removals), so it
-# comes first and is unique per unpark (its time), never skipped by post-once
-# as a repeat of an earlier unpark's; one that cannot be posted leaves the
-# label on — the claim stays exempt — and is said. Best effort: the host's
-# record is what makes it the next work.
+# comes first and is unique per unpark — TS, the host's time for this unpark,
+# so a retry of the same one is the same comment and post-once posts it once,
+# while a later unpark is a comment of its own. rc 1 when either write did not
+# land (the comment not posted leaves the label on, so the claim clock stays
+# paused): the host retries it, counted (#1013 round 3).
 task_order_unpark() {
-  local repo="$1" num="$2" actor="$3" label="${LABEL_SET_ASIDE:-set-aside}" at
+  local repo="$1" num="$2" actor="$3" label="${LABEL_SET_ASIDE:-set-aside}" at="${5:-}"
   task_order_check "$repo" "$num" unpark || return
-  at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  [ -n "$at" ] || at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   if ! "$BIN_DIR/post-once.sh" "$repo" "$num" "▶️ Unparked by the operator ($actor) at $at: @$ME's next work." >/dev/null 2>&1; then
-    echo "  $repo#$num: the unpark comment could not be posted — the \`$label\` label stays on, so the claim clock stays paused"
-  elif _task_issue_has_label "$repo" "$num" "$label"; then
-    gh issue edit "$num" -R "$repo" --remove-label "$label" >/dev/null 2>&1 \
-      || echo "  $repo#$num: the \`$label\` label could not be removed"
+    echo "  $repo#$num: the unpark comment could not be posted — the \`$label\` label stays on, so the claim clock stays paused; retried"
+    return 1
+  fi
+  if ! _task_label_off "$repo" "$num" "$label"; then
+    echo "  $repo#$num: the \`$label\` label could not be removed — retried"
+    return 1
   fi
   echo "unparked $repo#$num"
 }

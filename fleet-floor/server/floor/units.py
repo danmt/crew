@@ -746,7 +746,7 @@ def unit_defaults():
         # The logins the operator removed, the repositories the box was staged
         # without, and the items assigned to it that wait on a person — each
         # as the host last recorded it (#898).
-        "logout": [], "unstaged": "", "waiting": "",
+        "logout": [], "unstaged": "", "waiting": "", "task_hold": "",
         # One word for what the member's time is going to, for the health
         # panel (#899): working, idle, waiting, limited, suppressed, auth,
         # stuck, silent, asleep, held, offline. Derived last, from the rest.
@@ -866,6 +866,19 @@ def apply_member_state(u, rec, state):
         rn = member_intent.restage_note(rec)
         if rn:
             u["note"] = "%s · %s" % (u["note"], rn) if u.get("note") else rn
+    # A crontab the host holds paused for the member's task orders (#1013) is
+    # not the operator's pause: the host tick lifts it, so the page offers no
+    # Resume for it and says why instead.
+    try:
+        u["task_hold"] = member_intent.task_hold(box) if rec["intent"] == "on-duty" else ""
+    except Exception:                                       # noqa: BLE001
+        u["task_hold"] = ""
+    if u["task_hold"] and u.get("paused"):
+        # The operator's default sentence is replaced; anything else said stays.
+        why = "paused by the host for its task orders: " + u["task_hold"]
+        dflt = "paused by operator — resume from the console"
+        note = u.get("note") or ""
+        u["note"] = why + note[len(dflt):] if note.startswith(dflt) else (why + " · " + note if note else why)
     # The operator's orders on its tasks (#1013), said beside the rest.
     tn = member_intent.tasks_note(u.get("tasks") or {})
     if tn:

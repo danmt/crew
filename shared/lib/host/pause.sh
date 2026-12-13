@@ -25,7 +25,12 @@ echo "paused $armed"
 PAUSE_SH
 }
 
-host_resume_sh() {
+# _host_resume_raw_sh — the crontab's resume, raw. ONE caller: task_cron_arm
+# (cli/crew), which stages the member's task orders first and keeps the
+# crontab paused while an order or a failed staging holds it (#1013). A raw
+# resume anywhere else would let a member run past a park, a cancel or the
+# no-new-claims hold; shared/test/host-tick.sh reds one.
+_host_resume_raw_sh() {
   cat <<'RESUME_SH'
 # ---RESUME_SH---
 cron="$(crontab -l 2>/dev/null || true)"

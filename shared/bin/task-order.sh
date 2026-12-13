@@ -38,7 +38,7 @@ case "$verb" in
   version) [ "$#" -eq 1 ] || usage; echo "task-order $TASK_ORDER_PROTOCOL"; exit 0 ;;
   claims|stop-run) [ "$#" -eq 1 ] || usage ;;
   park|cancel|unpark)
-    [ "$#" -eq 5 ] || usage
+    [ "$#" -eq 5 ] || { [ "$verb" = unpark ] && [ "$#" -eq 6 ]; } || usage
     [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+$ ]] || usage
     [[ "$3" =~ ^[0-9]+$ ]] || usage ;;
   *) usage ;;
@@ -71,7 +71,7 @@ ME="$(gh_identity)"
 
 case "$verb" in
   claims) task_order_claims; exit $? ;;
-  unpark) task_order_unpark "$2" "$3" "$4" "$5"; exit $? ;;
+  unpark) task_order_unpark "$2" "$3" "$4" "$5" "${6:-}"; exit $? ;;
 esac
 
 mkdir -p "$WORK_DIR" "$TREES_DIR" "$LOG_DIR"

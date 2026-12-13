@@ -152,7 +152,36 @@ try:
         conf = f.read().replace("\nTASK_ORDER_MAX_FAILS=5\n", "")
     with open(os.path.join(CONF, "fleet.conf"), "w") as f:
         f.write(conf)
-    for fn in ("mm-a.order", "mm-a.fails", "mm-a.parked", "mm-a.unstaged"):
+    # Round 3: a crontab the host holds paused for the orders is not offered a
+    # Resume, and says why; the cap comes from fleet.defaults.conf, an
+    # `export` assignment read as the CLI reads it.
+    t("Orders it could not stage hold it", True, intent.task_hold("mm-a").startswith("its task orders could not be staged"))
+    os.remove(os.path.join(tdir, "mm-a.unstaged"))
+    with open(os.path.join(tdir, "mm-a.fails"), "w") as f:
+        f.write("1\n")
+    t("An order under way holds it", "the cancel of o/r#6 is under way — the host tick finishes it, then resumes it", intent.task_hold("mm-a"))
+    u = units.apply_member_state(dict(units.unit_defaults(), box="mm-a", state="offline", paused=True,
+                                      note="paused by operator — resume from the console"),
+                                 {"intent": "on-duty", "since": "", "actor": "", "stopping": False, "logout": False}, "running")
+    t("...its unit says the host holds it, not the operator", True,
+      u["note"].startswith("paused by the host for its task orders: the cancel of o/r#6 is under way"))
+    t("...and carries why, for the console's Held", "the cancel of o/r#6 is under way — the host tick finishes it, then resumes it", u["task_hold"])
+    with open(os.path.join(tdir, "mm-a.fails"), "w") as f:
+        f.write("3\n")
+    t("Failed to the cap it holds nothing (Needs you has it)", "", intent.task_hold("mm-a"))
+    t("The cap is fleet.defaults.conf's", 3, intent.order_max_fails(CONF))
+    with open(os.path.join(CONF, "fleet.conf"), "a") as f:
+        f.write("\nexport TASK_ORDER_MAX_FAILS='4'\n")
+    t("...an exported fleet.conf value over it", 4, intent.order_max_fails(CONF))
+    with open(os.path.join(CONF, "fleet.conf")) as f:
+        conf = f.read().replace("\nexport TASK_ORDER_MAX_FAILS='4'\n", "")
+    with open(os.path.join(CONF, "fleet.conf"), "w") as f:
+        f.write(conf)
+    with open(os.path.join(tdir, "mm-a.unboard"), "w") as f:
+        f.write("o/r#5 2026-12-04T00:00:00Z op 2\no/r#7 2026-12-04T00:00:00Z op 3\n")
+    t("An unpark's board half failed to the cap is in Needs you", ["mm-a:unpark:o/r#7"],
+      [i["ref"] for i in fqueue.order_items(fleets=[("f1", CONF)]) if i["kind"] == "unpark-board"])
+    for fn in ("mm-a.order", "mm-a.fails", "mm-a.parked", "mm-a.unboard"):
         os.remove(os.path.join(tdir, fn))
     os.remove(os.path.join(CONF, "store", "hold", "mm-a"))
 

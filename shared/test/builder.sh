@@ -7473,6 +7473,22 @@ T1013_OUT="$(t1013_order unpark T1013_POST_RC=1)"
 t t1013-unpark-unposted-keeps-the-label 0 "$(grep -c -- '--remove-label set-aside' "$T1013/log")"
 # shellcheck disable=SC2016  # the backticks are the message's own
 t t1013-and-says-so 1 "$(grep -c 'the unpark comment could not be posted — the `set-aside` label stays on' <<<"$T1013_OUT")"
+t t1013-an-unposted-unpark-is-rc-1 1 "$(grep -c '^rc=1$' <<<"$T1013_OUT")"
+# Round 3: a label left on is not done either (the host retries it), and the
+# host's time for the unpark is the comment's — a retry posts the same one.
+T1013_OUT="$(t1013_order unpark T1013_EDIT_RC=1)"
+t t1013-an-unremoved-label-is-rc-1 1 "$(grep -c '^rc=1$' <<<"$T1013_OUT")"
+: >"$T1013/log"
+# shellcheck disable=SC2030,SC2031  # the stub PATH is this subshell's alone
+T1013_OUT="$( (export T1013_LOG="$T1013/log" PATH="$T1013_GH:$PATH"
+  ME=bot BIN_DIR="$T1013/bin" WORK_DIR="$T1013/work" DUTY_DIR="$T1013" task_order_unpark o/r 5 op b1 2026-12-01T00:00:00Z; echo "rc=$?") 2>&1)"
+t t1013-the-hosts-time-is-the-comments 1 "$(grep -c '^post 5 ▶️ Unparked by the operator (op) at 2026-12-01T00:00:00Z: @bot.s next work\.$' "$T1013/log")"
+# A cancel whose `set-aside` will not come off is not handed back: nothing
+# after it is written, and the order is retried.
+T1013_OUT="$(t1013_order cancel T1013_EDIT_RC=1)"
+t t1013-a-cancel-with-the-label-stuck-is-rc-1 1 "$(grep -c '^rc=1$' <<<"$T1013_OUT")"
+t t1013-and-hands-nothing-back 0 "$(grep -cE -- '--remove-label claimed|--remove-assignee|--add-label ready' "$T1013/log")"
+rm -f "$(DUTY_DIR="$T1013" _task_cancelling_mark o/r 5)"
 # The park: draft, waits dropped, label, one comment; the claim never touched.
 : >"$T1013/.wait-o_r-7"
 T1013_OUT="$(t1013_order park)"

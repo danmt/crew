@@ -1171,7 +1171,10 @@ under way is kept on the host, `<config>/store/tasks/<box>.{parked,next,order,ca
 (the hold in `store/hold/<box>`), and staged whole into the box as
 `~/duty/task-orders.txt` (with the host's `TASK_CANCEL_AVOID_DAYS`, which
 the claim gate reads), always before the member's crontab is made live —
-on a start, and on a deep sleeper's wake. A staging that fails while the
+on a start, a deep sleeper's wake, `crew resume` and `crew reset`: every
+crontab resume goes through one function (`task_cron_arm`), which keeps it
+paused while an order holds the member or its orders could not be staged.
+The floor offers no Resume for such a pause, and says why. A staging that fails while the
 host holds orders holds the member (crontab paused, no wake) until a
 staging lands; after `TASK_ORDER_MAX_FAILS` such ticks the idle box is
 stopped, is in Needs you, and is not started for work until `crew start`
@@ -1180,7 +1183,7 @@ stages them.
 | verb | what happens |
 | --- | --- |
 | `crew park <box> [<owner/repo>#<n>] [--force\|--abort]` | The current claim is set aside. The run it is in ends at its next safe point — the end of the run, as a graceful stop's does — or, past `TASK_ORDER_GRACE_S` (900 s; `--force`: now), by a hard stop. Then, in the box as the member: leftover work goes to a `wip/<branch>` ref through the secrets gate, the PR goes back to draft, the issue gets the `set-aside` label (`LABEL_SET_ASIDE`, where the repository defines it; ceremony#663) and one comment. It stays claimed and reserved to the member, which takes other work on its next tick. Any number of claims may be parked; none expires. |
-| `crew unpark <box> [<owner/repo>#<n>]` | The parked claim becomes the member's next work: the box is woken and resumes it from its handoff note. On the board it first posts a comment (timed, so each unpark's is its own), then takes the `set-aside` label off — a comment is claim-clock activity, a label removal is not; one not posted leaves the label on. One claim is active at a time: an unpark beside a claim under way waits until that one ends. |
+| `crew unpark <box> [<owner/repo>#<n>]` | The parked claim becomes the member's next work: the box is woken and resumes it from its handoff note. On the board it first posts a comment (stamped with the unpark's time, so each unpark's is its own and a retry is the same one), then takes the `set-aside` label off — a comment is claim-clock activity, a label removal is not. That board half is recorded on the host (`<box>.unboard`) and retried by the tick until it lands; after `TASK_ORDER_MAX_FAILS` failures it is in Needs you. One claim is active at a time: an unpark beside a claim under way waits until that one ends. |
 | `crew cancel <box> [<owner/repo>#<n>] [--force\|--abort]` | The current claim (or a parked one, named) is handed back: its run ends as a park's does, its work is saved the same way, the handoff note goes on the issue, the PR is returned to draft and left open for whoever continues it (the member never resumes it; the engine closes no PR), and the issue goes back to `ready`, unassigned. The member stays on duty, claims something else, and does not take that issue again for `TASK_CANCEL_AVOID_DAYS` (7); for as long, its PR's waits and wakes are dropped. |
 | `crew finish <box>` | No new claims ("off the job"): the box stays up, its current task finishes, and nothing new is claimed — the claim gate (`claim-issue.sh`) refuses — while the work it holds still wakes it. `crew start <box>` lifts it. |
 
@@ -1190,7 +1193,9 @@ finishes the order. A sleeping box is started for it through the tick's own
 admission. Every order first checks that the issue is open, `claimed` and
 the member's; one that is not is withdrawn, said. An order that fails
 `TASK_ORDER_MAX_FAILS` (3) times is in Needs you, and the member works on
-meanwhile: its crontab stays live, it is never hard-stopped for the order,
+meanwhile: every failed attempt counts — its board half, a hard stop that did
+not end the run, a probe that could not tell — and then its crontab stays
+live, it is never hard-stopped for the order,
 and the order is tried again only when it is idle; `--abort` on the verb
 that started it withdraws it. A box started for an order and other work
 finishes the order first, and its session starts only once no order holds it. A parked claim

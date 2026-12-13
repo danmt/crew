@@ -235,15 +235,13 @@ def retry_service(actor, role="mechanic"):
 
 
 PARKED_DAYS = 3
-ORDER_MAX_FAILS = 3   # TASK_ORDER_MAX_FAILS's default (fleet.defaults.conf)
 
 
 def order_max_fails(config_dir):
-    """TASK_ORDER_MAX_FAILS as the fleet sets it (its fleet.conf), else the
-    default — the same count the CLI's tick holds an order to."""
-    from floor import services
-    v = services.conf_value("TASK_ORDER_MAX_FAILS", config_dir)
-    return int(v) if v.isdigit() and int(v) > 0 else ORDER_MAX_FAILS
+    """TASK_ORDER_MAX_FAILS as the CLI's tick reads it (fleet.defaults.conf,
+    the fleet's fleet.conf over it; intent.order_max_fails)."""
+    from floor import intent as member_intent
+    return member_intent.order_max_fails(config_dir)
 
 
 def parked_items(now=None, fleets=None):
@@ -321,6 +319,26 @@ def order_items(fleets=None):
                                 "title": "%s's task orders could not be staged for %d ticks — it is held (stopped once "
                                          "idle); its tick log says why; crew start %s tries again" % (box, ticks, box),
                                 "url": "", "at": at, "actions": []})
+                continue
+            if fn.endswith(".unboard"):
+                # An unpark whose board half (its comment, then `set-aside`
+                # off) has failed as often: the unpark stands, the label not.
+                box = fn[:-len(".unboard")]
+                try:
+                    with open(os.path.join(tdir, fn), encoding="utf-8") as f:
+                        lines = [ln.split() for ln in f.read().splitlines()]
+                except OSError:
+                    continue
+                for w in lines:
+                    if len(w) < 4 or "#" not in w[0] or not w[3].isdigit() or int(w[3]) < cap:
+                        continue
+                    repo, num = w[0].rsplit("#", 1)
+                    out.append({"source": "order", "kind": "unpark-board", "ref": "%s:unpark:%s" % (box, w[0]),
+                                "repo": repo, "fleet": fid, "box": box, "claim": w[0],
+                                "title": "the unpark of %s on %s has not reached the board after %s tries (its "
+                                         "comment, then the set-aside label off) — the unpark stands; its tick "
+                                         "log says why, and the tick keeps trying" % (w[0], box, w[3]),
+                                "url": "https://github.com/%s/issues/%s" % (repo, num), "at": w[1], "actions": []})
                 continue
             if not fn.endswith(".order"):
                 continue
