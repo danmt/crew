@@ -49,12 +49,24 @@ case "$cmd" in
   start) echo running >"$CF_STATE/$1.state" ;;
   exec)
     # Unreachable, unless a test answers for the box (CF_EXEC_OK): then each
-    # command run in it is logged, the user read and the drain probe answered.
+    # command run in it is logged, the user read, the drain probe answered,
+    # a drain's record given, and its re-stage answered as $CF_STATE/<box>.rs
+    # says: veto (the box's veto LEFT UNCHANGED its repos.txt), fail, or
+    # nosync (an old box with no registry-sync.sh).
     [ -n "${CF_EXEC_OK:-}" ] || exit 1
     printf '%s\n---\n' "$*" >>"$CF_STATE/exec"
     case "$*" in
       */etc/passwd*) echo agent ;;
+      *'echo "::logstart"'*)
+        echo "drain $1" >>"$CF_STATE/calls"
+        printf '::engine 9.9.9\n::integrity current\n::agent claude\n::uptime 1\n::now 2026-10-23T12:00:00Z\n::tickhealthstart\n::tickhealthend\n::tickage 30\n::gh nofail\n::vendor nofail\n::suppression \n::limitdropped 0\n::limitstart\n::limitend\n::cron 1\n::paused 0\n::vitals \n::logstart\n2026-10-23T11:00:00Z duty run start\n::logend\n::statefiles .identity\n::filestart .identity\nbot\n::fileend\n::logfrom 1\n::logtotal 1\n::filestart duty.log\n2026-10-23T11:00:00Z duty run start\n::fileend\n' ;;
       *.duty.lock*) echo "idle 0" ;;
+      *registry-sync*)
+        case "$(cat "$CF_STATE/$1.rs" 2>/dev/null)" in
+          veto) echo "crew: $1: repos.txt diverged from its last transported value — LEFT UNCHANGED" ;;
+          fail) exit 1 ;;
+          nosync) echo "bash: /home/agent/duty/bin/registry-sync.sh: No such file or directory" >&2; exit 127 ;;
+        esac ;;
     esac ;;
   *) exit 0 ;;
 esac
@@ -537,6 +549,73 @@ t restage-failed-keeps-the-alert 0 "$(grep -c 'fleet rs: its repository is settl
 CF_EXEC_OK=1 capture --fleet rs tick
 t restage-next-tick-lifts-the-hold "no 1 1" "$([ -e "$FLEETS/rs/store/intent/rs-1" ] && echo yes || echo no) $(grep -c -- '---RESUME_SH---' "$STATE/exec") $(grep -c 'fleet rs: its repository is settled' "$TMP/alerts")"
 rm -rf "$FLEETS/rs"
+# NO MEMBER GOES BACK ON DUTY UNRE-STAGED (#1028 review r4). A kept member
+# the next tick drains stays the host's (its stop keeps its actor); once its
+# box is down the lift owes it a re-stage, which the tick's start makes
+# before any duty.
+export CF_EXTRA_BOXES="$CF_EXTRA_BOXES f1 g1 g2 h1"
+# Every other box down meanwhile, so the host has room to start these.
+mkdir -p "$TMP/states-saved"; cp -p "$STATE"/*.state "$TMP/states-saved/" 2>/dev/null || true
+for cf_b in alpha beta floor1 $CF_EXTRA_BOXES; do
+  case "$cf_b" in f1|g1|g2|h1) ;; *) echo stopped >"$STATE/$cf_b.state" ;; esac
+done
+capture init --fleet fx
+printf 'f1 claude triage\n' >>"$FLEETS/fx/fleet.roster"
+printf 'o/a\no/b\n' >"$FLEETS/fx/repos.txt"
+printf 'FLEET_FLOOR_ALERT_CHANNEL="%s"\n' "$TMP/alert.sh" >>"$FLEETS/fx/fleet.conf"
+cf_fi="$FLEETS/fx/store/intent/f1"
+capture --fleet fx tick
+echo fail >"$STATE/f1.rs"
+CF_EXEC_OK=1 capture --fleet fx fleet migrate-repo --keep o/b
+t restage-kept-member-is-held "stopped host(#1014)" "$(awk '{print $1, $3}' "$cf_fi")"
+: >"$STATE/calls"
+CF_EXEC_OK=1 capture --fleet fx tick
+t restage-kept-member-drained-stays-the-hosts "1 stopped host(#1014)" "$(grep -cx 'down f1' "$STATE/calls") $(awk '{print $1, $3}' "$cf_fi")"
+t restage-kept-member-drained-no-settled-alert 0 "$(grep -c 'fleet fx: its repository is settled' "$TMP/alerts")"
+echo stopped >"$STATE/f1.state"; rm -f "$STATE/f1.rs"; : >"$STATE/exec"
+CF_EXEC_OK=1 capture --fleet fx tick
+t restage-down-member-lifted-with-a-restage-owed 1 "$(grep -cx '  f1: on duty again; its box is down, and is re-staged with the fleet'"'"'s repository when it next starts' <<<"$OUT")"
+t restage-owed-is-made-at-its-start "no no 1 1" "$([ -e "$cf_fi" ] && echo yes || echo no) $([ -e "$FLEETS/fx/store/restage-owed/f1" ] && echo yes || echo no) $(grep -c registry-sync "$STATE/exec") $(grep -c '^  f1: re-staged with its fleet'"'"'s repository — the re-stage the host'"'"'s hold owed it is done$' <<<"$OUT")"
+rm -rf "$FLEETS/fx"
+# A running member whose box's veto LEFT UNCHANGED its repos.txt, or an old
+# box with no registry-sync.sh, is not re-staged: held, said why.
+capture init --fleet gx
+printf 'g1 claude triage\ng2 claude triage\n' >>"$FLEETS/gx/fleet.roster"
+printf 'o/a\no/b\n' >"$FLEETS/gx/repos.txt"
+printf 'FLEET_FLOOR_ALERT_CHANNEL="%s"\n' "$TMP/alert.sh" >>"$FLEETS/gx/fleet.conf"
+capture --fleet gx tick
+echo veto >"$STATE/g1.rs"; echo nosync >"$STATE/g2.rs"; : >"$STATE/exec"
+CF_EXEC_OK=1 capture --fleet gx fleet migrate-repo --keep o/b
+t restage-veto-keeps-the-hold "stopped host(#1014) 1" "$(awk '{print $1, $3}' "$FLEETS/gx/store/intent/g1") $(grep -c "^  g1: its box's ~/duty/repos.txt was changed in the box, so the fleet's repository was LEFT UNCHANGED there — reset its box (crew reset g1) or fix that file$" <<<"$OUT")"
+t restage-no-registry-sync-keeps-the-hold "stopped host(#1014) 1" "$(awk '{print $1, $3}' "$FLEETS/gx/store/intent/g2") $(grep -c '^  g2: still held — it could not be re-staged' <<<"$OUT")"
+t restage-veto-resumes-nothing 0 "$(grep -c -- '---RESUME_SH---' "$STATE/exec")"
+echo stopped >"$STATE/g1.state"; echo stopped >"$STATE/g2.state"
+rm -rf "$FLEETS/gx"
+# A down member whose start cannot re-stage it is stopped again, held, and
+# said; it stays held until the operator starts it, as it is.
+capture init --fleet hx
+printf 'h1 claude triage\n' >>"$FLEETS/hx/fleet.roster"
+printf 'o/a\no/b\n' >"$FLEETS/hx/repos.txt"
+printf 'FLEET_FLOOR_ALERT_CHANNEL="%s"\n' "$TMP/alert.sh" >>"$FLEETS/hx/fleet.conf"
+cf_hi="$FLEETS/hx/store/intent/h1"
+capture --fleet hx tick
+echo stopped >"$STATE/h1.state"
+CF_EXEC_OK=1 capture --fleet hx fleet migrate-repo --keep o/b
+t restage-down-member-owes-it "no owed" "$([ -e "$cf_hi" ] && echo yes || echo no) $(cat "$FLEETS/hx/store/restage-owed/h1")"
+echo fail >"$STATE/h1.rs"; : >"$STATE/calls"
+CF_EXEC_OK=1 capture --fleet hx tick
+t restage-failed-start-holds-it-again "stopped host(#1014) failed 1 stopped" "$(awk '{print $1, $3}' "$cf_hi") $(cat "$FLEETS/hx/store/restage-owed/h1") $(grep -c '^  h1: held again — it could not be re-staged' <<<"$OUT") $(grep -c '^down h1$' "$STATE/calls" | sed 's/^[1-9][0-9]*$/stopped/')"
+t restage-failed-start-alerts 1 "$(grep -c 'fleet hx: h1 is held — it could not be re-staged' "$TMP/alerts")"
+echo stopped >"$STATE/h1.state"; cf_settled="$(grep -c 'fleet hx: its repository is settled' "$TMP/alerts")"
+CF_EXEC_OK=1 capture --fleet hx tick
+t restage-failed-start-stays-held "stopped host(#1014) 1 $cf_settled" "$(awk '{print $1, $3}' "$cf_hi") $(grep -c '^  h1: still held — its last start could not re-stage it' <<<"$OUT") $(grep -c 'fleet hx: its repository is settled' "$TMP/alerts")"
+CF_EXEC_OK=1 capture --fleet hx start h1
+t restage-operators-start-goes-ahead "0 no no 1" "$RC $([ -e "$cf_hi" ] && echo yes || echo no) $([ -e "$FLEETS/hx/store/restage-owed/h1" ] && echo yes || echo no) $(grep -c '^  h1: started as it is, by the operator' <<<"$OUT")"
+echo stopped >"$STATE/h1.state"
+rm -rf "$FLEETS/hx"
+for cf_b in alpha beta floor1 $CF_EXTRA_BOXES; do
+  if [ -e "$TMP/states-saved/$cf_b.state" ]; then cp -p "$TMP/states-saved/$cf_b.state" "$STATE/"; else rm -f "$STATE/$cf_b.state"; fi
+done
 # A FLEET_REPO inside crew config's managed block is named, and migrate
 # does not take it (#1028 review r3).
 capture init --fleet mb
@@ -592,7 +671,16 @@ bash -c "die() { echo \"\$*\" >&2; exit 1; }; $cf_re; $cf_wfns"'; fleet_repo_wri
 t write-replaces-above-the-managed-mark "# mine|FLEET_BENCH=x|FLEET_REPO=o/v|$cf_mark|FLEET_HUMAN=m" "$(paste -sd'|' "$FLEETS/ml/fleet.conf")"
 printf '# mine\n%s\nFLEET_REPO=o/managed\n' "$cf_mark" >"$FLEETS/ml/fleet.conf"
 OUT="$(bash -c "die() { echo \"\$*\" >&2; exit 1; }; $cf_re; $cf_wfns"'; fleet_repo_write "$1" o/w' _ "$FLEETS/ml" 2>&1)"; RC=$?
-t write-refuses-a-managed-fleet-repo "1 1 # mine|$cf_mark|FLEET_REPO=o/managed" "$RC $(grep -c "inside crew config's managed block" <<<"$OUT") $(paste -sd'|' "$FLEETS/ml/fleet.conf")"
+t write-refuses-a-managed-fleet-repo "1 1 # mine|$cf_mark|FLEET_REPO=o/managed" "$RC $(grep -c "inside the managed block, which crew config keeps and does not set it in — edit fleet.conf by hand and move it above the marker; nothing written" <<<"$OUT") $(paste -sd'|' "$FLEETS/ml/fleet.conf")"
+# ...in the floor's words too, word for word (#1028 review r4).
+t write-managed-refusal-is-the-floors "$(sed -n 's/^crew: //p' <<<"$OUT" | head -1)" \
+  "$(PYTHONPATH="$ROOT/fleet-floor/server" python3 -c '
+import sys
+from floor import fleetrepo as F
+try:
+    F.write_locked(sys.argv[1], "o/w")
+except F.Managed as e:
+    print(e)' "$FLEETS/ml")"
 # THE LOCK IS NOT INHERITED (#1028 review L3): a child the locked command
 # starts holds no descriptor of it.
 t lock-is-not-inherited-by-children 0 \

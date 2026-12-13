@@ -263,8 +263,9 @@ def write_locked(config_dir, repo, note="the fleet's one repository"):
             below = True
         elif assign.match(p):
             if below:
-                raise Managed("FLEET_REPO in %s is set inside the managed block (#1015) — change it "
-                              "there, with crew config, not here; nothing written" % path)
+                raise Managed("FLEET_REPO in %s is set inside the managed block, which crew config "
+                              "keeps and does not set it in — edit fleet.conf by hand and move it "
+                              "above the marker; nothing written" % path)
             if not done:
                 out.append(line)
             done = True
