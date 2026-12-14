@@ -1357,7 +1357,7 @@ svc_retry() {
 # maintenance lock, so no tick starts a wake meanwhile. The switch off,
 # nothing is done.
 svc_restart() {
-  local role="$1" dir="$2" sd wbox unit _r lk keep="" age
+  local role="$1" dir="$2" sd wbox unit _r lk keep="" age=""
   svc_role "$role" || die "the $role does not run as a service"
   [ -n "$(svc_box "$role" "$dir")" ] || { echo "$role service: off — nothing to restart (crew $role init --service turns it on)"; return 0; }
   sd="$(svc_state_dir "$dir")" || die "cannot write $dir/service"

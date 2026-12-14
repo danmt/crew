@@ -488,6 +488,25 @@ CREW_SVC_SETTLE_GRACE_S=60 capture planner service restart
 t "host: restart with no wake's ledger to settle clears what was handed" "0 1 absent" \
   "$RC $(grep -c 'its failed wakes and its ledger are cleared' <<<"$OUT") $([ -f "$SVC/handed" ] && echo present || echo absent)"
 
+
+# `service restart` while the wake's box does not answer (review round 3):
+# the wake can be neither stopped-and-settled nor told ended, so its answers
+# may yet arrive: its ledger is kept, whatever the age of the last settled
+# wake — never cleared for the next tick to stage its items again.
+items "$(item request:8 R-8 request)"
+reset
+capture tick
+t "host: a wake runs, request:8 handed to it" "present request:8" \
+  "$([ -f "$SVC/wake.run" ] && echo present || echo absent) $(paste -sd' ' "$SVC/handing" 2>/dev/null)"
+printf '0\n' >"$SVC/last-wake.rc"; touch -d '-10 min' "$SVC/last-wake.rc"
+reset
+SU_SHOW_FAIL=1 CREW_SVC_SETTLE_GRACE_S=60 capture planner service restart
+t "host: restart of a wake its box does not answer keeps its ledger" "0 1 present request:8" \
+  "$RC $(grep -c 'its last wake could not be settled (its box did not answer), so its ledger is kept' <<<"$OUT") $([ -f "$SVC/wake.run" ] && echo present || echo absent) $(paste -sd' ' "$SVC/handing" 2>/dev/null)"
+# The box answering again, a restart settles it and (its grace 0) clears.
+capture planner service restart
+t "host: ...the box answering again, a restart settles it" "0 absent" \
+  "$RC $([ -f "$SVC/wake.run" ] && echo present || echo absent)"
 # restart while the host maintenance lock is held (a tick): it dies, and
 # clears nothing.
 printf '1 %s\n' "$(date +%s)" >"$SVC/wake.failures"
