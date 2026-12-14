@@ -125,15 +125,30 @@ t pipefail-tick-sets-no-pipefail sets-none "$r1"
 case "$pipefail_population" in
   *"$SHARED/bin/tick.sh"*) r1=INCLUDED ;; *) r1=excluded ;; esac
 t pipefail-population-excludes-tick.sh excluded "$r1"
-# #1058: the derivation follows a source line to every candidate of the same
-# name, so a CLI module named like another shell file pulls that file in (a
-# cli/lib/tick.sh would bring shared/bin/tick.sh, and red the row above). Each
-# module's name is its own among the candidates.
+# #1058: the derivation matches a source line to a candidate by "/" and the
+# candidate's file name (lib.sh's index($0, "/" leaf)), so cli/crew's line for
+# cli/lib/M.sh also reaches every other candidate named M.sh. Such a twin is
+# harmless when it is in the population on its own: it sets pipefail itself,
+# or a source line other than a module's names it. It is the hazard when the
+# module's line is all that brings it in: a cli/lib/tick.sh would bring
+# shared/bin/tick.sh and red the row above. Only that twin reds here.
 cli_module_twins=""
-for m in "$ROOT"/cli/lib/*.sh; do
-  [ "$(grep -c "/${m##*/}\$" <<<"$pipefail_candidates")" -eq 1 ] || cli_module_twins="$cli_module_twins ${m#"$ROOT"/}"
+for m in "${CREW_CLI_SOURCES[@]:1}"; do
+  leaf="${m##*/}"
+  while IFS= read -r twin; do
+    if [ -z "$twin" ] || [ "$twin" = "$m" ] || [ "${twin##*/}" != "$leaf" ]; then continue; fi
+    ! grep -Eq '^[[:space:]]*set[[:space:]]+[^#]*pipefail' "$twin" || continue
+    other_edge=""
+    while IFS= read -r parent; do
+      if awk -v leaf="$leaf" '
+        /^[[:space:]]*(source|\.)[[:space:]]/ && index($0, "/" leaf) && !index($0, "/cli/lib/" leaf) { found=1 }
+        END { exit !found }
+      ' "$parent"; then other_edge=1; break; fi
+    done <<<"$pipefail_population"
+    [ -n "$other_edge" ] || cli_module_twins="$cli_module_twins ${twin#"$ROOT"/}"
+  done < <(grep -F "/$leaf" <<<"$pipefail_candidates")
 done
-t pipefail-cli-module-names-are-their-own "" "$cli_module_twins"
+t pipefail-no-cli-module-pulls-in-a-twin "" "$cli_module_twins"
 
 # #449: the payload exemption is a shape, not a path. This fixture carries the
 # four live payload spellings under a filename no clause names — under the old
