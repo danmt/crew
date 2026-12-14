@@ -119,9 +119,49 @@ try:
     mem = feed.Log(os.path.join(unwritable, "feed", "events.sqlite"), clock=clk)
     t("log: an unwritable state dir keeps the log in memory and says so", (False, True),
       (mem.persisted, mem.append([ev()])[0]["id"] > int(clk.t * 1000) - 1))
+    if os.geteuid() != 0:          # root writes a 0444 file all the same
+        rodb = os.path.join(TMP, "rofile", "events.sqlite")
+        feed.Log(rodb, clock=clk).conn.close()
+        os.chmod(rodb, 0o444)
+        rolog = feed.Log(rodb, clock=clk)
+        t("log: a log file that opens but cannot be written is in memory, and says so (persisted false)",
+          (False, True, 1), (rolog.persisted, "in memory" in rolog.error, len(rolog.append([ev()]))))
+        os.chmod(rodb, 0o644)
+
+    # The collector's baseline and its events land together, or neither.
+    atom = feed.Log(os.path.join(TMP, "atom.sqlite"), clock=clk)
+    try:
+        atom.append([ev(), ev(payload={"bad": object()})], seen=("queue", {"x": 1}))
+        raised = False
+    except TypeError:
+        raised = True
+    t("log: an append that fails writes no event and no baseline", (True, None, 0),
+      (raised, atom.seen_get("queue"), atom.conn.execute("SELECT COUNT(*) FROM feed").fetchone()[0]))
+    atom.append([ev()], seen=("queue", {"x": 1}))
+    t("log: an append that succeeds writes both", ({"x": 1}, 1),
+      (atom.seen_get("queue"), atom.conn.execute("SELECT COUNT(*) FROM feed").fetchone()[0]))
+    af = feed.Feed(atom, feed.Hub(max_streams=1, buffer=8, wait_s=0))
+    col = feed.Collector(af)
+    col._swap("q2", lambda was: feed.diff_queue(was, []))
+    need = [{"source": "planner", "ref": "7", "kind": "warn"}]
+    real_append = atom.append
+
+    def locked(events, seen=None):
+        raise feed.sqlite3.OperationalError("database is locked")
+    atom.append = locked
+    try:
+        col._swap("q2", lambda was: feed.diff_queue(was, need))
+    except feed.sqlite3.OperationalError:
+        pass
+    atom.append = real_append
+    again = col._swap("q2", lambda was: feed.diff_queue(was, need))
+    t("collector: a pass whose write failed is found again by the next (the baseline did not move)",
+      [("queue", "add", "planner:7")], [(e["kind"], e["payload"]["op"], e["payload"]["id"]) for e in again])
+    t("collector: and is in the log once", 1,
+      atom.conn.execute("SELECT COUNT(*) FROM feed WHERE kind='queue'").fetchone()[0])
 
     # --- the hub: how many streams, how far behind ---------------------------------------
-    hub = feed.Hub(max_streams=2, buffer=3)
+    hub = feed.Hub(max_streams=2, buffer=3, wait_s=0)
     a, b = hub.open(), hub.open()
     t("streams: MAX_STREAMS are opened", (True, True), (a is not None, b is not None))
     t("streams: one more is refused", None, hub.open())
@@ -136,12 +176,32 @@ try:
     hub.publish([{"id": 5}, {"id": 6}])
     t("buffer: a stream past its buffer is dropped, its buffer freed", (True, 0, 1), (b.dropped, len(b.q), hub.drops))
     t("buffer: take says it was dropped", True, hub.take(b, 0.01)[1])
-    d = feed.Hub(max_streams=2, buffer=3)
+    d = feed.Hub(max_streams=2, buffer=3, wait_s=0)
     s1, s2 = d.open(), d.open()
     d.publish([{"id": 1}, {"id": 2}])
     d.take(s1, 0.01)
     d.publish([{"id": 3}, {"id": 4}])
     t("buffer: only the slow one is dropped", (False, True), (s1.dropped, s2.dropped))
+
+    # One batch larger than the buffer (a sentinel burst): the streams that
+    # take keep up and are kept; only the one that does not is dropped.
+    big = feed.Hub(max_streams=3, buffer=4, wait_s=2)
+    r1, r2, idle = big.open(), big.open(), big.open()
+    took = {id(r1): [], id(r2): []}
+
+    def drain(s_):
+        end_ = time.time() + 10
+        while time.time() < end_ and len(took[id(s_)]) < 10 and not s_.dropped:
+            took[id(s_)] += [e["id"] for e in big.take(s_, 0.05)[0]]
+    drains = [threading.Thread(target=drain, args=(x,), daemon=True) for x in (r1, r2)]
+    for x in drains:
+        x.start()
+    big.publish([{"id": i} for i in range(10)])
+    for x in drains:
+        x.join(10)
+    t("buffer: a batch past the buffer drops only the stream that does not drain",
+      (False, False, True, list(range(10)), list(range(10))),
+      (r1.dropped, r2.dropped, idle.dropped, took[id(r1)], took[id(r2)]))
 
     # --- the collector's diffs ---------------------------------------------------------
     u0 = [{"box": "a-build", "status": "idle", "hired": "yes", "behaviour": "idle", "plate": "", "role": "builder"}]
@@ -158,6 +218,14 @@ try:
       feed.diff_units("alpha", seen, [dict(u0[0], plate="STUCK")])[0][0]["sev"])
     evs, _ = feed.diff_units("alpha", seen2, [])
     t("units: a member gone is removed", ("removed", "info"), (evs[0]["payload"]["op"], evs[0]["sev"]))
+    # A restart: the floor serves its placeholder until the first poll lands.
+    placeholder = {"live": True, "generated": None, "units": [], "polling": True}
+    t("units: a floor not yet polled is no data: no event, the baseline kept", ([], seen2),
+      feed.diff_fleet("alpha", seen2, placeholder))
+    t("units: then its first poll, unchanged, is no event either", [],
+      feed.diff_fleet("alpha", seen2, {"generated": "2026-12-14T10:00:00Z", "units": u1})[0])
+    t("units: a polled fleet whose member left still says so", ["removed"],
+      [e["payload"]["op"] for e in feed.diff_fleet("alpha", seen2, {"generated": "2026-12-14T10:00:00Z", "units": []})[0]])
 
     q0 = [{"source": "planner", "kind": "proposal", "ref": 12, "title": "x"}]
     _, qs = feed.diff_queue(None, q0)
@@ -196,6 +264,48 @@ try:
     evs, ss = feed.read_sentinel_log(ss, slog)
     t("alerts: a half-written line is read whole on the next pass", ["silent:c"], [e["subject"]["id"] for e in evs])
 
+    # The sentinel writes findings.json without a finding before it logs
+    # that finding cleared: its clear still carries the fleet it had.
+    with open(slog, "a") as fh:
+        fh.write(json.dumps({"at": "2026-12-14T11:00:00Z", "event": "opened", "id": "stuck:a-build", "what": "x"}) + "\n")
+    found = {"stuck:a-build": {"fleet": "alpha", "severity": "critical", "subject": "a-build", "kind": "stuck"}}
+    evs, ss = feed.read_sentinel_log(ss, slog, found)
+    with open(slog, "a") as fh:
+        fh.write(json.dumps({"at": "2026-12-14T11:05:00Z", "event": "cleared", "id": "stuck:a-build", "what": "x"}) + "\n")
+    evs2, ss = feed.read_sentinel_log(ss, slog, {})
+    t("alerts: a clear carries the fleet, severity and subject the finding had open",
+      [("opened", "alpha", "critical"), ("cleared", "alpha", "critical", "a-build")],
+      [(evs[0]["payload"]["event"], evs[0]["fleet"], evs[0]["sev"]),
+       (evs2[0]["payload"]["event"], evs2[0]["fleet"], evs2[0]["payload"]["severity"], evs2[0]["payload"]["finding_subject"])])
+    t("alerts: so a ?fleet= stream sees it open and clear", [True, True],
+      [feed._wanted(feed.envelope(x), set(), {"alpha"}) for x in (evs[0], evs2[0])])
+    t("alerts: what a cleared finding was is let go", False, "stuck:a-build" in ss["known"])
+
+    # A log with a new inode (a restore) or that shrank: read again from the
+    # start, but only lines after the newest already read are new.
+    with open(slog) as fh:
+        body = fh.read()
+    # (Each replaced file stays linked, so its inode is not handed out again.)
+    os.link(slog, slog + ".old1")
+    with open(slog + ".new", "w") as fh:
+        fh.write(body)
+    os.replace(slog + ".new", slog)
+    evs, ss = feed.read_sentinel_log(ss, slog)
+    t("alerts: the same log restored (a new inode) sends nothing again", [], evs)
+    os.link(slog, slog + ".old2")
+    long_line = json.dumps({"at": "2026-12-14T12:00:00Z", "event": "opened", "id": "silent:d", "what": "d" * len(body)}) + "\n"
+    with open(slog + ".new", "w") as fh:
+        fh.write(long_line)
+    os.replace(slog + ".new", slog)
+    evs, ss = feed.read_sentinel_log(ss, slog)
+    t("alerts: a new log (a new inode) is read from its start", ["silent:d"], [e["subject"]["id"] for e in evs])
+    with open(slog, "w") as fh:            # the same inode, shorter
+        fh.write(json.dumps({"at": "2026-12-14T11:59:00Z", "event": "opened", "id": "silent:old2"}) + "\n")
+        fh.write(json.dumps({"at": "2026-12-14T12:01:00Z", "event": "opened", "id": "silent:e"}) + "\n")
+    evs, ss = feed.read_sentinel_log(ss, slog)
+    t("alerts: a log that shrank is read from its start, its old lines not sent again", ["silent:e"],
+      [e["subject"]["id"] for e in evs])
+
     a0 = [{"at": "2026-12-14T10:00:00Z", "source": "job", "fleet": "alpha", "box": "", "text": "one", "level": "info"}]
     _, acur = feed.diff_activity(None, a0)
     a1 = a0 + [{"at": "2026-12-14T10:00:00Z", "source": "roster", "fleet": "alpha", "box": "", "text": "two", "level": "bad"},
@@ -204,6 +314,13 @@ try:
     t("activity: a line in the cursor's own second is new once, sessions are the units'", [("two", "warning")],
       [(e["payload"]["text"], e["sev"]) for e in evs])
     t("activity: and not again", [], feed.diff_activity(acur, a1)[0])
+    aburst = [{"at": "2026-12-14T10:01:%02dZ" % (i % 60), "source": "job", "fleet": "alpha", "box": "",
+              "text": "n%d" % i, "level": "info"} for i in range(5)]
+    evs, _ = feed.diff_activity(acur, aburst, limit=5)
+    t("activity: an answer as full as the limit opens with a reset (older lines may be missed), then its lines",
+      ("reset", "activity", "warning", 5), (evs[0]["kind"], evs[0]["payload"]["source"], evs[0]["sev"], len(evs) - 1))
+    t("activity: one under the limit is no reset", ["activity"] * 4,
+      [e["kind"] for e in feed.diff_activity(acur, aburst[:4], limit=5)[0]])
 
     from floor import store as fleet_store
     sp = os.path.join(TMP, "fleets", "alpha", "store", "fleet.sqlite")
@@ -219,6 +336,14 @@ try:
       [("ask", "warning"), ("ask", "info"), ("bus", "info")], [(e["kind"], e["sev"]) for e in evs])
     t("bus: the cursor moves to the last row read", cur + 3, cur2)
     t("bus: the first sight starts at the end", [], feed.read_store("alpha", sp, None)[0])
+    os.remove(sp)                          # the store made again: its seq starts over
+    conn = fleet_store.connect(sp)
+    conn.execute("INSERT INTO events(at, kind, box, msg_id, type, verdict) VALUES('2026-12-14T11:00:00Z','bus-message','a-build','n1','rerun','accepted')")
+    evs, cur3 = feed.read_store("alpha", sp, cur2)
+    t("bus: a store made again (its seq below the cursor) rebases, saying nothing", ([], 1), (evs, cur3))
+    conn.execute("INSERT INTO events(at, kind, box, msg_id, type, verdict) VALUES('2026-12-14T11:01:00Z','bus-message','a-build','n2','rerun','accepted')")
+    conn.close()
+    t("bus: and its next row is sent", ["a-build:n2"], [e["subject"]["id"] for e in feed.read_store("alpha", sp, cur3)[0]])
 
     # --- traffic: the lane, the reads, the budget --------------------------------------
     R = {"full_name": "acme/site"}
@@ -236,6 +361,16 @@ try:
         ({"path": ".github/workflows/ci.yml", "event": "push", "head_branch": "v1.2.3", "repository": R}, "release"),
         ({"path": ".github/workflows/ci.yml", "event": "push", "head_branch": "main", "repository": R}, "trusted"),
         ({"path": ".github/workflows/nightly.yml", "event": "schedule", "repository": R}, "trusted"),
+        ({"path": "dynamic/github-code-scanning/codeql", "event": "pull_request", "repository": R,
+          "head_repository": {"full_name": "evil/site"}}, "untrusted"),
+        ({"path": "dynamic/github-code-scanning/codeql", "event": "push", "repository": R,
+          "head_repository": {"full_name": "evil/site"}}, "untrusted"),
+        ({"path": ".github/workflows/report.yml", "event": "workflow_run", "repository": R,
+          "head_repository": None}, "untrusted"),
+        ({"path": ".github/workflows/report.yml", "event": "workflow_run", "repository": R,
+          "head_repository": R}, "trusted"),
+        ({"path": ".github/workflows/ok-to-test.yml", "event": "issue_comment", "repository": R,
+          "head_repository": R}, "untrusted"),
     ]
     t("lanes: each run's lane from its own facts", [w for _r, w in lanes], [traffic.lane(r)[0] for r, _w in lanes])
     t("lanes: every lane is one the contract names", True, all(traffic.lane(r)[0] in traffic.LANES for r, _w in lanes))
@@ -290,10 +425,25 @@ try:
     b_ = tr.snapshot()["budget"]
     t("traffic: past READS_PER_HOUR the lists are not read, and that is said", (5, True), (b_["used"], b_["held"] > 0))
     t("traffic: what was cached is still served", 2, len(tr.snapshot()["runs"]))
+    tclk.t += 120
+    calls.clear()
+    tr.round()
+    t("traffic: the budget is an hour's: two minutes later the lists are still not read", [], calls)
     tclk.t += 3601
     calls.clear()
     tr.round()
     t("traffic: an hour later the budget has room again", True, len(calls) >= 2)
+    repo_now = ["acme/site"]
+    moved = traffic.Traffic("alpha", repos=lambda: list(repo_now), token=lambda repo: "tok", get=fake_get,
+                            clock=Clock(), per_hour=100, releases_every=1)
+    moved.round()
+    repo_now[0] = "acme/other"
+    moved.round()
+    repo_now[0] = "acme/site"
+    calls.clear()
+    moved.round()
+    t("traffic: a fleet whose repository changed reads afresh, never the old one's cache",
+      [("runs", None), ("pulls", None), ("releases", None)], calls)
     none = traffic.Traffic("alpha", repos=lambda: ["acme/site"], token=lambda repo: None, get=fake_get)
     calls.clear()
     none.round()
@@ -306,7 +456,8 @@ try:
       fail.snapshot()["reads"]["runs"]["error"])
 
     s0 = tr.snapshot()
-    _, tw = feed.diff_traffic("alpha", None, s0)
+    evs, tw = feed.diff_traffic("alpha", None, s0)
+    t("ci: the first sight records and says nothing", ([], ["101", "102"]), (evs, sorted(tw["runs"])))
     s1 = json.loads(json.dumps(s0))
     s1["runs"][1].update(state="done", conclusion="success", ok=True)
     s1["prs"] = [dict(s1["prs"][0], head="new")]
@@ -316,6 +467,52 @@ try:
       [(e["subject"]["kind"], e["subject"]["id"], e["payload"]["op"]) for e in evs])
     t("ci: every one is kind ci", {"ci"}, {e["kind"] for e in evs})
     t("ci: traffic that was not read is no change", ([], tw), feed.diff_traffic("alpha", tw, {"source": "none"}))
+
+    # --- the contract: every kind's event as the collector makes it is the
+    # fixture's sample of that kind (and op), key for key -------------------------------
+    made = []
+    uw = {"a-build": feed._unit_sig(dict(u0[0], cur=None))}
+    made += feed.diff_units("alpha", uw, [dict(u0[0], plate="STUCK")])[0]
+    made += feed.diff_units("alpha", {}, u0)[0] + feed.diff_units("alpha", uw, [])[0]
+    made += feed.diff_queue({}, q0)[0] + feed.diff_queue({"planner:12": ["planner", "proposal", ""]}, [])[0]
+    flog = os.path.join(TMP, "fx-log.jsonl")
+    open(flog, "w").close()
+    fnd = {"stuck:a-build": {"fleet": "alpha", "severity": "critical", "subject": "a-build", "kind": "stuck",
+                             "what": "w", "needs_human": True}}
+    _, fs = feed.read_sentinel_log(None, flog, fnd)
+    for i, what in enumerate(("opened", "cleared")):
+        with open(flog, "a") as fh:
+            fh.write(json.dumps({"at": "2026-12-14T13:0%dZ" % i, "event": what, "id": "stuck:a-build", "what": "w"}) + "\n")
+        got, fs = feed.read_sentinel_log(fs, flog, fnd if what == "opened" else {})
+        made += got
+    made += feed.diff_job({"id": "j0", "state": "done", "step": ""}, rec)[0]
+    made += feed.diff_activity(acur, aburst, limit=5)[0][:2]
+    fxsp = os.path.join(TMP, "fx-store", "fleet.sqlite")
+    conn = fleet_store.connect(fxsp)
+    conn.execute("INSERT INTO events(at, kind, box, msg_id, type, verdict) VALUES('2026-12-14T13:00:00Z','bus-message','a-build','m1','rerun','accepted')")
+    conn.execute("INSERT INTO events(at, kind, box, msg_id, type, verdict) VALUES('2026-12-14T13:01:00Z','bus-message','a-build','m2','ask','accepted')")
+    conn.close()
+    made += feed.read_store("alpha", fxsp, 0)[0]
+    s2_ = json.loads(json.dumps(s1))
+    s2_["releases"][0]["draft"] = True
+    s2_["prs"].append(dict(s2_["prs"][0], number=99))
+    made += feed.diff_traffic("alpha", tw, s2_)[0]
+    with open(os.path.join(os.path.dirname(HERE), "test", "fixtures", "api-v1.json")) as fh:
+        fx_events = json.load(fh)["/api/v1/events/log"]["events"]
+
+    def fkey(e):
+        p_ = e.get("payload") if isinstance(e.get("payload"), dict) else {}
+        return (e["kind"], (e.get("subject") or {}).get("kind", ""), str(p_.get("op") or p_.get("event") or ""))
+    samples = {fkey(e): e for e in fx_events}
+    made = [feed.envelope(e) for e in made]
+    t("contract: the fixture has a sample of every kind but the heartbeat",
+      sorted(k for k in feed.KINDS if k != "heartbeat"), sorted({k[0] for k in samples}))
+    t("contract: every event made has its sample, and every sample is made", (set(), set()),
+      ({fkey(e) for e in made} - set(samples), set(samples) - {fkey(e) for e in made}))
+    t("contract: each event's envelope and payload keys are its sample's", [],
+      ["%s: %s" % ("/".join(fkey(e)), sorted(set(e["payload"]) ^ set(samples[fkey(e)]["payload"])))
+       for e in made if fkey(e) in samples and (sorted(e) != sorted(samples[fkey(e)])
+                                                or set(e["payload"]) != set(samples[fkey(e)]["payload"]))])
 
     # --- the routes, through the floor's own handler ----------------------------------
     from floor import server as floor_server  # noqa: E402
@@ -394,6 +591,25 @@ try:
                                            c.getresponse().status)[1])(http.client.HTTPConnection("127.0.0.1", port, timeout=5))))
     t("routes: an unknown kind is refused", 400, get("/api/v1/events?kinds=weather")[0])
 
+    class Child:
+        children = None
+        headers = {}
+
+        def send_json(self, code, body):
+            self.sent = code
+    kid = Child()
+    feed.route(kid, "GET", "/api/v1/version", "")
+    t("routes: a fleet's child floor answers the API 404 (the front's alone)", 404, kid.sent)
+    t("cross-site: a page of another site is refused, the stream and a route", (403, 403),
+      (get("/api/v1/events", {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "empty"})[0],
+       get("/api/v1/version", {"Sec-Fetch-Site": "cross-site"})[0]))
+    t("cross-site: the stream loaded as an image or a frame is refused", (403, 403),
+      (get("/api/v1/events", {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "image"})[0],
+       get("/api/v1/events", {"Sec-Fetch-Dest": "iframe"})[0]))
+    t("cross-site: the floor's own page and a client with no Sec-Fetch header pass", (200, 200),
+      (get("/api/v1/version", {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "empty"})[0],
+       get("/api/v1/events/log")[0]))
+
     base = F.emit([ev(), ev(kind="queue", fleet="beta")])
     s1, f1 = stream({"Last-Event-ID": str(base[0]["id"])})
     code, hs = headers_of(f1)
@@ -423,6 +639,18 @@ try:
     F.emit([ev(fleet="beta")])
     fr = frames(f2, 2, timeout=3)
     t("stream: ?kinds= filters (a unit is not sent to a queue stream)", ["heartbeat"], [x["kind"] for x in fr][:1])
+    f2.close()
+    s2.close()
+    deadline = time.time() + 5
+    while time.time() < deadline and F.hub.count() != 1:
+        time.sleep(0.05)
+    s2, f2 = stream(path="/api/v1/events?fleet=alpha")
+    headers_of(f2)
+    frames(f2, 1)                          # its first heartbeat
+    flt = F.emit([ev(kind="queue", fleet="beta"), ev(kind="queue", fleet=""), ev(kind="queue", fleet="alpha")])
+    fr = [x for x in frames(f2, 2, timeout=3) if x["kind"] != "heartbeat"]
+    t("stream: ?fleet= sends only that fleet's events (not another's, not the host's)", [flt[2]["id"]],
+      [x["id"] for x in fr])
 
     # The file makefile() returned holds the socket open too: close both,
     # or the server never sees the client go.
@@ -489,8 +717,133 @@ try:
     t("log route: one page after an id, filtered", (200, ["alert"], None), (st, [e["kind"] for e in lg_["events"]], lg_["reset"]))
     st, _h, body = get("/api/v1/events/log?after=5")
     t("log route: a reset for an id it cannot resume from", "reset", json.loads(body)["reset"]["kind"])
+    mark = F.last_id()
+    logged = F.emit([ev(kind="unit", fleet="beta"),
+                     dict(feed.diff_activity({"cursor": "", "keys": []}, aburst, limit=5)[0][0]),
+                     ev(kind="unit", fleet="alpha")])
+    st, _h, body = get("/api/v1/events/log?after=%d&kinds=unit&fleet=alpha" % mark)
+    t("log route: ?fleet= filters, and a reset in the log passes every filter",
+      [("reset", logged[1]["id"]), ("unit", logged[2]["id"])], [(e["kind"], e["id"]) for e in json.loads(body)["events"]])
     srv.shutdown()
     srv.server_close()
+
+    # --- a stream's own guards, on a socket pair -----------------------------------------
+    class Pipe:
+        """A request handler's surface over one end of a socket pair."""
+
+        def __init__(self, sock, headers=None):
+            self.headers, self.connection, self.close_connection = headers or {}, sock, False
+            self.wfile = self
+
+        def write(self, b):
+            self.connection.sendall(b)
+
+        def send_response(self, code):
+            self.write(b"HTTP/1.1 %d X\r\n" % code)
+
+        def send_header(self, k, v):
+            self.write(("%s: %s\r\n" % (k, v)).encode())
+
+        def end_headers(self):
+            self.write(b"\r\n")
+
+    def open_pipe(f, headers=None, query=""):
+        srv_end, cli_end = socket.socketpair()
+        th = threading.Thread(target=feed.serve_events, args=(Pipe(srv_end, headers), query, f), daemon=True)
+        th.start()
+        return th, srv_end, cli_end
+
+    def read_for(sock, secs, drip=0.0):
+        sock.settimeout(0.2)
+        buf, end_ = b"", time.time() + secs
+        while time.time() < end_:
+            try:
+                x = sock.recv(65536)
+            except socket.timeout:
+                continue
+            if not x:
+                break
+            buf += x
+            if drip:
+                time.sleep(drip)
+        return buf
+
+    def ids_in(buf):
+        return [int(ln[4:]) for ln in buf.decode("utf-8", "replace").splitlines() if ln.startswith("id: ")]
+
+    def shut(th, se, ce):
+        ce.close()
+        th.join(10)
+        se.close()
+
+    pf = feed.Feed(feed.Log(os.path.join(TMP, "pipe.sqlite")), feed.Hub(max_streams=4, buffer=64, wait_s=0))
+    b0 = pf.emit([ev()])[0]["id"]
+    real_since, mid = pf.log.since, []
+
+    def since_racing(after, limit=None):
+        if not mid:                        # handed to the open stream AND in the replay
+            mid.extend(pf.emit([ev(kind="queue")]))
+        return real_since(after, limit)
+    pf.log.since = since_racing
+    th, se, ce = open_pipe(pf, {"Last-Event-ID": str(b0)})
+    buf = read_for(ce, 1.2)
+    later = pf.emit([ev(kind="job")])
+    buf += read_for(ce, 1.2)
+    t("stream: an event both replayed and handed to the stream is sent once, in order",
+      [mid[0]["id"], later[0]["id"]], ids_in(buf))
+    pf.log.since = real_since
+    shut(th, se, ce)
+
+    real_open, race = pf.hub.open, []
+
+    def open_racing():
+        race.extend(pf.emit([ev(kind="alert")]))        # logged as the stream opens
+        s_ = real_open()
+        race.extend(pf.emit([ev(kind="alert")]))        # logged just after
+        return s_
+    pf.hub.open = open_racing
+    th, se, ce = open_pipe(pf)
+    buf = read_for(ce, 1.2)
+    pf.hub.open = real_open
+    t("stream: a fresh stream loses no event written while it opens", [e["id"] for e in race], ids_in(buf))
+    shut(th, se, ce)
+
+    life, wto = feed.MAX_AGE_S, feed.WRITE_TIMEOUT_S
+    try:
+        th, se, ce = open_pipe(pf)
+        read_for(ce, 0.5)
+        with pf.hub.cond:
+            for s_ in pf.hub.streams:
+                s_.dropped = True
+            pf.hub.cond.notify_all()
+        th.join(3)
+        t("drop: a dropped stream ends at once (its client resumes), though its client still reads", False, th.is_alive())
+        shut(th, se, ce)
+
+        lf = feed.Feed(feed.Log(os.path.join(TMP, "life.sqlite")), feed.Hub(max_streams=4, buffer=64, wait_s=0))
+        first = lf.emit([ev(payload={"pad": "x" * 65536})])[0]["id"]
+        lf.emit([ev(payload={"pad": "x" * 65536}) for _ in range(200)])
+        feed.MAX_AGE_S, feed.WRITE_TIMEOUT_S = 1, 6
+        th, se, ce = open_pipe(lf)
+        th.join(4)
+        t("lifetime: a stream ends at MAX_AGE_S", False, th.is_alive())
+        shut(th, se, ce)
+        # A slow reader never blocks a write past WRITE_TIMEOUT_S, but its
+        # replay (13 MB) would take far longer than the stream may live.
+        th, se, ce = open_pipe(lf, {"Last-Event-ID": str(first)})
+        t0 = time.time()
+        while th.is_alive() and time.time() - t0 < 15:
+            read_for(ce, 0.3, drip=0.1)
+        t("lifetime: a replay to a slow reader still ends at MAX_AGE_S", (False, True),
+          (th.is_alive(), time.time() - t0 < 8))
+        shut(th, se, ce)
+        feed.MAX_AGE_S, feed.WRITE_TIMEOUT_S = 3600, 1
+        th, se, ce = open_pipe(lf, {"Last-Event-ID": str(first)})
+        th.join(6)
+        t("write timeout: a client that stops reading is let go after WRITE_TIMEOUT_S", False, th.is_alive())
+        shut(th, se, ce)
+    finally:
+        feed.MAX_AGE_S, feed.WRITE_TIMEOUT_S = life, wto
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

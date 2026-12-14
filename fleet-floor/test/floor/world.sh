@@ -79,6 +79,7 @@ env -u CREW_CONFIG_DIR -u CREW_FLOOR_ROSTER PATH="$WD_BIN:$PATH" XDG_CONFIG_HOME
   FLOOR_FIXTURE="$WD_FIX" FLOOR_CALLS="$WD_CALLS" FLOOR_STATE="$WD/boxstate" \
   CREW_FLOOR_PASS="$PASSWD" CREW_FLOOR_USER="$USER" CREW_FLOOR_PORT="$WD_PORT" \
   CREW_FLOOR_BIND=127.0.0.1 CREW_FLOOR_INTERVAL=3600 CREW_FLOOR_PING_INTERVAL=0 \
+  CREW_EVENTS_IDLE_S=1 CREW_EVENTS_COLLECT_S=1 \
   python3 "$FLOOR/server/floor.py" >"$TMP/server-world.log" 2>&1 &
 SRV11=$!
 wdapi() {  # wdapi METHOD PATH [BODY] -> "<body>\n<status>", with the world's headers
@@ -546,6 +547,52 @@ t "v1: a stream resumed from an unknown id opens with a reset, then a heartbeat"
 t "v1: the reset carries the last id as its SSE id, the heartbeat none" 1 "$(grep -c '^id: ' <<<"$WD_SSE")"
 t "v1: an unknown kind is refused" 400 "$(wdstatus GET '/api/v1/events?kinds=weather')"
 t "v1: a fleet's own floor does not answer the API" 404 "$(wdstatus GET /f/legacy/api/v1/version)"
+# A line the host journals becomes an activity event on the log within a
+# collector pass or two (every second on this front).
+WD_V1MARK="$(wdbody GET /api/v1/heartbeat | jqf "d['payload']['last_id']")"
+printf '%s job=v1-live verb=up fleet=alpha rc=0\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$WD_STATE/.host-jobs-journal.log"
+WD_V1LIVE=0
+for _ in $(seq 1 40); do
+  WD_V1LIVE="$(wdbody GET "/api/v1/events/log?after=$WD_V1MARK&kinds=activity" |
+    jqf "sum(1 for e in d['events'] if 'job=v1-live' in e['payload']['text'])")"
+  [ "${WD_V1LIVE:-0}" -ge 1 ] && break
+  sleep 0.5
+done
+t "v1: a line the host journals is one activity event on the log" 1 "$WD_V1LIVE"
+WD_V1OLD="$(wdbody GET /api/v1/heartbeat | jqf "d['payload']['oldest_id']")"
+wdbody GET "/api/v1/events/log?after=$((WD_V1OLD - 1))" >"$WD/v1-events.json"
+# Every event this front logged, held to the fixture's sample of its kind
+# (and op): the same envelope, every payload key the sample shows, its type.
+WD_V1SHAPE="$(python3 - "$HERE/fixtures/api-v1.json" "$WD/v1-events.json" <<'PY'
+import json, sys
+fx = json.load(open(sys.argv[1]))["/api/v1/events/log"]["events"]
+live = json.load(open(sys.argv[2]))
+def key(e):
+    p = e.get("payload") if isinstance(e.get("payload"), dict) else {}
+    return (e["kind"], (e.get("subject") or {}).get("kind", ""), str(p.get("op") or p.get("event") or ""))
+def tname(v):
+    return "number" if isinstance(v, (int, float)) and not isinstance(v, bool) else type(v).__name__
+samples = {key(e): e for e in fx}
+gaps, held, kinds = [], 0, set()
+if live.get("reset"):
+    gaps.append("the log could not be read whole: %s" % live["reset"]["payload"]["reason"])
+for e in live["events"]:
+    if sorted(e) != sorted(fx[0]):
+        gaps.append("%s: envelope %s" % (e["kind"], sorted(e)))
+    s = samples.get(key(e))
+    if s is None:
+        continue
+    held += 1
+    kinds.add(e["kind"])
+    for k, v in s["payload"].items():
+        if k not in e["payload"]:
+            gaps.append("%s: payload.%s missing" % ("/".join(key(e)), k))
+        elif v is not None and e["payload"][k] is not None and tname(v) != tname(e["payload"][k]):
+            gaps.append("%s: payload.%s is %s" % ("/".join(key(e)), k, tname(e["payload"][k])))
+print("%s %s" % ("activity" in kinds and held > 0, "; ".join(sorted(set(gaps))[:5]) or "none"))
+PY
+)"
+t "v1: every event the front logged has its kind's shape in the fixture" "True none" "$WD_V1SHAPE"
 # The contract: every key fixtures/api-v1.json shows is in the live answer,
 # with the same type (a null on either side is not held to a type).
 printf '%s' "$WD_V1V" >"$WD/v1-version.json"; printf '%s' "$WD_V1H" >"$WD/v1-heartbeat.json"
@@ -570,6 +617,8 @@ def cmp(f, l, path):
     elif isinstance(f, list) and f:
         for i, item in enumerate(l[:3]):
             cmp(f[0], item, "%s[%d]" % (path, i))
+# The log's events are held per kind above; here the page around them.
+fx["/api/v1/events/log"] = dict(fx["/api/v1/events/log"], events=[])
 for route, name in (("/api/v1/version", "version"), ("/api/v1/heartbeat", "heartbeat"),
                     ("/api/v1/traffic", "traffic"), ("/api/v1/events/log", "log")):
     cmp(fx[route], json.load(open(os.path.join(sys.argv[2], "v1-%s.json" % name))), route)

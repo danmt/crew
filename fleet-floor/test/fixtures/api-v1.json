@@ -76,7 +76,7 @@
     "events": [
       {
         "id": 1796000000001,
-        "at": "2026-12-01T12:02:00Z",
+        "at": "2026-12-14T16:06:01Z",
         "kind": "unit",
         "fleet": "alpha",
         "box": "alpha-build",
@@ -87,8 +87,404 @@
         },
         "repeat": "unit:alpha/alpha-build",
         "payload": {
-          "op": "change",
-          "plate": "STUCK"
+          "status": "working",
+          "hired": "yes",
+          "behaviour": "working",
+          "plate": "STUCK",
+          "role": "builder",
+          "session": "build acme/site#7",
+          "op": "changed",
+          "changed": [
+            "behaviour",
+            "plate",
+            "session",
+            "status"
+          ],
+          "was": {
+            "status": "idle",
+            "hired": "yes",
+            "behaviour": "idle",
+            "plate": "",
+            "role": "builder",
+            "session": ""
+          }
+        }
+      },
+      {
+        "id": 1796000000002,
+        "at": "2026-12-14T16:06:01Z",
+        "kind": "unit",
+        "fleet": "alpha",
+        "box": "alpha-build",
+        "sev": "warning",
+        "subject": {
+          "kind": "unit",
+          "id": "alpha/alpha-build"
+        },
+        "repeat": "unit:alpha/alpha-build",
+        "payload": {
+          "status": "working",
+          "hired": "yes",
+          "behaviour": "working",
+          "plate": "STUCK",
+          "role": "builder",
+          "session": "build acme/site#7",
+          "op": "added",
+          "changed": [
+            "added"
+          ],
+          "was": null
+        }
+      },
+      {
+        "id": 1796000000003,
+        "at": "2026-12-14T16:06:01Z",
+        "kind": "unit",
+        "fleet": "alpha",
+        "box": "alpha-build",
+        "sev": "info",
+        "subject": {
+          "kind": "unit",
+          "id": "alpha/alpha-build"
+        },
+        "repeat": "unit:alpha/alpha-build",
+        "payload": {
+          "op": "removed",
+          "was": {
+            "status": "idle",
+            "hired": "yes",
+            "behaviour": "idle",
+            "plate": "",
+            "role": "builder",
+            "session": ""
+          }
+        }
+      },
+      {
+        "id": 1796000000004,
+        "at": "2026-12-14T16:06:01Z",
+        "kind": "queue",
+        "fleet": "alpha",
+        "box": "",
+        "sev": "critical",
+        "subject": {
+          "kind": "need",
+          "id": "sentinel:stuck:alpha-build"
+        },
+        "repeat": "queue:sentinel:stuck:alpha-build",
+        "payload": {
+          "op": "add",
+          "id": "sentinel:stuck:alpha-build",
+          "item": {
+            "source": "sentinel",
+            "kind": "critical",
+            "ref": "stuck:alpha-build",
+            "fleet": "alpha",
+            "title": "x"
+          }
+        }
+      },
+      {
+        "id": 1796000000005,
+        "at": "2026-12-14T16:06:01Z",
+        "kind": "queue",
+        "fleet": "alpha",
+        "box": "",
+        "sev": "info",
+        "subject": {
+          "kind": "need",
+          "id": "sentinel:stuck:alpha-build"
+        },
+        "repeat": "queue:sentinel:stuck:alpha-build",
+        "payload": {
+          "op": "resolve",
+          "id": "sentinel:stuck:alpha-build",
+          "source": "sentinel"
+        }
+      },
+      {
+        "id": 1796000000006,
+        "at": "2026-12-01T12:05:00Z",
+        "kind": "alert",
+        "fleet": "alpha",
+        "box": "",
+        "sev": "critical",
+        "subject": {
+          "kind": "finding",
+          "id": "stuck:alpha-build"
+        },
+        "repeat": "stuck:alpha-build",
+        "payload": {
+          "event": "opened",
+          "id": "stuck:alpha-build",
+          "what": "w",
+          "by": "",
+          "finding_subject": "alpha-build",
+          "finding_kind": "stuck",
+          "severity": "critical",
+          "needs_human": true
+        }
+      },
+      {
+        "id": 1796000000007,
+        "at": "2026-12-01T12:06:00Z",
+        "kind": "alert",
+        "fleet": "alpha",
+        "box": "",
+        "sev": "info",
+        "subject": {
+          "kind": "finding",
+          "id": "stuck:alpha-build"
+        },
+        "repeat": "stuck:alpha-build",
+        "payload": {
+          "event": "cleared",
+          "id": "stuck:alpha-build",
+          "what": "w",
+          "by": "",
+          "finding_subject": "alpha-build",
+          "finding_kind": "stuck",
+          "severity": "critical",
+          "needs_human": true
+        }
+      },
+      {
+        "id": 1796000000008,
+        "at": "2026-12-14T16:06:01Z",
+        "kind": "job",
+        "fleet": "alpha",
+        "box": "alpha-build",
+        "sev": "info",
+        "subject": {
+          "kind": "job",
+          "id": "j1"
+        },
+        "repeat": "job:j1",
+        "payload": {
+          "id": "j1",
+          "fleet": "alpha",
+          "verb": "up",
+          "box": "alpha-build",
+          "plan": false,
+          "argv": [
+            "up"
+          ],
+          "state": "running",
+          "rc": null,
+          "started": 1,
+          "ended": null,
+          "actor": "op",
+          "step": "starting",
+          "op": "started"
+        }
+      },
+      {
+        "id": 1796000000009,
+        "at": "2026-12-14T16:06:01Z",
+        "kind": "reset",
+        "fleet": "",
+        "box": "",
+        "sev": "warning",
+        "subject": null,
+        "repeat": "reset",
+        "payload": {
+          "reason": "4 activity lines or more since the last pass: older ones may not have been read; re-read the activity",
+          "source": "activity"
+        }
+      },
+      {
+        "id": 1796000000010,
+        "at": "2026-12-01T12:00:01Z",
+        "kind": "activity",
+        "fleet": "alpha",
+        "box": "",
+        "sev": "info",
+        "subject": {
+          "kind": "job",
+          "id": ""
+        },
+        "repeat": "activity:job",
+        "payload": {
+          "source": "job",
+          "text": "n1",
+          "level": "info"
+        }
+      },
+      {
+        "id": 1796000000011,
+        "at": "2026-12-14T16:06:01Z",
+        "kind": "ci",
+        "fleet": "alpha",
+        "box": "",
+        "sev": "warning",
+        "subject": {
+          "kind": "run",
+          "id": "101"
+        },
+        "repeat": "ci:acme/site:.github/workflows/ci.yml:7",
+        "payload": {
+          "id": 101,
+          "fleet": "alpha",
+          "repo": "acme/site",
+          "workflow": "ci",
+          "path": ".github/workflows/ci.yml",
+          "event": "pull_request",
+          "lane": "untrusted",
+          "lane_why": "started by pull_request",
+          "pr": 7,
+          "head_sha": "abc",
+          "head_branch": "feat",
+          "attempt": 1,
+          "state": "done",
+          "status": "completed",
+          "conclusion": "failure",
+          "ok": false,
+          "queued": "2026-12-01T11:58:00Z",
+          "started": "2026-12-01T11:58:10Z",
+          "ended": "2026-12-01T12:01:00Z",
+          "url": "https://github.com/acme/site/actions/runs/101",
+          "op": "run"
+        }
+      },
+      {
+        "id": 1796000000012,
+        "at": "2026-12-14T16:06:01Z",
+        "kind": "ci",
+        "fleet": "alpha",
+        "box": "",
+        "sev": "info",
+        "subject": {
+          "kind": "pr",
+          "id": "7"
+        },
+        "repeat": "pr:acme/site#7",
+        "payload": {
+          "number": 7,
+          "fleet": "alpha",
+          "repo": "acme/site",
+          "head": "abc",
+          "head_ref": "feat",
+          "base": "main",
+          "state": "open",
+          "release": false,
+          "opened": "2026-12-01T10:00:00Z",
+          "updated": "2026-12-01T12:00:00Z",
+          "url": "https://github.com/acme/site/pull/7",
+          "op": "opened"
+        }
+      },
+      {
+        "id": 1796000000112,
+        "at": "2026-12-14T16:06:01Z",
+        "kind": "ci",
+        "fleet": "alpha",
+        "box": "",
+        "sev": "info",
+        "subject": {
+          "kind": "pr",
+          "id": "7"
+        },
+        "repeat": "pr:acme/site#7",
+        "payload": {
+          "number": 7,
+          "fleet": "alpha",
+          "repo": "acme/site",
+          "head": "def",
+          "head_ref": "feat",
+          "base": "main",
+          "state": "open",
+          "release": false,
+          "opened": "2026-12-01T10:00:00Z",
+          "updated": "2026-12-01T12:00:00Z",
+          "url": "https://github.com/acme/site/pull/7",
+          "op": "head"
+        }
+      },
+      {
+        "id": 1796000000013,
+        "at": "2026-12-14T16:06:01Z",
+        "kind": "ci",
+        "fleet": "alpha",
+        "box": "",
+        "sev": "info",
+        "subject": {
+          "kind": "pr",
+          "id": "8"
+        },
+        "repeat": "pr:acme/site#8",
+        "payload": {
+          "op": "gone",
+          "number": 8,
+          "repo": "acme/site",
+          "state": "closed",
+          "head": "abc"
+        }
+      },
+      {
+        "id": 1796000000014,
+        "at": "2026-12-14T16:06:01Z",
+        "kind": "ci",
+        "fleet": "alpha",
+        "box": "",
+        "sev": "info",
+        "subject": {
+          "kind": "release",
+          "id": "9"
+        },
+        "repeat": "release:acme/site",
+        "payload": {
+          "id": 9,
+          "fleet": "alpha",
+          "repo": "acme/site",
+          "tag": "v1.0.0",
+          "draft": false,
+          "prerelease": false,
+          "created": "2026-12-01T11:00:00Z",
+          "published": "2026-12-01T12:00:00Z",
+          "url": "https://github.com/acme/site/releases/tag/v1.0.0",
+          "op": "release"
+        }
+      },
+      {
+        "id": 1796000000015,
+        "at": "2026-12-01T12:00:00Z",
+        "kind": "ask",
+        "fleet": "alpha",
+        "box": "alpha-build",
+        "sev": "info",
+        "subject": {
+          "kind": "message",
+          "id": "alpha-build:m2"
+        },
+        "repeat": "ask:alpha-build:ask",
+        "payload": {
+          "store_kind": "bus-message",
+          "type": "ask",
+          "verdict": "accepted",
+          "reason": null,
+          "msg_id": "m2",
+          "seq": 1
+        }
+      },
+      {
+        "id": 1796000000016,
+        "at": "2026-12-01T12:00:01Z",
+        "kind": "bus",
+        "fleet": "alpha",
+        "box": "alpha-build",
+        "sev": "info",
+        "subject": {
+          "kind": "message",
+          "id": "alpha-build:m1"
+        },
+        "repeat": "bus:alpha-build:rerun",
+        "payload": {
+          "store_kind": "bus-message",
+          "type": "rerun",
+          "verdict": "accepted",
+          "reason": null,
+          "msg_id": "m1",
+          "seq": 2
         }
       }
     ],
