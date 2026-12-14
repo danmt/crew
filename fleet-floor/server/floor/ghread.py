@@ -896,8 +896,15 @@ class Reads:
 
     def take(self):
         """The next (box, id, msg) to run, the least used box first, or None;
-        the caller holds _cv."""
-        for box in self._least_used(list(self._queues)):
+        the caller holds _cv. For a regular worker, a box whose next ask was
+        queued again (the reserved worker's cap cut it off) goes first: its
+        ask has waited its turn once and ran, and its deadline is near; the
+        least used of them first (#1024 PR 2, round 4, M1)."""
+        order = self._least_used(list(self._queues))
+        if self._regular_only and not self._takes_reserve():
+            again = [b for b in order if self._queues[b] and self._queues[b][0][0] in self._regular_only]
+            order = again + [b for b in order if b not in again]
+        for box in order:
             q = self._queues[box]
             if (q and self._running[box] < MAX_RUNNING and self._backlog(box) < DELIVER_BACKLOG
                     and self._may_take(box)

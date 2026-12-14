@@ -61,7 +61,8 @@ for a box that has not used the pool for HEAVY_S lately, so two boxes that
 keep their pushes slow never hold every worker and a third box's push runs.
 A push the reserved worker's cap (RESERVE_RUN_S) cuts off before its push to
 GitHub began is no fault of its box: it is queued again, for a regular
-worker only, with no penalty (round 3, M3).
+worker only and ahead of other boxes' asks, with no penalty (round 3, M3;
+round 4, M1). A push that landed is never penalised for its length.
 
 The bus keeps no payload for this type: the event log says a member pushed.
 Disabled with the switch: a fleet without HOST_MIRROR=1 refuses every push.
@@ -122,11 +123,20 @@ BOX_WAIT_S = 1500
 # What push-recv.sh may fetch from the fork (its branch, the commits the
 # bundle builds on), at most, on the host's disk (round 3, M2).
 MAX_FETCH = _env_int("CREW_PUSH_MAX_FETCH", MAX_BUNDLE)
-# What one push may write: the bundle, the scratch's fetch of it, and the
-# fetch from the fork. Each push under way holds that much of the disk
-# (reserved, not only checked: round 3); a push is taken only while the free
-# disk, less every reservation, still leaves MIN_FREE once it holds its own.
-PUSH_DISK = 2 * MAX_BUNDLE + MAX_FETCH
+# What the secrets gate may read (push-recv.sh's budget), and what each file
+# of its own scratch may hold (`ulimit -f`; past it, `refused size`: round 4,
+# H1). The gate writes out each added line once (none too short to hold a
+# token) and each file's name once, so a push of up to about 500 MiB of new
+# text passes. Its scratch is at most three such files at once: what it
+# reads out of the commits, its stderr, and a fetch of the upstream.
+GATE_BYTES = _env_int("CREW_PUSH_GATE_BYTES", 1024 * 1024 * 1024)
+GATE_DISK = _env_int("CREW_PUSH_GATE_DISK", 512 * 1024 * 1024)
+# What one push may write: the bundle, the scratch's fetch of it (`ulimit
+# -f` at MAX_BUNDLE: round 4, L2), the fetch from the fork, and the gate's
+# scratch. Each push under way holds that much of the disk (reserved, not
+# only checked: round 3); a push is taken only while the free disk, less
+# every reservation, still leaves MIN_FREE once it holds its own.
+PUSH_DISK = 2 * MAX_BUNDLE + MAX_FETCH + 3 * GATE_DISK
 MIN_FREE = _env_int("CREW_PUSH_MIN_FREE", MAX_BUNDLE)
 MAX_OUT = 64 * 1024
 MAX_ERR = 16 * 1024
@@ -136,9 +146,10 @@ HEAVY_S = 60.0
 # A push on the reserved worker has RESERVE_RUN_S for all of it (the bundle
 # and the checks): an honest box waiting for that worker waits at most that
 # long behind any one box. A push that ends in a cap (time, size, the gate's
-# budget, unknown), or that ran past LONG_S, makes its box heavy for
-# PENALTY_S with no decay (round 2, M-B) — but never the reserve's own cap:
-# that push is queued again for a regular worker (round 3, M3; settle()).
+# budget, unknown), or that ran past LONG_S and was refused, makes its box
+# heavy for PENALTY_S with no decay (round 2, M-B) — but never the reserve's
+# own cap: that push is queued again for a regular worker (round 3, M3;
+# settle()), nor a push that landed (round 4, M1).
 RESERVE_RUN_S = 150
 LONG_S = 240
 PENALTY_S = 900
@@ -513,7 +524,9 @@ def recv_env(token, work, config_dir=None):
             "PUSH_GATE_ALLOW_NAMES": ghread._conf_value("PUSH_GATE_ALLOW_NAMES", config_dir),
             "READY_PUSH_RECHECK_SECONDS": os.environ.get("CREW_PUSH_READY_RECHECK_S", "3"),
             "CREW_PUSH_MAX_OBJECT": str(MAX_OBJECT), "CREW_PUSH_MAX_EXPANDED": str(MAX_EXPANDED),
-            "CREW_PUSH_MAX_FETCH": str(MAX_FETCH), "CREW_PUSH_MEM_MB": str(MEM_MB)}
+            "CREW_PUSH_MAX_FETCH": str(MAX_FETCH), "CREW_PUSH_MEM_MB": str(MEM_MB),
+            "CREW_PUSH_MAX_BYTES": str(MAX_BUNDLE), "CREW_PUSH_GATE_BYTES": str(GATE_BYTES),
+            "CREW_PUSH_GATE_DISK": str(GATE_DISK)}
 
 
 # The memory cap over the whole of push-recv.sh, where the host can give one:
@@ -602,11 +615,12 @@ def _err_log(work):
         return b""
 
 
-def run_recv(argv, env, timeout=None):
+def run_recv(argv, env, timeout=None, fired=None):
     """(outcome, sha-or-gate, reason) of push-recv.sh ARGV: its last line,
     split on newlines alone (never str.splitlines, which splits on \\r,
     \\x0b, \\x1c-\\x1e, \\x85 and U+2028 too), and only with exit 0. Killed
-    (a memory cap's kill) or out of memory is `refused size`."""
+    (a memory cap's kill) or out of memory is `refused size`. When TIMEOUT
+    stopped it, True is appended to the list FIRED."""
     timeout = RUN_TIMEOUT_S if timeout is None else timeout
     try:
         p = subprocess.Popen(argv, cwd=env["HOME"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -623,6 +637,8 @@ def run_recv(argv, env, timeout=None):
         p.wait(timeout)
     except subprocess.TimeoutExpired:
         _killpg(p)
+        if fired is not None:
+            fired.append(True)
         if os.path.exists(pushing):
             return "refused", "unknown", UNKNOWN % timeout
         return "refused", "time", "the host's push did not finish within %ds" % timeout
@@ -716,8 +732,13 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
         full_s = run_s = run_deadline(size)
         if cap_s is not None:
             run_s = max(5, min(run_s, int(cap_s - (time.time() - t_start))))
-        outcome, what, reason = run_recv(prefix + argv, env, run_s)
-        if run_s < full_s and outcome == "refused" and what in ("time", "unknown"):
+        fired = []
+        outcome, what, reason = run_recv(prefix + argv, env, run_s, fired=fired)
+        # The reserve's cap, and only when it is what fired (never the run's
+        # own deadline, never push-recv.sh's own `refused unknown`: round 4,
+        # L1): queued again before the push to GitHub began; after, answered
+        # `unknown` with no penalty.
+        if fired and run_s < full_s:
             if what == "time":
                 return ("requeue", "the reserved worker's %ds ran out before the push to GitHub began" % cap_s)
             if cut is not None:
@@ -782,6 +803,49 @@ _pool_lock = threading.Lock()
 
 def register():
     bus.register_type(TYPE, ROLES, REQUIRED, check=check, payload=False)
+    sweep()
+
+
+def _sessions_in(dirs):
+    """The sessions of every process whose working directory is in one of
+    DIRS (push-recv.sh runs in its scratch; each git step is `-C` in it)."""
+    sids, own = set(), os.getsid(0)
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            cwd = os.readlink("/proc/%s/cwd" % d)
+            sid = os.getsid(int(d))
+        except OSError:
+            continue
+        if sid != own and any(cwd == w or cwd.startswith(w + "/") for w in dirs):
+            sids.add(sid)
+    return sids
+
+
+def sweep(parent=None):
+    """At the floor's start: every push scratch of this fleet's (PARENT,
+    pushes/<fleet>) goes, and every run still in one is killed first. None
+    is this floor's: answer() removes its own when it ends, so one left is a
+    dead floor's, and its push-recv.sh, in a session of its own, outlives
+    it, writing where no hold of this floor's counts it (round 4, L3). The
+    number of scratches removed; never raises."""
+    try:
+        if parent is None:
+            parent = os.path.join(state_dir(), "pushes", fleet_of())
+        dirs = [os.path.join(parent, d) for d in os.listdir(parent) if d.startswith("push.")]
+    except Exception:                                       # noqa: BLE001
+        return 0
+    if not dirs:
+        return 0
+    killed = _sessions_in([os.path.realpath(d) for d in dirs])
+    for sid in killed:
+        _kill_session(sid)
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
+    bus._log("push: %d scratch(es) a stopped floor left under %s removed, %d run(s) in them killed" % (
+        len(dirs), parent, len(killed)))
+    return len(dirs)
 
 
 def pool():
@@ -824,7 +888,7 @@ def settle(p, box, mid, msg, res, seconds, cut=False):
     for a regular worker only, and answered later (None now); one it
     stopped after (CUT) is answered with no penalty, never the box's fault
     (round 3, M3); any other that ended in a cap, or held its worker past
-    LONG_S, makes its box heavy for PENALTY_S."""
+    LONG_S and was refused, makes its box heavy for PENALTY_S."""
     if res is not None and res[0] == "requeue":
         again = dict(msg)
         again[REQUEUED] = True
@@ -837,8 +901,11 @@ def settle(p, box, mid, msg, res, seconds, cut=False):
 
 
 def should_penalize(gate, seconds):
-    """A push that ended in a cap, or held its worker past LONG_S."""
-    return gate in PENALIZED or seconds > LONG_S
+    """A push that ended in a cap, or that held its worker past LONG_S and
+    was refused. One that PUSHED is never struck for its length: its time is
+    charged as use already, and a strike for it let boxes that are never
+    penalised starve a long honest push (round 4, M1)."""
+    return gate in PENALIZED or (seconds > LONG_S and gate != "")
 
 
 def on_box_down(box):
