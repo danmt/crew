@@ -467,6 +467,10 @@ yes 'abcdefghijklmnopqrst' | head -c 49152 >"$TMP/lines48"
 l48="$(deep "$(git -C "$BOX" hash-object -w "$TMP/lines48")")"
 bundle "$l48"
 t recv-gate-cap-exact-under "pushed $l48" "$(CREW_PUSH_GATE_DISK=65536 recv gate-l48 "$l48")"
+# Run by hand, push-recv.sh's own default cap is the floor's (r5, L3).
+# shellcheck disable=SC2016 # the sed program matches the script's text
+t recv-gate-disk-default-is-the-floors "$(cd "$ROOT/fleet-floor/server" && python3 -c 'from floor import hostpush; print(hostpush.GATE_DISK)')" \
+  "$(sed -n 's/^GATE_DISK="$(cap CREW_PUSH_GATE_DISK \([0-9]*\))"$/\1/p' "$RECV")"
 # A host whose awk swallows its EFBIG (busybox awk; here a stand-in that
 # drops awk's error and exits 0): the scratch cut short at the cap, with a
 # token after the cut, is still `refused size`, never pushed (r5, L1).
