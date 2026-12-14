@@ -540,12 +540,17 @@ t "v1: traffic for one fleet, and a fleet that is not here" "1 404" \
 WD_V1L="$(wdbody GET '/api/v1/events/log?after=5')"
 # The stream: a resume from an id this log never gave is a reset, then a
 # heartbeat; curl holds it open until --max-time, which is the point.
-WD_SSE="$(curl -sN --max-time 3 -u "$USER:$PASSWD" -H 'Last-Event-ID: 5' "http://127.0.0.1:$WD_PORT/api/v1/events"; true)"
+WD_SSE="$(curl -sN --max-time 3 -u "$USER:$PASSWD" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 5' \
+  "http://127.0.0.1:$WD_PORT/api/v1/events"; true)"
 t "v1: the stream says how long to wait before a reconnect" 1 "$(grep -c '^retry: ' <<<"$WD_SSE")"
 t "v1: a stream resumed from an unknown id opens with a reset, then a heartbeat" "reset heartbeat" \
   "$(sed -n 's/^data: //p' <<<"$WD_SSE" | head -2 | python3 -c 'import json,sys; print(" ".join(json.loads(l)["kind"] for l in sys.stdin))')"
 t "v1: the reset carries the last id as its SSE id, the heartbeat none" 1 "$(grep -c '^id: ' <<<"$WD_SSE")"
-t "v1: an unknown kind is refused" 400 "$(wdstatus GET '/api/v1/events?kinds=weather')"
+t "v1: an unknown kind is refused" 400 \
+  "$(curl -s -o /dev/null --max-time 5 -u "$USER:$PASSWD" -H 'Accept: text/event-stream' -w '%{http_code}' \
+     "http://127.0.0.1:$WD_PORT/api/v1/events?kinds=weather")"
+t "v1: the stream answers only a request that accepts text/event-stream" 406 \
+  "$(curl -s -o /dev/null --max-time 5 -u "$USER:$PASSWD" -w '%{http_code}' "http://127.0.0.1:$WD_PORT/api/v1/events")"
 t "v1: a fleet's own floor does not answer the API" 404 "$(wdstatus GET /f/legacy/api/v1/version)"
 # A line the host journals becomes an activity event on the log within a
 # collector pass or two (every second on this front).

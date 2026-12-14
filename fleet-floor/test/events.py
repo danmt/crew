@@ -133,7 +133,35 @@ try:
             got_ro = "it raised %s" % type(e).__name__
         t("log: a log file that opens but cannot be written is in memory, and says so (persisted false)",
           (False, True, 1), got_ro)
+        if os.path.isdir("/proc/self/fd"):
+            def fds_on(path):
+                out = []
+                for fd in os.listdir("/proc/self/fd"):
+                    try:
+                        out.append(os.readlink(os.path.join("/proc/self/fd", fd)))
+                    except OSError:
+                        pass
+                return [x for x in out if x.startswith(path)]
+            t("log: the file it could not write is closed, not held open beside the memory log", [], fds_on(rodb))
         os.chmod(rodb, 0o644)
+
+    # Another writer holds the log as a front starts (the last front still
+    # draining): busy is a wait, not a log that cannot be written.
+    bdb = os.path.join(TMP, "busy.sqlite")
+    feed.Log(bdb, clock=clk).conn.close()
+    holder = feed.sqlite3.connect(bdb, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        busy = feed.Log(bdb, clock=clk, busy_s=0.2)
+        got_busy = (busy.persisted, busy.error)
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    busy.append([ev()])
+    check = feed.sqlite3.connect(bdb)
+    t("log: a log another writer holds at start stays on disk (busy, not read-only), its next append lands there",
+      (True, "", 1), got_busy + (check.execute("SELECT COUNT(*) FROM feed").fetchone()[0],))
+    check.close()
 
     # The collector's baseline and its events land together, or neither.
     atom = feed.Log(os.path.join(TMP, "atom.sqlite"), clock=clk)
@@ -209,6 +237,24 @@ try:
     t("buffer: a batch past the buffer drops only the stream that does not drain",
       (False, False, True, list(range(10)), list(range(10))),
       (r1.dropped, r2.dropped, idle.dropped, took[id(r1)], took[id(r2)]))
+
+    # A publish waiting for room goes on when the stream takes, not after its wait.
+    nh = feed.Hub(max_streams=1, buffer=2, wait_s=5)
+    ns = nh.open()
+    ngot = []
+
+    def ndrain():
+        end_ = time.time() + 15
+        while len(ngot) < 6 and time.time() < end_:
+            ngot.extend(e["id"] for e in nh.take(ns, 0.2)[0])
+    nth = threading.Thread(target=ndrain, daemon=True)
+    nth.start()
+    nt0 = time.time()
+    nh.publish([{"id": i} for i in range(6)])
+    ntook = time.time() - nt0
+    nth.join(15)
+    t("buffer: a batch in chunks goes on as each is taken, not after the wait", (list(range(6)), True),
+      (ngot, ntook < 2.5))
 
     # --- the collector's diffs ---------------------------------------------------------
     u0 = [{"box": "a-build", "status": "idle", "hired": "yes", "behaviour": "idle", "plate": "", "role": "builder"}]
@@ -326,6 +372,59 @@ try:
     t("alerts: a log replaced before its next line sends only what is new", ["silent:r1"],
       [e["subject"]["id"] for e in feed.read_sentinel_log(rs, rlog)[0]])
 
+    def sline(at, fid):
+        return json.dumps({"at": at, "event": "opened", "id": fid, "what": "x"}) + "\n"
+    now20 = [sline("2026-12-14T09:%02d:00Z" % i, "now:%d" % i) for i in range(20)]
+    older40 = [sline("2026-12-13T09:%02d:00Z" % i, "bak:%d" % i) for i in range(40)]
+    # A copy over it in place (the same inode, truncated), longer than it was.
+    plog = os.path.join(TMP, "inplace.jsonl")
+    with open(plog, "w") as fh:
+        fh.write("".join(now20))
+    _, ps = feed.read_sentinel_log(None, plog)
+    with open(plog, "w") as fh:
+        fh.write("".join(older40))
+    evs, ps = feed.read_sentinel_log(ps, plog)
+    t("alerts: an older, longer log copied over it in place (its start is not what it was) sends nothing", [], evs)
+    with open(plog, "a") as fh:
+        fh.write(sline("2026-12-14T13:00:00Z", "silent:p"))
+    t("alerts: and its next line is sent", ["silent:p"], [e["subject"]["id"] for e in feed.read_sentinel_log(ps, plog)[0]])
+    # A new line stamped in the second of the last one read, then the log replaced.
+    qlog = os.path.join(TMP, "second.jsonl")
+    with open(qlog, "w") as fh:
+        fh.write(now20[0])
+    _, qs_ = feed.read_sentinel_log(None, qlog)
+    with open(qlog, "a") as fh:
+        fh.write(sline("2026-12-14T10:00:00Z", "silent:A"))
+    _, qs_ = feed.read_sentinel_log(qs_, qlog)
+    with open(qlog) as fh:
+        qbody = fh.read()
+    os.link(qlog, qlog + ".old")
+    with open(qlog + ".new", "w") as fh:
+        fh.write(qbody + sline("2026-12-14T10:00:00Z", "silent:B"))
+    os.replace(qlog + ".new", qlog)
+    t("alerts: a replaced log's new line in the second of the last one read is sent, that one not again",
+      ["silent:B"], [e["subject"]["id"] for e in feed.read_sentinel_log(qs_, qlog)[0]])
+    # Replaced before any stamped line was read: start at its end.
+    elog = os.path.join(TMP, "empty.jsonl")
+    open(elog, "w").close()
+    _, es = feed.read_sentinel_log(None, elog)
+    os.link(elog, elog + ".old")
+    with open(elog + ".new", "w") as fh:
+        fh.write(now20[0] + now20[1])
+    os.replace(elog + ".new", elog)
+    evs, es = feed.read_sentinel_log(es, elog)
+    t("alerts: a log replaced before any stamped line was read starts at its end, as a first sight", [], evs)
+    with open(elog, "a") as fh:
+        fh.write(sline("2026-12-14T13:00:00Z", "silent:q"))
+    t("alerts: and its next line is sent", ["silent:q"], [e["subject"]["id"] for e in feed.read_sentinel_log(es, elog)[0]])
+    km = feed.KNOWN_MAX
+    feed.KNOWN_MAX = 3
+    try:
+        kn = feed.read_sentinel_log(es, elog, {"k:%d" % i: {"fleet": "alpha"} for i in range(5)})[1]["known"]
+    finally:
+        feed.KNOWN_MAX = km
+    t("alerts: what open findings were is kept for KNOWN_MAX of them, the newest", ["k:2", "k:3", "k:4"], sorted(kn))
+
     a0 = [{"at": "2026-12-14T10:00:00Z", "source": "job", "fleet": "alpha", "box": "", "text": "one", "level": "info"}]
     _, acur = feed.diff_activity(None, a0)
     a1 = a0 + [{"at": "2026-12-14T10:00:00Z", "source": "roster", "fleet": "alpha", "box": "", "text": "two", "level": "bad"},
@@ -341,6 +440,17 @@ try:
       ("reset", "activity", "warning", 5), (evs[0]["kind"], evs[0]["payload"]["source"], evs[0]["sev"], len(evs) - 1))
     t("activity: one under the limit is no reset", ["activity"] * 4,
       [e["kind"] for e in feed.diff_activity(acur, aburst[:4], limit=5)[0]])
+    storm = [{"at": "2026-12-14T10:02:00Z", "source": "job", "fleet": "", "box": "", "text": "s%d" % i,
+              "level": "info"} for i in range(5)]
+    evs, scur = feed.diff_activity(acur, storm, limit=5)
+    evs2, scur = feed.diff_activity(scur, storm, limit=5)
+    t("activity: a full answer all in one second already read is no reset again (a reset once, not every pass)",
+      ((1, 5), []), ((sum(e["kind"] == "reset" for e in evs), sum(e["kind"] == "activity" for e in evs)), evs2))
+    t("activity: but one holding a line of that second not read yet is", ["reset", "activity"],
+      [e["kind"] for e in feed.diff_activity(scur, storm[1:] + [dict(storm[0], text="s-new")], limit=5)[0]])
+    t("activity: a journal cut by the 64 KiB tail is a reset, naming it", ("reset", True),
+      (lambda x: (x["kind"], "the host's jobs journal" in x["payload"]["reason"]))(
+          feed.diff_activity(scur, [], limit=5, cut=["the host's jobs journal"])[0][0]))
 
     from floor import store as fleet_store
     sp = os.path.join(TMP, "fleets", "alpha", "store", "fleet.sqlite")
@@ -391,6 +501,35 @@ try:
           "head_repository": R}, "trusted"),
         ({"path": ".github/workflows/ok-to-test.yml", "event": "issue_comment", "repository": R,
           "head_repository": R}, "untrusted"),
+        # A deploy a maintainer's comment or a merge started, on the
+        # repository's own head, is a deploy; every fork's case is not.
+        ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "issue_comment", "repository": R,
+          "head_repository": R, "head_branch": "main"}, "deploy"),
+        ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "pull_request", "repository": R,
+          "head_repository": R}, "deploy"),
+        ({"path": ".github/workflows/deploy.yml", "event": "pull_request", "repository": R,
+          "head_repository": {"full_name": "fork/site"}}, "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "event": "pull_request", "repository": R}, "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "event": "issue_comment", "repository": R}, "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "event": "issue_comment", "repository": R,
+          "head_repository": {"full_name": "fork/site"}}, "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "event": "pull_request", "repository": R, "head_repository": R,
+          "pull_requests": [{"number": 3, "head": {"repo": {"id": 2, "url": "https://api.github.com/repos/fork/site"}},
+                             "base": {"repo": {"id": 1, "url": "https://api.github.com/repos/acme/site"}}}]},
+         "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "event": "pull_request_target", "repository": R,
+          "head_repository": R}, "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "event": "pull_request_review", "repository": R,
+          "head_repository": R}, "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "event": "workflow_run", "repository": R}, "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "event": "workflow_run", "repository": R,
+          "head_repository": R}, "deploy"),
+        ({"path": ".github/workflows/ci.yml", "event": "pull_request", "repository": R, "head_repository": R,
+          "pull_requests": [{"number": 4, "head": {"repo": {"id": 1}}, "base": {"repo": {"id": 1}}}]}, "untrusted"),
+        ({"path": "dynamic/github-code-scanning/codeql", "event": "pull_request", "repository": R,
+          "head_repository": R}, "untrusted"),
+        ({"path": ".github/workflows/release.yml", "event": "pull_request", "repository": R,
+          "head_repository": R}, "untrusted"),
     ]
     t("lanes: each run's lane from its own facts", [w for _r, w in lanes], [traffic.lane(r)[0] for r, _w in lanes])
     t("lanes: every lane is one the contract names", True, all(traffic.lane(r)[0] in traffic.LANES for r, _w in lanes))
@@ -404,7 +543,10 @@ try:
          "updated_at": "e", "pull_requests": [], "repository": R},
         {"id": 102, "name": "deploy", "path": ".github/workflows/deploy.yml", "event": "push", "status": "in_progress",
          "conclusion": None, "head_sha": "zzz", "head_branch": "main", "created_at": "q2", "run_started_at": "s2",
-         "updated_at": "u2", "pull_requests": [], "repository": R}]}
+         "updated_at": "u2", "pull_requests": [], "repository": R},
+        {"id": 103, "name": "Deploy", "path": ".github/workflows/deploy.yml", "event": "issue_comment",
+         "status": "completed", "conclusion": "success", "head_sha": "zzz", "head_branch": "main", "created_at": "q3",
+         "run_started_at": "s3", "updated_at": "u3", "pull_requests": [], "repository": R, "head_repository": R}]}
     rels = [{"id": 9, "tag_name": "v1.0.0", "draft": False, "prerelease": False, "created_at": "c", "published_at": "p"}]
     calls = []
     answers = {"runs": (200, runs, "e-runs"), "pulls": (200, pulls, "e-pulls"), "releases": (200, rels, "e-rel")}
@@ -430,7 +572,8 @@ try:
     t("traffic: a running run has no end and no verdict", ("running", None, None), (r102["state"], r102["ok"], r102["ended"]))
     t("traffic: pull requests in flight, a draft as such", [(7, "abc", "open", True), (8, "def", "draft", False)],
       [(p["number"], p["head"], p["state"], p["release"]) for p in snap["prs"]])
-    t("traffic: deploys are the deploy lane's runs", [102], [r["id"] for r in snap["deploys"]])
+    t("traffic: deploys are the deploy lane's runs, a ChatOps deploy's too", [102, 103],
+      [r["id"] for r in snap["deploys"]])
     t("traffic: releases with their times", [("v1.0.0", "c", "p")], [(r["tag"], r["created"], r["published"]) for r in snap["releases"]])
     calls.clear()
     tr.round()
@@ -444,7 +587,7 @@ try:
     tr.round()
     b_ = tr.snapshot()["budget"]
     t("traffic: past READS_PER_HOUR the lists are not read, and that is said", (5, True), (b_["used"], b_["held"] > 0))
-    t("traffic: what was cached is still served", 2, len(tr.snapshot()["runs"]))
+    t("traffic: what was cached is still served", 3, len(tr.snapshot()["runs"]))
     tclk.t += 120
     calls.clear()
     tr.round()
@@ -477,7 +620,7 @@ try:
 
     s0 = tr.snapshot()
     evs, tw = feed.diff_traffic("alpha", None, s0)
-    t("ci: the first sight records and says nothing", ([], ["101", "102"]), (evs, sorted(tw["runs"])))
+    t("ci: the first sight records and says nothing", ([], ["101", "102", "103"]), (evs, sorted(tw["runs"])))
     s1 = json.loads(json.dumps(s0))
     s1["runs"][1].update(state="done", conclusion="success", ok=True)
     s1["prs"] = [dict(s1["prs"][0], head="new")]
@@ -534,6 +677,102 @@ try:
        for e in made if fkey(e) in samples and (sorted(e) != sorted(samples[fkey(e)])
                                                 or set(e["payload"]) != set(samples[fkey(e)]["payload"]))])
 
+    # --- the collector's own pass, over world.Ctx as a front sets it -----------------
+    # What the diffs above hold is only kept if pass_once calls them so: an
+    # unpolled floor through diff_fleet, activity with its limit and its cut
+    # journals, and a fleet that left swept.
+    from floor import fleet as fleetmod
+
+    class Kids:
+        listed = [("home", os.environ["CREW_CONFIG_DIR"])]
+
+        def fleets(self):
+            return list(self.listed)
+
+        def get(self, fid):
+            return None
+    kids = Kids()
+    world.Ctx.children, world.Ctx.home_fid = kids, "home"
+    world.Ctx.fleet = fleetmod.Fleet(60)
+    placeholder_snap = dict(world.Ctx.fleet.snapshot)
+    pol0 = world.SECTIONS["policy"].value
+    world.SECTIONS["policy"].value = None
+    UNITS = [{"box": "a-build", "status": "up", "role": "builder"}, {"box": "a-rev", "status": "up", "role": "reviewer"}]
+
+    def polled_(units):
+        return {"live": True, "generated": "2026-12-14T10:00:00Z", "units": [dict(u) for u in units]}
+    jr = os.path.join(os.environ["CREW_HOST_STATE_DIR"], ".host-jobs-journal.log")
+    os.makedirs(os.path.dirname(jr), exist_ok=True)
+    jt0 = int(time.time()) - 5000
+    with open(jr, "w") as fh:
+        fh.write("%s job=base rc=0\n" % feed._iso(jt0))
+    cdb = os.path.join(TMP, "collect.sqlite")
+    world.Ctx.fleet.snapshot = polled_(UNITS)
+    feed.Collector(feed.Feed(feed.Log(cdb), feed.Hub(wait_s=0))).pass_once(active=False)
+
+    def kinds_since(f_, mark, kind):
+        return [e for e in f_.log.since(mark)[0] if e["kind"] == kind]
+    # A restart: the same log, the home floor serving its placeholder.
+    world.Ctx.fleet.snapshot = dict(placeholder_snap)
+    cf = feed.Feed(feed.Log(cdb), feed.Hub(wait_s=0))
+    col = feed.Collector(cf)
+    mark = cf.last_id()
+    col.pass_once(active=False)
+    t("collector: a pass over a floor not polled yet (a restart) sends no unit event", [], kinds_since(cf, mark, "unit"))
+    world.Ctx.fleet.snapshot = polled_(UNITS)
+    col.pass_once(active=False)
+    t("collector: nor its first poll, the units the same", [], kinds_since(cf, mark, "unit"))
+    world.Ctx.fleet.snapshot = polled_([dict(UNITS[0], status="down"), UNITS[1]])
+    col.pass_once(active=False)
+    t("collector: one change is one unit event", [("a-build", "changed")],
+      [(e["box"], e["payload"]["op"]) for e in kinds_since(cf, mark, "unit")])
+
+    def pass_kinds():
+        m_ = cf.last_id()
+        col.pass_once(active=False)
+        got_ = cf.log.since(m_)[0]
+        return (sum(e["kind"] == "reset" for e in got_), sum(e["kind"] == "activity" for e in got_))
+    with open(jr, "a") as fh:
+        for i in range(1, 251):
+            fh.write("%s job=n%d rc=0\n" % (feed._iso(jt0 + i), i))
+    t("collector: more new activity lines than one pass reads open with a reset", (1, feed.ACTIVITY_LIMIT), pass_kinds())
+    t("collector: and the next pass is quiet", (0, 0), pass_kinds())
+    with open(jr, "a") as fh:
+        for i in range(250):
+            fh.write("%s job=same%d rc=0\n" % (feed._iso(jt0 + 400), i))
+    t("collector: 250 lines in one second: one reset, then none on the passes after",
+      [(1, feed.ACTIVITY_LIMIT), (0, 0), (0, 0)], [pass_kinds() for _ in range(3)])
+    with open(jr, "a") as fh:
+        for i in range(150):
+            fh.write("%s job=long%d rc=0 note=%s\n" % (feed._iso(jt0 + 500 + i), i, "y" * 600))
+    m_ = cf.last_id()
+    col.pass_once(active=False)
+    got_ = cf.log.since(m_)[0]
+    t("collector: a journal grown past the 64 KiB read in fewer lines than the limit is a reset, naming it",
+      (True, True, True), (got_[0]["kind"] == "reset", "the host's jobs journal" in got_[0]["payload"]["reason"],
+                           0 < sum(e["kind"] == "activity" for e in got_) < 150))
+    t("collector: and the next pass is quiet", (0, 0), pass_kinds())
+    # Every file world.activity() reads, at the size it reads it, is one the
+    # collector checks for a cut.
+    tailed, real_tail = [], world._tail
+    world.SECTIONS["policy"].value = {"sched_dir": os.path.join(TMP, "sched", "x")}
+    try:
+        world._tail = lambda path, nbytes=65536: (tailed.append(path), real_tail(path, nbytes))[1]
+        world.activity()
+        sources = [x[1] for x in feed._activity_sources()]
+    finally:
+        world._tail = real_tail
+        world.SECTIONS["policy"].value = None
+    t("collector: it checks every journal world.activity() reads, at the size it reads",
+      (tailed, real_tail.__defaults__[0]), (sources, feed.TAIL_BYTES))
+    kids.listed = []
+    m_ = cf.last_id()
+    col.pass_once(active=False)
+    t("collector: a fleet that is gone has each of its units removed", [("a-build", "removed"), ("a-rev", "removed")],
+      sorted((e["box"], e["payload"]["op"]) for e in kinds_since(cf, m_, "unit")))
+    world.Ctx.children, world.Ctx.home_fid, world.Ctx.fleet = None, None, None
+    world.SECTIONS["policy"].value = pol0
+
     # --- the routes, through the floor's own handler ----------------------------------
     from floor import server as floor_server  # noqa: E402
     H = floor_server.Handler
@@ -562,7 +801,7 @@ try:
 
     def stream(headers=None, path="/api/v1/events"):
         s = socket.create_connection(("127.0.0.1", port), timeout=5)
-        h = "".join("%s: %s\r\n" % kv for kv in dict(AUTH, **(headers or {})).items())
+        h = "".join("%s: %s\r\n" % kv for kv in dict(AUTH, **dict({"Accept": "text/event-stream"}, **(headers or {}))).items())
         s.sendall(("GET %s HTTP/1.1\r\nHost: x\r\n%s\r\n" % (path, h)).encode())
         return s, s.makefile("rb")
 
@@ -594,6 +833,14 @@ try:
             hs[k.lower()] = v
         return st.split()[1], hs
 
+    def status(path, headers=None):
+        """The status of a GET that may be a stream: read the head, close."""
+        s_, f_ = stream(headers, path=path)
+        code_, _hs = headers_of(f_)
+        f_.close()
+        s_.close()
+        return int(code_)
+
     t("routes: every /api/v1 route is behind auth", [401, 401, 401, 401, 401],
       [get(p, auth=False)[0] for p in ("/api/v1/events", "/api/v1/events/log", "/api/v1/heartbeat",
                                        "/api/v1/traffic", "/api/v1/version")])
@@ -609,7 +856,7 @@ try:
     t("routes: an unknown v1 path is 404, a write 405", (404, 405),
       (get("/api/v1/nope")[0], (lambda c: (c.request("POST", "/api/v1/version", body=b"{}", headers=AUTH),
                                            c.getresponse().status)[1])(http.client.HTTPConnection("127.0.0.1", port, timeout=5))))
-    t("routes: an unknown kind is refused", 400, get("/api/v1/events?kinds=weather")[0])
+    t("routes: an unknown kind is refused", 400, status("/api/v1/events?kinds=weather"))
 
     class Child:
         children = None
@@ -621,14 +868,20 @@ try:
     feed.route(kid, "GET", "/api/v1/version", "")
     t("routes: a fleet's child floor answers the API 404 (the front's alone)", 404, kid.sent)
     t("cross-site: a page of another site is refused, the stream and a route", (403, 403),
-      (get("/api/v1/events", {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "empty"})[0],
+      (status("/api/v1/events", {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "empty"}),
        get("/api/v1/version", {"Sec-Fetch-Site": "cross-site"})[0]))
     t("cross-site: the stream loaded as an image or a frame is refused", (403, 403),
-      (get("/api/v1/events", {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "image"})[0],
-       get("/api/v1/events", {"Sec-Fetch-Dest": "iframe"})[0]))
-    t("cross-site: the floor's own page and a client with no Sec-Fetch header pass", (200, 200),
+      (status("/api/v1/events", {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "image"}),
+       status("/api/v1/events", {"Sec-Fetch-Dest": "iframe"})))
+    t("cross-site: the floor's own page and a client with no Sec-Fetch header pass", (200, 200, 200),
       (get("/api/v1/version", {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "empty"})[0],
-       get("/api/v1/events/log")[0]))
+       get("/api/v1/events/log")[0], status("/api/v1/events")))
+    t("cross-site: a route that is not the stream may be opened in a tab", 200,
+      get("/api/v1/version", {"Sec-Fetch-Site": "none", "Sec-Fetch-Dest": "document"})[0])
+    t("accept: the stream answers only a request that accepts text/event-stream (406 else)", (406, 406, 406, 200),
+      (status("/api/v1/events", {"Accept": "*/*"}), status("/api/v1/events", {"Accept": "image/avif,image/*,*/*"}),
+       get("/api/v1/events")[0], status("/api/v1/events", {"Accept": "text/html, Text/Event-Stream;q=0.9"})))
+    t("accept: the other routes do not ask for it", 200, get("/api/v1/version", {"Accept": "text/html"})[0])
 
     base = F.emit([ev(), ev(kind="queue", fleet="beta")])
     s1, f1 = stream({"Last-Event-ID": str(base[0]["id"])})
@@ -689,7 +942,7 @@ try:
     slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     slow.settimeout(5)
     slow.connect(("127.0.0.1", port))
-    slow.sendall(("GET /api/v1/events HTTP/1.1\r\nHost: x\r\nAuthorization: %s\r\n\r\n"
+    slow.sendall(("GET /api/v1/events HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\nAuthorization: %s\r\n\r\n"
                   % AUTH["Authorization"]).encode())
     deadline = time.time() + 5
     while time.time() < deadline and F.hub.count() != 2:
@@ -827,9 +1080,28 @@ try:
     pf.hub.open = real_open
     t("stream: a fresh stream loses no event written while it opens", [e["id"] for e in race], ids_in(buf))
     shut(th, se, ce)
+    before = pf.emit([ev(kind="bus")])
 
-    life, wto = feed.MAX_AGE_S, feed.WRITE_TIMEOUT_S
+    def open_late():
+        s_ = real_open()
+        pf.hub.publish(before)                          # an emit that raced the open, handed over late
+        return s_
+    pf.hub.open = open_late
+    th, se, ce = open_pipe(pf)
+    buf = read_for(ce, 1.2)
+    pf.hub.open = real_open
+    t("stream: a fresh stream sends nothing from before it opened (that is the state the client reads)",
+      [], ids_in(buf))
+    shut(th, se, ce)
+
+    life, wto, beat_s = feed.MAX_AGE_S, feed.WRITE_TIMEOUT_S, feed.HEARTBEAT_S
     try:
+        feed.MAX_AGE_S, feed.HEARTBEAT_S = 1, 30
+        th, se, ce = open_pipe(pf)
+        th.join(4)
+        t("lifetime: a quiet stream ends at MAX_AGE_S, not at its next heartbeat", False, th.is_alive())
+        shut(th, se, ce)
+        feed.MAX_AGE_S, feed.HEARTBEAT_S = life, beat_s
         th, se, ce = open_pipe(pf)
         read_for(ce, 0.5)
         with pf.hub.cond:
@@ -863,7 +1135,7 @@ try:
         t("write timeout: a client that stops reading is let go after WRITE_TIMEOUT_S", False, th.is_alive())
         shut(th, se, ce)
     finally:
-        feed.MAX_AGE_S, feed.WRITE_TIMEOUT_S = life, wto
+        feed.MAX_AGE_S, feed.WRITE_TIMEOUT_S, feed.HEARTBEAT_S = life, wto, beat_s
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 
