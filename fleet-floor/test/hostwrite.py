@@ -538,6 +538,263 @@ while len(ran) < 4 and time.time() < deadline:
     time.sleep(0.05)
 t("all-ran-in-the-end", ["hog1", "hog2", "hog3", "light"], sorted(ran))
 
+# --- review round 2 ------------------------------------------------------------------
+import struct  # noqa: E402
+import subprocess  # noqa: E402
+import hashlib  # noqa: E402
+import zlib  # noqa: E402
+
+# L-B: a `ready`-alone restore never overrides a human who touched the issue since.
+def restore_with(events, labels=()):
+    g = GH({"api --method=GET -- repos/acme/app/issues/5": (0, dict(ISSUE, labels=list(labels))),
+            EVENTS: (0, events), "issue edit": (0, "")})
+    return ans("b1", "issue-claim", g, number=5, action="restore")["outcome"]
+
+
+mine = [{"event": "unlabeled", "label": {"name": "ready"}, "actor": {"login": "bot-one"}},
+        {"event": "labeled", "label": {"name": "claimed"}, "actor": {"login": "bot-one"}},
+        {"event": "assigned", "actor": {"login": "bot-one"}}]
+t("restore-after-own-claim-events", "done",
+  restore_with(mine + [{"event": "unassigned", "actor": {"login": "bot-one"}},
+                       {"event": "unlabeled", "label": {"name": "claimed"}, "actor": {"login": "bot-one"}}]))
+t("restore-a-human-parked-it-refused", "refused",
+  restore_with(mine + [{"event": "unassigned", "actor": {"login": "maintainer"}},
+                       {"event": "unlabeled", "label": {"name": "claimed"}, "actor": {"login": "maintainer"}}]))
+t("restore-a-human-unclaimed-it-refused", "refused",
+  restore_with(mine + [{"event": "unlabeled", "label": {"name": "claimed"}, "actor": {"login": "maintainer"}}]))
+t("restore-a-human-assigned-it-refused", "refused",
+  restore_with(mine + [{"event": "assigned", "actor": {"login": "maintainer"}}]))
+# `ready` back on since the member's unlabel resets who took it off.
+t("restore-ready-relabeled-since-refused", "refused",
+  restore_with([{"event": "unlabeled", "label": {"name": "ready"}, "actor": {"login": "bot-one"}},
+                {"event": "labeled", "label": {"name": "ready"}, "actor": {"login": "triager"}}]))
+
+# The pool: the run under way counts in a box's load, and goes when it ends.
+clock = [1000.0]
+rp = ghread.Reads(run=None, deliver_fn=None, refuse=lambda *a: None, workers=3, deliverers=0, clock=lambda: clock[0],
+                  start=False, max_queued=4, rate_max=30, reserve=1, heavy_s=60.0)
+rp.submit("a", "m1", {})
+with rp._cv:
+    job = rp.take()
+clock[0] += 100
+with rp._cv:
+    t("pool-load-counts-the-run", True, rp.load("a") >= 100)
+rp.done("a", "m1", None)
+with rp._cv:
+    t("pool-load-after-the-run", 0.0, rp.load("a"))
+rp.penalize("a", 900)
+with rp._cv:
+    t("pool-penalized-heavy", True, rp.load("a") > 1e9)
+clock[0] += 901
+with rp._cv:
+    t("pool-penalty-ends", 0.0, rp.load("a"))
+
+
+class FakePool:
+    def __init__(self, reserve):
+        self.reserve, self.penalized = reserve, []
+
+    def on_reserve(self, box):
+        return self.reserve
+
+    def penalize(self, box, s):
+        self.penalized.append((box, s))
+
+
+def fake_answer(gate):
+    def f(box, mid, msg, cap_s=None):
+        f.cap = cap_s
+        return ("answer", 0, hostpush.reply_body(mid, "refused" if gate else "pushed", sha="" if gate else SHA,
+                                                 gate=gate, reason="x" if gate else "").encode(), b"")
+    return f
+
+
+fp, fa = FakePool(True), fake_answer("time")
+hostpush.run_pooled("h", "m", {}, pushes=fp, answer_fn=fa)
+t("reserve-run-capped", hostpush.RESERVE_RUN_S, fa.cap)
+t("time-penalized", [("h", hostpush.PENALTY_S)], fp.penalized)
+fp, fa = FakePool(False), fake_answer("")
+hostpush.run_pooled("h", "m", {}, pushes=fp, answer_fn=fa)
+t("normal-run-uncapped-not-penalized", (None, []), (fa.cap, fp.penalized))
+ticks = iter([0.0, hostpush.LONG_S + 1.0])
+fp = FakePool(False)
+hostpush.run_pooled("h", "m", {}, pushes=fp, answer_fn=fake_answer(""), clock=lambda: next(ticks))
+t("long-run-penalized", [("h", hostpush.PENALTY_S)], fp.penalized)
+for g in ("size", "unscanned", "unknown"):
+    t("penalized-" + g, True, hostpush.should_penalize(g, 1))
+t("not-penalized-secrets", False, hostpush.should_penalize("secrets", 1))
+
+
+# M-B: paced hostile boxes (each asking the moment it is light again, each
+# push holding its worker as long as it may) never starve an honest box's
+# push past the queue's drop (the review's fair_smart.py, on the real pool
+# and the real policy).
+def paced(nh, hold=720.0, hours=6):
+    now = [0.0]
+    p = ghread.Reads(run=None, deliver_fn=None, refuse=lambda *a: None, workers=hostpush.WORKERS, deliverers=0,
+                     clock=lambda: now[0], start=False, max_queued=hostpush.MAX_QUEUED, rate_max=10 ** 9,
+                     reserve=hostpush.RESERVE, heavy_s=hostpush.HEAVY_S)
+    running, idle, asked, waits, n = [], {"h%d" % i for i in range(nh)}, {}, [], 0
+    # The first hour is the cold start: boxes the pool has never seen are
+    # alike, and each takes its turn; what is counted is every hour after.
+    for t_ in range(0, hours * 3600):
+        now[0] = float(t_)
+        if t_ % 450 == 7:
+            n += t_ >= 3600
+            asked["d%d" % t_] = t_
+            p.submit("honest", "d%d" % t_, {})
+        for job in [j for j in running if j[0] <= t_]:
+            running.remove(job)
+            _, box, mid, st, capped = job
+            p.charge(box, t_ - st)
+            p.done(box, mid, None)
+            if box != "honest":
+                if hostpush.should_penalize("time" if capped else "", t_ - st):
+                    p.penalize(box, hostpush.PENALTY_S)
+                idle.add(box)
+        for h in sorted(idle):
+            with p._cv:
+                light = p.load(h) < hostpush.HEAVY_S - 1
+            if light:
+                idle.discard(h)
+                p.submit(h, "m", {})
+        while len(running) < hostpush.WORKERS:
+            with p._cv:
+                job = p.take()
+            if job is None:
+                break
+            box, mid, _ = job
+            if box == "honest":
+                if asked[mid] >= 3600:
+                    waits.append(t_ - asked[mid])
+                running.append((t_ + 10, box, mid, t_, False))
+                continue
+            cap = hostpush.RESERVE_RUN_S if p._reserved.get(box) else None
+            d = hold if cap is None else min(hold, cap)
+            running.append((t_ + d, box, mid, t_, cap is not None and hold > cap))
+    return sum(w > hostpush.QUEUE_MAX_S for w in waits) + (n - len(waits)), n
+
+
+for nh in (3, 6):
+    dropped, asks = paced(nh)
+    t("paced-%d-hostile-honest-never-dropped" % nh, (0, True), (dropped, asks > 30))
+
+
+# The bundle scanner, against crafted packs: every refusal it owes.
+SCAN = os.path.join(os.path.dirname(os.path.dirname(HERE)), "shared", "lib", "host", "bundle-scan.py")
+
+
+def ohdr(typ, size):
+    b, size, o = (typ << 4) | (size & 15), size >> 4, bytearray()
+    while size:
+        o.append(b | 0x80)
+        b, size = size & 0x7F, size >> 7
+    o.append(b)
+    return bytes(o)
+
+
+def vint(n):
+    o = bytearray()
+    while True:
+        b, n = n & 0x7F, n >> 7
+        if n:
+            o.append(b | 0x80)
+        else:
+            o.append(b)
+            return bytes(o)
+
+
+def scan(objs, count=None, version=2, trailer=None, tail=b"", caps=(1 << 20, 4 << 20, 100), first=b"# v2 git bundle\n"):
+    body = bytearray(b"PACK" + struct.pack(">II", version, len(objs) if count is None else count))
+    for o in objs:
+        body += o
+    body += trailer if trailer is not None else hashlib.sha1(body).digest()
+    path = os.path.join(TMP, "s.bundle")
+    with open(path, "wb") as f:
+        f.write(first + b"%s refs/crew-push/%s\n\n" % (b"a" * 40, b"0" * 32) + bytes(body) + tail)
+    p = subprocess.run([sys.executable, "-I", SCAN, path] + [str(c) for c in caps], capture_output=True, text=True)
+    return p.returncode, p.stdout.strip()
+
+
+blob = ohdr(3, 6) + zlib.compress(b"hello\n")
+t("scan-ok", (0, ""), scan([blob]))
+t("scan-v3-ok", 0, scan([blob], first=b"# v3 git bundle\n@object-format=sha1\n")[0])
+rc, why = scan([ohdr(7, 9000) + b"\x01" * 20 + zlib.compress(vint(6) + vint(100) + bytes(8000))], caps=(1000, 1 << 20, 100))
+t("scan-delta-itself-past-the-cap", (1, True), (rc, why.startswith("a delta is")))
+rc, why = scan([blob, blob], caps=(1 << 20, 1 << 20, 1))
+t("scan-object-count", (1, True), (rc, "objects, past" in why))
+rc, why = scan([ohdr(3, 4) + zlib.compress(bytes(1 << 16))])
+t("scan-inflates-past-header", (2, True), (rc, "past the size its header" in why))
+rc, why = scan([ohdr(3, 1 << 16) + zlib.compress(b"tiny")])
+t("scan-inflates-short-of-header", (2, True), (rc, "less than the size" in why))
+rc, why = scan([blob], trailer=b"\0" * 20)
+t("scan-checksum", (2, True), (rc, "checksum" in why))
+rc, why = scan([blob], tail=b"junk")
+t("scan-trailing-bytes", (2, True), (rc, "bytes after the pack" in why))
+rc, why = scan([ohdr(5, 6) + zlib.compress(b"hello\n")])
+t("scan-object-type", (2, True), (rc, "type 5" in why))
+rc, why = scan([blob], version=4)
+t("scan-pack-version", (2, True), (rc, "pack version 4" in why))
+rc, why = scan([blob], count=2)
+t("scan-count-lie-truncated", (2, True), (rc, "truncated" in why))
+
+# M-A: the floor kills a run's every process (a step that `timeout` put in a
+# group of its own too), and a run killed once its push began is "unknown".
+got = recv_of("touch \"$HOME/pushing\"; ( exec timeout 40 sleep 39.4321 ) </dev/null; echo never", timeout=1)
+t("killed-after-push-began-unknown", ("refused", "unknown"), got[:2])
+t("killed-after-push-began-says-check", True, "Check the fork" in got[2])
+time.sleep(0.3)
+left = subprocess.run(["pgrep", "-fx", "sleep 39.4321"], capture_output=True, text=True).stdout.split()
+t("killed-run-leaves-no-step", [], left)
+got = recv_of("( exec timeout 40 sleep 39.4322 ) & printf 'pushed %s\\n' " + SHA)
+time.sleep(0.3)
+left = subprocess.run(["pgrep", "-fx", "sleep 39.4322"], capture_output=True, text=True).stdout.split()
+t("ended-run-leaves-no-step", ("pushed", []), (got[0], left))
+t("time-before-push-began", ("refused", "time"), recv_of("sleep 30", timeout=1)[:2])
+t("no-verdict-after-push-began-unknown", ("refused", "unknown"), recv_of("touch \"$HOME/pushing\"; exit 1")[:2])
+
+# The disk: no bundle is taken onto a host short of it.
+keep_free = hostpush.MIN_FREE
+hostpush.MIN_FREE = 1 << 62
+gh = GH({"api --method=GET -- repos/bot-one/app": (0, FORK)})
+r = reply_of(hostpush.answer("b1", "m1", push_msg(), gh=gh, command=no_exec, mirror_base=STATE, fleet="f1"))
+t("push-short-of-disk-refused", ("refused", "host", True), (r["outcome"], r["gate"], "short of disk" in r["reason"]))
+hostpush.MIN_FREE = keep_free
+# The bundle's caps are gates of their own.
+try:
+    hostpush.take_bundle("b1", NONCE, dest, cmd("head -c 300000 /dev/zero"), cap=100000)
+except hostpush.Gated as e:
+    t("bundle-past-cap-is-size", "size", e.gate)
+try:
+    hostpush.take_bundle("b1", NONCE, dest, cmd("printf x; exec sleep 30"), timeout=1)
+except hostpush.Gated as e:
+    t("bundle-late-is-time", "time", e.gate)
+t("host-deadline-counts-gh", True, hostpush.HOST_DEADLINE_S >= hostpush.QUEUE_MAX_S + hostpush.GH_CALLS_S
+  + hostpush.EMIT_TIMEOUT_S + hostpush.RUN_TIMEOUT_S)
+t("host-deadline-under-box-wait", True, hostpush.HOST_DEADLINE_S < hostpush.BOX_WAIT_S)
+
+# L-A: a future-stamped line, dismissed, never hides the host's later refusals.
+FL = os.path.join(TMP, "sfleet")
+SS = os.path.join(TMP, "sstate")
+os.makedirs(os.path.join(FL, "store"))
+os.makedirs(os.path.join(SS, "sentinel"))
+with open(os.path.join(FL, "fleet.roster"), "w") as f:
+    f.write("b1 claude builder\n")
+SP = os.path.join(FL, "store", "fleet.sqlite")
+c = store.connect(path=SP)
+with c:
+    store._ingest_lines(c, "b1", ["2099-01-01T00:00:00Z PUSH REFUSED check=host-secrets remote=fork url=crew: x"])
+c.close()
+out, _, _ = sentinel.run({"f": FL}, SS, {})
+if "push-refused:b1" in out:   # a sentinel that counts it: the operator dismisses it
+    json.dump({"push-refused:b1": out["push-refused:b1"]["since"]},
+              open(os.path.join(SS, "sentinel", "acks.json"), "w"))
+    sentinel.run({"f": FL}, SS, {})
+t("future-line-not-counted", False, "push-refused:b1" in out)
+hostpush.record_refusal("b1", "secrets: .env", store_path=SP)
+out, _, _ = sentinel.run({"f": FL}, SS, {})
+t("host-refusal-after-future-line-raised", True, "push-refused:b1" in out)
+
 t("tool-reply-fits", True, bus.reply_fits(ghwrite.reply_body("m" * 120, "comment",
                                                              {"outcome": "failed", "reason": "é" * 4000})))
 with open(os.path.join(CONF, "fleet.conf"), "w") as f:

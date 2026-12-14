@@ -301,6 +301,92 @@ t recv-expanded-cap "refused size" "$(cut -d: -f1 <<<"$out")"
 t recv-within-caps "pushed $g1" "$(recv big "$g1")"
 git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD big
 
+# --- review round 2 ---
+# M-C: only the pushed branch of the fork is fetched; another branch's
+# objects never reach the scratch.
+git -C "$BOX" checkout -qb other-big "$c1"
+head -c 3000000 /dev/urandom >"$BOX/other.bin"
+ob="$(git -C "$BOX" hash-object other.bin 2>/dev/null || git -C "$BOX" hash-object "$BOX/other.bin")"
+commit x.txt other-big >/dev/null
+git -C "$BOX" push -q "$GH/bot-one/app.git" other-big
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD other-big
+git -C "$BOX" fetch -q fork
+c8="$(commit b.txt eight)"
+bundle "$c8"
+w="$(mktemp -d "$TMP/work.XXXXXX")"; cp "$TMP/in.bundle" "$w/in.bundle"
+out="$(PATH="$TMP/ghbin:$PATH" CREW_PUSH_GITHUB="$GH" CREW_PUSH_TOKEN=tok GH_TOKEN=tok READY_PUSH_RECHECK_SECONDS=0 \
+  bash "$RECV" "$M" "$w" "$w/in.bundle" b1 m-c acme/app bot-one/app main fix-1 "$c8" - 0 "$(stat -c %s "$w/in.bundle")" 2>/dev/null | tail -1)"
+t recv-one-fork-branch-pushed "pushed $c8" "$out"
+t recv-other-fork-branch-never-fetched no "$(git -C "$w/r.git" cat-file -e "$ob" 2>/dev/null && echo yes || echo no)"
+t recv-fork-tips-listed yes "$(grep -q 'refs/heads/other-big' "$w/fork.tips" && echo yes || echo no)"
+rm -rf "$w"
+# M-B: the gate's byte budget. One commit naming one 1 MiB blob 300 times
+# would have the gate read 300 MiB: refused as unscanned, at once.
+git -C "$BOX" checkout -qb fan
+fb="$(head -c 1048576 /dev/urandom | git -C "$BOX" hash-object -w --stdin)"
+ft="$({ git -C "$BOX" ls-tree HEAD; for i in $(seq 1 300); do printf '100644 blob %s\tf%05d.txt\n' "$fb" "$i"; done; } | git -C "$BOX" mktree)"
+fc="$(git -C "$BOX" commit-tree "$ft" -p HEAD -m fan)"
+bundle "$fc"
+SECONDS=0
+out="$(CREW_PUSH_GATE_BYTES=104857600 recv fan "$fc")"
+t recv-gate-budget-unscanned "refused unscanned" "$(cut -d: -f1 <<<"$out")"
+t recv-gate-budget-said yes "$(grep -q 'would read more than 100 MiB' <<<"$out" && echo yes || echo "no: $out")"
+t recv-gate-budget-quick yes "$([ "$SECONDS" -lt 60 ] && echo yes || echo "no: ${SECONDS}s")"
+t recv-gate-budget-within "pushed $fc" "$(CREW_PUSH_GATE_BYTES=1073741824 recv fan "$fc")"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD fan
+# The scanner's every exit but 0 refuses: 2 (malformed), anything else
+# (killed, timed out) as size.
+bundle "$c8"
+printf 'print("the bundle is malformed: stand-in"); raise SystemExit(2)\n' >"$TMP/scan2"
+printf 'raise SystemExit(7)\n' >"$TMP/scan7"
+printf 'import os\nos.kill(os.getpid(), 9)\n' >"$TMP/scan9"
+out="$(CREW_PUSH_SCAN="$TMP/scan2" recv fix-1 "$c8")"
+t recv-scan-rc2-refused "refused bundle: the bundle is malformed: stand-in" "$out"
+out="$(CREW_PUSH_SCAN="$TMP/scan7" recv fix-1 "$c8")"
+t recv-scan-rc-other-refused "refused size" "$(cut -d: -f1 <<<"$out")"
+out="$(CREW_PUSH_SCAN="$TMP/scan9" recv fix-1 "$c8")"
+t recv-scan-killed-refused "refused size" "$(cut -d: -f1 <<<"$out")"
+# M-A: a deadline that stops the run once its push to GitHub began: the
+# floor says unknown, every step goes with it, and the fork is never
+# written after the verdict.
+printf '#!/bin/sh\nsleep 8\n' >"$GH/bot-one/app.git/hooks/pre-receive"
+chmod +x "$GH/bot-one/app.git/hooks/pre-receive"
+git -C "$BOX" checkout -qb slow
+s1="$(commit s.txt slow)"
+bundle "$s1"
+out="$(PYTHONPATH="$ROOT/fleet-floor/server" python3 - "$RECV" "$M" "$TMP" "$GH" "$s1" <<'PY'
+import os, shutil, sys, tempfile, time
+from floor import hostpush
+recv, mirror, tmp, gh, head = sys.argv[1:6]
+work = tempfile.mkdtemp(dir=tmp, prefix="slow.")
+shutil.copy(tmp + "/in.bundle", work + "/in.bundle")
+env = hostpush.recv_env("tok", work, tmp)
+env.update({"PATH": tmp + "/ghbin:/usr/local/bin:/usr/bin:/bin", "CREW_PUSH_GITHUB": gh, "READY_PUSH_RECHECK_SECONDS": "0"})
+argv = ["bash", recv, mirror, work, work + "/in.bundle", "b1", "m-slow", "acme/app", "bot-one/app", "main", "slow",
+        head, "-", "0", str(os.path.getsize(work + "/in.bundle"))]
+got = hostpush.run_recv(argv, env, 5)
+print(got[0], got[1])
+def holding(path):
+    n = 0
+    for d in os.listdir("/proc"):
+        try:
+            if d.isdigit() and path.encode() in open("/proc/%s/cmdline" % d, "rb").read():
+                n += 1
+        except OSError:
+            pass
+    return n
+time.sleep(0.3)
+print("left", holding(work), holding(gh + "/bot-one"))
+shutil.rmtree(work, ignore_errors=True)
+PY
+)"
+t recv-slow-push-unknown "refused unknown" "$(head -1 <<<"$out")"
+t recv-slow-push-nothing-left "left 0 0" "$(sed -n 2p <<<"$out")"
+sleep 6
+t recv-slow-push-fork-untouched none "$(fork_sha slow)"
+rm -f "$GH/bot-one/app.git/hooks/pre-receive"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD slow
+
 # The host's copy is never written.
 t recv-copy-untouched "$before" "$(mirror_state)"
 t recv-quarantine-never-in-copy 0 "$(git -C "$M" for-each-ref refs/crew-push | grep -c .)"

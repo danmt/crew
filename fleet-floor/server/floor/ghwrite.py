@@ -355,17 +355,20 @@ def claim(req, repo, login, token, roles, gh, config_dir=None):
         if names["claimed"] in labels:
             argv = base + ["--remove-label=" + names["claimed"], "--add-label=" + names["ready"]] + tail
         else:
-            if _last_unready_by(gh, token, repo, req["number"], names["ready"]) != login.lower():
-                raise Refused("%s#%d: the last to take `%s` off was not %s; a restore never adds it otherwise"
-                              % (repo, req["number"], names["ready"], login))
+            if _last_unready_by(gh, token, repo, req["number"], names["ready"], names["claimed"]) != login.lower():
+                raise Refused("%s#%d: the last to take `%s` off was not %s, or someone else has touched who owns"
+                              " it since; a restore never adds it then" % (repo, req["number"], names["ready"], login))
             argv = base + ["--add-label=" + names["ready"]] + tail
     _gh(gh, argv, token)
     return {"outcome": "done", "url": str(issue.get("html_url", ""))[:300], "number": req["number"]}
 
 
-def _last_unready_by(gh, token, repo, n, ready):
+def _last_unready_by(gh, token, repo, n, ready, claimed="claimed"):
     """The login (lower case) that last took the READY label off issue N, from
-    its events as the member reads them; "" when none did."""
+    its events as the member reads them; "" when none did, when `ready` went
+    back on since, or when anyone else has since touched who owns it (an
+    assignment, `claimed` or `ready` on or off): a human who parked the
+    issue is never overridden (round 2, L-B)."""
     out = _gh(gh, ["api", "--method=GET", "--paginate", "--",
                    "repos/%s/issues/%d/events?per_page=100" % (repo, n)], token)
     try:
@@ -374,9 +377,15 @@ def _last_unready_by(gh, token, repo, n, ready):
         raise Failed("GitHub's events for %s#%d did not read as JSON" % (repo, n))
     who = ""
     for e in (e for p in pages if isinstance(p, list) for e in p if isinstance(e, dict)):
-        if e.get("event") == "unlabeled" and (e.get("label") or {}).get("name") == ready:
-            who = str((e.get("actor") or {}).get("login", "")).lower()
-        elif e.get("event") == "labeled" and (e.get("label") or {}).get("name") == ready:
+        kind = e.get("event")
+        label = (e.get("label") or {}).get("name")
+        actor = str((e.get("actor") or {}).get("login", "")).lower()
+        if kind == "unlabeled" and label == ready:
+            who = actor
+        elif kind == "labeled" and label == ready:
+            who = ""
+        elif who and actor != who and (kind in ("assigned", "unassigned")
+                                       or (kind in ("labeled", "unlabeled") and label == claimed)):
             who = ""
     return who
 

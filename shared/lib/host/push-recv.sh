@@ -29,7 +29,10 @@
 # IN ORDER, every step under a deadline, nothing written to the copy:
 #   1. a scratch bare clone of MIRROR (local: its packs hardlinked), taken
 #      under the copy's lock held shared, so a fetch or a repack waits for it;
-#   2. the fork's branches fetched into refs/crew-push/fork/*, as the member;
+#   2. the fork's branch tips listed (ls-remote), and BRANCH alone fetched
+#      into refs/crew-push/fork/BRANCH, as the member: never every branch of
+#      the fork (round 2, M-C); a prerequisite the copy lacks is fetched
+#      from the fork by its id (at most 64), nothing more;
 #   3. the bundle's header read — v2 or v3, sha1, no filter, exactly one
 #      head `<HEAD> refs/crew-push/<hex>` — then, before git reads the pack,
 #      every object's size as git would expand it (bundle-scan.py: one object
@@ -41,10 +44,16 @@
 #      branch only with FORCE, and then only if BASE (when given) is what the
 #      fork holds; never to the fork's default branch;
 #   5. the secrets gate, #1006's _wt_push_gate_hits, on everything the fork
-#      and the upstream (this copy, through url.insteadOf) do not hold;
+#      and the upstream (this copy, through url.insteadOf) do not hold: the
+#      fork as a local view of the tips step 2 listed that this scratch
+#      holds (nothing fetched for it), and first a budget of the bytes the
+#      gate would read, file by file and commit by commit
+#      (CREW_PUSH_GATE_BYTES, 1 GiB; past it, `refused unscanned`);
 #   6. the ready-PR rule, #981's ready-push-check.sh, reading GitHub as the
 #      member;
-#   7. the push, with a lease on the fork's branch as step 2 read it.
+#   7. the push, with a lease on the fork's branch as step 2 read it; WORK/
+#      pushing is written first, so a run killed from here on is "unknown,
+#      check the fork" to the floor, never "nothing was pushed".
 #
 # Its last line on stdout is the verdict: `pushed <HEAD>` or
 # `refused <gate>: <reason>` (exit 0 either way); a reason never carries a
@@ -64,6 +73,10 @@ MAX_OBJECT="$(cap CREW_PUSH_MAX_OBJECT 104857600)"
 MAX_EXPANDED="$(cap CREW_PUSH_MAX_EXPANDED 536870912)"
 MAX_OBJECTS="$(cap CREW_PUSH_MAX_OBJECTS 1000000)"
 MEM_MB="$(cap CREW_PUSH_MEM_MB 2048)"
+GATE_BYTES="$(cap CREW_PUSH_GATE_BYTES 1073741824)"
+SCAN="$LIB/host/bundle-scan.py"
+# A suite's stand-in scanner (the host's environment only; never the box's).
+[ -z "${CREW_PUSH_SCAN:-}" ] || SCAN="$CREW_PUSH_SCAN"
 ERRLOG=""
 # What a step that ran out of memory says: git's malloc and mmap, bash's, Python's.
 OOM_RE='out of memory|cannot allocate memory|malloc failed|xmalloc|memoryerror'
@@ -141,24 +154,44 @@ if ! git -C "$R" config crew.fork-upstream "$UPSTREAM" \
   refuse host "the scratch clone could not be configured"
 fi
 
-# 2. What the fork holds, read as the member.
-step git -C "$R" fetch -q --no-tags --no-write-fetch-head --prune "$FORK_URL" '+refs/heads/*:refs/crew-push/fork/*' >/dev/null \
+# 2. What the fork holds, read as the member: its tips, and BRANCH's objects alone.
+step git -C "$R" ls-remote --heads "$FORK_URL" >"$WORK/fork.tips" \
   || refuse fork "the host could not read $FORK as its owner"
+if awk -v r="refs/heads/$BRANCH" '$2 == r { f = 1 } END { exit !f }' "$WORK/fork.tips"; then
+  step git -C "$R" fetch -q --no-tags --no-write-fetch-head "$FORK_URL" "+refs/heads/$BRANCH:refs/crew-push/fork/$BRANCH" >/dev/null \
+    || refuse fork "the host could not read $FORK's $BRANCH as its owner"
+fi
 
 # 3. The bundle: its header, every prerequisite, every object.
+# Commits the push names that the copy lacks are fetched from the fork by
+# id, those alone (never all its branches), and the gate counts them as the
+# fork's (fork.need).
+need() { # SHA… — fetch from the fork the commits named that the scratch lacks
+  local s want=()
+  for s in "$@"; do git -C "$R" cat-file -e "$s^{commit}" 2>/dev/null || want+=("$s"); done
+  [ "${#want[@]}" -gt 0 ] || return 0
+  [ "${#want[@]}" -le 64 ] || refuse bundle "the bundle needs ${#want[@]} commits the host's copy lacks (push again; crew-push resends against the copy alone)"
+  step git -C "$R" fetch -q --no-tags --no-write-fetch-head "$FORK_URL" "${want[@]}" >/dev/null 2>&1 || return 0
+  for s in "${want[@]}"; do
+    git -C "$R" cat-file -e "$s^{commit}" 2>/dev/null && printf '%s\n' "$s" >>"$WORK/fork.need"
+  done
+  return 0
+}
+: >"$WORK/fork.need"
 if [ "$SIZE" -eq 0 ]; then
+  need "$HEAD"
   [ "$(git -C "$R" cat-file -t "$HEAD" 2>/dev/null)" = commit ] \
     || refuse bundle "nothing was sent, and neither the host's copy nor the fork holds commit $HEAD"
   git -C "$R" update-ref "$Q" "$HEAD" || refuse host "the quarantine ref could not be set"
 else
   hdr="$(head -c 1048576 -- "$BUNDLE" | awk 'NR == 1 { print; next } /^$/ { ok = 1; exit } { print } END { if (!ok) print "#no-end" }')"
   case "$(head -1 <<<"$hdr")" in "# v2 git bundle"|"# v3 git bundle") ;; *) refuse bundle "not a git bundle (v2 or v3)" ;; esac
-  heads=0 hdref="" prereq=0
+  heads=0 hdref="" prereq=0 prereqs=()
   while IFS= read -r line; do
     case "$line" in
       "@object-format=sha1") ;;
       @*) refuse bundle "the bundle declares ${line%%=*}, which this host does not take" ;;
-      -*) [[ "$line" =~ ^-[0-9a-f]{40}( |$) ]] || refuse bundle "a malformed prerequisite"; prereq=$((prereq + 1)) ;;
+      -*) [[ "$line" =~ ^-[0-9a-f]{40}( |$) ]] || refuse bundle "a malformed prerequisite"; prereq=$((prereq + 1)); prereqs+=("${line:1:40}") ;;
       *) [[ "$line" =~ ^([0-9a-f]{40})\ (refs/crew-push/[0-9a-f]{32})$ ]] || refuse bundle "the bundle holds a ref other than its one push"
          [ "${BASH_REMATCH[1]}" = "$HEAD" ] || refuse bundle "the bundle's head is not $HEAD"
          hdref="${BASH_REMATCH[2]}"; heads=$((heads + 1)) ;;
@@ -167,13 +200,14 @@ else
   [ "$heads" -eq 1 ] || refuse bundle "the bundle holds $heads heads, not one"
   [ "$prereq" -le 20000 ] || refuse bundle "the bundle names $prereq prerequisites"
   # Before git reads a byte of the pack: how big each object is, expanded.
-  why="$(step python3 -I "$LIB/host/bundle-scan.py" "$BUNDLE" "$MAX_OBJECT" "$MAX_EXPANDED" "$MAX_OBJECTS")"
+  why="$(step python3 -I "$SCAN" "$BUNDLE" "$MAX_OBJECT" "$MAX_EXPANDED" "$MAX_OBJECTS")"
   case $? in
     0) ;;
     1) refuse size "$why" ;;
     2) refuse bundle "$why" ;;
     *) refuse size "the host could not read the bundle's objects within its time and memory" ;;
   esac
+  need "${prereqs[@]}"
   step git -C "$R" bundle verify -q "$BUNDLE" >/dev/null \
     || refuse bundle "the bundle needs commits neither the host's copy nor $FORK holds (push again; crew-push resends against the copy alone)"
   step git -C "$R" fetch -q --no-tags --no-write-fetch-head "$BUNDLE" "+$hdref:$Q" >/dev/null \
@@ -195,7 +229,31 @@ if [ "$FORCE" = 1 ] && [ "$BASE" != - ] && [ "$BASE" != "${old:-$ZERO}" ]; then
   refuse stale "$FORK's $BRANCH is at ${at:-nothing}, not ${BASE:0:12} as you last saw it: fetch, look, then push again"
 fi
 
-# 5. The secrets gate, on what the fork and the upstream do not hold.
+# 5. The secrets gate, on what the fork and the upstream do not hold. The
+# fork, as the gate reads it: a local view (this scratch's objects) of the
+# tips step 2 listed that the scratch holds.
+V="$WORK/fork-view.git"
+if ! git init -q --bare "$V" || ! printf '%s\n' "$R/objects" >"$V/objects/info/alternates"; then
+  refuse host "the host could not set up its view of $FORK"
+fi
+{ awk '$1 ~ /^[0-9a-f]{40}$/ && $2 ~ /^refs\/heads\// { print $1 }' "$WORK/fork.tips" | head -n 20000; cat "$WORK/fork.need"; } | sort -u \
+  | git -C "$R" cat-file --batch-check='%(objectname) %(objecttype)' \
+  | awk '$2 == "commit" { printf "create refs/heads/t%d %s\n", NR, $1 }' | git -C "$V" update-ref --stdin \
+  || refuse host "the host could not set up its view of $FORK"
+# The budget: every file of every commit the gate would read, as git diffs
+# them (both sides of a change), counted before it reads one.
+{ printf '%s\n' "$Q"; git -C "$V" for-each-ref --format='^%(objectname)' refs/heads/; } >"$WORK/gate.revs"
+# shellcheck disable=SC2016 # the program's own arguments, expanded by its bash
+read_bytes="$(step bash -c 'git -C "$1" log --stdin --no-renames --diff-merges=first-parent --format= --raw --no-abbrev \
+    --not --exclude="refs/crew-push/q/*" --all <"$2" \
+  | awk "/^:/ { if (\$3 !~ /^0+\$/) print \$3; if (\$4 !~ /^0+\$/) print \$4 }" \
+  | git -C "$1" cat-file --batch-check="%(objectsize)" \
+  | awk -v cap="$3" "{ s += \$1; if (s > cap + 0) exit } END { print s + 0 }"' _ "$R" "$WORK/gate.revs" "$GATE_BYTES")" \
+  || refuse unscanned "the host could not count what its secrets gate would read"
+[[ "$read_bytes" =~ ^[0-9]+$ ]] || refuse unscanned "the host could not count what its secrets gate would read"
+if [ "$read_bytes" -gt "$GATE_BYTES" ]; then
+  refuse unscanned "the secrets gate would read more than $((GATE_BYTES >> 20)) MiB of file content for this push (each file of each commit, as git diffs it): push fewer or smaller changes at once"
+fi
 hits="$(
   memcap || exit 2
   export DUTY_DIR="$WORK/duty"
@@ -206,7 +264,7 @@ hits="$(
   source "$LIB/duty-builder.sh" >/dev/null 2>&1 || exit 2
   declare -F _wt_push_gate_hits >/dev/null || exit 2
   if declare -F _wt_gate_allow_globs >/dev/null && ! _wt_gate_allow_globs >/dev/null; then PUSH_GATE_ALLOW_NAMES=""; fi
-  printf '%s %s %s %s\n' "$Q" "$HEAD" "refs/heads/$BRANCH" "${old:-$ZERO}" | _wt_push_gate_hits "$R" "$FORK_URL"
+  printf '%s %s %s %s\n' "$Q" "$HEAD" "refs/heads/$BRANCH" "${old:-$ZERO}" | _wt_push_gate_hits "$R" "$V"
 )"
 case $? in
   0) ;;
@@ -228,7 +286,8 @@ err="$(READY_PUSH_REPO="$UPSTREAM" bash "$BIN/ready-push-check.sh" fork "https:/
   <<<"refs/heads/$BRANCH $HEAD refs/heads/$BRANCH ${old:-$ZERO}" 2>&1 >/dev/null)" \
   || refuse ready "$(sed -n 's/^ready-push-check: REFUSED: //p' <<<"$err" | head -1) Return it to draft first (gh pr ready <n> --undo), then push."
 
-# 7. The push, leased on what step 2 read.
+# 7. The push, leased on what step 2 read. From here on the fork may change.
+: >"$WORK/pushing" || refuse host "the host could not mark its push"
 # shellcheck disable=SC2031 # the gate's subshell above sets nothing of ours
 out="$(step git -C "$R" push --porcelain --no-verify "--force-with-lease=refs/heads/$BRANCH:$old" \
   "$FORK_URL" "$Q:refs/heads/$BRANCH")" \

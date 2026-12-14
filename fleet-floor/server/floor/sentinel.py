@@ -175,16 +175,22 @@ def detect(fleets, state_dir, policy, now=None, was=None):
                         flag("budget-spent", "%s/%s" % (box, lane), "warn",
                              "%s's %s lane has spent its session budget: every run skips it" % (box, lane),
                              {"lines": [l for l in reversed(run) if "SESSION SKIP" in l][-3:]}, fleet)
+                    # A line stamped in the future (a box writes its own
+                    # clock) is not counted: dismissed, it would set the
+                    # acknowledgement past every refusal the host records
+                    # after it (#1024 PR 2, round 2).
+                    soon = _iso(now + 600)
                     refused = [r for r in conn.execute(
                         "SELECT ts, line FROM duty_log WHERE box=? AND line LIKE '% PUSH REFUSED check=%' "
-                        "ORDER BY ts DESC LIMIT 50", (box,)).fetchall()
-                        if PUSH_REFUSED_RE.match(r[1]) and r[0] > push_acked.get(box, "")]
+                        "AND ts <= ? ORDER BY ts DESC LIMIT 50", (box, soon)).fetchall()
+                        if PUSH_REFUSED_RE.match(r[1]) and r[0] > min(push_acked.get(box, ""), soon)]
                     fid = "push-refused:" + box
                     prev = (was or {}).get(fid)
                     if refused and prev and acks.get(fid) == prev.get("since"):
                         # Dismissed: what it showed is acknowledged, and it
                         # clears now; a refusal after that opens it afresh.
-                        push_acked[box] = max(prev.get("evidence", {}).get("newest", ""), push_acked.get(box, ""))
+                        push_acked[box] = min(max(prev.get("evidence", {}).get("newest", ""),
+                                                  push_acked.get(box, "")), soon)
                         push_acked_changed = True
                         refused = []
                     if refused:

@@ -103,12 +103,30 @@ RUN_TIMEOUT_S = _env_int("CREW_PUSH_RUN_S", 600)
 QUEUE_MAX_S = _env_int("CREW_PUSH_QUEUE_S", 300)
 # The longest the host takes over an ask, from the bus's accepting it to its
 # reply: the box's crew-push.sh waits longer (CREW_PUSH_WAIT_S, 1500).
-HOST_DEADLINE_S = QUEUE_MAX_S + EMIT_TIMEOUT_S + RUN_TIMEOUT_S + 60
+# The gh calls before the bundle (the login, the fork: at most three, each
+# under ghread's own deadline) count too (round 2, L-D).
+GH_CALLS_S = 3 * int(ghread.RUN_TIMEOUT_S)
+HOST_DEADLINE_S = QUEUE_MAX_S + GH_CALLS_S + EMIT_TIMEOUT_S + RUN_TIMEOUT_S + 60
+# What the box's crew-push.sh waits by default (its CREW_PUSH_WAIT_S): the
+# host warns when its own settings take it past this.
+BOX_WAIT_S = 1500
+# Free disk the host keeps before it takes a bundle: the bundle, the
+# scratch's fetch of it, and room to spare.
+MIN_FREE = _env_int("CREW_PUSH_MIN_FREE", 3 * MAX_BUNDLE)
 MAX_OUT = 64 * 1024
 MAX_ERR = 16 * 1024
 WORKERS = 3
 RESERVE = 1
 HEAVY_S = 60.0
+# A push on the reserved worker has RESERVE_RUN_S for all of it (the bundle
+# and the checks): an honest box waiting for that worker waits at most that
+# long behind any one box. A push that ends in a cap (time, size, the gate's
+# budget, unknown), or that ran past LONG_S, makes its box heavy for
+# PENALTY_S with no decay (round 2, M-B).
+RESERVE_RUN_S = 150
+LONG_S = 240
+PENALTY_S = 900
+PENALIZED = ("time", "size", "unscanned", "unknown")
 DELIVERERS = 2
 MAX_QUEUED = 4
 RATE_MAX = _env_int("CREW_PUSH_RATE_MAX", 30)
@@ -124,6 +142,14 @@ RE_NOT_PRINTABLE = re.compile(r"[^ -~]")
 KEYS = ("branch", "head", "base", "force", "nonce", "repo")
 
 Refused = ghread.Refused
+
+
+class Gated(Refused):
+    """A refusal with a gate of its own (time, size, host) for the reply."""
+
+    def __init__(self, gate, why):
+        Refused.__init__(self, why)
+        self.gate = gate
 
 
 def branch_ok(b):
@@ -317,6 +343,44 @@ def emit_command(box, nonce):
     return box_exec(box, "bash", "--noprofile", "--norc", "-c", EMIT_SCRIPT, nonce)
 
 
+def _session_pids(sid):
+    """Every process of session SID (start_new_session made the child its
+    leader): `timeout` puts each step in a process group of its own, so a
+    group kill misses them; a session holds them all (round 2, M-A)."""
+    pids = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % d, "rb") as f:
+                st = f.read()
+        except OSError:
+            continue
+        # pid (comm) state ppid pgrp session …: comm may hold spaces and parens.
+        rest = st[st.rfind(b")") + 2:].split()
+        if len(rest) > 3 and rest[3] == str(sid).encode() and rest[0] != b"Z":
+            pids.append(int(d))
+    return pids
+
+
+def _kill_session(sid, wait_s=10):
+    """Kill every process of session SID, until none is left (at most
+    WAIT_S); True when none is."""
+    end = time.time() + wait_s
+    while True:
+        pids = _session_pids(sid)
+        if not pids:
+            return True
+        for pid in pids:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        if time.time() > end:
+            return False
+        time.sleep(0.05)
+
+
 def _killpg(p):
     try:
         os.killpg(p.pid, 9)
@@ -326,6 +390,7 @@ def _killpg(p):
         p.wait(5)
     except subprocess.TimeoutExpired:
         pass
+    _kill_session(p.pid)
 
 
 def take_bundle(box, nonce, dest, command=None, cap=None, timeout=None, min_rate=None, grace=None):
@@ -352,11 +417,11 @@ def take_bundle(box, nonce, dest, command=None, cap=None, timeout=None, min_rate
                 now = time.time()
                 left = end - now
                 if left <= 0:
-                    raise Refused("the box did not hand over its bundle within %ds" % timeout)
+                    raise Gated("time", "the box did not hand over its bundle within %ds" % timeout)
                 # A box that trickles holds a worker: past the grace, at least
                 # MIN_RATE a second on average, or it is cut off.
                 if now - start > grace and size < (now - start - grace) * min_rate:
-                    raise Refused("the box handed over its bundle slower than %d KiB/s" % max(1, min_rate >> 10))
+                    raise Gated("time", "the box handed over its bundle slower than %d KiB/s" % max(1, min_rate >> 10))
                 if not sel.select(min(left, 1)):
                     continue
                 chunk = p.stdout.read1(1 << 20)
@@ -364,12 +429,12 @@ def take_bundle(box, nonce, dest, command=None, cap=None, timeout=None, min_rate
                     break
                 size += len(chunk)
                 if size > cap:
-                    raise Refused("the bundle is past %d MiB, the most a push may send" % max(1, cap >> 20))
+                    raise Gated("size", "the bundle is past %d MiB, the most a push may send" % max(1, cap >> 20))
                 f.write(chunk)
         try:
             rc = p.wait(max(1, end - time.time()))
         except subprocess.TimeoutExpired:
-            raise Refused("the box did not hand over its bundle within %ds" % timeout)
+            raise Gated("time", "the box did not hand over its bundle within %ds" % timeout)
     finally:
         if p.poll() is None:
             _killpg(p)
@@ -419,18 +484,39 @@ def scope_prefix(mem_mb=None):
     with _scope_lock:
         if _scope is None:
             _scope = False
-            if os.environ.get("CREW_PUSH_MEM_SCOPE", "1") != "0" and shutil.which("systemd-run"):
-                probe = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=64M",
-                         "-p", "MemorySwapMax=0", "--", "true"]
-                try:
-                    _scope = subprocess.run(probe, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                            stderr=subprocess.DEVNULL, timeout=10).returncode == 0
-                except (OSError, subprocess.SubprocessError):
-                    _scope = False
+            why = "turned off (CREW_PUSH_MEM_SCOPE=0)"
+            if os.environ.get("CREW_PUSH_MEM_SCOPE", "1") != "0":
+                why = "no systemd-run"
+                if shutil.which("systemd-run"):
+                    _scope, why = _probe_scope()
+            if not _scope:
+                bus._log("push: no memory-capped scope for pushes (%s); every git step is still under"
+                         " `ulimit -v` %d MiB" % (why, MEM_MB))
         if not _scope:
             return []
     return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
             "-p", "MemoryMax=%dM" % (mem_mb or MEM_MB), "-p", "MemorySwapMax=0", "--"]
+
+
+# The probe: a scope whose MemoryMax the kernel holds it to, read back from
+# its own cgroup (the memory controller delegated to the user manager).
+PROBE_SCRIPT = 'cat "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)/memory.max"'
+
+
+def _probe_scope():
+    """(usable, why not): a user scope with MemoryMax, held by the kernel."""
+    probe = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=64M",
+             "-p", "MemorySwapMax=0", "--", "sh", "-c", PROBE_SCRIPT]
+    try:
+        p = subprocess.run(probe, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "systemd-run failed: %s" % type(e).__name__
+    if p.returncode != 0:
+        return False, "no user manager to run a scope (rc %d)" % p.returncode
+    if p.stdout.strip() != str(64 * 1024 * 1024).encode():
+        return False, "the scope's memory controller does not hold MemoryMax"
+    return True, ""
 
 
 def scope_env():
@@ -447,6 +533,10 @@ def run_deadline(size):
 RE_PUSHED = re.compile(r"\Apushed ([0-9a-f]{40})\Z")
 RE_REFUSED = re.compile(r"\Arefused ([a-z][a-z-]{0,31}): ([ -~]{1,4000})\Z")
 RE_OOM = re.compile(rb"out of memory|cannot allocate memory|malloc failed|xmalloc|memoryerror", re.I)
+
+
+UNKNOWN = ("the host's push to GitHub had started when it was stopped (%ds): whether it landed is unknown."
+           " Check the fork (git fetch fork; git log fork/<branch>) before pushing again")
 
 
 def printable(text):
@@ -482,11 +572,17 @@ def run_recv(argv, env, timeout=None):
                threading.Thread(target=ghread._read_head, args=(p.stderr, MAX_ERR, err), daemon=True)]
     for r in readers:
         r.start()
+    pushing = os.path.join(env.get("HOME", ""), "pushing")
     try:
         p.wait(timeout)
     except subprocess.TimeoutExpired:
         _killpg(p)
+        if os.path.exists(pushing):
+            return "refused", "unknown", UNKNOWN % timeout
         return "refused", "time", "the host's push did not finish within %ds" % timeout
+    # Whatever the script left running (a step it did not wait for) goes now,
+    # before the floor removes the scratch under it.
+    _kill_session(p.pid)
     for r in readers:
         r.join(5)
     lines = [ln for ln in b"".join(out).split(b"\n") if ln.strip()]
@@ -499,6 +595,8 @@ def run_recv(argv, env, timeout=None):
         if m:
             return "refused", m.group(1), m.group(2)
     errs = b"".join(err) + _err_log(env.get("HOME", ""))
+    if os.path.exists(pushing):
+        return "refused", "unknown", UNKNOWN % timeout
     if p.returncode in (-9, 137) or RE_OOM.search(errs):
         return "refused", "size", "the push ran out of the memory the host gives it (%d MiB)" % MEM_MB
     tail = errs.decode("utf-8", "replace").strip().split("\n")[-1:] or [""]
@@ -522,10 +620,13 @@ def reply_body(msg_id, outcome, sha="", gate="", reason=""):
 
 
 def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None, mirror_base=None,
-           fleet=None, script=None, keep=None):
+           fleet=None, script=None, keep=None, cap_s=None):
     """("answer", 0, reply-json bytes, b"") whatever the outcome, or
-    ("refuse", why) for an ask the host would not take up. Never raises."""
+    ("refuse", why) for an ask the host would not take up. Never raises.
+    CAP_S: the most the bundle and the checks may take together (a push on
+    the reserved worker)."""
     work = None
+    t_start = time.time()
     try:
         if not ghread.enabled(config_dir):
             raise Refused("this fleet does not push through the host (HOST_MIRROR is off)")
@@ -546,9 +647,15 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
             raise Refused("%s is the fork's default branch; push a branch of your own" % default)
         parent = os.path.join(mirror_base or state_dir(), "pushes", fid)
         os.makedirs(parent, exist_ok=True)
+        free = shutil.disk_usage(parent).free
+        if free < MIN_FREE:
+            bus._log("%s: push %s refused: %d MiB free under %s, under the %d MiB a push keeps" % (
+                box, msg_id, free >> 20, parent, MIN_FREE >> 20))
+            raise Gated("host", "the host is short of disk for a push just now; push again later")
         work = tempfile.mkdtemp(prefix="push.", dir=parent)
         bundle = os.path.join(work, "in.bundle")
-        size = take_bundle(box, req["nonce"], bundle, command)
+        emit_s = EMIT_TIMEOUT_S if cap_s is None else max(5, min(EMIT_TIMEOUT_S, cap_s - (time.time() - t_start)))
+        size = take_bundle(box, req["nonce"], bundle, command, timeout=emit_s)
         argv = ["bash", script or recv_script(), mirror, work, bundle, box, msg_id, upstream, fork, default,
                 req["branch"], req["head"], req["base"] or "-", "1" if req["force"] else "0", str(size)]
         t0 = time.time()
@@ -556,7 +663,10 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
         prefix = scope_prefix()
         if prefix:
             env.update(scope_env())
-        outcome, what, reason = run_recv(prefix + argv, env, run_deadline(size))
+        run_s = run_deadline(size)
+        if cap_s is not None:
+            run_s = max(5, min(run_s, int(cap_s - (time.time() - t_start))))
+        outcome, what, reason = run_recv(prefix + argv, env, run_s)
         bus._log("%s: push %s %s:%s %s %s (%d bytes, %.1fs)" % (
             box, msg_id, fork, req["branch"], outcome, what, size, time.time() - t0))
         if outcome == "refused" and what == "secrets":
@@ -565,7 +675,8 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
             return ("answer", 0, reply_body(msg_id, "pushed", sha=what).encode(), b"")
         return ("answer", 0, reply_body(msg_id, "refused", gate=what, reason=reason).encode(), b"")
     except Refused as e:
-        return ("answer", 0, reply_body(msg_id, "refused", gate="host", reason=str(e)).encode(), b"")
+        return ("answer", 0, reply_body(msg_id, "refused", gate=getattr(e, "gate", "host"),
+                                        reason=str(e)).encode(), b"")
     except Exception as e:                                  # noqa: BLE001
         return ("answer", 0, reply_body(msg_id, "refused", gate="host",
                                         reason="the host could not push: %s" % type(e).__name__).encode(), b"")
@@ -620,11 +731,41 @@ def pool():
     global _pool
     with _pool_lock:
         if _pool is None:
-            _pool = ghread.Reads(run=lambda box, mid, msg: answer(box, mid, msg), deliver_fn=deliver,
+            if HOST_DEADLINE_S >= BOX_WAIT_S:
+                bus._log("push: the host's deadline for a push (%ds) is past what a box waits (%ds):"
+                         " a box may report a push as unknown that the host then makes" % (
+                             HOST_DEADLINE_S, BOX_WAIT_S))
+            _pool = ghread.Reads(run=run_pooled, deliver_fn=deliver,
                                  refuse=refuse, workers=WORKERS, deliverers=DELIVERERS,
                                  max_queued=MAX_QUEUED, rate_max=RATE_MAX, name="push", what="pushes",
                                  reserve=RESERVE, heavy_s=HEAVY_S)
     return _pool
+
+
+def gate_of(result):
+    """The gate of an answer's reply ("" when it pushed, or is no answer)."""
+    try:
+        return json.loads(result[2].decode("utf-8")).get("gate") or ""
+    except (TypeError, ValueError, IndexError, AttributeError, UnicodeDecodeError):
+        return ""
+
+
+def run_pooled(box, mid, msg, pushes=None, answer_fn=None, clock=time.time):
+    """One push on the pool: capped at RESERVE_RUN_S on the reserved worker;
+    a push that ended in a cap, or ran past LONG_S, makes its box heavy for
+    PENALTY_S."""
+    p = pushes or pool()
+    cap = RESERVE_RUN_S if p.on_reserve(box) else None
+    t0 = clock()
+    res = (answer_fn or answer)(box, mid, msg, cap_s=cap)
+    if should_penalize(gate_of(res), clock() - t0):
+        p.penalize(box, PENALTY_S)
+    return res
+
+
+def should_penalize(gate, seconds):
+    """A push that ended in a cap, or held its worker past LONG_S."""
+    return gate in PENALIZED or seconds > LONG_S
 
 
 def on_box_down(box):

@@ -109,6 +109,9 @@ RATE_WINDOW_S = 300.0
 # of delivery, halving every USAGE_HALF_LIFE_S): a box that asks rarely is
 # answered next however many busy boxes keep the pool full (round 3, F6).
 USAGE_HALF_LIFE_S = 120.0
+# A pool's penalties (Reads.penalize: a push that ended in a cap) count
+# against a box's turns, halving every STRIKE_HALF_LIFE_S.
+STRIKE_HALF_LIFE_S = 3600.0
 
 RE_REPO = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 RE_LOGIN = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
@@ -740,6 +743,9 @@ class Reads:
         self._workers, self._reserve = workers, reserve
         self._heavy_s = heavy_s
         self._started = {}                   # box -> when its run under way began
+        self._reserved = {}                  # box -> its run under way holds a reserved worker
+        self._penalty = {}                   # box -> heavy, whatever its use, until then
+        self._strikes = {}                   # box -> (penalties, as of when), halving every STRIKE_HALF_LIFE_S
         self._run = run or (lambda box, mid, msg: answer(box, msg))
         self._deliver = deliver_fn or (lambda box, mid, rc, out, err: deliver(box, mid, rc, out, err))
         self._refuse = refuse or reply_refusal
@@ -809,22 +815,55 @@ class Reads:
         """BOXES (in turn order) sorted by use: the least used first, ties
         in turn order."""
         now = self._clock()
-        return sorted(boxes, key=lambda b: self.usage(b, now))
+        return sorted(boxes, key=lambda b: (self.strikes(b, now) >= 0.5, self.usage(b, now)))
 
     def load(self, box, now=None):
         """BOX's use of the pool with its run under way counted in; the
         caller holds _cv."""
         now = self._clock() if now is None else now
+        if self._penalty.get(box, 0) > now:
+            return float("inf")
         at = self._started.get(box)
         return self.usage(box, now) + (max(0.0, now - at) if at is not None else 0.0)
+
+    def penalize(self, box, seconds):
+        """BOX is heavy for SECONDS from now, with no decay: a run that ended
+        in a cap (its time, its size) never earns the reserve back by waiting
+        out the half-life (#1024 PR 2, round 2)."""
+        with self._cv:
+            now = self._clock()
+            self._penalty[box] = max(self._penalty.get(box, 0), now + seconds)
+            for b in [b for b, until in self._penalty.items() if until <= now]:
+                del self._penalty[b]
+            self._strikes[box] = (self.strikes(box, now) + 1.0, now)
+            for b in [b for b, (n, at) in self._strikes.items() if now - at > 20 * STRIKE_HALF_LIFE_S]:
+                del self._strikes[b]
+
+    def strikes(self, box, now=None):
+        """BOX's penalties lately, halving every STRIKE_HALF_LIFE_S: a box
+        that keeps ending in caps waits behind every box that does not, for
+        turns as for the reserve; the caller holds _cv."""
+        n, at = self._strikes.get(box, (0.0, None))
+        if at is None:
+            return 0.0
+        now = self._clock() if now is None else now
+        return n * 0.5 ** (max(0.0, now - at) / STRIKE_HALF_LIFE_S)
+
+    def on_reserve(self, box):
+        """Whether BOX's run under way holds one of the reserved workers."""
+        with self._cv:
+            return bool(self._reserved.get(box))
 
     def _may_take(self, box):
         """A worker for BOX: any while more than RESERVE are free; one of the
         last RESERVE only while BOX is not heavy."""
         if not self._reserve or self._heavy_s is None:
             return True
-        busy = sum(self._running.values())
-        return busy < self._workers - self._reserve or self.load(box) < self._heavy_s
+        return not self._takes_reserve() or self.load(box) < self._heavy_s
+
+    def _takes_reserve(self):
+        """Whether the next worker taken is one of the last RESERVE."""
+        return bool(self._reserve) and sum(self._running.values()) >= self._workers - self._reserve
 
     def forget(self, box):
         """BOX stopped or was removed: its waiting reads and undelivered
@@ -853,6 +892,7 @@ class Reads:
                     del self._queues[box]
                 else:
                     self._queues.move_to_end(box)
+                self._reserved[box] = self._takes_reserve()
                 self._running[box] += 1
                 self._started[box] = self._clock()
                 return box, mid, msg
@@ -880,6 +920,7 @@ class Reads:
             self._running[box] -= 1
             if self._running[box] <= 0:
                 self._started.pop(box, None)
+                self._reserved.pop(box, None)
             if result is not None and result[0] == "answer":
                 self._answers.setdefault(box, collections.deque()).append((mid, result[1:]))
             elif result is not None:
