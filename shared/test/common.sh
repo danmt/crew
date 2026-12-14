@@ -69,6 +69,7 @@ t pipefail-grep-q-guard-finds-zero "" "$guard_findings"
 pipefail_population="$(pipefail_grep_q_population)"
 for inherited in \
     "$ROOT/fleet-floor/test/floor/units.sh" \
+    "$ROOT/cli/lib/core.sh" \
     "$ROOT/drill/rehearsal-attention.sh" \
     "$ROOT/drill/install-payload.sh" \
     "$SHARED/lib/duty-builder.sh" \
@@ -124,6 +125,30 @@ t pipefail-tick-sets-no-pipefail sets-none "$r1"
 case "$pipefail_population" in
   *"$SHARED/bin/tick.sh"*) r1=INCLUDED ;; *) r1=excluded ;; esac
 t pipefail-population-excludes-tick.sh excluded "$r1"
+# #1058: the derivation matches a source line to a candidate by "/" and the
+# candidate's file name (lib.sh's index($0, "/" leaf)), so cli/crew's line for
+# cli/lib/M.sh also reaches every other candidate named M.sh. Such a twin is
+# harmless when it is in the population on its own: it sets pipefail itself,
+# or a source line other than a module's names it. It is the hazard when the
+# module's line is all that brings it in: a cli/lib/tick.sh would bring
+# shared/bin/tick.sh and red the row above. Only that twin reds here.
+cli_module_twins=""
+for m in "${CREW_CLI_SOURCES[@]:1}"; do
+  leaf="${m##*/}"
+  while IFS= read -r twin; do
+    if [ -z "$twin" ] || [ "$twin" = "$m" ] || [ "${twin##*/}" != "$leaf" ]; then continue; fi
+    ! grep -Eq '^[[:space:]]*set[[:space:]]+[^#]*pipefail' "$twin" || continue
+    other_edge=""
+    while IFS= read -r parent; do
+      if awk -v leaf="$leaf" '
+        /^[[:space:]]*(source|\.)[[:space:]]/ && index($0, "/" leaf) && !index($0, "/cli/lib/" leaf) { found=1 }
+        END { exit !found }
+      ' "$parent"; then other_edge=1; break; fi
+    done <<<"$pipefail_population"
+    [ -n "$other_edge" ] || cli_module_twins="$cli_module_twins ${twin#"$ROOT"/}"
+  done < <(grep -F "/$leaf" <<<"$pipefail_candidates")
+done
+t pipefail-no-cli-module-pulls-in-a-twin "" "$cli_module_twins"
 
 # #449: the payload exemption is a shape, not a path. This fixture carries the
 # four live payload spellings under a filename no clause names — under the old
@@ -181,9 +206,9 @@ rm -f "$PAYLOAD_FIXTURE"
 # drill_cron_armed and drill_cron_paused readers went with it.)
 payload_live="$(awk '
   /(bxn|bash[[:space:]]+-lc)/ && /[|][[:space:]]*grep[[:space:]]+-[[:alnum:]]*q/ { n++ }
-  END { print n+0 }' "$ROOT/cli/crew" "$ROOT/drill/rehearsal-app.sh")"
+  END { print n+0 }' "${CREW_CLI_SOURCES[@]}" "$ROOT/drill/rehearsal-app.sh")"
 t pipefail-payload-live-sites-present 2 "$payload_live"
-payload_live_findings="$(pipefail_grep_q_sites "$ROOT/cli/crew" "$ROOT/drill/rehearsal-app.sh")"
+payload_live_findings="$(pipefail_grep_q_sites "${CREW_CLI_SOURCES[@]}" "$ROOT/drill/rehearsal-app.sh")"
 t pipefail-payload-live-sites-unflagged "" "$payload_live_findings"
 
 # The old predicate is deliberately assembled so the guard does not mistake
@@ -228,7 +253,7 @@ unset payload_findings payload_exempt payload_control payload_live payload_live_
 # The stub is deliberately `box list`, so this exercises the predicate's
 # contract at its real boundary. The former pipeline returns 141 when the
 # producer wakes and writes the final name after grep has exited successfully.
-box_exists_source="$(sed -n '/^box_exists()/p' "$ROOT/cli/crew")"
+box_exists_source="$(sed -n '/^box_exists()/p' "${CREW_CLI_SOURCES[@]}")"
 eval "$box_exists_source"
 # shellcheck disable=SC2317  # called by the box_exists body loaded through eval
 box() {

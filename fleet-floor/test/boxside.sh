@@ -888,7 +888,7 @@ BS_FLOW_SH="$(awk '
   inf && /^  bxn "\$1" .$/      { body = 1; next }
   body && /^  . 2>\/dev\/null/  { body = 0; inf = 0 }
   body                          { print }
-' "$BS_ROOT/cli/crew")"
+' "$BS_ROOT/cli/crew" "$BS_ROOT"/cli/lib/*.sh)"
 # The script is a single-quoted shell word inside cli/crew, so its own literal
 # single quotes arrive escaped. Undo that, or the two comments carrying one
 # are a syntax error the moment this runs.

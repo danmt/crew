@@ -30,8 +30,8 @@ genuinely crew's.
        `cli/` and other engine paths.
      - `ci-floor` — floor shell/Python checks, the full collector + page
        suite, and the built-page freshness check. It runs for `fleet-floor/`
-       (on a PR also for `cli/crew` and `shared/lib/host/`), and shows as
-       skipped on a change that does not need it.
+       (on a PR also for `cli/crew`, `cli/lib/` and `shared/lib/host/`), and
+       shows as skipped on a change that does not need it.
      The workflow carries a native paths filter and **does not run while the
      PR is a draft** — your WIP saves are free. Marking the PR ready for review
      runs it at that head, with no further push needed, so the round's

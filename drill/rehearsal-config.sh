@@ -185,7 +185,7 @@ fi
 # 2a. The one-time migration adopts a shipped-example registry.
 # The shipped example is the registry crew writes for a fleet naming no
 # repository (examples/ ships no repos.txt since #1014).
-eval "$(sed -n '/^work_seed_write() {/,/^}/p' "$ROOT/cli/crew")"
+eval "$(sed -n '/^work_seed_write() {/,/^}/p' "$ROOT/cli/crew" "$ROOT"/cli/lib/*.sh)"
 work_seed_write "" "$TMP/example-repos.txt"
 put_registry "$TMP/example-repos.txt"
 bx "rm -f ~/duty/.repos.txt.crew-provenance"

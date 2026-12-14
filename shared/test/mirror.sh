@@ -1141,12 +1141,12 @@ t switch-off-removes-copies absent "$([ -e "$HOST_STATE_DIR/mirrors/fleet-a" ] &
 
 # 11. The CLI's doors to it: sourced, every wake feeds, every tick passes, a verb.
 CLI="$ROOT/cli/crew"
-body_of() { awk -v f="$1() {" 'index($0, f) == 1 {on=1} on {print} on && /^}/ {exit}' "$CLI"; }
-t cli-sources-mirror 1 "$(grep -c '^source "$CREW_ROOT/shared/lib/host/mirror.sh"$' "$CLI")"
+body_of() { awk -v f="$1() {" 'index($0, f) == 1 {on=1} on {print} on && /^}/ {exit}' "${CREW_CLI_SOURCES[@]}"; }
+t cli-sources-mirror 1 "$(cat "${CREW_CLI_SOURCES[@]}" | grep -c '^source "$CREW_ROOT/shared/lib/host/mirror.sh"$')"
 t cli-wake-feeds 1 "$(body_of tick_restage | grep -c 'mirror_feed_member "$name" >/dev/null 2>"$feed_err"')"
 t cli-tick-passes 1 "$(body_of tick_run | grep -c '^  mirror_pass "$dry"$')"
 t cli-fleet-rm-forgets 1 "$(body_of fleet_rm_run | grep -c '^  mirror_forget "$1"$')"
-t cli-verb-row 1 "$(grep -c '^  "mirror^.*^cmd_mirror"$' "$CLI")"
+t cli-verb-row 1 "$(cat "${CREW_CLI_SOURCES[@]}" | grep -c '^  "mirror^.*^cmd_mirror"$')"
 out="$(CREW_CONFIG_DIR="$CONFIG_DIR" bash "$CLI" help mirror 2>&1)"
 t cli-help-mirror yes "$(grep -q 'crew mirror \[status\] | sync | feed \[--force\] <box>' <<<"$out" && echo yes || echo "no: $out")"
 t r3-cli-feed-force 1 "$(body_of cmd_mirror | grep -c 'MIRROR_FORCE="$force" mirror_feed "$1" "$repo"')"

@@ -59,6 +59,7 @@ fleet-floor/assets/*	all
 fleet-floor/vendor/*	all
 fleet-floor/build.sh	all
 cli/crew	all
+cli/lib/*	all
 shared/lib/host/*	all
 .github/workflows/ci.yml	all
 

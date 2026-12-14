@@ -901,9 +901,9 @@ t r2-a-start-that-stages-clears-it no "$([ -e "$CONF/store/tasks/alpha.unstaged"
 # stages the orders first and keeps an order's or a failed staging's pause.
 t r3-the-raw-resume-has-one-caller "task_cron_arm" "$(awk '
     /^[A-Za-z_][A-Za-z0-9_]*\(\) \{/ { fn = $1; sub(/\(\)/, "", fn) }
-    /_host_resume_raw_sh/ && !/^[[:space:]]*#/ { print fn }' "$ROOT/cli/crew" | paste -sd' ' -)"
+    /_host_resume_raw_sh/ && !/^[[:space:]]*#/ { print fn }' "${CREW_CLI_SOURCES[@]}" | paste -sd' ' -)"
 t r3-no-host-lib-resumes-raw "" "$(grep -n '_host_resume_raw_sh' "$ROOT"/shared/lib/host/*.sh | grep -v '^[^:]*pause.sh:' | grep -v ':[[:space:]]*#' || true)"
-t r3-the-old-name-is-gone "" "$(grep -rn '[^_]host_resume_sh' "$ROOT/cli/crew" "$ROOT"/shared/lib/host/ || true)"
+t r3-the-old-name-is-gone "" "$(grep -rn '[^_]host_resume_sh' "$ROOT/cli" "$ROOT"/shared/lib/host/ || true)"
 rm -rf "$CONF/store/tasks" "$CONF/store/hold"; rm -f "$STATE/alpha.lock" "$STATE/alpha.order-rc" "$STATE/alpha.order-out" "$STATE/alpha.putfail"
 mkdir -p "$CONF/store/tasks"
 echo running >"$STATE/alpha.state"; printf 'o/r#50\n' >"$STATE/alpha.claims"
@@ -953,7 +953,7 @@ t r3-and-holds-nothing 0 "$(calls 'cron-pause alpha')"
 cp "$CONF/fleet.conf" "$STATE/fleet.conf.r3" 2>/dev/null || : >"$STATE/fleet.conf.r3"
 printf '\nexport TASK_ORDER_MAX_FAILS="5"\n' >>"$CONF/fleet.conf"
 # shellcheck disable=SC2034  # read by the evaluated tick_conf_value
-t r3-export-settings-are-read 5 "$( (CONFIG_DIR="$CONF"; CREW_ROOT="$ROOT"; eval "$(sed -n '/^tick_conf_value() {/,/^}/p' "$ROOT/cli/crew")"; tick_conf_value TASK_ORDER_MAX_FAILS) )"
+t r3-export-settings-are-read 5 "$( (CONFIG_DIR="$CONF"; CREW_ROOT="$ROOT"; eval "$(sed -n '/^tick_conf_value() {/,/^}/p' "${CREW_CLI_SOURCES[@]}")"; tick_conf_value TASK_ORDER_MAX_FAILS) )"
 cp "$STATE/fleet.conf.r3" "$CONF/fleet.conf"
 # --- review round 4 (#1013) -------------------------------------------------
 # L2: the guards, each a function of a tree, so an evasion can be shown to
@@ -961,11 +961,11 @@ cp "$STATE/fleet.conf.r3" "$CONF/fleet.conf"
 # the installer and the floor's server (the drill arms and disarms its own
 # rehearsal boxes by hand, and is not a path a member's crontab takes).
 r4_shipped() { printf '%s\n' "$1/cli" "$1/shared/lib" "$1/shared/bin" "$1/shared/install.sh" "$1/fleet-floor/server"; }
-# The raw resume outside cli/crew (whose one caller the r3 test pins): its
+# The raw resume outside the CLI (whose one caller the r3 test pins): its
 # definition alone, in pause.sh.
 r4_raw_resume_mentions() { # ROOT
   # shellcheck disable=SC2046  # the list is paths without spaces
-  grep -rn '_host_resume_raw_sh' $(r4_shipped "$1") 2>/dev/null | grep -v "^$1/cli/crew:" \
+  grep -rn '_host_resume_raw_sh' $(r4_shipped "$1") 2>/dev/null | grep -v "^$1/cli/" \
     | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' | sed -E "s|^$1/||; s|:[0-9]+:|:|"
 }
 # Every crontab written from what ships, by file: the install's arm, and
@@ -1027,25 +1027,28 @@ r4_arm_cron_sites() { # ROOT
 }
 t r4-the-raw-resume-is-only-defined "shared/lib/host/pause.sh:_host_resume_raw_sh() {" "$(r4_raw_resume_mentions "$ROOT")"
 t r4-no-other-crontab-write "shared/install.sh:1 shared/lib/host/pause.sh:2 " "$(r4_crontab_writes "$ROOT")"
-t r4-no-other-arm-cron "cli/crew:2 " "$(r4_arm_cron_sites "$ROOT")"
-t r4-a-hire-arms-through-the-one-resume 1 "$(sed -n '/^hire_box() {/,/^}/p' "$ROOT/cli/crew" | awk '/--arm-cron/ && !a { a = NR } /task_cron_arm/ && a { r = 1 } END { print r + 0 }')"
+t r4-no-other-arm-cron "cli/lib/hire.sh:1 cli/lib/upgrade.sh:1 " "$(r4_arm_cron_sites "$ROOT")"
+t r4-a-hire-arms-through-the-one-resume 1 "$(sed -n '/^hire_box() {/,/^}/p' "${CREW_CLI_SOURCES[@]}" | awk '/--arm-cron/ && !a { a = NR } /task_cron_arm/ && a { r = 1 } END { print r + 0 }')"
 # The evasions the review named, each in a copy of the tree, red their guard.
-r4ev="$TMP/r4ev"; mkdir -p "$r4ev/shared/lib/host" "$r4ev/cli"
-cp "$ROOT/shared/lib/host/pause.sh" "$r4ev/shared/lib/host/"; : >"$r4ev/cli/crew"
+r4ev="$TMP/r4ev"; mkdir -p "$r4ev/shared/lib/host" "$r4ev/cli/lib"
+cp "$ROOT/shared/lib/host/pause.sh" "$r4ev/shared/lib/host/"; : >"$r4ev/cli/crew"; : >"$r4ev/cli/lib/task-verbs.sh"
 printf 'host_resume_again() { _host_resume_raw_sh; }\n' >>"$r4ev/shared/lib/host/pause.sh"
 t r4-a-second-raw-resume-in-pause-sh-reds 0 "$([ "$(r4_raw_resume_mentions "$r4ev")" = "shared/lib/host/pause.sh:_host_resume_raw_sh() {" ] && echo 1 || echo 0)"
 cp "$ROOT/shared/lib/host/pause.sh" "$r4ev/shared/lib/host/"
+# Each evasion is planted in the entry point and again in a module (#1058):
+# the guards read cli/ whole, and both halves of it are shown to red.
+for r4_at in cli/crew cli/lib/task-verbs.sh; do
 # shellcheck disable=SC2016  # the evasion's own text
-printf '%s\n' 'bxn "$b" '"'"'crontab -l | sed "s|^#CREW-FLOOR-PAUSED ||" | crontab -'"'" >"$r4ev/cli/crew"
-t r4-a-raw-uncomment-reds 0 "$([ "$(r4_crontab_writes "$r4ev")" = "shared/lib/host/pause.sh:2 " ] && echo 1 || echo 0)"
-printf 'x=1; crontab saved-cron.txt\n' >"$r4ev/cli/crew"
-t r5-a-crontab-from-a-relative-path-reds 0 "$([ "$(r4_crontab_writes "$r4ev")" = "shared/lib/host/pause.sh:2 " ] && echo 1 || echo 0)"
+printf '%s\n' 'bxn "$b" '"'"'crontab -l | sed "s|^#CREW-FLOOR-PAUSED ||" | crontab -'"'" >"$r4ev/$r4_at"
+t "r4-a-raw-uncomment-reds[$r4_at]" 0 "$([ "$(r4_crontab_writes "$r4ev")" = "shared/lib/host/pause.sh:2 " ] && echo 1 || echo 0)"
+printf 'x=1; crontab saved-cron.txt\n' >"$r4ev/$r4_at"
+t "r5-a-crontab-from-a-relative-path-reds[$r4_at]" 0 "$([ "$(r4_crontab_writes "$r4ev")" = "shared/lib/host/pause.sh:2 " ] && echo 1 || echo 0)"
 # Round 6: every other shape of a write reds it, one at a time; prose in a
 # message does not.
 r6_n=0
 while IFS= read -r r6_ev; do
-  r6_n=$((r6_n + 1)); printf '%s\n' "$r6_ev" >"$r4ev/cli/crew"
-  t "r6-a-write-reds-$r6_n" "cli/crew:1 shared/lib/host/pause.sh:2 " "$(r4_crontab_writes "$r4ev")"
+  r6_n=$((r6_n + 1)); printf '%s\n' "$r6_ev" >"$r4ev/$r4_at"
+  t "r6-a-write-reds-${r6_n}[$r4_at]" "$r4_at:1 shared/lib/host/pause.sh:2 " "$(r4_crontab_writes "$r4ev")"
 done <<'EVASIONS'
 if crontab f; then :; fi
 ! crontab f
@@ -1060,8 +1063,8 @@ echo "$(crontab f)"
 EVASIONS
 r6_n=0
 while IFS= read -r r6_ev; do
-  r6_n=$((r6_n + 1)); printf '%s\n' "$r6_ev" >"$r4ev/cli/crew"
-  t "r6-prose-is-not-a-write-$r6_n" "shared/lib/host/pause.sh:2 " "$(r4_crontab_writes "$r4ev")"
+  r6_n=$((r6_n + 1)); printf '%s\n' "$r6_ev" >"$r4ev/$r4_at"
+  t "r6-prose-is-not-a-write-${r6_n}[$r4_at]" "shared/lib/host/pause.sh:2 " "$(r4_crontab_writes "$r4ev")"
 done <<'PROSE'
 die "crontab paused, no wake"
 warn "crontab is off"
@@ -1070,8 +1073,10 @@ echo "  $b: held (crontab paused, no wake) $(task_order_max_fails)"
 crontab -u user -l
 PROSE
 # shellcheck disable=SC2016  # the evasion's own text
-printf 'install_staged_engine "$b" "--arm-cron"\n' >"$r4ev/cli/crew"
-t r4-a-new-arm-cron-reds "cli/crew:1 " "$(r4_arm_cron_sites "$r4ev")"
+printf 'install_staged_engine "$b" "--arm-cron"\n' >"$r4ev/$r4_at"
+t "r4-a-new-arm-cron-reds[$r4_at]" "$r4_at:1 " "$(r4_arm_cron_sites "$r4ev")"
+: >"$r4ev/$r4_at"
+done
 rm -rf "$r4ev"
 rm -rf "$CONF/store/tasks" "$CONF/store/hold"; mkdir -p "$CONF/store/tasks"
 rm -f "$STATE/alpha.lock" "$STATE/alpha.order-rc" "$STATE/alpha.order-out" "$STATE/alpha.putfail" "$STATE/alpha.stoprun-rc"

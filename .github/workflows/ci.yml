@@ -92,7 +92,7 @@ jobs:
           set -e
           # shared/lib/*.sh and shared/test/*.sh do not descend, so each module
           # directory is named: an unlisted one is silently unchecked (#507).
-          for f in install.sh dist/*.sh shared/bin/*.sh shared/lib/*.sh shared/lib/common/*.sh shared/install.sh shared/test/*.sh shared/test/common/*.sh cli/crew drill/*.sh fleet-floor/build.sh fleet-floor/server/probe.sh \
+          for f in install.sh dist/*.sh shared/bin/*.sh shared/lib/*.sh shared/lib/common/*.sh shared/install.sh shared/test/*.sh shared/test/common/*.sh cli/crew cli/lib/*.sh drill/*.sh fleet-floor/build.sh fleet-floor/server/probe.sh \
                    fleet-floor/test/run.sh fleet-floor/test/stub-box .github/ci/*.sh; do
             bash -n "$f"
           done

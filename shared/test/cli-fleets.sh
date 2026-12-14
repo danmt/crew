@@ -307,8 +307,8 @@ t init-repo-writes-no-repos-txt no "$([ -e "$FLEETS/one/repos.txt" ] && echo yes
 # floor's fleetrepo.of, on what an operator's hand leaves in fleet.conf. Each
 # row is INPUT (printf %b) and the repository both must read — empty when it
 # names none, which is said by fleet_repo_problem, never silently dropped.
-cf_fns="$(for cf_f in fleet_repo_valid fleet_repo_value fleet_repo_raw fleet_repo_in; do sed -n "/^$cf_f() {/,/^}/p" "$CLI"; done)"
-cf_re="$(grep '^FLEET_REPO_RE=' "$CLI")"
+cf_fns="$(for cf_f in fleet_repo_valid fleet_repo_value fleet_repo_raw fleet_repo_in; do sed -n "/^$cf_f() {/,/^}/p" "${CREW_CLI_SOURCES[@]}"; done)"
+cf_re="$(grep -h "^FLEET_REPO_RE=" "${CREW_CLI_SOURCES[@]}")"
 cf_dir="$TMP/readers"; mkdir -p "$cf_dir"; cf_n=0
 while IFS='|' read -r cf_in cf_want; do
   [ -n "$cf_in" ] || continue
@@ -371,7 +371,7 @@ ROWS
 # A NUL in a legacy list is read alike by both (#1028 review r3).
 printf 'o/a\000b\no/c\n' >"$cf_dir/repos.txt"
 t legacy-reader-nul-agrees "$(PYTHONPATH="$ROOT/fleet-floor/server" python3 -c 'import sys; from floor import fleetrepo as F; print("|".join(F.legacy_entries(sys.argv[1])))' "$cf_dir/repos.txt")" \
-  "$(bash -c "$(sed -n '/^fleet_legacy_entries() {/,/^}/p' "$CLI")"'; fleet_legacy_entries "$1"' _ "$cf_dir/repos.txt" | paste -sd'|' -)"
+  "$(bash -c "$(sed -n '/^fleet_legacy_entries() {/,/^}/p' "${CREW_CLI_SOURCES[@]}")"'; fleet_legacy_entries "$1"' _ "$cf_dir/repos.txt" | paste -sd'|' -)"
 # A legacy fleet listing several repositories: the repos.txt read as the box
 # read it (read_repo_list: an inline comment off, each once).
 export CF_EXTRA_BOXES="mr-tri mr-op"
@@ -1094,7 +1094,7 @@ sed -i 's|^FLEET_REPO=.*$|export FLEET_REPO=o/m|' "$FLEETS/ml/fleet.conf"
 capture --fleet ml up --dry-run
 t export-fleet-repo-is-read "0 0" "$RC $(grep -c 'FLEET_REPO\|repos.txt' <<<"$OUT")"
 cf_wfns="CREW_ROOT='$ROOT'; source '$ROOT/shared/lib/host/fleetconf.sh'
-$(for cf_f in fleet_repo_valid fleet_repo_locked fleet_repo_unheld fleet_repo_write fleet_repo_write_locked; do sed -n "/^$cf_f() {/,/^}/p" "$CLI"; done)"
+$(for cf_f in fleet_repo_valid fleet_repo_locked fleet_repo_unheld fleet_repo_write fleet_repo_write_locked; do sed -n "/^$cf_f() {/,/^}/p" "${CREW_CLI_SOURCES[@]}"; done)"
 bash -c "die() { echo \"\$*\" >&2; exit 1; }; $cf_re; $cf_wfns"'; fleet_repo_write "$1" o/w' _ "$FLEETS/ml"
 t write-replaces-an-export-line "FLEET_REPO=o/w|0" "$(grep -E '^(export )?FLEET_REPO=' "$FLEETS/ml/fleet.conf" | paste -sd'|' -)|$(grep -c '^export FLEET_REPO' "$FLEETS/ml/fleet.conf")"
 # crew config's managed block (#1015/#1022) ends fleet.conf: a FLEET_REPO is

@@ -776,7 +776,7 @@ t reset-restore-is-reported reported "$r1"
 # re-review) — not "no memory", which is a store that holds nothing for the
 # box and lifts the marker so its ticks run.
 t reset-the-unpack-lifts-the-marker-in-the-locked-step 1 \
-  "$(grep -c 'flock .duty.lock -c "tar -xf .memory-restore.tar && rm -f .memory-restore.tar .memory-pending"' "$CLI")"
+  "$(cat "${CREW_CLI_SOURCES[@]}" | grep -c 'flock .duty.lock -c "tar -xf .memory-restore.tar && rm -f .memory-restore.tar .memory-pending"')"
 reset_case
 arm alpha
 printf 'stopped\n' >"$STATE/state-alpha"
@@ -1184,7 +1184,7 @@ done
 # the case below reds, rather than quietly testing a fixture's own copy of
 # code that has moved on.
 CPF_SRC="$TMP/checkpoint-field.sh"
-awk '/^checkpoint_field\(\) \{/,/^\}$/' "$CLI" >"$CPF_SRC"
+awk '/^checkpoint_field\(\) \{/,/^\}$/' "${CREW_CLI_SOURCES[@]}" >"$CPF_SRC"
 t reset-checkpoint-field-extracted-from-the-real-file 1 \
   "$(grep -c '^checkpoint_field() {' "$CPF_SRC")"
 CPF_DRIVER="$TMP/checkpoint-field-driver.sh"
@@ -1905,10 +1905,10 @@ cp "$TMP/roster.saved" "$CONF/fleet.roster"
 # the suite's own upgrades always cross a version (the box stamp fixture), so
 # the same-release case needs the function on its own.
 W797="$TMP/w797"; mkdir -p "$W797"
-GATE797="$(awk '/^is_engine_version\(\) \{/,/^}/' "$CLI")
-$(awk '/^checkpoint_field\(\) \{/,/^}/' "$CLI")
-$(awk '/^checkpoint_mark_stale\(\) \{/,/^}/' "$CLI")
-$(awk '/^checkpoint_stale_gate\(\) \{/,/^}/' "$CLI")"
+GATE797="$(awk '/^is_engine_version\(\) \{/,/^}/' "${CREW_CLI_SOURCES[@]}")
+$(awk '/^checkpoint_field\(\) \{/,/^}/' "${CREW_CLI_SOURCES[@]}")
+$(awk '/^checkpoint_mark_stale\(\) \{/,/^}/' "${CREW_CLI_SOURCES[@]}")
+$(awk '/^checkpoint_stale_gate\(\) \{/,/^}/' "${CREW_CLI_SOURCES[@]}")"
 w797() { # CUT_VERSION WANT — prints the gate's output, then the stale line
   printf 'CHECKPOINT_VERSION=%s\nCHECKPOINT_STALE=\n' "$1" >"$W797/alpha.conf"
   bash -c "checkpoint_file() { printf '%s\n' '$W797/alpha.conf'; }; RESET_LABEL=armed; $GATE797
@@ -1934,7 +1934,7 @@ t w797-a-standing-mark-is-not-cleared 'CHECKPOINT_STALE=0.1.4-rc2' "$(grep '^CHE
 # driven with its two dependencies stubbed: it must answer "disarmed" only for
 # an on-duty member whose crontab ANSWERED with neither line.
 W912="$TMP/w912"; mkdir -p "$W912"
-PRED912="$(awk '/^hired_box_disarmed\(\) \{/,/^}/' "$CLI")"
+PRED912="$(awk '/^hired_box_disarmed\(\) \{/,/^}/' "${CREW_CLI_SOURCES[@]}")"
 w912() { # INTENT BOX-REPLY [RC]
   bash -c "set -euo pipefail
 intent_of() { printf '%s\n' '$1'; }
@@ -1956,7 +1956,7 @@ t w912-login-noise-before-the-reply-is-ignored disarmed "$(w912 on-duty $'a logi
 # disarmed by hand) is not armed by routine maintenance. Read off the source:
 # HIRE_ARMS_DISARMED is set in cmd_hire and nowhere else.
 t w912-only-cmd-hire-sets-the-arming-switch "cmd_hire" \
-  "$(awk '/^[a-z_]+\(\) \{/ { fn = $1; sub(/\(\)/, "", fn) } /HIRE_ARMS_DISARMED=1/ { print fn }' "$CLI" | sort -u | paste -sd' ' -)"
+  "$(awk '/^[a-z_]+\(\) \{/ { fn = $1; sub(/\(\)/, "", fn) } /HIRE_ARMS_DISARMED=1/ { print fn }' "${CREW_CLI_SOURCES[@]}" | sort -u | paste -sd' ' -)"
 
 # The verbs end to end. hire_box reaches its already-hired branch only on a
 # release tree: a `-dev` tree re-bakes every box unconditionally, arming it,

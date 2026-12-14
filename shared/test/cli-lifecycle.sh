@@ -1104,7 +1104,7 @@ t new-a-two-role-ad-hoc-box-is-named-by-both-roles "0 1" "$RC $(grep -c '^new --
 # suite's, so the pin is on the shipped code.
 t status-a-two-role-boxs-memory-is-the-last-roles "8GiB 4GiB" "$(
   CREW_ROOT="$ROOT" bash -c "
-    $(sed -n '/^box_memory_of()/,/^}/p' "$CLI")
+    $(sed -n '/^box_memory_of()/,/^}/p' "${CREW_CLI_SOURCES[@]}")
     roster_line() { case \$1 in a) echo 'claude triage,builder' ;; b) echo 'claude builder,triage' ;; esac; }
     printf '%s %s' \"\$(box_memory_of a)\" \"\$(box_memory_of b)\""
 )"
@@ -1354,7 +1354,7 @@ sed -i '/^sz-pre \|^sz-custom \|^sz-bad /d' "$CONF_NEW/fleet.roster"
 PLATFORM_DECL_HITS="$(
   cd "$ROOT" || exit 1
   for f in install.sh dist/*.sh shared/bin/*.sh shared/lib/*.sh \
-           shared/lib/common/*.sh shared/install.sh cli/crew drill/*.sh \
+           shared/lib/common/*.sh shared/install.sh cli/crew cli/lib/*.sh drill/*.sh \
            shared/conf/fleet.defaults.conf shared/conf/agents/*.conf \
            shared/conf/roles/*.conf; do
     [ -f "$f" ] || continue
@@ -1706,9 +1706,9 @@ printf 'o/a\no/b\no/c\n' >"$W794/conf/repos.txt"
 printf 'alpha claude builder\nbeta claude reviewer  creds=gh:x\ngamma claude triage\n' >"$W794/conf/fleet.roster"
 printf 'o/a\n' >"$W794/conf/repos.d/alpha.txt"
 W794_FNS="$(for f in registry_entries fleet_repo_valid fleet_repo_value fleet_repo_raw fleet_repo_in fleet_repo work_seed_write registry_seed read_roster roster_names fleet_carried_seed; do
-  awk -v f="$f" '$0 ~ "^"f"\\(\\) \\{" {p=1} p {print} p && /^}/ {exit}' "$CLI"
+  awk -v f="$f" '$0 ~ "^"f"\\(\\) \\{" {p=1} p {print} p && /^}/ {exit}' "${CREW_CLI_SOURCES[@]}"
 done)"
-W794_RE="$(sed -n "s/^FLEET_REPO_RE='\(.*\)'$/\1/p" "$CLI")"
+W794_RE="$(sed -n "s/^FLEET_REPO_RE='\(.*\)'$/\1/p" "${CREW_CLI_SOURCES[@]}")"
 w794_run() { # SHELL — run over the lifted functions
   bash -c "die() { echo \"\$*\" >&2; exit 1; }; CONFIG_DIR='$W794/conf'; FLEET_CONF='$W794/conf/fleet.conf'; FLEET_REPO_RE='$W794_RE'; NOTIFY_REPOS_SEED=/dev/null; ROSTER='$W794/conf/fleet.roster'
 $W794_FNS
@@ -1734,6 +1734,6 @@ sed -i 's|^FLEET_REPO=.*|FLEET_REPO=o/b|' "$W794/conf/fleet.conf"
 printf 'alpha claude builder\n' >"$W794/conf/fleet.roster"
 t w794-a-box-alone-on-its-roster-gets-only-the-header '' "$(w794_seed alpha)"
 t w794-the-staging-puts-the-seed-at-duty-fleet-repos 1 \
-  "$(grep -c "bxput \"\$box_name\" \"\$carried_seed\" 'duty/fleet-repos.txt'" "$CLI")"
+  "$(cat "${CREW_CLI_SOURCES[@]}" | grep -c "bxput \"\$box_name\" \"\$carried_seed\" 'duty/fleet-repos.txt'")"
 
 suite_finish

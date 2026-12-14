@@ -25,7 +25,7 @@ files=("$@")
 if [ "${#files[@]}" -eq 0 ]; then
   shopt -s nullglob
   files=(install.sh dist/*.sh shared/bin/*.sh shared/lib/*.sh shared/lib/common/*.sh
-         shared/install.sh shared/test/*.sh shared/test/common/*.sh cli/crew drill/*.sh
+         shared/install.sh shared/test/*.sh shared/test/common/*.sh cli/crew cli/lib/*.sh drill/*.sh
          fleet-floor/server/probe.sh fleet-floor/test/*.sh fleet-floor/test/stub-box
          shared/conf/fleet.defaults.conf examples/fleet.conf shared/conf/agents/*.conf
          shared/conf/roles/*.conf .github/ci/*.sh)

@@ -127,7 +127,7 @@ assert_payload() {  # <case-prefix> <installed tree, symlink or version dir>
   # `shared/bin` by its FILES, not as a directory: it is the engine `crew
   # upgrade` pushes to every box, and an --exclude=./shared/bin would otherwise
   # pass every assertion here (claude-bot, round 1).
-  for p in cli/crew VERSION install.sh examples/fleet.roster shared/lib/common.sh \
+  for p in cli/crew cli/lib/core.sh VERSION install.sh examples/fleet.roster shared/lib/common.sh \
            shared/bin/engine-manifest.sh shared/bin/tick.sh shared/bin/duty.sh \
            fleet-floor/index.html fleet-floor/phone/index.html fleet-floor/assets/manifest.json \
            fleet-floor/vendor/three/three.min.js fleet-floor/server/floor.py \

@@ -43,6 +43,38 @@ out="$(plan shared/lib/duty-review.sh shared/lib/duty-reaper.sh)"
 t plan-two-paths-union-their-suites "mirror,reaper,review" "$(suites_of "$out")"
 out="$(plan .github/ci/suites.map)"
 t plan-the-map-itself-runs-everything 1 "$(full_of "$out")"
+# The CLI's modules (#1058) run exactly the suites its entry point runs.
+cli_entry="$(suites_of "$(plan cli/crew)")"
+t plan-the-cli-is-not-full 0 "$(full_of "$(plan cli/crew)")"
+# Every suite with a guard that reads the CLI's text (CREW_CLI_SOURCES) runs
+# on a change to it: drill, release and vitals were missing until #1058
+# (fl1013-the-verbs-words-are-the-clis, the-host-tick-joins-the-release-reasons,
+# headroom-policy-stays-box-side). A new such guard in a new suite reds here.
+cli_readers=0
+for f in "$HERE"/../../shared/test/*.sh; do
+  s="$(basename "$f" .sh)"
+  if [ "$s" = lib ] || ! grep -q 'CREW_CLI_SOURCES' "$f"; then continue; fi
+  cli_readers=$((cli_readers + 1))
+  case ",$cli_entry," in *",$s,"*) r=routed ;; *) r=missing ;; esac
+  t "plan-the-cli-runs-the-suites-that-read-its-text[$s]" routed "$r"
+done
+t plan-the-cli-text-readers-are-found "$([ "$cli_readers" -ge 3 ] && echo yes)" yes
+# Every suite that names a module's path runs on a change to the CLI: artifact
+# and install-lifecycle pin cli/lib/core.sh in the shipped tree, and were
+# missing until #1058's review.
+cli_namers=0
+for f in "$HERE"/../../shared/test/*.sh; do
+  s="$(basename "$f" .sh)"
+  if [ "$s" = lib ] || ! grep -q 'cli/lib/' "$f"; then continue; fi
+  cli_namers=$((cli_namers + 1))
+  case ",$cli_entry," in *",$s,"*) r=routed ;; *) r=missing ;; esac
+  t "plan-the-cli-runs-the-suites-that-name-a-module[$s]" routed "$r"
+done
+t plan-the-cli-module-namers-are-found "$([ "$cli_namers" -ge 2 ] && echo yes)" yes
+for p in cli/lib/core.sh cli/lib/tick-run.sh cli/lib/help.sh; do
+  t "plan-a-cli-module-runs-the-entry-points-suites[$p]" "$cli_entry" "$(suites_of "$(plan "$p")")"
+  t "plan-a-cli-module-is-not-full[$p]" 0 "$(full_of "$(plan "$p")")"
+done
 out="$(plan fleet-floor/src/app.js)"
 t plan-the-floor-runs-its-no-browser-suite "floor-no-browser" "$(suites_of "$out")"
 out="$(plan)"

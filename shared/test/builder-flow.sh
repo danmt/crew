@@ -1215,7 +1215,7 @@ t kimi-boot-probe-timeout-arguments "-k 10 60" \
 # floor calling a box SILENT while both credential readers still said flowing
 # — and rehearsal-app.sh asserts those two readers agree, so the drill would
 # fail for a reason nobody would trace to a constant.
-CREW_CLI="$(cd "$(dirname "$SHARED")" && pwd)/cli/crew"
+CREW_CLI=("${CREW_CLI_SOURCES[@]}")
 # Every collector source, not just the entry point: #508 split floor.py into
 # a package, so a rule pinned by a `sed` over one file would silently stop
 # being pinned the moment its owning section moved into a module.
@@ -1260,7 +1260,7 @@ PY
 FL_TICK="$(sed -n 's/^TICK_S = \([0-9]*\).*/\1/p' <<<"$FLOOR_CODE" | head -1)"
 FL_SILENT=$(( ${FL_TICK:-0} * 2 ))
 # shellcheck disable=SC2016  # matching crew's literal ${CREW_SILENT_AFTER:-600}
-CL_SILENT="$(sed -n 's/^SILENT_AFTER_S="${CREW_SILENT_AFTER:-\([0-9]*\)}".*/\1/p' "$CREW_CLI" | head -1)"
+CL_SILENT="$(sed -n 's/^SILENT_AFTER_S="${CREW_SILENT_AFTER:-\([0-9]*\)}".*/\1/p' "${CREW_CLI[@]}" | head -1)"
 t silent-rule-floor-derived 600 "$FL_SILENT"
 t silent-rule-cli-matches-floor "$FL_SILENT" "$CL_SILENT"
 
@@ -1288,7 +1288,7 @@ t silent-rule-cli-matches-floor "$FL_SILENT" "$CL_SILENT"
 # collector's quartet in fleet-floor/test/floor/units.sh and the CLI's, box for
 # box and string for string, in fleet-floor/test/cli.sh.
 # shellcheck disable=SC2016  # matching crew's literal parameter expansion
-if grep -q '^STUCK_AFTER_S="${CREW_FLOOR_STUCK_AFTER:-$SILENT_AFTER_S}"' "$CREW_CLI"; then
+if grep -q '^STUCK_AFTER_S="${CREW_FLOOR_STUCK_AFTER:-$SILENT_AFTER_S}"' "${CREW_CLI[@]}"; then
   r1=shared
 else
   r1=DRIFTED
@@ -1307,7 +1307,7 @@ t stuck-rule-floor-uses-shared-override shared "$r1"
 # come back: it is a constant, so it cannot express the clause the floor has
 # had since #610 and the two consoles disagreed about a live box.
 # shellcheck disable=SC2016  # matching crew's literal comparison
-if grep -q '\[ "$lock_age" -gt "$lock_bound" \]' "$CREW_CLI"; then r1=strict; else r1=DRIFTED; fi
+if grep -q '\[ "$lock_age" -gt "$lock_bound" \]' "${CREW_CLI[@]}"; then r1=strict; else r1=DRIFTED; fi
 t stuck-rule-cli-boundary strict "$r1"
 if grep -q 'if held <= lock\["bound"\]:' <<<"$FLOOR_CODE"; then r1=strict; else r1=DRIFTED; fi
 t stuck-rule-floor-boundary strict "$r1"
@@ -1320,7 +1320,7 @@ t stuck-rule-floor-boundary strict "$r1"
 if grep -q 'lock\["bound"\] = STUCK_AFTER_S' <<<"$FLOOR_CODE"; then r1=shared; else r1=DRIFTED; fi
 t stuck-rule-floor-fallback-bound shared "$r1"
 # shellcheck disable=SC2016  # matching crew's literal fallback assignment
-if grep -q '^    lock_bound="\$STUCK_AFTER_S"$' "$CREW_CLI"; then r1=shared; else r1=DRIFTED; fi
+if grep -q '^    lock_bound="\$STUCK_AFTER_S"$' "${CREW_CLI[@]}"; then r1=shared; else r1=DRIFTED; fi
 t stuck-rule-cli-fallback-bound shared "$r1"
 # The other clause, and the number that makes it: a declared ceiling plus the
 # engine's kill grace. Spelled in both readers because they are Python and
@@ -1330,7 +1330,7 @@ t stuck-rule-cli-fallback-bound shared "$r1"
 # the six-hour bound. EXTRACTED rather than grepped for, so moving the number
 # in one reader fails HERE rather than silently (#624 D4).
 FL_KILL_GRACE="$(sed -n 's/^SESSION_KILL_GRACE_S = \([0-9]*\).*/\1/p' <<<"$FLOOR_CODE" | head -1)"
-CL_KILL_GRACE="$(sed -n 's/^SESSION_KILL_GRACE_S=\([0-9]*\).*/\1/p' "$CREW_CLI" | head -1)"
+CL_KILL_GRACE="$(sed -n 's/^SESSION_KILL_GRACE_S=\([0-9]*\).*/\1/p' "${CREW_CLI[@]}" | head -1)"
 t kill-grace-floor-boundary 60 "$FL_KILL_GRACE"
 t kill-grace-cli-matches-floor "$FL_KILL_GRACE" "$CL_KILL_GRACE"
 # ...and it must be the number each reader actually ADDS, not one parked in a
@@ -1343,7 +1343,7 @@ else
 fi
 t kill-grace-floor-consumed consumed "$r1"
 # shellcheck disable=SC2016  # matching crew's literal arithmetic expansion
-if grep -q 'lock_bound=\$(( lock_ceiling + SESSION_KILL_GRACE_S ))' "$CREW_CLI"; then
+if grep -q 'lock_bound=\$(( lock_ceiling + SESSION_KILL_GRACE_S ))' "${CREW_CLI[@]}"; then
   r1=consumed
 else
   r1=DRIFTED
@@ -1371,8 +1371,8 @@ t kill-grace-cli-consumed consumed "$r1"
 # comments about the box loading its OWN conf inside the exec `cmd_status`
 # already makes — a different thing from the host reading its copy, and the
 # distinction this pin exists to keep.
-cli_status_code="$(sed -n '/^cmd_status()/,/^}$/p' "$CREW_CLI" | grep -v '^[[:space:]]*#')"
-stuck_clause="$(sed -n '/^    lock_ceiling=-1$/,/^    fi$/p' "$CREW_CLI")"
+cli_status_code="$(sed -n '/^cmd_status()/,/^}$/p' "${CREW_CLI[@]}" | grep -v '^[[:space:]]*#')"
+stuck_clause="$(sed -n '/^    lock_ceiling=-1$/,/^    fi$/p' "${CREW_CLI[@]}")"
 # shellcheck disable=SC2016  # matching crew's literal assignment
 if grep -q 'lock_ceiling=\$(( 10#\$session_ceiling ))' <<<"$stuck_clause" \
    && ! grep -qE 'ROLES_DIR|conf/roles' <<<"$stuck_clause" \
@@ -1408,7 +1408,7 @@ t stuck-ceiling-cli-not-rederived 1 \
 # roster loop. Pinned in the source as well as in the behaviour cases because
 # it is one token, and a token is what gets tidied away.
 # shellcheck disable=SC2016  # matching crew's literal arithmetic expansion
-if grep -q 'lock_ceiling=\$(( 10#\$session_ceiling ))' "$CREW_CLI"; then
+if grep -q 'lock_ceiling=\$(( 10#\$session_ceiling ))' "${CREW_CLI[@]}"; then
   r1=base10
 else
   r1=DRIFTED
@@ -1460,7 +1460,7 @@ t stuck-ceiling-cli-saturates saturated "$r1"
 # constant plus the kill grace, and if a later edit raises the constant past
 # what bash can add 60 to, this reds here rather than in a fixture nobody
 # writes at 10^19.
-CL_CEILING_MAX="$(sed -n 's/^SESSION_CEILING_MAX_S=\([0-9]*\).*/\1/p' "$CREW_CLI" | head -1)"
+CL_CEILING_MAX="$(sed -n 's/^SESSION_CEILING_MAX_S=\([0-9]*\).*/\1/p' "${CREW_CLI[@]}" | head -1)"
 if [ -n "$CL_CEILING_MAX" ] \
    && [ "$(( CL_CEILING_MAX + CL_KILL_GRACE ))" -gt "$CL_CEILING_MAX" ]; then
   r1=positive
@@ -1473,7 +1473,7 @@ t stuck-ceiling-cli-bound-in-range positive "$r1"
 # datum comes out of the tail auth_from_flow already takes, so its body stays
 # the ONE `bxn` its own comment claims — no `box exec` was added beside it, and
 # none inside it.
-cli_flow_source="$(sed -n '/^auth_from_flow()/,/^}/p' "$CREW_CLI")"
+cli_flow_source="$(sed -n '/^auth_from_flow()/,/^}/p' "${CREW_CLI[@]}")"
 t stuck-ceiling-cli-one-exec 1 \
   "$(grep -cE '^ *(bxn|box exec) ' <<<"$cli_flow_source")"
 
@@ -1482,16 +1482,16 @@ t stuck-ceiling-cli-one-exec 1 \
 # different history or keep an orphan alive past the floor's six-hour bound.
 FL_SESSION_ACTIVE="$(sed -n 's/^_SESSION_ACTIVE_AFTER_S = \([0-9]*\).*/\1/p' <<<"$FLOOR_CODE" | head -1)"
 # shellcheck disable=SC2016  # matching crew's literal session-age expression
-CL_SESSION_ACTIVE="$(sed -n 's/^ *\*) \[ \$(( \$(date -u +%s) - session_epoch )) -lt \([0-9]*\) \] .*/\1/p' "$CREW_CLI" | head -1)"
+CL_SESSION_ACTIVE="$(sed -n 's/^ *\*) \[ \$(( \$(date -u +%s) - session_epoch )) -lt \([0-9]*\) \] .*/\1/p' "${CREW_CLI[@]}" | head -1)"
 t session-active-floor-boundary 21600 "$FL_SESSION_ACTIVE"
 t session-active-cli-matches-floor "$FL_SESSION_ACTIVE" "$CL_SESSION_ACTIVE"
 PROBE_SH="$(cd "$(dirname "$SHARED")" && pwd)/fleet-floor/server/probe.sh"
 # shellcheck disable=SC2016  # matching crew's literal log-tail command
-CL_LOG_LINES="$(sed -n 's/^ *log_tail="$(tail -n \([0-9]*\) .*/\1/p' "$CREW_CLI" | head -1)"
+CL_LOG_LINES="$(sed -n 's/^ *log_tail="$(tail -n \([0-9]*\) .*/\1/p' "${CREW_CLI[@]}" | head -1)"
 FL_LOG_LINES="$(sed -n 's/^tail -n \([0-9]*\) .*/\1/p' "$PROBE_SH" | head -1)"
 t session-window-floor-lines 600 "$FL_LOG_LINES"
 t session-window-cli-matches-floor "$FL_LOG_LINES" "$CL_LOG_LINES"
-auth_source="$(sed -n '/^auth_from_flow()/,/^}/p' "$CREW_CLI")"
+auth_source="$(sed -n '/^auth_from_flow()/,/^}/p' "${CREW_CLI[@]}")"
 if grep -q '/ SESSION END / { if (depth > 0) depth--' <<<"$auth_source" \
    && grep -q '/ SESSION START / { depth++; started\[depth\]=' <<<"$auth_source"; then
   r1=stack
@@ -1509,7 +1509,7 @@ t session-pairing-cli-uses-stack stack "$r1"
 # operator, about the same box. Extracted rather than grepped for, so that
 # moving the boundary in one reader fails HERE rather than silently.
 # shellcheck disable=SC2016  # a literal fragment of cli/crew, not to expand
-CL_NEVER="$(sed -n 's/^.*\[ "$tickage" -lt \(-*[0-9][0-9]*\) \].*/\1/p' "$CREW_CLI" | head -1)"
+CL_NEVER="$(sed -n 's/^.*\[ "$tickage" -lt \(-*[0-9][0-9]*\) \].*/\1/p' "${CREW_CLI[@]}" | head -1)"
 FL_NEVER="$(sed -n 's/^ *never_ticked = tick_age < \(-*[0-9][0-9]*\).*/\1/p' <<<"$FLOOR_CODE" | head -1)"
 t nevertick-rule-floor-boundary 0 "$FL_NEVER"
 t nevertick-rule-cli-matches-floor "$FL_NEVER" "$CL_NEVER"
@@ -1518,7 +1518,7 @@ t nevertick-rule-cli-matches-floor "$FL_NEVER" "$CL_NEVER"
 # which is the half a numeric compare cannot see: two readers could share the
 # boundary exactly and still print different words at it.
 # shellcheck disable=SC2016  # a literal fragment of cli/crew, not to expand
-if grep -q 'printf -v "$_v" waiting' "$CREW_CLI"; then r1=emitted; else r1=MISSING; fi
+if grep -q 'printf -v "$_v" waiting' "${CREW_CLI[@]}"; then r1=emitted; else r1=MISSING; fi
 t nevertick-cli-emits-waiting emitted "$r1"
 if grep -q 'u\[svc\] = "waiting"' <<<"$FLOOR_CODE"; then r1=emitted; else r1=MISSING; fi
 t nevertick-floor-emits-waiting emitted "$r1"
