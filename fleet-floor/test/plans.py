@@ -672,6 +672,14 @@ try:
       (["esc:acme/a#3 feedfacecafe.1"], True), (k_f1, k_f2 == k_e4))
     t("cache: ...written whole by a rename of a file of its own (no fixed .tmp, none left)", [],
       [f_ for f_ in os.listdir(os.path.dirname(STORE)) if f_.endswith(".tmp")])
+    # Another writer's temporary file at the old fixed name never stops this one (mkstemp).
+    stale = plans._esc_cache_path(STORE) + ".tmp"
+    os.makedirs(stale)
+    plans._esc_cache_write(STORE, dict(cache_, probe={"key": "x"}))
+    t("cache: ...another writer's file at <cache>.tmp does not stop this write", True,
+      "probe" in plans._esc_cache(STORE))
+    os.rmdir(stale)
+    plans._esc_cache_write(STORE, {k_: v_ for k_, v_ in plans._esc_cache(STORE).items() if k_ != "probe"})
     ent3 = plans._esc_cache(STORE).get("acme/a#3")
     k_u = keys(plans.items(STORE, REPOS, hour=25, gh=g2, token_of=lambda r: None if r == "acme/a" else token(r)))
     t("cache: a repository unread this pass (no token) keeps its escalations' stamps", (False, ent3),
