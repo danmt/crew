@@ -730,6 +730,12 @@ try:
     plans.apply_change(row_("comment", {"issue": "acme/a#8", "body": "hi"}), gh=g3, repos=REPOS, ident=IDENT,
                        token_of=lambda r_: {"token": "x", "actor": "", "app_id": "4242"})
     t("app: no bot login, the App's id still finds its comment", 1, len(g3.comments["acme/a#8"]))
+    g3.comments["acme/a#8"] = [{"id": 1, "body": "x\n\n" + mk, "user": {"login": "other-app[bot]", "type": "Bot"},
+                                "performed_via_github_app": {"id": 99}}]
+    plans.apply_change(row_("comment", {"issue": "acme/a#8", "body": "hi"}), gh=g3, token_of=token, repos=REPOS, ident=IDENT)
+    t("app: another bot's comment ending with the marker is not the App's", 2, len(g3.comments["acme/a#8"]))
+    g3.comments["acme/a#8"] = [{"id": 1, "body": "x\n\n" + mk, "user": {"login": "other-app[bot]", "type": "Bot"},
+                                "performed_via_github_app": {"id": 4242}}]
     try:
         plans.apply_change(row_("comment", {"issue": "acme/a#8", "body": "hi"}), gh=g3, repos=REPOS, ident=IDENT,
                            token_of=lambda r_: {"token": "x", "actor": ""})
