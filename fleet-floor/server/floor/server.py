@@ -132,30 +132,30 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.send_json(200, body())
                 return True
+            # Every write of Needs you is the world's door (doc 09 §8.2): JSON,
+            # the floor's own header, never cross-site. Approve applies a
+            # planner proposal as the App at once (#1042), so it is no
+            # exception: a cross-site form could otherwise approve P-1, P-2…
             req = self.read_json_body()
             if req is None:
+                return True
+            why = world.csrf_refusal(self)
+            if why:
+                self.send_json(403, {"ok": False, "error": why})
                 return True
             if path == "/api/queue/approve":
                 status, result = host_queue.approve(str(req.get("source", "")), req.get("ref"), self.actor())
             elif path == "/api/queue/dismiss":
                 status, result = host_queue.dismiss(str(req.get("ref", "")), self.actor())
             elif path == "/api/queue/reject":
-                why = world.csrf_refusal(self)
-                if why:
-                    status, result = 403, {"ok": False, "error": why}
-                else:
-                    status, result = host_queue.reject(str(req.get("source", "")), req.get("ref"), self.actor(),
-                                                       str(req.get("reason", "") or ""))
+                status, result = host_queue.reject(str(req.get("source", "")), req.get("ref"), self.actor(),
+                                                   str(req.get("reason", "") or ""))
             elif path == "/api/queue/answer":
                 # An open ask (#1016): {ref, option} or {ref, text}, by the
                 # login this request authenticated as.
-                why = world.csrf_refusal(self)
-                if why:
-                    status, result = 403, {"ok": False, "error": why}
-                else:
-                    status, result = host_queue.answer(str(req.get("ref", "")), self.actor(),
-                                                       option=req.get("option"), text=req.get("text"),
-                                                       fleet=str(req.get("fleet") or ""))
+                status, result = host_queue.answer(str(req.get("ref", "")), self.actor(),
+                                                   option=req.get("option"), text=req.get("text"),
+                                                   fleet=str(req.get("fleet") or ""))
             else:
                 status, result = 405, {"ok": False, "error": "method not allowed"}
             self.send_json(status, result)
@@ -167,12 +167,12 @@ class Handler(BaseHTTPRequestHandler):
             if method != "POST":
                 self.send_bytes(405, "text/plain; charset=utf-8", b"method not allowed\n")
                 return True
+            body = self.read_json_body()
+            if body is None:
+                return True
             why = world.csrf_refusal(self)
             if why:
                 self.send_json(403, {"ok": False, "error": why})
-                return True
-            body = self.read_json_body()
-            if body is None:
                 return True
             from floor import plans
             try:

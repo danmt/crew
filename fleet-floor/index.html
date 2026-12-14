@@ -3563,7 +3563,7 @@ var POLICY=null;
 var POLICY_WORDS={HOST_MEMORY_RESERVE:"Memory the host keeps for itself",HOST_MEMORY_RESERVE_PCT:"…plus this share of its memory (%)",
   HOST_CPU_RATIO_PCT:"CPUs shared in time, up to (%)",HOST_DISK_RESERVE:"Disk kept free on the pool",HOST_MAX_RUNNING:"At most this many awake boxes (empty: memory decides)",
   HOST_SHARES:"Shares per fleet (fleet=weight …)",HOST_AGING_TICKS:"Held ticks per priority step gained",HOST_MIN_STAY_TICKS:"A started box is not stopped for room before (ticks)",
-  HOST_LIMITED_RETRY_S:"A LIMITED login with no reset is tried every (s)",PLANNER_AUTONOMY:"The planner proposes or acts",PLANNER_PLAN_HOUR:"The planner's daily plan, at (hour)",MECHANIC_AUTONOMY:"The mechanic's remedies wait for approval, or ring 1 runs at once",FLEET_DAILY_TOKENS:"Daily token ceiling per fleet (fleet=tokens …; empty: none)",
+  HOST_LIMITED_RETRY_S:"A LIMITED login with no reset is tried every (s)",PLANNER_AUTONOMY:"The planner box proposes or acts (as a service: crew planner autonomy, per class)",PLANNER_PLAN_HOUR:"The planner's daily plan, at (hour)",MECHANIC_AUTONOMY:"The mechanic's remedies wait for approval, or ring 1 runs at once",FLEET_DAILY_TOKENS:"Daily token ceiling per fleet (fleet=tokens …; empty: none)",
   TRUSTED_MINTERS:"Logins every triage treats as its own"};
 var CLASS_WORDS=["a person waits","finishing work","new work","board sweep"];
 function renderPolicy(){
@@ -3735,13 +3735,20 @@ function paintFleets(){
 /* ---- Needs you (#943), at the top of every fleet's dock ----
    GET /api/queue: every proposal of the planner, every remedy of the mechanic
    waiting for approval, every sentinel finding that needs a person — one list,
-   newest first, each with its source. Approve labels a proposal or a remedy
-   `approved` (the chair, or the host, carries it out on its next tick);
+   newest first, each with its source. Approve applies a planner proposal of
+   the host store (P-<n>, #1042) at once as the engine's App; it labels a
+   planner box's proposal (#<n>) or a remedy `approved` (the chair, or the
+   host, carries it out on its next tick);
    Dismiss acknowledges a finding until it clears and opens again. Below it,
    the planner's latest decision (GET /api/planner). The foreman (0.1.5) is
    the voice of this list. */
 var QUEUE=null,PLANNER=null;
 var SOURCE_MARK={planner:"◆",mechanic:"⚙",sentinel:"◉"};
+/* A Needs-you item's body for approve and reject: its ref as the server gave it, a string (a planner
+   proposal is "P-<n>", #1042: +"P-1" would be NaN, sent as null). */
+function qbody(src,ref,extra){var o={source:src,ref:String(ref)};for(var k in extra||{})o[k]=extra[k];return o;}
+/* A store proposal (P-<n>) is its own ref; a proposal issue or a remedy is #<n>. */
+function qref(ref){ref=String(ref);return /^P-[0-9]+$/.test(ref)?ref:"#"+ref;}
 function loadQueue(){
   if(!LIVE)return;
   jobFetch("/api/queue").then(function(r){QUEUE=r;paintQueue();}).catch(function(){});
@@ -3755,7 +3762,7 @@ function paintQueue(){
   el.innerHTML='<div class="qh">Needs you <b>'+esc(String(items.length))+'</b><small>planner · sentinel · mechanic</small></div>'
     +((QUEUE&&QUEUE.errors||[]).map(function(e){return '<div class="lnote">'+esc(e)+'</div>';}).join(''))
     +'<div class="olist">'+(items.length?items.map(function(it){
-        var lbl=(SOURCE_MARK[it.source]||"")+' '+(it.kind==="proposal"||it.kind==="remedy"?'#'+esc(String(it.ref))+' ':'')+esc(it.title);
+        var lbl=(SOURCE_MARK[it.source]||"")+' '+(it.source==="planner"||it.kind==="remedy"?esc(qref(it.ref))+' ':'')+esc(it.title);
         var A=it.actions||[],dis=(LIVE?'':' disabled'),rf=esc(String(it.ref)),sr=esc(it.source);
         var act=A.indexOf("approve")>=0
           ?'<button class="lbtn" data-qapprove="'+rf+'" data-qsource="'+sr+'"'+dis+'>Approve</button>'
@@ -3773,11 +3780,13 @@ function paintQueue(){
 document.addEventListener("click",function(e){
   var b=e.target.closest("#plannerlog [data-qapprove],#plannerlog [data-qdismiss]");if(!b)return;
   var approve=!!b.dataset.qapprove,ref=approve?b.dataset.qapprove:b.dataset.qdismiss,src=b.dataset.qsource||"sentinel";
-  var what=approve?(src==="mechanic"?"the mechanic's remedy #"+ref+"? The host runs it once, on its next tick, and comments what happened.":"the planner's proposal #"+ref+"? The planner carries it out as written on its next wake."):"";
+  var what=approve?(src==="mechanic"?"the mechanic's remedy #"+ref+"? The host runs it once, on its next tick, and comments what happened."
+    :/^P-/.test(ref)?"the planner's proposal "+ref+"? The engine applies it now, as its App, exactly as written."
+    :"the planner's proposal #"+ref+"? The planner carries it out as written on its next wake."):"";
   if(approve&&!confirm("Approve "+what))return;
   b.disabled=true;setStatus((approve?"approving ":"dismissing ")+ref+"…",false);
-  fetch(apiURL(approve?"/api/queue/approve":"/api/queue/dismiss"),{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify(approve?{source:src,ref:+ref}:{ref:ref})})
+  fetch(apiURL(approve?"/api/queue/approve":"/api/queue/dismiss"),{method:"POST",headers:{"Content-Type":"application/json","X-Crew-Floor":"1"},
+      body:JSON.stringify(approve?qbody(src,ref):{ref:ref})})
     .then(function(r){return r.json().catch(function(){return {ok:false,error:"HTTP "+r.status};});})
     .then(function(r){if(!r.ok){b.disabled=false;setStatus((approve?"not approved: ":"not dismissed: ")+(r.error||"no reason given"),true);return;}
       setStatus(approve?ref+" approved":"finding "+ref+" dismissed until it opens again",false);loadQueue();})
@@ -3788,9 +3797,10 @@ document.addEventListener("click",function(e){
   var b=e.target.closest("#plannerlog [data-qreject],#plannerlog [data-qretry],#plannerlog [data-qremove]");if(!b)return;
   var H={"Content-Type":"application/json","X-Crew-Floor":"1"},req,done;
   if(b.dataset.qreject){var src=b.dataset.qsource,ref=b.dataset.qreject;
-    var why=prompt("Reject "+(src==="mechanic"?"the mechanic's remedy":"the planner's proposal")+" #"+ref+"? It is closed as not planned, with this reason in its comment (optional):","");
+    var why=prompt("Reject "+(src==="mechanic"?"the mechanic's remedy":"the planner's proposal")+" "+qref(ref)+"? "
+      +(/^P-/.test(ref)?"It is dismissed, with this reason kept for the planner's next wake (optional):":"It is closed as not planned, with this reason in its comment (optional):"),"");
     if(why===null)return;
-    req=fetch("/api/queue/reject",{method:"POST",headers:H,body:JSON.stringify(why?{source:src,ref:+ref,reason:why}:{source:src,ref:+ref})});done="#"+ref+" rejected";}
+    req=fetch("/api/queue/reject",{method:"POST",headers:H,body:JSON.stringify(qbody(src,ref,why?{reason:why}:null))});done=qref(ref)+" rejected";}
   else if(b.dataset.qretry){req=fetch("/api/world/train/"+encodeURIComponent(b.dataset.qretry)+"/retry",{method:"POST",headers:H,body:"{}"});done="training restarted";}
   else{if(!confirm("Remove this training from the queue? Its seat is freed and its roster line taken back out."))return;
     req=fetch("/api/world/train/"+encodeURIComponent(b.dataset.qremove),{method:"DELETE",headers:H});done="training removed";}

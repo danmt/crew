@@ -293,14 +293,21 @@ training items (`source: "world"`) offer `["retry", "remove"]`.
 
 A planner proposal in `GET /api/queue` is `source: "planner"`, `ref: "P-<n>"`,
 `kind` and `class` its action class (`priority`, `comment`, `block` or
-`escalation`), `state` (`proposed`, or `failed` when applying it did not
-work: approving it again retries), `untrusted: true` with `title` and
-`detail` the planner's words. `POST /api/queue/approve`
+`escalation`), `state` (`proposed`; `failed` when applying it did not
+work: approving it again retries; `approved` when its apply never finished,
+15 minutes on: approving it again retries), `untrusted: true` with `title`
+and `detail` the planner's words. The `ref` is a string: send it back as
+it came. While the planner box runs (`PLANNER_SERVICE_BOX` unset) its
+proposals are listed too, `kind: "proposal"` and `ref` the issue's number,
+and approve and reject label that issue as before. `POST /api/queue/approve`
 `{"source": "planner", "ref": "P-<n>"}` applies it at once as the engine's
 App: `200 {"ok": true, "state": "applied"}`, or `400` with why, the card left
 `failed`. `POST /api/planner/request` `{"text": "<at most 2000 characters>"}`
 stores an operator's request for the planner's next wake: `200 {"ok": true,
 "ref": "R-<n>"}`; empty, too long or holding a control character, `400`.
+Every write of Needs you (`/api/queue/approve`, `/dismiss`, `/reject`,
+`/answer`) and `/api/planner/request` is the world's door: JSON and
+`X-Crew-Floor: 1` only, never cross-site (`403`).
 
 ## Needs you: asks, `POST /api/queue/answer`
 
