@@ -13,7 +13,9 @@
 #      for box and the planner's records (CREW_PLANS_PY): the switch unset
 #      changes nothing; set, what is owed is staged with the host's copy and
 #      the planner woken as its own user, a plan or the digest with its 30
-#      minutes and the unit's deadline past them; `service restart`;
+#      minutes and the unit's deadline past them; `service restart` (a wake
+#      in flight stopped and settled, its ledger kept while its answers may
+#      still reach the floor; the maintenance lock; the switch off);
 #      `crew planner request` and `autonomy` in the host store; a planner
 #      box under the switch stands down.
 set -uo pipefail
@@ -93,6 +95,13 @@ refused "a route to a repo not staged" route_escalation "$(with "$ROUTE" '{"owne
 refused "a decision whose choice is no option" record_decision '{"question":"q","options":["a","b"],"choice":"c","why":"w"}'
 refused "an answer to a request not staged" answer_request '{"request":2,"body":"x"}'
 refused "an answer naming its request as text" answer_request '{"request":"1","body":"x"}'
+refused "a decision naming an escalation not staged" record_decision '{"question":"q","options":["a","b"],"choice":"a","why":"w","escalation":"acme/a#5"}'
+# A decision naming a staged escalation answers it ("left as is"): no route after it.
+DL="$TMP/dl"; stage "$DL"
+t "server: a decision naming a staged escalation is queued with it" "ok acme/a#3" \
+  "$(answer "$DL" record_decision '{"question":"route a3?","options":["route","leave"],"choice":"leave","why":"w","escalation":"acme/a#3"}' | cut -d' ' -f1) $(cat "$DL"/outbox/new/* | jq -r .escalation)"
+t "server: ...and a route of it after is refused" "refused Refused: acme/a#3 was already answered in this wake (routed, or left as it is). Nothing was written." \
+  "$(answer "$DL" route_escalation "$ROUTE")"
 
 A="$(answer "$D" write_plan "$PLAN")"
 t "server: a good plan is queued" ok "${A%% *}"
@@ -105,7 +114,10 @@ t "server: ...the week's digest still taken" ok "$(answer "$D" write_plan "$(wit
 t "server: an act is queued with its class" "ok planner-act priority" \
   "$(answer "$D" set_priority "$PRIO" | cut -d' ' -f1) $(cat "$D"/outbox/new/* | jq -r 'select(.type == "planner-act") | "\(.type) \(.class)"')"
 t "server: a route is queued" ok "$(answer "$D" route_escalation "$ROUTE" | cut -d' ' -f1)"
-t "server: ...once a wake" refused "$(answer "$D" route_escalation "$ROUTE" | cut -d' ' -f1)"
+t "server: ...once a wake" "refused Refused: acme/a#3 was already answered in this wake (routed, or left as it is). Nothing was written." \
+  "$(answer "$D" route_escalation "$ROUTE")"
+t "server: ...nor left as it is after" "refused Refused: acme/a#3 was already answered in this wake (routed, or left as it is). Nothing was written." \
+  "$(answer "$D" record_decision '{"question":"q","options":["a","b"],"choice":"a","why":"w","escalation":"acme/a#3"}')"
 t "server: an answer is queued" ok "$(answer "$D" answer_request '{"request":1,"body":"auth lands first"}' | cut -d' ' -f1)"
 t "server: ...once a wake" refused "$(answer "$D" answer_request '{"request":1,"body":"again"}' | cut -d' ' -f1)"
 t "server: five messages in all" 5 "$(outbox_n "$D")"
@@ -406,6 +418,53 @@ t "host: ...and the next tick wakes it again" 1 "$(grep -c '^  planner service: 
 accept_staged
 t "host: the sentinel's restart takes the same verb" 0 "$(bash "$CLI" sentinel service restart 2>&1 | grep -c 'unknown argument')"
 
+# `service restart` with a wake in flight: the wake is stopped in its box and
+# settled, and while the floor may still be taking its answers the ledger is
+# kept: the next tick settles that wake first and stages only what it left.
+items "$(item request:3 R-3 request)" "$(item request:4 R-4 request)"
+reset
+SU_HOLD=1 capture tick
+t "host: a held wake is in flight" "1 present" \
+  "$(grep -c '^  planner service: staged R-3 R-4 and woke it' <<<"$OUT") $([ -f "$SVC/wake.run" ] && echo present || echo absent)"
+accepted request:3
+printf '2 %s\n' "$(date +%s)" >"$SVC/wake.failures"
+reset
+CREW_SVC_SETTLE_GRACE_S=60 capture planner service restart
+t "host: restart stops the wake in flight" "0 1 1" \
+  "$RC $(grep -c '^planner service: stopping its wake in crew-host (crew-svc@planner.service)$' <<<"$OUT") $(grep -c ' systemctl stop crew-svc@planner.service$' "$STATE/exec.log")"
+t "host: ...in its box's systemd" planner "$(cat "$STATE/box.crew-host/stops" 2>/dev/null)"
+t "host: ...and settles it" "143 absent" "$(cat "$SVC/last-wake.rc" 2>/dev/null) $([ -f "$SVC/wake.run" ] && echo present || echo absent)"
+t "host: ...its failed wakes cleared" absent "$([ -f "$SVC/wake.failures" ] && echo present || echo absent)"
+t "host: ...its ledger kept while the floor may take its answers" "1 request:3 R-3 R-4" \
+  "$(grep -c 'its ledger is kept until the floor has taken its answers (60s)' <<<"$OUT") $(paste -sd' ' "$SVC/handed") $(jq -r '[.items[].label] | join(" ")' "$SVC/planner-staged.json")"
+reset
+CREW_SVC_SETTLE_GRACE_S=60 capture tick
+t "host: ...the next tick settles that wake first, staging nothing" "1 0" \
+  "$(grep -c 'the floor may still be taking its answers' <<<"$OUT") $(grep -c 'stage planner' "$STATE/exec.log" 2>/dev/null || echo 0)"
+reset
+capture tick
+wait_asleep
+t "host: ...then stages only what it left unanswered" request:4 "$(stdin_of planner.json | jq -r '[.items[].key] | join(" ")')"
+accept_staged
+
+# restart while the host maintenance lock is held (a tick): it dies, and
+# clears nothing.
+printf '1 %s\n' "$(date +%s)" >"$SVC/wake.failures"
+exec {held}>>"$CREW_HOST_STATE_DIR/.host-maintenance.lock"
+flock "$held"
+CREW_SVC_INIT_LOCK_WAIT_S=1 capture planner service restart
+exec {held}>&-
+t "host: restart with the maintenance lock held dies, clearing nothing" "1 1 0 present" \
+  "$([ "$RC" -ne 0 ] && echo 1 || echo 0) $(grep -c 'the host maintenance lock is held (a tick or another job) — nothing restarted' <<<"$OUT") $(grep -c '^planner service: restarted' <<<"$OUT") $([ -f "$SVC/wake.failures" ] && echo present || echo absent)"
+
+# restart with the switch off: said, and nothing cleared.
+sed -i '/^PLANNER_SERVICE_BOX=/d' "$FLEETS/planner/fleet.conf"
+capture planner service restart
+t "host: restart with the switch off does nothing" "0 1 present" \
+  "$RC $(grep -c '^planner service: off — nothing to restart (crew planner init --service turns it on)$' <<<"$OUT") $([ -f "$SVC/wake.failures" ] && echo present || echo absent)"
+printf 'PLANNER_SERVICE_BOX=crew-host\n' >>"$FLEETS/planner/fleet.conf"
+rm -f "$SVC/wake.failures"
+
 # The operator's side: requests and autonomy, in the planner's store.
 STORE="$FLEETS/planner/store/fleet.sqlite"
 CREW_PLANS_PY="" capture planner request "plan the auth work across a and b"
@@ -424,8 +483,8 @@ CREW_PLANS_PY="" capture planner autonomy comment always
 t "cli: a level out of the vocabulary" 2 "$RC"
 CREW_PLANS_PY="" capture sentinel request "x"
 t "cli: request is the planner's alone" 2 "$RC"
-CREW_PLANS_PY="" capture queue approve planner 12
-t "cli: queue approve of a ref that is no proposal" 1 "$RC"
+CREW_PLANS_PY="" capture queue approve planner P-12
+t "cli: queue approve of a proposal the store does not hold" "1 1" "$RC $(grep -c 'no P-12' <<<"$OUT")"
 CREW_PLANS_PY="" capture planner
 t "cli: crew planner says its records are the store's" 1 "$(grep -c 'its records are in the host store, not o/plan' <<<"$OUT")"
 t "cli: ...and its autonomy" 1 "$(grep -c 'comment=direct' <<<"$OUT")"

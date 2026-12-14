@@ -24,9 +24,11 @@
 #   starts                           each run started: "<role> User=<user>
 #                                    <ExecStart as systemd would run it>", read
 #                                    from the installed template and wake.conf
-# and answers `systemctl start --no-block|show|cat`, `journalctl` and the
+# and answers `systemctl start --no-block|stop|show|cat`, `journalctl` and the
 # helper's `unit` and `result` from it, as systemd does:
 #   - a start while a run is in flight joins it (nothing new runs);
+#   - a stop ends a run in flight (queued or running) by SIGTERM, as
+#     Result=signal (each stop is kept in `stops`, by role);
 #   - a start job queued is `Job=` with ActiveState still inactive (the first
 #     `show` after a start with SU_QUEUED), then the run is activating (with
 #     its job) until it ends;
@@ -160,6 +162,13 @@ su_exec() {
           printf '%s %s %s %s %s\n' "$ph" "${SU_RESULT:-success}" "$ending" "$inv" "$([ -z "${SU_HOLD:-}" ] || echo hold)" >"$d/run.$role"
           [ "$ph" != "done" ] || printf '%s %s %s\n' "${SU_RESULT:-success}" "$ending" "$inv" >"$d/ended.$role"
           printf '%s %s\n' "$role" "$(su_execstart "$d" "$role")" >>"$d/starts"
+          return 0 ;;
+        stop)
+          echo "$role" >>"$d/stops"
+          if read -r ph res code st inv hold 2>/dev/null <"$d/run.$role" && [ "$ph" != "done" ]; then
+            printf 'done signal killed TERM %s\n' "$inv" >"$d/run.$role"
+            printf 'signal killed TERM %s\n' "$inv" >"$d/ended.$role"
+          fi
           return 0 ;;
         show)
           [ -z "${SU_SHOW_FAIL:-}" ] || return 1

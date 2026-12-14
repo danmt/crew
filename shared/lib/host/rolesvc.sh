@@ -708,14 +708,20 @@ svc_failures() {
   fi
 }
 
-# svc_clear_failures ROLE SD — a person's word: the count, the give-up, the
-# last wake's digest and the ledger gone. Under service/.failures.lock, as every write of them is: a retry
-# landing while a tick decides is never undone by that tick.
+# svc_clear_failures ROLE SD [keep-ledger] — a person's word: the count, the
+# give-up, the last wake's digest and the ledger gone. Under
+# service/.failures.lock, as every write of them is: a retry landing while a
+# tick decides is never undone by that tick. With keep-ledger (a restart
+# whose last wake ended within SVC_SETTLE_GRACE_S) the ledger stays: the
+# floor may still be taking that wake's answers, and an item it answers is
+# never staged again for one it already answered.
 # Fails (1), said on stderr naming the lock, when the lock cannot be taken.
 svc_clear_failures() {
   # The ledger too: a person asked for a fresh start, so every open item is
   # staged again.
-  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/timed-out" "$2/oom-killed" "$2/interrupted" "$2/blocked" "$2/no-unit" "$2/woken.digest" "$2/handed" "$2/handing"; } 9>>"$2/.failures.lock" 2>/dev/null; then
+  local -a ledger=("$2/handed" "$2/handing")
+  [ "${3:-}" != keep-ledger ] || ledger=()
+  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/timed-out" "$2/oom-killed" "$2/interrupted" "$2/blocked" "$2/no-unit" "$2/woken.digest" ${ledger[@]+"${ledger[@]}"}; } 9>>"$2/.failures.lock" 2>/dev/null; then
     echo "$1 service: could not take $2/.failures.lock (not writable, or held over 30s) — the failed wakes are NOT cleared; run it again" >&2
     return 1
   fi
@@ -1340,11 +1346,15 @@ svc_retry() {
 
 # svc_restart ROLE DIR — `crew <role> service restart`: a wake in flight is
 # stopped (its unit, in the box it runs in) and settled, then its failed
-# wakes, a give-up and its ledger are cleared, as `retry` clears them: the
-# next tick stages every open item afresh and wakes it. Under the host
-# maintenance lock, so no tick starts a wake meanwhile.
+# wakes and a give-up are cleared, as `retry` clears them, and its ledger:
+# the next tick stages every open item afresh and wakes it. But when the last
+# wake ended (or was just stopped) within SVC_SETTLE_GRACE_S, its answers may
+# still be on their way to the floor: the ledger is kept, so the tick settles
+# that wake first (THE LEDGER) and stages only what it left unanswered —
+# never a second plan for one already written. Under the host maintenance
+# lock, so no tick starts a wake meanwhile. The switch off, nothing is done.
 svc_restart() {
-  local role="$1" dir="$2" sd wbox unit _r lk
+  local role="$1" dir="$2" sd wbox unit _r lk keep="" age
   svc_role "$role" || die "the $role does not run as a service"
   [ -n "$(svc_box "$role" "$dir")" ] || { echo "$role service: off — nothing to restart (crew $role init --service turns it on)"; return 0; }
   sd="$(svc_state_dir "$dir")" || die "cannot write $dir/service"
@@ -1358,9 +1368,17 @@ svc_restart() {
     fi
     svc_settle "$role" "$sd" >/dev/null || true
   fi
-  svc_clear_failures "$role" "$sd" || { exec {lk}>&-; return 1; }
+  if [ "$SVC_LEDGER" = 1 ] && [ -f "$sd/handing" ] && [ -f "$sd/last-wake.rc" ]; then
+    age=$(( $(date +%s) - $(stat -c %Y "$sd/last-wake.rc" 2>/dev/null || echo 0) ))
+    [ "$age" -ge "$SVC_SETTLE_GRACE_S" ] || keep="keep-ledger"
+  fi
+  svc_clear_failures "$role" "$sd" $keep || { exec {lk}>&-; return 1; }
   exec {lk}>&-
-  echo "$role service: restarted — its failed wakes and its ledger are cleared; the next tick stages what waits afresh and wakes it"
+  if [ -n "$keep" ]; then
+    echo "$role service: restarted — its failed wakes are cleared; its last wake ended ${age}s ago, so its ledger is kept until the floor has taken its answers (${SVC_SETTLE_GRACE_S}s): the next tick after that stages what it left unanswered and wakes it"
+  else
+    echo "$role service: restarted — its failed wakes and its ledger are cleared; the next tick stages what waits afresh and wakes it"
+  fi
 }
 
 # svc_off ROLE DIR — `crew <role> service off`: the switch unset.
