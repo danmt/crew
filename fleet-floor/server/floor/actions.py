@@ -206,12 +206,21 @@ slog="$DUTY_DIR/logs/$(date -u '+%Y%m%dT%H%M%SZ')-operator-floor-$tok.log"
 # tick's own line even though the operator session runs outside the duty flock.
 printf '%s SESSION START kind=operator key=floor timeout=%ss log=%s\n' "$ts" "$operator_timeout" "$slog" >>"$DUTY_DIR/duty.log"
 # The session is a human conversation (#1061): while it runs it holds
-# .operator-session.<tok> with its pid, which the host's busy probe reads
-# (drain_probe), so the idle stop never takes the box down under it; when it
-# ends, the idle count restarts, so the box stays up a full dwell for a reply.
+# .operator-session.<tok>, which the host's busy probe reads (drain_probe,
+# wake.sh wake_operator_probe_sh), so the idle stop never takes the box down
+# under it. The marker names this very process — its pid, the boot, the pid's
+# start time (field 22 of /proc/<pid>/stat), so a reused pid never reads as it
+# — when it started and a deadline (its timeout and ten minutes): a marker a
+# killed session left behind is stale, never a box held up for good. When it
+# ends, the idle count restarts under the duty's lock (a duty tick reading the
+# count meanwhile cannot write it back), so the box stays up a full dwell for
+# a reply.
 nohup setsid bash -c '
   DUTY_DIR="'"$DUTY_DIR"'"; slog="'"$slog"'"; conf="'"$conf"'"; operator_timeout="'"$operator_timeout"'"
-  mark="$DUTY_DIR/.operator-session.'"$tok"'"; printf "%s\n" "$$" >"$mark"
+  mark="$DUTY_DIR/.operator-session.'"$tok"'"; now_s="$(date +%s)"
+  boot_id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"; [ -n "$boot_id" ] || boot_id=-
+  pid_start="$(sed "s/.*) //" "/proc/$$/stat" 2>/dev/null | cut -d" " -f20)"; [ -n "$pid_start" ] || pid_start=-
+  printf "%s %s %s %s %s\n" "$$" "$boot_id" "$pid_start" "$now_s" "$((now_s + operator_timeout + 600))" >"$mark"
   start=$SECONDS; rc=0; session_stamp="${slog##*/}"
   source "$conf"; rm -f "$conf"
   export PATH="${BOT_PATH_PREPEND:-$HOME/.local/bin}:$PATH"
@@ -245,7 +254,8 @@ nohup setsid bash -c '
   reply_tail="$(awk '\''NF { line=$0 } END { printf "%s", substr(line, 1, 200) }'\'' "$slog" 2>/dev/null | base64 | tr -d '\''\n'\'')"
   log_bytes="$(stat -c %s -- "$slog" 2>/dev/null)" || log_bytes=unknown
   case "$log_bytes" in ""|*[!0-9]*) log_bytes=unknown;; esac
-  printf "0\n" >"$DUTY_DIR/.idle-ticks"; rm -f "$mark"
+  exec 9>>"$DUTY_DIR/.duty.lock"; command -v flock >/dev/null 2>&1 && flock -w 300 9
+  printf "0\n" >"$DUTY_DIR/.idle-ticks"; exec 9>&-; rm -f "$mark"
   printf "%s SESSION END kind=operator key=floor rc=%s dur=%ss outcome=%s acted=%s reply_tail=%s log=%s left=%s\n" \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$rc" "$dur" "$v" "$acted" "$reply_tail" "$log_bytes" "$left" >>"$DUTY_DIR/duty.log"
 ' _ "$prompt" </dev/null >/dev/null 2>&1 &

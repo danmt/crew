@@ -410,7 +410,10 @@ t "message: evidence fields follow reply_tail in order" 'reply_tail log left' "$
 # A human conversation (#1061): the session holds its marker with a pid while
 # it runs (the host's busy probe reads it), drops it when it ends, and the
 # idle count restarts so the box stays up a full dwell for the reply.
-t "message: the running session holds its marker with a pid" 1 "$(grep -cxE '[0-9]+' "$BS_TMP/message.mark" 2>/dev/null)"
+# The marker names that very process (a reused pid never reads as it): its
+# pid, the boot, the pid's start time, when it started and its deadline.
+t "message: the running session holds its marker: pid, boot, start, started, deadline" 1 "$(grep -cxE '[0-9]+ [0-9a-f-]+ [0-9]+ [0-9]+ [0-9]+' "$BS_TMP/message.mark" 2>/dev/null)"
+t "message: the marker's deadline is its timeout and ten minutes on" 1 "$(awk '{ print ($5 - $4) }' "$BS_TMP/message.mark" 2>/dev/null | grep -cx 2400)"
 t "message: the marker is gone once the session ends" 0 "$(find "$BS_M/duty" -name '.operator-session.*' | wc -l | tr -d ' ')"
 t "message: the idle count restarts when it ends" 0 "$(cat "$BS_M/duty/.idle-ticks")"
 
