@@ -22,7 +22,8 @@
 # but never create, rename or replace an entry, and root never writes through
 # a path the role could have redirected:
 #   agent, credential, and the role's input (service_input: the
-#   mechanic's diagnoses.json, the sentinel's findings.json)
+#   mechanic's diagnoses.json, the sentinel's findings.json, the planner's
+#   planner.json)
 #               root's, 0640: what the engine staged — the agent profile, the
 #               agent's own login, the role's input
 #   outbox/     root's, 0750; its tmp/ new/ cur/ are the role's — the bus
@@ -38,12 +39,13 @@
 CREW_SERVICES_DIR="${CREW_SERVICES_DIR:-/var/lib/crew-services}"
 # The roles that run as services, and the server each is given (D1). A role
 # not listed here has no MCP server yet and cannot be woken as a service.
-SERVICE_ROLES="mechanic sentinel"
+SERVICE_ROLES="mechanic sentinel planner"
 
 service_server() { # ROLE — the MCP server's name and script, or refused
   case "$1" in
     mechanic) printf '%s\n' "crew-mechanic crew-mcp-mechanic.py" ;;
     sentinel) printf '%s\n' "crew-sentinel crew-mcp-sentinel.py" ;;
+    planner) printf '%s\n' "crew-planner crew-mcp-planner.py" ;;
     *) return 1 ;;
   esac
 }
@@ -52,6 +54,7 @@ service_input() { # ROLE — the one file the engine stages as the role's input
   case "$1" in
     mechanic) printf '%s\n' diagnoses.json ;;
     sentinel) printf '%s\n' findings.json ;;
+    planner) printf '%s\n' planner.json ;;
     *) return 1 ;;
   esac
 }

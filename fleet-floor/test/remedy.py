@@ -259,7 +259,7 @@ try:
       (services.mark_handed("mechanic", "a 1"), open(os.path.join(lsd, "handed")).read()))
     t("mark-handed-refuses-a-line-break-or-an-unknown-role", [False, False, False],
       [services.mark_handed("mechanic", "x\ny"), services.mark_handed("mechanic", ""),
-       services.mark_handed("planner", "c 3")])
+       services.mark_handed("triage", "c 3")])
     t("mark-handed-leaves-no-temp-file", ["handed"],
       sorted(f for f in os.listdir(lsd) if f.startswith("handed")))
     import fcntl

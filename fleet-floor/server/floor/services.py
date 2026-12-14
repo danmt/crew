@@ -26,7 +26,8 @@ names the box its service runs in:
     MECHANIC_SERVICE_BOX=crew-host
 
 and the sentinel's, SENTINEL_SERVICE_BOX (#994: the sentinel as a service;
-its bus type is `diagnosis`, floor/diagnosis.py).
+its bus type is `diagnosis`, floor/diagnosis.py), and the planner's,
+PLANNER_SERVICE_BOX (#1042: its `planner-*` types, floor/plans.py).
 
 Unset (the default), no service is collected and nothing here runs: the
 mechanic box works as before. `crew mechanic init --service` sets it (#994
@@ -52,8 +53,8 @@ from floor.roster import CONFIG_DIR
 # The host chairs are host-wide: their fleet is "host" (crew-svc-mechanic-host,
 # crew-svc-sentinel-host). Each one's switch lives in its own chair fleet's
 # fleet.conf, so that fleet's floor alone collects it.
-ROLES = {"mechanic": "host", "sentinel": "host"}
-SWITCH = {"mechanic": "MECHANIC_SERVICE_BOX", "sentinel": "SENTINEL_SERVICE_BOX"}
+ROLES = {"mechanic": "host", "sentinel": "host", "planner": "host"}
+SWITCH = {"mechanic": "MECHANIC_SERVICE_BOX", "sentinel": "SENTINEL_SERVICE_BOX", "planner": "PLANNER_SERVICE_BOX"}
 SERVICES_DIR = "/var/lib/crew-services"
 # The tree of crew's files in a service's box: root's, never the role's to change.
 SERVICE_TREE = "/opt/crew"

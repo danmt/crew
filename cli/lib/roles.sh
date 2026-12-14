@@ -34,12 +34,39 @@ chair_cmd() {
       case "$chair" in
         planner)
           [ ! -f "$dir/fleet.roster" ] || echo "  reads beside it: $(CONFIG_DIR="$dir" planner_watch_repos | paste -sd' ' -)"
-          echo "  autonomy: $(policy_value PLANNER_AUTONOMY) · daily plan at $(policy_value PLANNER_PLAN_HOUR):00 · trusted minters: $(policy_value TRUSTED_MINTERS)" ;;
+          if [ -f "$dir/fleet.roster" ] && [ -n "$(svc_box planner "$dir")" ]; then
+            # The service (#1042): its records are the store's, not its repository's.
+            echo "  daily plan at $(policy_value PLANNER_PLAN_HOUR):00 · its records are in the host store, not $(fleet_repo_of "$dir")"
+            plans_py show --store "$(plannersvc_store)" 2>/dev/null | sed 's/^/  /'
+          else
+            echo "  autonomy: $(policy_value PLANNER_AUTONOMY) · daily plan at $(policy_value PLANNER_PLAN_HOUR):00 · trusted minters: $(policy_value TRUSTED_MINTERS)"
+          fi
+          [ ! -f "$dir/fleet.roster" ] || svc_status planner "$dir" | sed 's/^/  /' ;;
         sentinel) sentinel_py list --state "$HOST_STATE_DIR"; [ ! -f "$dir/fleet.roster" ] || svc_status sentinel "$dir" | sed 's/^/  /' ;;
         mechanic) echo "  autonomy: $(policy_value MECHANIC_AUTONOMY)"; [ ! -f "$dir/fleet.roster" ] || svc_status mechanic "$dir" | sed 's/^/  /' ;;
       esac
       return 0 ;;
     init) shift ;;
+    request|autonomy)
+      # The planner's records (#1042): an operator's request to it, and the
+      # level of each class of its acts. In the planner fleet's store.
+      [ "$chair" = planner ] || usage_error "unknown argument '$sub' (usage: $(synopsis_of "$chair"))"
+      [ -f "$dir/fleet.roster" ] || die "the planner: none on this host — crew planner init makes it"
+      command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew planner $sub'"
+      local actor="${CREW_ACTOR:-${SUDO_USER:-${USER:-cli}}}"
+      if [ "$sub" = request ]; then
+        { [ "$#" -eq 2 ] && [ -n "$2" ]; } || usage_error "usage: crew planner request <text>"
+        plans_py request --store "$(plannersvc_store)" --by "$actor" --text "$2"
+        return
+      fi
+      case "$#" in
+        1) plans_py autonomy --store "$(plannersvc_store)" ;;
+        2) [ "$2" = --json ] || usage_error "usage: crew planner autonomy [--json | <class> propose|direct]"
+           plans_py autonomy --store "$(plannersvc_store)" --json ;;
+        3) plans_py autonomy --store "$(plannersvc_store)" --set "$2=$3" --by "$actor" ;;
+        *) usage_error "usage: crew planner autonomy [--json | <class> propose|direct]" ;;
+      esac
+      return ;;
     service|retire)
       svc_is_role "$chair" || usage_error "unknown argument '$sub' (usage: $(synopsis_of "$chair"))"
       [ -f "$dir/fleet.roster" ] || die "the $chair: none on this host — crew $chair init makes it"
@@ -47,6 +74,7 @@ chair_cmd() {
         service::) svc_status "$chair" "$dir" ;;
         service:off:) svc_off "$chair" "$dir" ;;
         service:retry:) svc_retry "$chair" "$dir" ;;
+        service:restart:) svc_restart "$chair" "$dir" ;;
         retire::)
           # Drained as the chair fleet's own member: its store, its door.
           if [ "$(cd "$CONFIG_DIR" 2>/dev/null && pwd -P)" != "$(cd "$dir" && pwd -P)" ]; then
@@ -88,7 +116,11 @@ chair_cmd() {
   fi
   fleet_repo_write "$dir" "$repo" "the $chair's own repository (#934): its records, by label"
   echo "$chair: its home is $repo"
-  if [ "$chair" = planner ]; then
+  if [ "$chair" = planner ] && [ "$service" -eq 1 ]; then
+    # The planner as a service (#1042) keeps no repository and files nothing
+    # as a login of its own: the engine acts as its App.
+    echo "planner: as a service, its plans, proposals and decisions are kept in the host store; nothing is written to $repo"
+  elif [ "$chair" = planner ]; then
     echo "planner: it reads every project fleet's repositories beside it"
     if [ -n "$login" ]; then
       local cur
@@ -137,7 +169,7 @@ cmd_mechanic() { chair_cmd mechanic "$@"; }
 # functions as the floor's buttons.
 cmd_queue() {
   command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew queue'"
-  case "${1:-}" in ''|--json|reject|answer) ;; *) usage_error "usage: crew $(synopsis_of queue)" ;; esac
+  case "${1:-}" in ''|--json|approve|reject|answer) ;; *) usage_error "usage: crew $(synopsis_of queue)" ;; esac
   CREW_CONFIG_DIR="$CONFIG_DIR" CREW_ACTOR="cli:${USER:-?}" CREW_QUEUE_FLEET="$FLEET_ID" python3 -c '
 import sys
 sys.path.insert(0, sys.argv[1])

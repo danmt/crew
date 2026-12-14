@@ -91,6 +91,11 @@ SCHEMA (version 1):
         trigger. Written by floor/bus.py, the outbox bus's collector.
   bus_replies(box, name, body, created_at, delivered_at, PRIMARY KEY(box, name))
       — replies owed to a member's inbox, and whether they arrived.
+  plans, plan_items, proposals, decisions, planner_requests, planner_autonomy
+      — the planner's records (#1042, v3), in the planner chair fleet's
+        store: projections of its events (`planner-*`), each written in the
+        same transaction as the event that changes it (floor/plans.py). A
+        weekly plan is the digest. Nothing else writes them.
   rates(vendor, model, in_rate, out_rate, cache_write_rate, cache_read_rate,
         PRIMARY KEY(vendor, model))  — rendered from model-prices.conf
   VIEW session_costs(session_rowid, box, ts_end, kind, key, pool, model,
@@ -148,7 +153,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # --------------------------------------------------------------------------
 # where
@@ -278,6 +283,39 @@ CREATE TABLE IF NOT EXISTS bus_replies (
   box TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL,
   created_at TEXT NOT NULL, delivered_at TEXT,
   PRIMARY KEY(box, name));
+-- The planner's records (#1042): projections of the planner's events in the
+-- event log above, each row written in the same transaction as the event that
+-- changes it (floor/plans.py, their one writer). The log stays the truth: who
+-- proposed, approved or dismissed what, and when, is a query over `events`.
+CREATE TABLE IF NOT EXISTS plans (
+  id TEXT NOT NULL, version INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('daily','weekly')), period TEXT NOT NULL,
+  summary TEXT, body TEXT, spend_json TEXT, wake TEXT, msg_id TEXT,
+  created_at TEXT NOT NULL, superseded_at TEXT,
+  PRIMARY KEY(id, version));
+CREATE TABLE IF NOT EXISTS plan_items (
+  plan_id TEXT NOT NULL, version INTEGER NOT NULL, key TEXT NOT NULL, title TEXT,
+  repos_json TEXT, fleets_json TEXT, refs_json TEXT,
+  status TEXT CHECK(status IN ('active','blocked','done','parked')),
+  blocked_by_json TEXT, ord INTEGER,
+  PRIMARY KEY(plan_id, version, key));
+CREATE TABLE IF NOT EXISTS proposals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, class TEXT NOT NULL, change_json TEXT NOT NULL,
+  target TEXT, summary TEXT, why TEXT, read_json TEXT,
+  state TEXT NOT NULL CHECK(state IN ('proposed','approved','applied','failed','dismissed')),
+  level TEXT, proposed_by TEXT, proposed_at TEXT, wake TEXT, msg_id TEXT UNIQUE,
+  acted_by TEXT, acted_at TEXT, reason TEXT, applied_ref TEXT);
+CREATE TABLE IF NOT EXISTS decisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, by TEXT, question TEXT,
+  options_json TEXT, choice TEXT, why TEXT, refs_json TEXT, wake TEXT, msg_id TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS planner_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, by TEXT, text TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('open','answered','closed')),
+  answer TEXT, answered_at TEXT, answer_msg TEXT);
+CREATE TABLE IF NOT EXISTS planner_autonomy (
+  class TEXT PRIMARY KEY, level TEXT NOT NULL CHECK(level IN ('propose','direct')),
+  set_by TEXT, set_at TEXT);
+CREATE INDEX IF NOT EXISTS proposals_by_state ON proposals(state, id);
 CREATE INDEX IF NOT EXISTS sessions_by_end ON sessions(ts_end);
 CREATE INDEX IF NOT EXISTS duty_log_by_box ON duty_log(box, n);
 CREATE INDEX IF NOT EXISTS pulls_by_box ON pulls(box, at);
@@ -322,6 +360,10 @@ def _migrate(conn, have):
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(ledger)").fetchall()]
         if "rest" not in cols:
             conn.execute("ALTER TABLE ledger ADD COLUMN rest TEXT")
+    # v3 (#1042): the planner's tables. They are new, so the schema script
+    # (CREATE TABLE IF NOT EXISTS, run before this) has made them already:
+    # the step is the version stamp alone. A crew that reads up to v2 then
+    # refuses the store rather than guess at it.
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                  (str(SCHEMA_VERSION),))
 

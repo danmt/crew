@@ -62,6 +62,12 @@ _planner_plan_due() {
 
 duty_planner() {
   local home repos=() r dir items fresh prompt ledger="$DUTY_DIR/.seen-planner"
+  # The planner as a service (#1042): while the host's switch names a service
+  # box (staged into this box's conf/fleet.conf), the service plans and this
+  # box stands down — one planner, not two.
+  if [ -n "${PLANNER_SERVICE_BOX:-}" ]; then
+    log "planner: the planner runs as a service in $PLANNER_SERVICE_BOX — this box stands down (no session)"; return 0
+  fi
   while IFS= read -r r; do [ -n "$r" ] && repos+=("$r"); done < <(read_repo_list "$REPOS_FILE")
   # Every project fleet's repositories, staged by the host beside its own.
   while IFS= read -r r; do

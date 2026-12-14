@@ -781,7 +781,9 @@ capture mechanic init --service --box mech-1
 t ownbox-refused 1 "$(grep -c "mech-1 is the mechanic's own box" <<<"$OUT")"
 capture mechanic init --service --box Bad_Box
 t badbox-refused 2 "$RC"
-capture planner init --service
+# A chair the host's services leave out takes no --service.
+echo 'SVC_ROLES="mechanic sentinel"' >"$TMP/unlisted-role.sh"
+CREW_SVC_FIXTURE="$TMP/unlisted-role.sh" capture planner init --service
 t service-is-the-mechanics-only 2 "$RC"
 cp "$FLEETS/mechanic/fleet.roster" "$TMP/roster.bak"
 sed -i 's/^mech-1 claude /mech-1 codex /' "$FLEETS/mechanic/fleet.roster"
@@ -914,7 +916,7 @@ if unshare -r -m true 2>/dev/null && [ -d /etc/systemd/system ] && [ -e /usr/bin
     stat -c "rundir=%a %U" /run/crew-svc
     "$H" unit mechanic host 40% 2G 200 1800 --autonomy propose >/dev/null
     "$H" result mechanic | sed "s/^/res2 /"
-    "$H" ended planner 2>/dev/null; echo "notarole=$?"
+    "$H" ended triage 2>/dev/null; echo "notarole=$?"
     "$H" frobnicate 2>/dev/null; echo "nostep=$?"
     "$H" unit mechanic host 2>/dev/null; echo "fewargs=$?"
     "$H" unit mechanic host "50%;x" 60% 100 1800 2>/dev/null; echo "badmem=$?"
@@ -946,9 +948,10 @@ fi
 
 # ── the layer with a second role (#994): a fixture beside the mechanic ──────
 # rolesvc.sh is role-agnostic; the mechanic alone would leave its generic
-# parts untested. A fixture role, planner (a chair with no service of its
-# own), plugs in through CREW_SVC_FIXTURE: a descriptor with a ledger and a
-# cap of 2, and hooks reading asks.json. It runs first in SVC_ROLES.
+# parts untested. A fixture role in the planner's chair plugs in through
+# CREW_SVC_FIXTURE, over the planner's own service (#1042, plannersvc.sh): a
+# descriptor with a ledger and a cap of 2, and hooks reading asks.json. It
+# runs first in SVC_ROLES.
 FIX="$TMP/fixture-role.sh"
 cat >"$FIX" <<'EOF'
 SVC_ROLES="planner mechanic"
@@ -958,7 +961,10 @@ plannersvc_unreadable() { echo "the asks could not be read"; }
 plannersvc_none() { echo "no ask waits"; }
 plannersvc_staged() { jq -c --arg home "$1" --argjson boxes "$2" '{home: $home, boxes: $boxes, asks: .}'; }
 plannersvc_wake_extra() { SVC_WAKE_EXTRA=(--fixture); SVC_WAKE_NOTE="fixture"; }
+plannersvc_blocked() { return 1; }
 EOF
+# A host whose services leave the planner out: its chair takes no `service`.
+UNLISTED="$TMP/unlisted-role.sh"
 PSVC="$FLEETS/planner/service"
 asks() { local a o=""; for a in "$@"; do o="$o${o:+,}{\"key\":\"$a\",\"label\":\"$a\"}"; done; printf '[%s]\n' "$o" >"$STATE/asks.json"; }
 # The floor's half: the engine accepted the answer to KEY.
@@ -980,7 +986,7 @@ t layer-fixture-the-planner-chair 0 "$RC"
 printf '%s' "$SECRET" | bash "$CLI" --fleet planner creds add agent planlogin claude >/dev/null 2>&1
 bash "$CLI" --fleet planner creds assign plan-1 agent:planlogin >/dev/null 2>&1
 # chair_cmd's gating: `service` only for a listed role.
-capture planner service
+CREW_SVC_FIXTURE="$UNLISTED" capture planner service
 t layer-service-is-refused-for-an-unlisted-role 2 "$RC"
 fx planner service
 t layer-service-answers-for-a-listed-role "0 1" "$RC $(grep -c '^planner service: off — the planner box answers asks' <<<"$OUT")"

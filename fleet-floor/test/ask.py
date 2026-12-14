@@ -376,8 +376,8 @@ os.environ["CREW_QUEUE_FLEET"] = ""
 t("...without a fleet it does", 0, queue.main(["answer", "m1:q9", "--option", "a"]))
 
 # Needs you survives a store it cannot read (a store newer than this crew).
-saved = (queue.host_planner.snapshot, queue._chair_home, queue._state_dir, queue._cli_json, ask.needs_items)
-queue.host_planner.snapshot = lambda *a, **k: {}
+saved = (queue.plans.needs_items, queue._chair_home, queue._state_dir, queue._cli_json, ask.needs_items)
+queue.plans.needs_items = lambda *a, **k: []
 queue._chair_home = lambda c: None
 queue._state_dir = lambda: ""
 queue._cli_json = lambda a: None
@@ -395,20 +395,20 @@ try:
 except SystemExit:
     t("a store newer than this crew is an error line, never a dead Needs you", True, False)
 ask.needs_items = saved[4]
-queue.host_planner.snapshot, queue._chair_home, queue._state_dir, queue._cli_json = saved[:4]
+queue.plans.needs_items, queue._chair_home, queue._state_dir, queue._cli_json = saved[:4]
 
 # crew queue's text shows an ask's option ids, the recommended one marked.
 import contextlib  # noqa: E402
 import io  # noqa: E402
 post("m1", "q8")
-queue.host_planner.snapshot = lambda *a, **k: {}
+queue.plans.needs_items = lambda *a, **k: []
 queue._chair_home = lambda c: None
 queue._state_dir = lambda: ""
 queue._cli_json = lambda a: None
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     queue.main([])
-queue.host_planner.snapshot, queue._chair_home, queue._state_dir, queue._cli_json = saved[:4]
+queue.plans.needs_items, queue._chair_home, queue._state_dir, queue._cli_json = saved[:4]
 t("crew queue lists an ask's options, the recommended one marked", True,
   "options: a (recommended), b" in buf.getvalue())
 ask.answer("m1:q8", "dan", option="a")

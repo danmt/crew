@@ -1,0 +1,1448 @@
+"""The planner's records in the host store, and the engine's half of the
+planner service (#1042).
+
+THE RECORDS. The planner keeps no repository (the operator's ruling, #1042):
+its plans, the digest, its proposals, the decisions it records, the operator's
+requests to it and the per-class autonomy all live in the planner chair
+fleet's store (`<fleets>/planner/store/fleet.sqlite`, store.py schema v3). The
+event log is the truth; the tables (plans, plan_items, proposals, decisions,
+planner_requests, planner_autonomy) are its projections, each row written in
+the same transaction as the event that changes it, and this module is their
+only writer:
+
+    planner-outcome   the engine's answer to one of the service's messages
+                      (box: the service's stream, msg_id: the message's)
+    planner-approve   an operator approved P-<n>  (box: operator:<login>)
+    planner-dismiss   an operator dismissed P-<n> (box: operator:<login>)
+    planner-applied   the engine applied P-<n> as the App   (box: engine)
+    planner-failed    applying P-<n> failed, and why       (box: engine)
+    planner-request   an operator's request to the planner (box: operator:<login>)
+    planner-autonomy  an operator set a class's level      (box: operator:<login>)
+
+THE SERVICE. The planner runs as a role service (shared/docs/role-services.md,
+shared/lib/host/plannersvc.sh): its MCP server (shared/bin/crew-mcp-planner.py)
+writes one bus message per accepted call, and the bus takes these types from
+the planner's SERVICE stream only (bus.py `via`):
+
+    planner-plan      the daily plan, or the weekly one (the digest)
+    planner-act       one action of a class: priority (a p0-p3 label move),
+                      comment (on an issue), block (a `Blocked by` comment)
+    planner-route     its answer to a cross-repo escalation
+    planner-decision  a decision record (an act on nothing: "left as is, because")
+    planner-answer    its answer to an operator's request
+
+The engine (`handle`, on the floor's one worker) trusts none of the server's
+checks: every ref, repository, period, request and escalation must be in the
+host's own copy of THE WAKE the message names (service/staged.d/<wake>.json),
+and every repository a project fleet's, read now. Then:
+
+  - a plan is stored (a new version supersedes that period's last), with the
+    engine's own spend reading beside a weekly one (never the model's
+    numbers), and its plan:<date> or digest:<week> item marked handed;
+  - an act is ALWAYS a proposal row (P-<n>), recording its class. Its
+    class's level (planner_autonomy, read now; unreadable is `propose`,
+    every class's default) decides: `propose` makes it a Needs-you card and
+    nothing more; `direct` applies it at once as the App;
+  - a route is a proposal of the class `escalation`, which is always a
+    card: filing cross-repo children waits for the maintainer (#986), so
+    approving one only comments the planner's routing on the escalation,
+    as the App. Its escalation is marked handed;
+  - a decision is stored; an answer closes its request, marked handed.
+
+APPROVE (Needs you: queue.approve, `crew queue approve planner P-<n>`) moves a
+proposed or failed proposal to approved, as one event, then applies what was
+WRITTEN (change_json), never what the planner thinks later, as the App, and
+records applied or failed. The target is read again first: a closed issue,
+or a repository no project fleet owns now, fails, and goes back to the
+operator; it is never re-planned silently. Every App write is exactly once:
+a comment carries `<!-- crew-planner P-<n> -->` and is looked for before it
+is posted; a label move is a no-op once it holds. DISMISS (queue.reject)
+moves it to dismissed, with the operator's reason. The next wake is staged
+the recent outcomes, so the planner sees what became of what it proposed.
+
+What the planner wrote is data: Needs you carries it with `untrusted: true`,
+and the App posts it as a fenced block longer than any run of backticks in
+it, so nothing in it renders.
+
+Stdlib only, like the rest of the floor. Run as a script for the host's half
+(shared/lib/host/plannersvc.sh) and the CLI (`crew planner request`,
+`crew planner autonomy`):
+
+  plans.py items    --store P [--repo R=FLEET]... [--cross-label L] [--plan-hour H] [--now EPOCH]
+  plans.py stage    --store P --wake W [--repo R=FLEET]... [--now EPOCH]  < items
+  plans.py request  --store P --by LOGIN --text TEXT
+  plans.py autonomy --store P [--set CLASS=LEVEL --by LOGIN] [--json]
+  plans.py show     --store P
+"""
+
+import json
+import os
+import re
+import sys
+import time
+
+if __name__ == "__main__":
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from floor import store as fleet_store                      # noqa: E402
+
+# The action classes, each `propose` or `direct` (planner_autonomy), every one
+# `propose` until an operator says otherwise (#1042, ruling 4).
+CLASSES = ("priority", "comment", "block")
+LEVELS = ("propose", "direct")
+# A route is always a Needs-you card: the cross-repo filing waits for the
+# maintainer (#986). It is a proposal of this class, never a level.
+ESCALATION = "escalation"
+PROPOSAL_CLASSES = CLASSES + (ESCALATION,)
+PRIORITIES = ("p0", "p1", "p2", "p3")
+STATUSES = ("active", "blocked", "done", "parked")
+PLAN_KINDS = ("daily", "weekly")
+
+T_PLAN, T_ACT, T_ROUTE, T_DECISION, T_ANSWER = (
+    "planner-plan", "planner-act", "planner-route", "planner-decision", "planner-answer")
+TYPES = {T_PLAN: ("wake", "kind", "period", "summary", "body"),
+         T_ACT: ("wake", "class", "change", "summary", "why"),
+         T_ROUTE: ("wake", "escalation", "owner", "summary", "why"),
+         T_DECISION: ("wake", "question", "options", "choice", "why"),
+         T_ANSWER: ("wake", "request", "body")}
+ROLES = ("planner",)
+OUTCOME = "planner-outcome"
+ROLE = "planner"
+PLANNER_FLEET = "planner"
+
+REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\Z")
+REF_RE = re.compile(r"\A([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100})#([1-9][0-9]{0,9})\Z")
+KEY_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,39}\Z")
+WAKE_RE = re.compile(r"\A[0-9]{8}T[0-9]{6}Z-[0-9]{1,12}\Z")
+DATE_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+WEEK_RE = re.compile(r"\A[0-9]{4}-W[0-9]{2}\Z")
+PID_RE = re.compile(r"\AP-([1-9][0-9]{0,9})\Z")
+# The server's message id: its time to the microsecond first (crew-mcp-planner.py _post).
+ORDER_RE = re.compile(r"\A([0-9]{8}T[0-9]{6}\.[0-9]{6})\.")
+ACTION_LINE_RE = re.compile(r"^\s*crew-action\s*:", re.I | re.M)
+MARKER_RE = re.compile(r"<!--\s*crew-", re.I)
+MARKER = "<!-- crew-planner P-%d -->"
+FUTURE_S = 600
+RECOVER_S = 86400
+MAX_PAGES = 10
+
+# Bounds, the MCP server's too (a test holds them in agreement).
+SUMMARY_MAX = 300
+WHY_MAX = 300
+PLAN_BODY_MAX = 12000
+COMMENT_MAX = 4000
+ANSWER_MAX = 6000
+TITLE_MAX = 200
+READ_MAX = 10
+READ_ITEM_MAX = 200
+PLAN_ITEMS_MAX = 40
+ITEM_REFS_MAX = 20
+OPTIONS_MIN, OPTIONS_MAX = 2, 4
+OPTION_MAX = 200
+REQUEST_MAX = 2000
+REASON_MAX = 500
+
+# What the host stages (plans.py stage): its caps.
+STAGE_MAX_BYTES = 512 * 1024
+STAGE_ISSUES = 150
+STAGE_ACTIVITY = 40
+STAGE_RELEASES = 10
+STAGE_PROPOSALS = 30
+STAGE_DECISIONS = 20
+ESCALATION_BODY = 4000
+ESCALATION_COMMENTS = 10
+COMMENT_CUT = 500
+
+
+class Refused(Exception):
+    """The engine will not act; the reason is the answer. KIND is the outcome."""
+
+    def __init__(self, reason, kind="refused"):
+        Exception.__init__(self, reason)
+        self.kind = kind
+
+
+class Retry(Refused):
+    """GitHub did not answer (no status, 5xx, a rate limit)."""
+
+    def __init__(self, reason):
+        Refused.__init__(self, reason, "retry")
+
+
+def _res(outcome, reason, **kw):
+    out = {"outcome": outcome, "reason": reason, "spends": "none"}
+    out.update(kw)
+    return out
+
+
+def now_iso(now=None):
+    return fleet_store.now_iso(now)
+
+
+# --------------------------------------------------------------------------
+# where
+# --------------------------------------------------------------------------
+
+def store_path():
+    """The planner chair fleet's store: CREW_FLOOR_STORE when a suite names
+    one, else `<planner fleet>/store/fleet.sqlite`, or None when the host
+    has no planner fleet."""
+    explicit = os.environ.get("CREW_FLOOR_STORE")
+    if explicit:
+        return explicit
+    from floor.fleets import list_fleets
+    for fid, d in list_fleets():
+        if fid == PLANNER_FLEET:
+            return os.path.join(d, "store", "fleet.sqlite")
+    return None
+
+
+def _connect(path=None):
+    path = path or store_path()
+    if not path:
+        raise Refused("no planner on this host (crew planner init)", "error")
+    return fleet_store.connect(path)
+
+
+def _txn(conn, fn):
+    """FN(conn) inside BEGIN IMMEDIATE: whole or not at all."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        out = fn(conn)
+        conn.execute("COMMIT")
+        return out
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _event(conn, kind, box, msg_id, verdict, reason=None, payload=None, mtype=None):
+    """One event row; False when (kind, box, msg_id) was already there."""
+    cur = conn.execute("INSERT OR IGNORE INTO events(at, kind, box, roles, msg_id, type, verdict, reason, payload)"
+                       " VALUES(?, ?, ?, NULL, ?, ?, ?, ?, ?)",
+                       (now_iso(), kind, box, msg_id, mtype, verdict, reason,
+                        None if payload is None else json.dumps(payload, sort_keys=True)))
+    return cur.rowcount == 1
+
+
+def _operator(actor):
+    a = " ".join(str(actor or "").split())[:64]
+    return "operator:%s" % (a or "-")
+
+
+# --------------------------------------------------------------------------
+# text, as the MCP server checks it
+# --------------------------------------------------------------------------
+
+def text_problem(s, what, limit, one_line=False):
+    """Why S may not be stored or posted (None: it may). crew-mcp-planner.py's
+    own rule, so the two never disagree."""
+    if not isinstance(s, str) or not s.strip():
+        return "%s must say it, in plain text" % what
+    if len(s) > limit:
+        return "%s is %d characters; at most %d" % (what, len(s), limit)
+    if one_line and "\n" in s.strip():
+        return "%s is one line" % what
+    if ACTION_LINE_RE.search(s):
+        return "%s may not carry a `crew-action:` line" % what
+    if MARKER_RE.search(s):
+        return "%s may not carry a `<!-- crew-` marker: those are the engine's" % what
+    if any(ord(c) < 32 and c not in "\n\t" for c in s) or "\x7f" in s:
+        return "%s may not carry control characters" % what
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in s):
+        return "%s may not carry a lone surrogate" % what
+    return None
+
+
+def _text(msg, field, what, limit, one_line=False):
+    why = text_problem(msg.get(field), what, limit, one_line)
+    if why:
+        raise Refused(why, "invalid")
+    return msg[field].strip()
+
+
+def fence(text):
+    """TEXT as a fenced code block longer than any run of backticks in it."""
+    run = max([len(m) for m in re.findall(r"`+", text)] or [0])
+    f = "`" * max(3, run + 1)
+    return "%stext\n%s\n%s" % (f, text, f)
+
+
+# --------------------------------------------------------------------------
+# autonomy
+# --------------------------------------------------------------------------
+
+def autonomy(conn=None, path=None):
+    """{class: level} for every class: `propose` unless set `direct`. A store
+    that cannot be read reads as `propose` for every class."""
+    out = {c: "propose" for c in CLASSES}
+    own = conn is None
+    try:
+        if own:
+            conn = _connect(path)
+        for r in conn.execute("SELECT class, level FROM planner_autonomy"):
+            if r["class"] in out and r["level"] in LEVELS:
+                out[r["class"]] = r["level"]
+    except (Exception, SystemExit):                         # noqa: BLE001 — unreadable: propose
+        return {c: "propose" for c in CLASSES}
+    finally:
+        if own and conn is not None:
+            conn.close()
+    return out
+
+
+def set_autonomy(cls, level, actor, path=None):
+    """(status, body): CLASS's level set, as an event and its projection."""
+    if cls not in CLASSES:
+        return 400, {"ok": False, "error": "a class is one of %s (an escalation is always a card: it waits for "
+                                           "the maintainer, #986)" % ", ".join(CLASSES)}
+    if level not in LEVELS:
+        return 400, {"ok": False, "error": "a level is propose or direct"}
+    conn = _connect(path)
+    try:
+        def put(c):
+            n = c.execute("SELECT COUNT(*) FROM events WHERE kind='planner-autonomy'").fetchone()[0]
+            _event(c, "planner-autonomy", _operator(actor), "%s:%d" % (cls, n + 1), level,
+                   payload={"class": cls, "level": level})
+            c.execute("INSERT OR REPLACE INTO planner_autonomy(class, level, set_by, set_at) VALUES(?,?,?,?)",
+                      (cls, level, actor or "-", now_iso()))
+        _txn(conn, put)
+    finally:
+        conn.close()
+    return 200, {"ok": True, "class": cls, "level": level}
+
+
+# --------------------------------------------------------------------------
+# requests to the planner (crew planner request, POST /api/planner/request)
+# --------------------------------------------------------------------------
+
+def request(text, actor, path=None):
+    """(status, body): the operator's request stored, open, as an event and
+    its row. The planner is staged it on its next wake."""
+    t = str(text or "").replace("\r", "").strip()
+    if not t:
+        return 400, {"ok": False, "error": "a request says what to look at"}
+    if len(t) > REQUEST_MAX:
+        return 400, {"ok": False, "error": "a request is at most %d characters" % REQUEST_MAX}
+    if any(ord(c) < 32 and c not in "\n\t" for c in t) or "\x7f" in t:
+        return 400, {"ok": False, "error": "a request may not carry control characters"}
+    try:
+        conn = _connect(path)
+    except Refused as e:
+        return 404, {"ok": False, "error": str(e)}
+    try:
+        def put(c):
+            cur = c.execute("INSERT INTO planner_requests(at, by, text, state) VALUES(?,?,?, 'open')",
+                            (now_iso(), actor or "-", t))
+            rid = cur.lastrowid
+            _event(c, "planner-request", _operator(actor), "R-%d" % rid, "open", payload={"id": rid, "text": t})
+            return rid
+        rid = _txn(conn, put)
+    finally:
+        conn.close()
+    return 200, {"ok": True, "id": rid, "ref": "R-%d" % rid}
+
+
+# --------------------------------------------------------------------------
+# the host's facts: what a wake was handed
+# --------------------------------------------------------------------------
+
+def staged(wake, sdir=None):
+    """The host's copy of what it staged for WAKE (service/staged.d/), as
+    facts: {"plans": {daily: set of dates, weekly: set of weeks}, "items":
+    {key}, "escalations": {ref: key}, "requests": {id: key}, "repos":
+    {repo: fleet}, "issues": set of refs}. Refused when there is none."""
+    if not isinstance(wake, str) or not WAKE_RE.match(wake):
+        raise Refused("the message names no wake the host staged", "invalid")
+    if sdir is None:
+        from floor import services
+        sdir = os.path.dirname(services.staged_path(ROLE))
+    path = os.path.join(sdir, "staged.d", wake + ".json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            js = json.load(f)
+    except (OSError, ValueError):
+        raise Refused("the host has no record of what it staged for that wake: never staged, or past the "
+                      "wakes it keeps", "invalid")
+    if not isinstance(js, dict):
+        raise Refused("the host's record of the staging is not an object", "invalid")
+    return facts(js)
+
+
+def facts(js):
+    """The checkable facts of a staging (staged)."""
+    out = {"plans": {"daily": set(), "weekly": set()}, "items": set(), "escalations": {}, "requests": {},
+           "repos": {}, "issues": set()}
+    for it in js.get("items") or []:
+        if not isinstance(it, dict) or not isinstance(it.get("key"), str):
+            continue
+        k, kind = it["key"], it.get("kind")
+        out["items"].add(k)
+        if kind == "plan" and isinstance(it.get("period"), str):
+            out["plans"]["daily"].add(it["period"])
+        elif kind == "digest" and isinstance(it.get("period"), str):
+            out["plans"]["weekly"].add(it["period"])
+        elif kind == "escalation" and isinstance(it.get("ref"), str) and REF_RE.match(it["ref"]):
+            out["escalations"][it["ref"]] = k
+            out["issues"].add(it["ref"])
+        elif kind == "request" and isinstance(it.get("id"), int):
+            out["requests"][it["id"]] = k
+    for r in js.get("repos") or []:
+        if not isinstance(r, dict) or not isinstance(r.get("repo"), str) or not REPO_RE.match(r["repo"]):
+            continue
+        out["repos"][r["repo"]] = r.get("fleet") if isinstance(r.get("fleet"), str) else ""
+        for i in r.get("issues") or []:
+            n = i.get("n") if isinstance(i, dict) else None
+            if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+                out["issues"].add("%s#%d" % (r["repo"], n))
+    return out
+
+
+def project_repos():
+    """{repo: fleet id} of every project fleet (the chairs excluded), read now."""
+    from floor import fleetrepo
+    from floor.fleets import list_fleets
+    out = {}
+    for fid, d in list_fleets():
+        if fid in ("planner", "sentinel", "mechanic"):
+            continue
+        r = fleetrepo.of(d)
+        if r:
+            out.setdefault(r, fid)
+    return out
+
+
+# --------------------------------------------------------------------------
+# reading a message again
+# --------------------------------------------------------------------------
+
+def _ref(v, stage, what):
+    if not isinstance(v, str) or not REF_RE.match(v):
+        raise Refused("%s must be an issue, owner/repo#n" % what, "invalid")
+    if v not in stage["issues"]:
+        raise Refused("%s %s is not an issue the host staged for that wake" % (what, v), "invalid")
+    return v
+
+
+def _repo(v, stage, repos, what):
+    if not isinstance(v, str) or not REPO_RE.match(v):
+        raise Refused("%s must be owner/repo" % what, "invalid")
+    if v not in stage["repos"]:
+        raise Refused("%s %s is not a repository the host staged" % (what, v), "invalid")
+    if v not in repos:
+        raise Refused("%s %s is no project fleet's repository now" % (what, v), "invalid")
+    return v
+
+
+def _read(msg):
+    rd = msg.get("read", [])
+    if not isinstance(rd, list) or len(rd) > READ_MAX:
+        raise Refused("read lists at most %d things you read" % READ_MAX, "invalid")
+    out = []
+    for x in rd:
+        why = text_problem(x, "a read entry", READ_ITEM_MAX, one_line=True)
+        if why:
+            raise Refused(why, "invalid")
+        out.append(x.strip())
+    return out
+
+
+def _fields(msg, allowed):
+    extra = sorted(set(msg) - set(allowed) - {"type", "id", "posted_at", "wake"} - set(_sender_fields()))
+    if extra:
+        raise Refused("unexpected field(s): %s" % ", ".join(extra), "invalid")
+
+
+def _sender_fields():
+    from floor import bus
+    return bus.SENDER_FIELDS
+
+
+def parse(mtype, msg, stage, repos):
+    """The ask, read again against the host's own facts, or Refused(invalid)."""
+    if mtype == T_PLAN:
+        _fields(msg, ("kind", "period", "summary", "body", "items"))
+        kind = msg.get("kind")
+        if kind not in PLAN_KINDS:
+            raise Refused("a plan's kind is daily or weekly", "invalid")
+        period = msg.get("period")
+        if not isinstance(period, str) or period not in stage["plans"][kind]:
+            raise Refused("the host staged no %s plan for %r in that wake" % (kind, period), "invalid")
+        items = msg.get("items", [])
+        if not isinstance(items, list) or len(items) > PLAN_ITEMS_MAX:
+            raise Refused("a plan has at most %d items" % PLAN_ITEMS_MAX, "invalid")
+        seen, out = set(), []
+        for i, it in enumerate(items):
+            if not isinstance(it, dict):
+                raise Refused("item %d is not an object" % i, "invalid")
+            extra = sorted(set(it) - {"key", "title", "repos", "refs", "status", "blocked_by", "order"})
+            if extra:
+                raise Refused("item %d: unexpected field(s): %s" % (i, ", ".join(extra)), "invalid")
+            key = it.get("key")
+            if not isinstance(key, str) or not KEY_RE.match(key) or key in seen:
+                raise Refused("item %d's key is a short distinct slug (a-z, 0-9, -)" % i, "invalid")
+            seen.add(key)
+            why = text_problem(it.get("title"), "item %s's title" % key, TITLE_MAX, one_line=True)
+            if why:
+                raise Refused(why, "invalid")
+            rs = it.get("repos", [])
+            if not isinstance(rs, list) or len(rs) > ITEM_REFS_MAX:
+                raise Refused("item %s's repos is a list" % key, "invalid")
+            rs = [_repo(r, stage, repos, "item %s's repo" % key) for r in rs]
+            refs = it.get("refs", [])
+            if not isinstance(refs, list) or len(refs) > ITEM_REFS_MAX:
+                raise Refused("item %s's refs is a list of at most %d" % (key, ITEM_REFS_MAX), "invalid")
+            refs = [_ref(r, stage, "item %s's ref" % key) for r in refs]
+            status = it.get("status", "active")
+            if status not in STATUSES:
+                raise Refused("item %s's status is one of %s" % (key, ", ".join(STATUSES)), "invalid")
+            bb = it.get("blocked_by", [])
+            if not isinstance(bb, list) or len(bb) > ITEM_REFS_MAX or \
+                    not all(isinstance(b, str) and (KEY_RE.match(b) or REF_RE.match(b)) for b in bb):
+                raise Refused("item %s's blocked_by lists item keys or owner/repo#n" % key, "invalid")
+            order = it.get("order", i)
+            if not isinstance(order, int) or isinstance(order, bool) or not 0 <= order <= 999:
+                raise Refused("item %s's order is 0-999" % key, "invalid")
+            out.append({"key": key, "title": it["title"].strip(), "repos": rs, "refs": refs, "status": status,
+                        "blocked_by": bb, "order": order,
+                        "fleets": sorted({repos.get(r, "") for r in rs} - {""})})
+        return {"kind": kind, "period": period, "summary": _text(msg, "summary", "the summary", SUMMARY_MAX, True),
+                "body": _text(msg, "body", "the plan's body", PLAN_BODY_MAX), "items": out}
+    if mtype == T_ACT:
+        _fields(msg, ("class", "change", "summary", "why", "read"))
+        cls = msg.get("class")
+        if cls not in CLASSES:
+            raise Refused("an act's class is one of %s" % ", ".join(CLASSES), "invalid")
+        ch = msg.get("change")
+        if not isinstance(ch, dict):
+            raise Refused("an act's change is an object", "invalid")
+        if cls == "priority":
+            if set(ch) != {"issue", "priority"}:
+                raise Refused("a priority change is {issue, priority}", "invalid")
+            if ch["priority"] not in PRIORITIES:
+                raise Refused("a priority is one of %s" % ", ".join(PRIORITIES), "invalid")
+            change = {"issue": _ref(ch["issue"], stage, "the issue"), "priority": ch["priority"]}
+        elif cls == "comment":
+            if set(ch) != {"issue", "body"}:
+                raise Refused("a comment is {issue, body}", "invalid")
+            why = text_problem(ch["body"], "the comment", COMMENT_MAX)
+            if why:
+                raise Refused(why, "invalid")
+            change = {"issue": _ref(ch["issue"], stage, "the issue"), "body": ch["body"].strip()}
+        else:
+            if set(ch) != {"issue", "blocked_by"}:
+                raise Refused("a block is {issue, blocked_by}", "invalid")
+            issue = _ref(ch["issue"], stage, "the issue")
+            if not isinstance(ch["blocked_by"], str) or not REF_RE.match(ch["blocked_by"]):
+                raise Refused("blocked_by is an issue, owner/repo#n", "invalid")
+            if ch["blocked_by"] == issue:
+                raise Refused("an issue never blocks itself", "invalid")
+            change = {"issue": issue, "blocked_by": _ref(ch["blocked_by"], stage, "blocked_by")}
+        _repo(REF_RE.match(change["issue"]).group(1), stage, repos, "the issue's repository")
+        return {"class": cls, "change": change, "target": change["issue"],
+                "summary": _text(msg, "summary", "the summary", SUMMARY_MAX, True),
+                "why": _text(msg, "why", "why", WHY_MAX, True), "read": _read(msg)}
+    if mtype == T_ROUTE:
+        _fields(msg, ("escalation", "owner", "summary", "why", "read"))
+        esc = msg.get("escalation")
+        if not isinstance(esc, str) or esc not in stage["escalations"]:
+            raise Refused("the escalation is one the host staged for that wake (owner/repo#n)", "invalid")
+        _repo(REF_RE.match(esc).group(1), stage, repos, "the escalation's repository")
+        owner = _repo(msg.get("owner"), stage, repos, "the owner")
+        return {"class": ESCALATION, "change": {"escalation": esc, "owner": owner}, "target": esc,
+                "key": stage["escalations"][esc],
+                "summary": _text(msg, "summary", "the summary", SUMMARY_MAX, True),
+                "why": _text(msg, "why", "why", WHY_MAX, True), "read": _read(msg)}
+    if mtype == T_DECISION:
+        _fields(msg, ("question", "options", "choice", "why", "refs"))
+        opts = msg.get("options")
+        if not isinstance(opts, list) or not OPTIONS_MIN <= len(opts) <= OPTIONS_MAX:
+            raise Refused("a decision weighs %d to %d options" % (OPTIONS_MIN, OPTIONS_MAX), "invalid")
+        for o in opts:
+            why = text_problem(o, "an option", OPTION_MAX, one_line=True)
+            if why:
+                raise Refused(why, "invalid")
+        choice = msg.get("choice")
+        if not isinstance(choice, str) or choice.strip() not in [o.strip() for o in opts]:
+            raise Refused("the choice is one of the options, as written", "invalid")
+        refs = msg.get("refs", [])
+        if not isinstance(refs, list) or len(refs) > ITEM_REFS_MAX:
+            raise Refused("refs is a list of at most %d issues" % ITEM_REFS_MAX, "invalid")
+        return {"question": _text(msg, "question", "the question", SUMMARY_MAX, True),
+                "options": [o.strip() for o in opts], "choice": choice.strip(),
+                "why": _text(msg, "why", "why", WHY_MAX, True),
+                "refs": [_ref(r, stage, "a ref") for r in refs]}
+    if mtype == T_ANSWER:
+        _fields(msg, ("request", "body"))
+        rid = msg.get("request")
+        if not isinstance(rid, int) or isinstance(rid, bool) or rid not in stage["requests"]:
+            raise Refused("the request is one the host staged for that wake", "invalid")
+        return {"request": rid, "key": stage["requests"][rid],
+                "body": _text(msg, "body", "the answer", ANSWER_MAX)}
+    raise Refused("%r is not a planner type" % (mtype,), "invalid")
+
+
+# --------------------------------------------------------------------------
+# the store's half: each accepted message, with its outcome, in one transaction
+# --------------------------------------------------------------------------
+
+def _reply(conn, box, msg_id, mtype, res):
+    from floor import rerun
+    text = rerun.reply_body(msg_id, res, {}, mtype, fields=("proposal",) if res.get("proposal") else ())
+    conn.execute("INSERT OR IGNORE INTO bus_replies(box, name, body, created_at) VALUES(?,?,?,?)",
+                 (box, msg_id + ".reply", text, now_iso()))
+
+
+def _outcome(conn, box, msg_id, mtype, res, rec):
+    """The outcome event and its reply; False when it was already recorded."""
+    if not _event(conn, OUTCOME, box, msg_id, res["outcome"], res.get("reason"),
+                  payload=dict(rec, spends="none"), mtype=mtype):
+        return False
+    _reply(conn, box, msg_id, mtype, res)
+    return True
+
+
+def _spend():
+    """The engine's own reading of the week's spend, for a weekly plan: the
+    totals and each fleet's, never the model's numbers. None when unread."""
+    try:
+        from floor import ask
+        snap = fleet_store.spend(dict(ask.stores()))
+        return {"7d": snap.get("total", {}).get("7d"),
+                "by_fleet": {k: v.get("7d") for k, v in (snap.get("fleet") or {}).items()}}
+    except (Exception, SystemExit):                          # noqa: BLE001
+        return None
+
+
+def store_plan(conn, box, msg_id, wake, ask, spend=None):
+    """A plan's new version, superseding that period's last. Inside a txn."""
+    pid = "%s:%s" % (ask["kind"], ask["period"])
+    row = conn.execute("SELECT MAX(version) FROM plans WHERE id=?", (pid,)).fetchone()
+    version = (row[0] or 0) + 1
+    at = now_iso()
+    conn.execute("UPDATE plans SET superseded_at=? WHERE id=? AND superseded_at IS NULL", (at, pid))
+    conn.execute("INSERT INTO plans(id, version, kind, period, summary, body, spend_json, wake, msg_id, created_at)"
+                 " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                 (pid, version, ask["kind"], ask["period"], ask["summary"], ask["body"],
+                  None if spend is None else json.dumps(spend, sort_keys=True), wake, msg_id, at))
+    for it in ask["items"]:
+        conn.execute("INSERT INTO plan_items(plan_id, version, key, title, repos_json, fleets_json, refs_json, status,"
+                     " blocked_by_json, ord) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                     (pid, version, it["key"], it["title"], json.dumps(it["repos"]), json.dumps(it["fleets"]),
+                      json.dumps(it["refs"]), it["status"], json.dumps(it["blocked_by"]), it["order"]))
+    return pid, version
+
+
+def store_proposal(conn, box, msg_id, wake, ask, level):
+    """A proposal row: `proposed`. Returns (id, duplicate id or None)."""
+    change = json.dumps(ask["change"], sort_keys=True)
+    dup = conn.execute("SELECT id FROM proposals WHERE class=? AND change_json=? AND state IN ('proposed','failed')",
+                       (ask["class"], change)).fetchone()
+    if dup:
+        return None, dup[0]
+    cur = conn.execute("INSERT INTO proposals(class, change_json, target, summary, why, read_json, state, level,"
+                       " proposed_by, proposed_at, wake, msg_id) VALUES(?,?,?,?,?,?, 'proposed', ?,?,?,?,?)",
+                       (ask["class"], change, ask["target"], ask["summary"], ask["why"], json.dumps(ask["read"]),
+                        level, box, now_iso(), wake, msg_id))
+    return cur.lastrowid, None
+
+
+def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None):
+    """The message's effect in the store, with its outcome, in ONE
+    transaction. Returns (res, proposal id to apply now or None). Marks the
+    staged item it answered handed once committed (the host's ledger)."""
+    conn = _connect(path)
+    to_apply, key = None, None
+    try:
+        def put(c):
+            nonlocal to_apply, key
+            if c.execute("SELECT 1 FROM events WHERE kind=? AND box=? AND msg_id=?", (OUTCOME, box, msg_id)).fetchone():
+                return None
+            rec = {"type": mtype}
+            if mtype == T_PLAN:
+                pid, version = store_plan(c, box, msg_id, wake, ask, _spend() if ask["kind"] == "weekly" else None)
+                key = "%s:%s" % ("plan" if ask["kind"] == "daily" else "digest", ask["period"])
+                res = _res("stored", "the %s plan %s is version %d" % (ask["kind"], ask["period"], version),
+                           plan=pid, version=version)
+                rec.update(plan=pid, version=version)
+            elif mtype in (T_ACT, T_ROUTE):
+                lv = "propose" if ask["class"] == ESCALATION else (level or autonomy(c)[ask["class"]])
+                pid, dup = store_proposal(c, box, msg_id, wake, ask, lv)
+                if mtype == T_ROUTE:
+                    key = ask["key"]
+                if dup:
+                    res = _res("duplicate", "P-%d already proposes exactly this" % dup, proposal="P-%d" % dup)
+                else:
+                    if lv == "direct":
+                        c.execute("UPDATE proposals SET state='approved', acted_by=?, acted_at=? WHERE id=?",
+                                  ("autonomy:%s" % ask["class"], now_iso(), pid))
+                        to_apply = pid
+                        res = _res("accepted", "P-%d (%s) is applied directly: its class is direct"
+                                   % (pid, ask["class"]), proposal="P-%d" % pid)
+                    else:
+                        res = _res("proposed", "P-%d (%s) waits for the operator in Needs you" % (pid, ask["class"]),
+                                   proposal="P-%d" % pid)
+                rec.update({"class": ask["class"], "target": ask["target"], "level": lv,
+                            "proposal": "P-%d" % (pid or dup)})
+            elif mtype == T_DECISION:
+                cur = c.execute("INSERT OR IGNORE INTO decisions(at, by, question, options_json, choice, why, refs_json,"
+                                " wake, msg_id) VALUES(?,?,?,?,?,?,?,?,?)",
+                                (now_iso(), box, ask["question"], json.dumps(ask["options"]), ask["choice"],
+                                 ask["why"], json.dumps(ask["refs"]), wake, msg_id))
+                res = _res("stored", "decision D-%d recorded" % cur.lastrowid, decision=cur.lastrowid)
+            else:
+                row = c.execute("SELECT state FROM planner_requests WHERE id=?", (ask["request"],)).fetchone()
+                if row is None:
+                    raise Refused("request R-%d is not in the store" % ask["request"], "invalid")
+                key = ask["key"]
+                if row["state"] != "open":
+                    res = _res("stored", "R-%d was already %s; this answer is kept in the log only"
+                               % (ask["request"], row["state"]))
+                else:
+                    c.execute("UPDATE planner_requests SET state='answered', answer=?, answered_at=?, answer_msg=?"
+                              " WHERE id=?", (ask["body"], now_iso(), msg_id, ask["request"]))
+                    res = _res("stored", "R-%d answered" % ask["request"])
+                rec.update(request=ask["request"])
+            _outcome(c, box, msg_id, mtype, res, rec)
+            return res
+        res = _txn(conn, put)
+    finally:
+        conn.close()
+    if res is not None and key:
+        try:
+            from floor import services
+            if not (mark or services.mark_handed)(ROLE, key):
+                res["reason"] += "; its item could not be marked handed (the host stages it again)"
+        except Exception as e:                              # noqa: BLE001
+            res["reason"] += "; its item could not be marked handed (%s; the host stages it again)" % type(e).__name__
+    return res, to_apply
+
+
+def refuse(box, msg_id, mtype, res, path=None):
+    conn = _connect(path)
+    try:
+        _txn(conn, lambda c: _outcome(c, box, msg_id, mtype, res, {"type": mtype}))
+    finally:
+        conn.close()
+
+
+def answered(box, msg_id, path=None):
+    conn = _connect(path)
+    try:
+        return conn.execute("SELECT 1 FROM events WHERE kind=? AND box=? AND msg_id=?",
+                            (OUTCOME, box, msg_id)).fetchone() is not None
+    finally:
+        conn.close()
+
+
+# --------------------------------------------------------------------------
+# applying a proposal, as the App
+# --------------------------------------------------------------------------
+
+def _gh(method, path, token, body=None):
+    from floor import engine
+    try:
+        return engine._request(method, path, bearer=token, body=body)
+    except engine.EngineError:
+        return 0, None
+
+
+def _transient(st, js=None):
+    if st == 0 or st >= 500:
+        return True
+    msg = (js or {}).get("message") if isinstance(js, dict) else ""
+    return st in (403, 429) and "rate limit" in (msg or "").lower()
+
+
+def _check(st, what, ok, js=None):
+    if st in ok:
+        return
+    if _transient(st, js):
+        raise Retry("%s (%s): GitHub did not answer" % (what, st))
+    raise Refused("%s (%s)" % (what, st))
+
+
+def _is_app(item, app):
+    user = (item or {}).get("user") or {}
+    return bool(app) and (user.get("login") or "").lower() == app.lower() and user.get("type") == "Bot"
+
+
+def _open_issue(gh, repo, n, token):
+    st, js = gh("GET", "/repos/%s/issues/%d" % (repo, n), token)
+    if st == 404:
+        raise Refused("%s#%d is gone" % (repo, n))
+    _check(st, "%s#%d could not be read" % (repo, n), (200,), js)
+    if not isinstance(js, dict) or js.get("state") != "open":
+        raise Refused("%s#%d is closed now" % (repo, n))
+    return js
+
+
+def _comment_once(gh, repo, n, token, app, pid, body):
+    """Post BODY on REPO#N as the App unless its comment for P-<pid> is there."""
+    mark = MARKER % pid
+    for page in range(1, MAX_PAGES + 1):
+        st, js = gh("GET", "/repos/%s/issues/%d/comments?per_page=100&page=%d" % (repo, n, page), token)
+        _check(st, "%s#%d's comments could not be read" % (repo, n), (200,), js)
+        if not isinstance(js, list):
+            raise Retry("%s#%d's comments did not read as a list" % (repo, n))
+        for c in js:
+            if isinstance(c, dict) and _is_app(c, app) and (c.get("body") or "").rstrip().endswith(mark):
+                return "already commented on %s#%d" % (repo, n)
+        if len(js) < 100:
+            break
+    st, js = gh("POST", "/repos/%s/issues/%d/comments" % (repo, n), token, {"body": body + "\n\n" + mark})
+    _check(st, "the comment could not be posted on %s#%d" % (repo, n), (201,), js)
+    return "commented on %s#%d" % (repo, n)
+
+
+def render(cls, change, row, by):
+    """The App's comment for a proposal: the engine's words first, the
+    planner's fenced."""
+    head = "**The planner** (P-%d, %s)" % (row["id"], by)
+    if cls == "comment":
+        return "%s, in its words (shown as written, never rendered):\n\n%s" % (head, fence(change["body"]))
+    if cls == "block":
+        return ("%s: **Blocked by** %s\n\nWhy, in its words (shown as written, never rendered):\n\n%s"
+                % (head, change["blocked_by"], fence(row["why"] or "")))
+    return ("%s routes this escalation to **%s**. Filing it there waits for that fleet's maintainer (#986); "
+            "until then the operator carries it.\n\nWhy, in its words (shown as written, never rendered):\n\n%s"
+            % (head, change["owner"], fence("%s\n%s" % (row["summary"] or "", row["why"] or ""))))
+
+
+def apply_change(row, gh=None, token_of=None, repos=None, prefix="priority:"):
+    """Apply one proposal ROW's change_json as the App. Returns what it did;
+    raises Refused (the target moved, or GitHub refused) or Retry."""
+    from floor import engine
+    gh = gh or _gh
+    cls = row["class"]
+    change = json.loads(row["change_json"])
+    ref = change.get("escalation") if cls == ESCALATION else change.get("issue")
+    m = REF_RE.match(ref or "")
+    if not m:
+        raise Refused("the proposal names no issue")
+    repo, n = m.group(1), int(m.group(2))
+    repos = project_repos() if repos is None else repos
+    if repo not in repos:
+        raise Refused("%s is no project fleet's repository now" % repo)
+    if cls == ESCALATION and change.get("owner") not in repos:
+        raise Refused("%s is no project fleet's repository now" % change.get("owner"))
+    try:
+        tok = (token_of or engine.repo_token)(repo)
+    except engine.EngineError as e:
+        raise Refused(str(e))
+    if not tok:
+        raise Refused("the engine has no GitHub App to act as")
+    token, app = tok["token"], tok.get("actor") or ""
+    issue = _open_issue(gh, repo, n, token)
+    by = "approved by %s" % row["acted_by"] if not str(row["acted_by"] or "").startswith("autonomy:") \
+        else "applied directly: its class is direct"
+    if cls == "priority":
+        want = prefix + change["priority"]
+        have = [(lb or {}).get("name") for lb in issue.get("labels") or [] if isinstance(lb, dict)]
+        others = [h for h in have if isinstance(h, str) and h.startswith(prefix) and h != want]
+        if want not in have:
+            st, js = gh("POST", "/repos/%s/issues/%d/labels" % (repo, n), token, {"labels": [want]})
+            _check(st, "%s#%d could not be labelled %s" % (repo, n, want), (200,), js)
+        for o in others:
+            st, js = gh("DELETE", "/repos/%s/issues/%d/labels/%s" % (repo, n, o), token)
+            _check(st, "%s#%d's %s could not be taken off" % (repo, n, o), (200, 404), js)
+        return "%s#%d is %s" % (repo, n, want)
+    if cls == "block":
+        m2 = REF_RE.match(change.get("blocked_by") or "")
+        if not m2 or m2.group(1) not in repos:
+            raise Refused("%s is no project fleet's issue now" % change.get("blocked_by"))
+    return _comment_once(gh, repo, n, token, app, row["id"], render(cls, change, row, by))
+
+
+def _finish(path, pid, ok, why, attempt):
+    """applied | failed, as an event and the row, in one transaction."""
+    conn = _connect(path)
+    try:
+        def put(c):
+            kind = "planner-applied" if ok else "planner-failed"
+            _event(c, kind, "engine", "P-%d:%d" % (pid, attempt), "applied" if ok else "failed", why[:REASON_MAX])
+            if ok:
+                c.execute("UPDATE proposals SET state='applied', applied_ref=?, reason=NULL WHERE id=? AND state='approved'",
+                          (why[:REASON_MAX], pid))
+            else:
+                c.execute("UPDATE proposals SET state='failed', reason=? WHERE id=? AND state='approved'",
+                          (why[:REASON_MAX], pid))
+        _txn(conn, put)
+    finally:
+        conn.close()
+
+
+def apply_proposal(pid, path=None, gh=None, token_of=None, repos=None, prefix=None):
+    """Apply an `approved` proposal and record how it went. Returns (ok, why)."""
+    conn = _connect(path)
+    try:
+        row = conn.execute("SELECT * FROM proposals WHERE id=?", (pid,)).fetchone()
+        attempt = conn.execute("SELECT COUNT(*) FROM events WHERE kind IN ('planner-applied','planner-failed')"
+                               " AND msg_id LIKE ?", ("P-%d:%%" % pid,)).fetchone()[0] + 1
+    finally:
+        conn.close()
+    if row is None or row["state"] != "approved":
+        return False, "P-%d is not approved" % pid
+    try:
+        what = apply_change(row, gh=gh, token_of=token_of, repos=repos,
+                            prefix=prefix if prefix is not None else priority_prefix())
+        ok, why = True, what
+    except Retry as e:
+        ok, why = False, "%s — approve it again to retry" % e
+    except Refused as e:
+        ok, why = False, str(e)
+    except Exception as e:                                  # noqa: BLE001
+        ok, why = False, "%s: %s" % (type(e).__name__, e)
+    _finish(path, pid, ok, why, attempt)
+    return ok, why
+
+
+def priority_prefix():
+    """LABEL_PRIORITY_PREFIX, as the fleets read it (the shipped default)."""
+    from floor import roster
+    try:
+        with open(os.path.join(roster.CREW_ROOT, "shared", "conf", "fleet.defaults.conf"), encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("LABEL_PRIORITY_PREFIX="):
+                    return line.split("=", 1)[1].strip().strip("\"'") or "priority:"
+    except OSError:
+        pass
+    return "priority:"
+
+
+# --------------------------------------------------------------------------
+# the operator's word: approve, dismiss (Needs you)
+# --------------------------------------------------------------------------
+
+def _pid(ref):
+    m = PID_RE.match(str(ref or ""))
+    return int(m.group(1)) if m else None
+
+
+def approve(ref, actor, path=None, gh=None, token_of=None, repos=None, prefix=None):
+    """(status, body): P-<n> approved, as one event, then applied as the App."""
+    pid = _pid(ref)
+    if pid is None:
+        return 400, {"ok": False, "error": "a planner proposal is P-<n>"}
+    try:
+        conn = _connect(path)
+    except Refused as e:
+        return 404, {"ok": False, "error": str(e)}
+    try:
+        def put(c):
+            row = c.execute("SELECT state FROM proposals WHERE id=?", (pid,)).fetchone()
+            if row is None:
+                return "no P-%d" % pid
+            if row["state"] not in ("proposed", "failed"):
+                return "P-%d is already %s" % (pid, row["state"])
+            n = c.execute("SELECT COUNT(*) FROM events WHERE kind='planner-approve' AND msg_id LIKE ?",
+                          ("P-%d:%%" % pid,)).fetchone()[0]
+            _event(c, "planner-approve", _operator(actor), "P-%d:%d" % (pid, n + 1), "approved",
+                   payload={"from": row["state"]})
+            c.execute("UPDATE proposals SET state='approved', acted_by=?, acted_at=? WHERE id=?",
+                      (actor or "-", now_iso(), pid))
+            return None
+        err = _txn(conn, put)
+    finally:
+        conn.close()
+    if err:
+        return (404 if err.startswith("no ") else 400), {"ok": False, "error": err}
+    ok, why = apply_proposal(pid, path=path, gh=gh, token_of=token_of, repos=repos, prefix=prefix)
+    if not ok:
+        return 400, {"ok": False, "ref": "P-%d" % pid, "state": "failed",
+                     "error": "approved, but applying it failed: %s (it waits in Needs you: approve retries, "
+                              "reject dismisses)" % why}
+    return 200, {"ok": True, "ref": "P-%d" % pid, "state": "applied", "message": why}
+
+
+def dismiss(ref, actor, reason="", path=None):
+    """(status, body): P-<n> dismissed, with the operator's reason."""
+    pid = _pid(ref)
+    if pid is None:
+        return 400, {"ok": False, "error": "a planner proposal is P-<n>"}
+    reason = " ".join(str(reason or "").split())[:REASON_MAX]
+    try:
+        conn = _connect(path)
+    except Refused as e:
+        return 404, {"ok": False, "error": str(e)}
+    try:
+        def put(c):
+            row = c.execute("SELECT state FROM proposals WHERE id=?", (pid,)).fetchone()
+            if row is None:
+                return "no P-%d" % pid
+            if row["state"] not in ("proposed", "failed"):
+                return "P-%d is already %s" % (pid, row["state"])
+            _event(c, "planner-dismiss", _operator(actor), "P-%d" % pid, "dismissed", reason or None,
+                   payload={"from": row["state"]})
+            c.execute("UPDATE proposals SET state='dismissed', acted_by=?, acted_at=?, reason=? WHERE id=?",
+                      (actor or "-", now_iso(), reason or None, pid))
+            return None
+        err = _txn(conn, put)
+    finally:
+        conn.close()
+    if err:
+        return (404 if err.startswith("no ") else 400), {"ok": False, "error": err}
+    return 200, {"ok": True, "ref": "P-%d" % pid, "state": "dismissed"}
+
+
+def describe(row):
+    """One line for a proposal's change, the engine's words."""
+    ch = json.loads(row["change_json"])
+    if row["class"] == "priority":
+        return "set %s to %s" % (ch.get("issue"), ch.get("priority"))
+    if row["class"] == "comment":
+        return "comment on %s" % ch.get("issue")
+    if row["class"] == "block":
+        return "mark %s blocked by %s" % (ch.get("issue"), ch.get("blocked_by"))
+    return "route escalation %s to %s" % (ch.get("escalation"), ch.get("owner"))
+
+
+def needs_items(path=None):
+    """Needs you's planner cards: every proposal proposed or failed, with its
+    class. The planner's words are untrusted, for whatever draws them."""
+    try:
+        p = path or store_path()
+    except Exception:                                       # noqa: BLE001
+        return []
+    if not p or not os.path.exists(p):
+        return []
+    conn = fleet_store.connect(p)
+    try:
+        rows = conn.execute("SELECT * FROM proposals WHERE state IN ('proposed','failed') ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    out = []
+    for r in rows:
+        ch = json.loads(r["change_json"])
+        target = ch.get("escalation") or ch.get("issue") or ""
+        m = REF_RE.match(target)
+        url = "https://github.com/%s/issues/%s" % (m.group(1), m.group(2)) if m else ""
+        failed = r["state"] == "failed"
+        detail = "%s.\nWhy: %s" % (describe(r), r["why"] or "")
+        if r["class"] == "comment":
+            detail += "\nThe comment:\n" + fence(ch.get("body") or "")
+        if failed:
+            detail += "\nApplying it failed: %s" % (r["reason"] or "")
+        out.append({"source": "planner", "kind": r["class"], "class": r["class"], "ref": "P-%d" % r["id"],
+                    "repo": m.group(1) if m else "", "state": r["state"],
+                    "title": ("failed — approve retries: " if failed else "") + (r["summary"] or describe(r)),
+                    "change": describe(r), "detail": detail, "url": url,
+                    "at": (r["acted_at"] if failed else r["proposed_at"]) or "",
+                    "actions": ["approve", "reject"], "untrusted": True,
+                    "untrusted_fields": ["title", "detail"]})
+    return out
+
+
+# --------------------------------------------------------------------------
+# the service (on the floor's one worker)
+# --------------------------------------------------------------------------
+
+def register():
+    """The planner's types in the bus's registry: its service stream only."""
+    from floor import bus
+    for t, req in TYPES.items():
+        bus.register_type(t, ROLES, req, via="service")
+
+
+def order_of(msg_id):
+    m = ORDER_RE.match(msg_id or "")
+    return m.group(1) if m else None
+
+
+def handle(box, mtype, msg_id, msg, path=None, sdir=None, repos=None, gh=None, token_of=None, mark=None,
+           prefix=None):
+    """One message, end to end. Returns the outcome dict, or None when it was
+    already answered. Never raises for what the message or GitHub did."""
+    if answered(box, msg_id, path):
+        return None
+    m = msg if isinstance(msg, dict) else {}
+    try:
+        o = order_of(msg_id)
+        if o is None:
+            raise Refused("the message id is not one the planner's server writes", "invalid")
+        if time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() + FUTURE_S)) < o[:15]:
+            raise Refused("the message says it was written in the future (%s)" % msg_id, "invalid")
+        stage = staged(m.get("wake"), sdir)
+        ask = parse(mtype, m, stage, project_repos() if repos is None else repos)
+        res, to_apply = accept(box, msg_id, mtype, m["wake"], ask, path=path, mark=mark)
+        if res is None:
+            return None
+        if to_apply:
+            ok, why = apply_proposal(to_apply, path=path, gh=gh, token_of=token_of, repos=repos, prefix=prefix)
+            res = dict(res, applied=ok, reason=res["reason"] + ("; applied: %s" % why if ok else
+                                                                 "; applying it FAILED (Needs you): %s" % why))
+        return res
+    except Refused as e:
+        res = _res("refused" if e.kind == "invalid" else "error", str(e))
+    except Exception as e:                                  # noqa: BLE001
+        res = _res("error", "%s: %s" % (type(e).__name__, e))
+    refuse(box, msg_id, mtype, res, path)
+    return res
+
+
+def _job(box, mtype, msg_id, msg, handler):
+    def job():
+        res = handler(box, mtype, msg_id, msg)
+        if res is None:
+            return "%s's %s %s was already answered" % (box, mtype, msg_id)
+        return "%s %s from %s: %s — %s" % (mtype, msg_id, box, res["outcome"], res.get("reason") or "")
+    return job
+
+
+def on_message(box, mtype, msg, msg_id=None, asks=None, handler=None):
+    """The bus's accept hook: a planner type is queued on the engine's one
+    worker (maintain.Asks), answered there. Anything else is not ours."""
+    if mtype not in TYPES or not isinstance(msg, dict) or not msg_id:
+        return False
+    from floor import maintain
+    asks = asks or maintain.asks()
+    return asks.submit((mtype, box, msg_id, 0), _job(box, mtype, msg_id, msg, handler or handle),
+                       "%s's %s %s" % (box, mtype, msg_id))
+
+
+def recover(asks=None, handler=None, path=None, now=None):
+    """At the floor's start: every accepted planner message with no outcome
+    is queued again; one older than RECOVER_S is answered `error`."""
+    now = time.time() if now is None else now
+    conn = _connect(path)
+    try:
+        rows = conn.execute(
+            "SELECT e.at, e.box, e.msg_id, e.type, e.payload FROM events e WHERE e.kind='bus-message'"
+            " AND e.type IN (%s) AND e.verdict='accepted' AND NOT EXISTS (SELECT 1 FROM events o WHERE"
+            " o.kind=? AND o.box=e.box AND o.msg_id=e.msg_id) ORDER BY e.seq" % ",".join("?" * len(TYPES)),
+            tuple(TYPES) + (OUTCOME,)).fetchall()
+    finally:
+        conn.close()
+    oldest = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - RECOVER_S))
+    from floor import maintain
+    asks = asks or maintain.asks()
+    queued = 0
+    for r in rows:
+        try:
+            msg = json.loads(r["payload"] or "{}")
+        except ValueError:
+            msg = None
+        if r["at"] < oldest or not isinstance(msg, dict):
+            refuse(r["box"], r["msg_id"], r["type"], _res("error", "not answered before the floor restarted, and "
+                                                                   "older than a day: its wake's staging is gone"),
+                   path)
+            continue
+        asks.submit((r["type"], r["box"], r["msg_id"], 0), _job(r["box"], r["type"], r["msg_id"], msg,
+                                                                handler or handle),
+                    "%s's %s %s" % (r["box"], r["type"], r["msg_id"]))
+        queued += 1
+    return queued
+
+
+# --------------------------------------------------------------------------
+# the host's half: what waits, and what a wake is staged
+# --------------------------------------------------------------------------
+
+def _period(now):
+    lt = time.localtime(now)
+    iso = time.strftime("%G-W%V", lt)
+    return time.strftime("%Y-%m-%d", lt), iso, lt.tm_hour, lt.tm_wday
+
+
+def _reader(token_of=None):
+    """repo -> (token, None) or (None, why): the App's token per repository."""
+    from floor import engine
+    cache = {}
+
+    def tok(repo):
+        if repo not in cache:
+            try:
+                t = (token_of or engine.repo_token)(repo)
+                cache[repo] = (t["token"], None) if t else (None, "the engine has no GitHub App")
+            except engine.EngineError as e:
+                cache[repo] = (None, str(e)[:200])
+        return cache[repo]
+    return tok
+
+
+def _cut(s, n):
+    return s[:n] if isinstance(s, str) else ""
+
+
+def _labels(i):
+    return [(lb or {}).get("name") for lb in i.get("labels") or [] if isinstance(lb, dict)]
+
+
+def items(path, repos, cross="cross-repo", hour=6, now=None, gh=None, token_of=None):
+    """Every OPEN item the planner answers, as the layer's ledger wants them
+    ({key, label, kind, …}): today's plan from the host's hour until the
+    store holds it; the week's digest from Monday's hour until it holds
+    that; each open request; each open escalation (`<repo>#<n> <updated>`).
+    Unreadable repositories are left out, said on stderr."""
+    now = time.time() if now is None else now
+    day, week, h, wday = _period(now)
+    gh = gh or _gh
+    out = []
+    conn = fleet_store.connect(path)
+    try:
+        have = {r[0] for r in conn.execute("SELECT DISTINCT id FROM plans")}
+        reqs = conn.execute("SELECT id, at, by, text FROM planner_requests WHERE state='open' ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    # The week's digest is owed from Monday's hour on, all that week.
+    if "weekly:%s" % week not in have and (wday > 0 or h >= hour):
+        out.append({"key": "digest:%s" % week, "label": "digest:%s" % week, "kind": "digest", "period": week})
+    if h >= hour and "daily:%s" % day not in have:
+        out.append({"key": "plan:%s" % day, "label": "plan:%s" % day, "kind": "plan", "period": day})
+    for r in reqs:
+        out.append({"key": "request:%d" % r["id"], "label": "R-%d" % r["id"], "kind": "request", "id": r["id"],
+                    "text": _cut(r["text"], REQUEST_MAX), "by": r["by"] or "", "at": r["at"]})
+    tok = _reader(token_of)
+    for repo in sorted(repos):
+        token, why = tok(repo)
+        if not token:
+            sys.stderr.write("planner: %s's escalations unread (%s)\n" % (repo, why))
+            continue
+        st, js = gh("GET", "/repos/%s/issues?labels=%s&state=open&per_page=50" % (repo, cross), token)
+        if st != 200 or not isinstance(js, list):
+            sys.stderr.write("planner: %s's escalations unread (%s)\n" % (repo, st))
+            continue
+        for i in js:
+            if not isinstance(i, dict) or i.get("pull_request") or not isinstance(i.get("number"), int):
+                continue
+            ref = "%s#%d" % (repo, i["number"])
+            out.append({"key": "esc:%s %s" % (ref, i.get("updated_at") or ""), "label": ref, "kind": "escalation",
+                        "ref": ref, "title": _cut(i.get("title"), TITLE_MAX),
+                        "body": _cut(i.get("body"), ESCALATION_BODY), "labels": _labels(i)})
+    return out
+
+
+def _picture(repo, fleet, token, gh, full, now, why=None):
+    out = {"repo": repo, "fleet": fleet}
+    if not token:
+        out["unreadable"] = why or "unread"
+        return out
+    issues = []
+    for page in (1, 2):
+        st, js = gh("GET", "/repos/%s/issues?state=open&per_page=100&page=%d" % (repo, page), token)
+        if st != 200 or not isinstance(js, list):
+            out["unreadable"] = "its open issues could not be read (%s)" % st
+            return out
+        for i in js:
+            if isinstance(i, dict) and not i.get("pull_request") and isinstance(i.get("number"), int):
+                issues.append({"n": i["number"], "title": _cut(i.get("title"), TITLE_MAX), "labels": _labels(i),
+                               "updated": i.get("updated_at") or ""})
+        if len(js) < 100:
+            break
+    out["issues"] = issues[:STAGE_ISSUES]
+    if full:
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - (8 if full == "weekly" else 7) * 86400))
+        st, js = gh("GET", "/repos/%s/pulls?state=closed&sort=updated&direction=desc&per_page=50" % repo, token)
+        out["merged"] = [{"n": p["number"], "title": _cut(p.get("title"), TITLE_MAX), "merged": p["merged_at"]}
+                         for p in (js if st == 200 and isinstance(js, list) else [])
+                         if isinstance(p, dict) and (p.get("merged_at") or "") >= since][:STAGE_ACTIVITY]
+        st, js = gh("GET", "/repos/%s/issues?state=closed&since=%s&per_page=50" % (repo, since), token)
+        out["closed"] = [{"n": i["number"], "title": _cut(i.get("title"), TITLE_MAX), "closed": i.get("closed_at")}
+                         for i in (js if st == 200 and isinstance(js, list) else [])
+                         if isinstance(i, dict) and not i.get("pull_request")
+                         and (i.get("closed_at") or "") >= since][:STAGE_ACTIVITY]
+        st, js = gh("GET", "/repos/%s/releases?per_page=%d" % (repo, STAGE_RELEASES), token)
+        out["releases"] = [{"tag": _cut(r.get("tag_name"), 100), "at": r.get("published_at")}
+                           for r in (js if st == 200 and isinstance(js, list) else [])
+                           if isinstance(r, dict) and (r.get("published_at") or "") >= since][:STAGE_RELEASES]
+    return out
+
+
+def store_view(path):
+    """What the store holds that the planner reads: the current daily plan,
+    the last weekly one (the digest), open and failed proposals and the most
+    recent outcomes, the latest decisions, and open requests."""
+    conn = fleet_store.connect(path)
+    try:
+        def plan(kind):
+            r = conn.execute("SELECT * FROM plans WHERE kind=? AND superseded_at IS NULL ORDER BY period DESC LIMIT 1",
+                             (kind,)).fetchone()
+            if not r:
+                return None
+            its = conn.execute("SELECT key, title, refs_json, status, blocked_by_json, ord FROM plan_items WHERE"
+                               " plan_id=? AND version=? ORDER BY ord", (r["id"], r["version"])).fetchall()
+            return {"id": r["id"], "version": r["version"], "summary": r["summary"], "body": r["body"],
+                    "items": [{"key": i["key"], "title": i["title"], "refs": json.loads(i["refs_json"] or "[]"),
+                               "status": i["status"], "blocked_by": json.loads(i["blocked_by_json"] or "[]")}
+                              for i in its]}
+        props = conn.execute("SELECT id, class, change_json, summary, state, acted_by, reason FROM proposals"
+                             " ORDER BY (state IN ('proposed','failed')) DESC, id DESC LIMIT ?",
+                             (STAGE_PROPOSALS,)).fetchall()
+        decs = conn.execute("SELECT id, at, question, choice FROM decisions ORDER BY id DESC LIMIT ?",
+                            (STAGE_DECISIONS,)).fetchall()
+        return {"plan": plan("daily"), "digest": plan("weekly"),
+                "proposals": [{"ref": "P-%d" % p["id"], "class": p["class"], "change": json.loads(p["change_json"]),
+                               "summary": p["summary"], "state": p["state"], "by": p["acted_by"],
+                               "reason": _cut(p["reason"], REASON_MAX)} for p in props],
+                "decisions": [{"ref": "D-%d" % d["id"], "at": d["at"], "question": d["question"],
+                               "choice": d["choice"]} for d in decs]}
+    finally:
+        conn.close()
+
+
+def stage(path, wake, its, repos, now=None, gh=None, token_of=None):
+    """The planner.json a wake reads: the header (wake, mode, date, week,
+    autonomy), its items (escalations with their last comments), the
+    picture (each project repository's open issues; activity on a plan or
+    digest wake), and the store. At most STAGE_MAX_BYTES: past it the
+    oldest activity goes first, and `truncated` says so."""
+    now = time.time() if now is None else now
+    day, week, _h, _w = _period(now)
+    gh = gh or _gh
+    kinds = {i.get("kind") for i in its}
+    mode = "digest" if "digest" in kinds else "plan" if "plan" in kinds else "events"
+    tok = _reader(token_of)
+    staged_items = []
+    for it in its:
+        it = dict(it)
+        if it.get("kind") == "escalation":
+            repo, n = REF_RE.match(it["ref"]).groups()
+            token, _why = tok(repo)
+            cs = []
+            if token:
+                st, js = gh("GET", "/repos/%s/issues/%s/comments?per_page=100" % (repo, n), token)
+                if st == 200 and isinstance(js, list):
+                    cs = [{"by": ((c.get("user") or {}).get("login") or ""), "body": _cut(c.get("body"), COMMENT_CUT)}
+                          for c in js if isinstance(c, dict)][-ESCALATION_COMMENTS:]
+            it["comments"] = cs
+        staged_items.append(it)
+    full = {"digest": "weekly", "plan": "daily"}.get(mode)
+    pic = []
+    for repo in sorted(repos):
+        token, why = tok(repo)
+        pic.append(_picture(repo, repos[repo], token, gh, full, now, why))
+    js = {"wake": wake, "mode": mode, "now": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+          "date": day, "week": week, "autonomy": autonomy(path=path), "items": staged_items, "repos": pic,
+          "store": store_view(path), "truncated": False}
+    for cut in ("releases", "closed", "merged", "body", "issues"):
+        if len(json.dumps(js)) <= STAGE_MAX_BYTES:
+            break
+        js["truncated"] = True
+        for r in js["repos"]:
+            if cut == "issues":
+                r["issues"] = r.get("issues", [])[:40]
+            else:
+                r.pop(cut, None)
+        if cut == "body":
+            for p in ("plan", "digest"):
+                if js["store"].get(p) and js["store"][p].get("body"):
+                    js["store"][p]["body"] = js["store"][p]["body"][:2000]
+    return js
+
+
+def show(path):
+    """Lines for `crew planner`: the store's planner records at a glance."""
+    conn = fleet_store.connect(path)
+    try:
+        cnt = {r[0]: r[1] for r in conn.execute("SELECT state, COUNT(*) FROM proposals GROUP BY state")}
+        plan = conn.execute("SELECT id, version, summary FROM plans WHERE kind='daily' AND superseded_at IS NULL"
+                            " ORDER BY period DESC LIMIT 1").fetchone()
+        dig = conn.execute("SELECT id, version FROM plans WHERE kind='weekly' AND superseded_at IS NULL"
+                           " ORDER BY period DESC LIMIT 1").fetchone()
+        reqs = conn.execute("SELECT COUNT(*) FROM planner_requests WHERE state='open'").fetchone()[0]
+    finally:
+        conn.close()
+    yield "plan: %s" % ("%s v%d — %s" % (plan["id"], plan["version"], plan["summary"]) if plan else "none yet")
+    yield "digest: %s" % ("%s v%d" % (dig["id"], dig["version"]) if dig else "none yet")
+    yield "proposals: %d waiting, %d failed, %d applied, %d dismissed" % (
+        cnt.get("proposed", 0), cnt.get("failed", 0), cnt.get("applied", 0), cnt.get("dismissed", 0))
+    yield "requests: %d open" % reqs
+    yield "autonomy: %s" % " ".join("%s=%s" % kv for kv in sorted(autonomy(path=path).items()))
+
+
+def _opts(argv, multi=("--repo",)):
+    out, i = {k: [] for k in multi}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--json",):
+            out[a] = True
+            i += 1
+            continue
+        if not a.startswith("--") or i + 1 >= len(argv):
+            raise ValueError(a)
+        if a in multi:
+            out[a].append(argv[i + 1])
+        else:
+            out[a] = argv[i + 1]
+        i += 2
+    return out
+
+
+def _repos(pairs):
+    out = {}
+    for p in pairs:
+        r, _sep, f = p.partition("=")
+        if REPO_RE.match(r):
+            out[r] = f
+    return out
+
+
+USAGE = ("usage: plans.py items --store P [--repo R=FLEET]... [--cross-label L] [--plan-hour H] [--now E]\n"
+         "       plans.py stage --store P --wake W [--repo R=FLEET]... [--now E] < items\n"
+         "       plans.py request --store P --by LOGIN --text TEXT\n"
+         "       plans.py autonomy --store P [--set CLASS=LEVEL --by LOGIN] [--json]\n"
+         "       plans.py show --store P\n")
+
+
+def main(argv):
+    if not argv or argv[0] not in ("items", "stage", "request", "autonomy", "show"):
+        sys.stderr.write(USAGE)
+        return 2
+    try:
+        o = _opts(argv[1:])
+    except ValueError:
+        sys.stderr.write(USAGE)
+        return 2
+    path = o.get("--store")
+    if not path:
+        sys.stderr.write(USAGE)
+        return 2
+    now = float(o["--now"]) if o.get("--now") else None
+    if argv[0] == "items":
+        hour = o.get("--plan-hour", "06")
+        out = items(path, _repos(o["--repo"]), cross=o.get("--cross-label") or "cross-repo",
+                    hour=int(hour) if hour.isdigit() else 6, now=now)
+        print(json.dumps(out, separators=(",", ":")))
+        return 0
+    if argv[0] == "stage":
+        wake = o.get("--wake") or ""
+        if not WAKE_RE.match(wake):
+            sys.stderr.write("plans.py stage: --wake is the wake's id\n")
+            return 2
+        try:
+            its = json.load(sys.stdin)
+        except ValueError:
+            sys.stderr.write("plans.py stage: the items on stdin are not JSON\n")
+            return 1
+        print(json.dumps(stage(path, wake, its if isinstance(its, list) else [], _repos(o["--repo"]), now=now),
+                         separators=(",", ":")))
+        return 0
+    if argv[0] == "request":
+        status, body = request(o.get("--text"), o.get("--by") or "cli", path=path)
+        if status != 200:
+            sys.stderr.write("crew planner request: %s\n" % body["error"])
+            return 2 if status == 400 else 1
+        print("planner: request %s stored — the planner reads it on its next wake" % body["ref"])
+        return 0
+    if argv[0] == "autonomy":
+        if o.get("--set"):
+            cls, _sep, level = o["--set"].partition("=")
+            status, body = set_autonomy(cls, level, o.get("--by") or "cli", path=path)
+            if status != 200:
+                sys.stderr.write("crew planner autonomy: %s\n" % body["error"])
+                return 2
+        a = autonomy(path=path)
+        if o.get("--json"):
+            print(json.dumps(a, sort_keys=True))
+        else:
+            for k in CLASSES:
+                print("  %-9s %s" % (k, a[k]))
+            print("  %-9s propose (always: filing waits for the maintainer, #986)" % ESCALATION)
+        return 0
+    for line in show(path):
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

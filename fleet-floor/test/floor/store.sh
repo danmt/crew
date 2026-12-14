@@ -83,7 +83,7 @@ st_py() {
 
 # --- the schema, once ---------------------------------------------------------
 ST_A="$ST_TMP/a.sqlite"
-t "store: created on first use, with a schema version row" "2 $ST_A" \
+t "store: created on first use, with a schema version row" "3 $ST_A" \
   "$(st_py "$ST_A" '
 import os
 from floor import store
@@ -91,8 +91,8 @@ p = store.init()
 c = store.connect(p)
 print(c.execute("SELECT value FROM meta WHERE key=\"schema_version\"").fetchone()[0], p)
 ')"
-t "store: every table the issue names exists (and #899's status_log, #984's events and bus_replies)" \
-  "boxes bus_replies duty_log events ledger limit_events meta pulls rates sessions state_files status_log ticks vitals" \
+t "store: every table the issue names exists (and #899's status_log, #984's events and bus_replies, #1042's planner records)" \
+  "boxes bus_replies decisions duty_log events ledger limit_events meta plan_items planner_autonomy planner_requests plans proposals pulls rates sessions state_files status_log ticks vitals" \
   "$(st_py "$ST_A" '
 from floor import store
 c = store.connect()

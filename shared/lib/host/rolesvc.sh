@@ -87,7 +87,7 @@
 #     after it ended: nothing is staged meanwhile, and an answer still on its
 #     way is never counted a failure;
 #   - stages only the open items not handed, at most SVC_MAX of them.
-# `crew <role> service off|retry` and `init --service` clear the ledger.
+# `crew <role> service off|retry|restart` and `init --service` clear the ledger.
 #
 # THE TREE, /opt/crew in the box: crew's files every service runs from
 # (SVC_FILES: all roles', since one box may host several; the unit's template
@@ -175,21 +175,28 @@
 #                                   names this wake, for a role that keeps
 #                                   a history)
 #   <role>svc_wake_extra            sets SVC_WAKE_EXTRA (the wake's own args)
-#                                   and SVC_WAKE_NOTE (said in parentheses)
+#                                   and SVC_WAKE_NOTE (said in parentheses),
+#                                   and optionally SVC_WAKE_TIMEOUT: the
+#                                   wake's own --timeout, when it passes one
+#                                   past 900 (the unit's deadline is raised to
+#                                   outlast it). It may read `staged`, the
+#                                   JSON just staged for this wake
 
 SVC_FLEET=host
 SVC_TREE=/opt/crew
 SVC_BOX_RE='^[a-z0-9][a-z0-9-]{0,62}$'
 # The roles that run as services from the host; the host section passes the
 # one whose wake started longest ago first (svc_order), ties in this order:
-# the sentinel first (its diagnoses are what the mechanic answers). Each one's descriptor and hooks: sentsvc.sh, mechsvc.sh.
-SVC_ROLES="sentinel mechanic"
+# the sentinel first (its diagnoses are what the mechanic answers), the planner
+# last. Each one's descriptor and hooks: sentsvc.sh, mechsvc.sh, plannersvc.sh.
+SVC_ROLES="sentinel mechanic planner"
 # What the services run from, and nothing else of crew's: the wake, each
 # role's MCP server and prompt, the floor's outbox watcher, the root helper,
 # the services library, the agent profiles and the unit's template.
 SVC_FILES="VERSION shared/bin/crew-service-wake.sh shared/bin/crew-service-root.sh shared/bin/crew-mcp-mechanic.py
-shared/bin/crew-mcp-sentinel.py shared/bin/crew-service-outbox-watch.py shared/lib/services.sh shared/conf/agents
-shared/conf/systemd/crew-svc@.service shared/prompts/mechanic-service.txt shared/prompts/sentinel-service.txt"
+shared/bin/crew-mcp-sentinel.py shared/bin/crew-mcp-planner.py shared/bin/crew-service-outbox-watch.py
+shared/lib/services.sh shared/conf/agents shared/conf/systemd/crew-svc@.service shared/prompts/mechanic-service.txt
+shared/prompts/sentinel-service.txt shared/prompts/planner-service.txt"
 
 # A role is one word of lowercase letters: its user (crew-svc-<role>-host)
 # and its switch (<ROLE>_SERVICE_BOX) must read back one way, so a name with
@@ -975,8 +982,13 @@ svc_pass() {
   # its own (svc_settle).
   svc_wake_max "$role"
   svc_limits "$role" "$dir"
-  SVC_WAKE_EXTRA=(); SVC_WAKE_NOTE=""
+  SVC_WAKE_EXTRA=(); SVC_WAKE_NOTE=""; SVC_WAKE_TIMEOUT=""
   "${role}svc_wake_extra"
+  # A role's longer wake (the planner's plan, #1042): the unit's deadline
+  # outlasts its own timeout, its KILL grace and a margin, as for the 900s.
+  if [[ "${SVC_WAKE_TIMEOUT:-}" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$SVC_WAKE_MAX_S" -lt $((SVC_WAKE_TIMEOUT + SVC_WAKE_MIN_S - 900)) ]; then
+    SVC_WAKE_MAX_S=$((SVC_WAKE_TIMEOUT + SVC_WAKE_MIN_S - 900))
+  fi
   local urc=0 uout
   uout="$(svc_root "$box" unit "$role" "$SVC_FLEET" "$SVC_LIM_MEMORY_HIGH" "$SVC_LIM_MEMORY_MAX" "$SVC_LIM_CPU_WEIGHT" \
     "$SVC_WAKE_MAX_S" ${SVC_WAKE_EXTRA[@]+"${SVC_WAKE_EXTRA[@]}"} </dev/null 2>&1)" || urc=$?
@@ -1324,6 +1336,31 @@ svc_retry() {
   svc_clear_failures "$role" "$sd"
   [ -n "$(svc_box "$role" "$2")" ] || { echo "$role service: off — nothing to retry (crew $role init --service turns it on)"; return 0; }
   echo "$role service: failed wakes cleared — the next tick wakes it on the $SVC_IN that wait"
+}
+
+# svc_restart ROLE DIR — `crew <role> service restart`: a wake in flight is
+# stopped (its unit, in the box it runs in) and settled, then its failed
+# wakes, a give-up and its ledger are cleared, as `retry` clears them: the
+# next tick stages every open item afresh and wakes it. Under the host
+# maintenance lock, so no tick starts a wake meanwhile.
+svc_restart() {
+  local role="$1" dir="$2" sd wbox unit _r lk
+  svc_role "$role" || die "the $role does not run as a service"
+  [ -n "$(svc_box "$role" "$dir")" ] || { echo "$role service: off — nothing to restart (crew $role init --service turns it on)"; return 0; }
+  sd="$(svc_state_dir "$dir")" || die "cannot write $dir/service"
+  mkdir -p "$HOST_STATE_DIR" 2>/dev/null
+  exec {lk}>>"$HOST_JOB_LOCK" || die "cannot open the host maintenance lock at $HOST_JOB_LOCK"
+  flock -w "${CREW_SVC_INIT_LOCK_WAIT_S:-120}" "$lk" || die "the host maintenance lock is held (a tick or another job) — nothing restarted; run it again"
+  if [ -f "$sd/wake.run" ] && read -r wbox unit _r 2>/dev/null <"$sd/wake.run" && svc_awake "$sd"; then
+    echo "$role service: stopping its wake in $wbox ($unit)"
+    if ! svc_systemctl "$wbox" stop "$unit" >/dev/null 2>&1; then
+      exec {lk}>&-; die "could not stop $unit in $wbox — nothing cleared; run it again"
+    fi
+    svc_settle "$role" "$sd" >/dev/null || true
+  fi
+  svc_clear_failures "$role" "$sd" || { exec {lk}>&-; return 1; }
+  exec {lk}>&-
+  echo "$role service: restarted — its failed wakes and its ledger are cleared; the next tick stages what waits afresh and wakes it"
 }
 
 # svc_off ROLE DIR — `crew <role> service off`: the switch unset.

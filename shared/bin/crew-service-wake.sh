@@ -1,9 +1,11 @@
 #!/bin/bash -p
 # crew-service-wake.sh — one wake of a judgment role run as a service (#994).
 #
-#   crew-service-wake.sh <role> <fleet> [--timeout S] [--model M] [--autonomy propose|ring1]
+#   crew-service-wake.sh <role> <fleet> [--timeout S] [--model M] [--autonomy propose|ring1] [--mode events|plan|digest]
 #
-# (--autonomy is the mechanic's alone: the sentinel never acts.)
+# (--autonomy is the mechanic's alone: the sentinel never acts, and the
+# planner's per-class autonomy is in its staging, the engine's to apply.
+# --mode is the planner's alone: what its wake is for, #1042.)
 #
 # Run AS THE ROLE'S OWN USER (shared/lib/services.sh: crew-svc-<role>-<fleet>),
 # as the host runs it: its systemd unit, crew-svc@<role>.service (#1040: User=
@@ -95,17 +97,19 @@ SHARED="$(dirname "$(dirname "$SELF")")"
 . "$SHARED/lib/services.sh"
 
 die() { echo "crew-service-wake: $1" >&2; exit "${2:-1}"; }
-usage() { die "usage: crew-service-wake.sh <role> <fleet> [--timeout S] [--model M] [--autonomy propose|ring1]" 2; }
+usage() { die "usage: crew-service-wake.sh <role> <fleet> [--timeout S] [--model M] [--autonomy propose|ring1] [--mode events|plan|digest]" 2; }
 
 [ "$#" -ge 2 ] || usage
 ROLE="$1" FLEET="$2"; shift 2
-TIMEOUT=900 MODEL="" AUTONOMY=propose
+TIMEOUT=900 MODEL="" AUTONOMY=propose MODE=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --timeout) [[ "${2:-}" =~ ^[1-9][0-9]{0,4}$ ]] || usage; TIMEOUT="$2"; shift 2 ;;
     --model) [[ "${2:-}" =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || usage; MODEL="$2"; shift 2 ;;
     --autonomy) [ "$ROLE" = mechanic ] || usage
                 case "${2:-}" in propose|ring1) AUTONOMY="$2" ;; *) usage ;; esac; shift 2 ;;
+    --mode) [ "$ROLE" = planner ] || usage
+            case "${2:-}" in events|plan|digest) MODE="$2" ;; *) usage ;; esac; shift 2 ;;
     *) usage ;;
   esac
 done
@@ -198,6 +202,28 @@ case "$ROLE" in
     PROMPT="${PROMPT//"{{HOME}}"/"$HOME_REPO"}"
     PROMPT="${PROMPT//"{{ITEMS}}"/"$ITEMS"}"
     PROMPT="${PROMPT//"{{EVIDENCE}}"/"$EVIDENCE"}"
+    ;;
+  planner)
+    # The planner (#1042): everything it may read is the host's staging, and
+    # its staged mode must be the one the host woke it for.
+    STAGED="$DIR/planner.json"
+    jq -e '(.items | type == "array" and length > 0) and (.repos | type == "array") and (.store | type == "object")
+           and (.mode | IN("events", "plan", "digest"))' "$STAGED" >/dev/null 2>&1 \
+      || die "$STAGED holds no item; nothing to wake for"
+    jq -e '.wake | type == "string" and test("^[0-9]{8}T[0-9]{6}Z-[0-9]{1,12}$")' \
+      "$STAGED" >/dev/null 2>&1 || die "$STAGED names no wake; nothing it writes could be checked against it"
+    SMODE="$(jq -r .mode "$STAGED")"
+    [ -z "$MODE" ] || [ "$MODE" = "$SMODE" ] || die "woken for --mode $MODE, but $STAGED is staged for $SMODE"
+    ITEMS="$(jq -r '.items[] | "- \(.kind) \(.label // .key): \(.title // .text // .period // "" | tostring | gsub("[\n\r]"; " ") | .[0:200])"' "$STAGED")"
+    AUTO="$(jq -r '.autonomy // {} | to_entries | map("\(.key)=\(.value)") | join(", ")' "$STAGED")"
+    PICTURE="$(jq '.' "$STAGED")"
+    PROMPT="$(cat "$SHARED/prompts/planner-service.txt")"
+    PROMPT="${PROMPT//"{{MODE}}"/"$SMODE"}"
+    PROMPT="${PROMPT//"{{DATE}}"/"$(jq -r '.date // ""' "$STAGED")"}"
+    PROMPT="${PROMPT//"{{WEEK}}"/"$(jq -r '.week // ""' "$STAGED")"}"
+    PROMPT="${PROMPT//"{{AUTONOMY}}"/"${AUTO:-every class propose}"}"
+    PROMPT="${PROMPT//"{{ITEMS}}"/"$ITEMS"}"
+    PROMPT="${PROMPT//"{{PICTURE}}"/"$PICTURE"}"
     ;;
   *) die "$ROLE has no staged input the wake knows" 2 ;;
 esac

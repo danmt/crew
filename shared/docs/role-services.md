@@ -846,6 +846,62 @@ folder. The mechanic still answers that diagnosis with its own two tools,
 and under `propose` a person approves the remedy. That is today's chain,
 minus the shell and the token.
 
+## Running the planner as a service (#1042)
+
+The planner is the third host chair on the layer; its descriptor and hooks
+are `shared/lib/host/plannersvc.sh`, its records and the engine's checks
+`fleet-floor/server/floor/plans.py`, its server
+`shared/bin/crew-mcp-planner.py`. The steps, the box rules, the tree, the
+login, the unit, the backoff and give-up, `retire` and `service off` work
+as for the mechanic. What differs:
+
+- **Its records are in the host store**, the planner chair fleet's
+  `store/fleet.sqlite` (schema 3): `plans` and `plan_items` (versioned; a
+  weekly plan is the week's digest, with the spend the engine adds),
+  `proposals` (every act, with its class and level), `decisions`,
+  `planner_requests` and `planner_autonomy`, each change also an event on
+  the log. Nothing is written to the planner's `FLEET_REPO`, and nothing is
+  read from it: on a pristine server there is nothing to import.
+- **The switch** is `PLANNER_SERVICE_BOX=<box>`, set by
+  `crew planner init --service` (it shares a box crew minted for another
+  chair). A planner box under the switch stands down.
+- **What it is handed**, keyed in the ledger and marked handed by the floor
+  once the engine stored the answer: `plan:<date>` from
+  `PLANNER_PLAN_HOUR` until the store holds the day's plan,
+  `digest:<week>` from Monday's hour on until it holds the week's,
+  `request:<id>` for each open `crew planner request` (or
+  `POST /api/planner/request`), and each open cross-repo escalation in a
+  project repository, keyed by its `updatedAt` and read as the engine's App.
+  At most 8 a wake. The staging (`planner.json`) adds each project
+  repository's open issues (and, on a plan or digest wake, what merged,
+  closed and was released), the store's current plan, digest, recent
+  proposals with the operator's decisions and reasons, and the autonomy. It
+  is cut to 512 KiB, marked `truncated` when cut.
+- **Its timeout**: a wake that owes a plan or the digest runs with
+  `--mode plan|digest --timeout 1800`, and its unit's deadline is raised to
+  1860s; any other is `--mode events` with the wake's 900s.
+- **Its tools**, each checked by the server and again by the engine against
+  that wake's staging and the project fleets as they are now:
+  `write_plan`, `set_priority`, `comment`, `block`, `route_escalation`,
+  `record_decision`, `answer_request`. None makes an issue ready, assigns,
+  merges or touches a box, a credential or the policy.
+- **Autonomy per action class.** `priority`, `comment` and `block` are each
+  `propose` (the default) or `direct`: `crew planner autonomy <class>
+  propose|direct`. Every act is a proposal row recording its class. Under
+  `propose` it is a Needs-you card; Approve applies it at once as the App
+  (a label moved, a comment posted once, found again by its marker), and a
+  failure leaves the card `failed`, to approve again or reject. Under
+  `direct` the engine applies it as it accepts it.
+- **Escalations wait for the maintainer.** A routing is always a card: its
+  approval comments the routing on the escalation; no child issue is filed
+  in another repository.
+- **`service restart`** (every role): stops a wake in flight, then clears
+  its failures and ledger as `retry` does.
+
+Deferred to the next PRs of #1042: the floor's `/api/planner/*` read routes
+over the store, the digest's one-line alert, and removing the box planner's
+writes to its repository.
+
 ## Measured: before and after
 
 `drill/mechanic-service.sh` is operator-run on a real host. It reports memory

@@ -3,7 +3,9 @@
 The foreman's data plane, built before the foreman (0.1.5 speaks it). Three
 sources, merged newest first:
 
-  planner   its open proposals (issues labelled `proposal`, not `approved`)
+  planner   its proposals in the host store (#1042, floor/plans.py): every
+            act of a class under `propose`, every escalation's routing, and
+            any whose applying failed, each `P-<n>` with its class
   mechanic  its remedies waiting for approval (labelled `remedied`, not
             `approved` or `done`), under propose and ring1 alike. One the
             host would not choose (two mechanics answered, #994) is labelled
@@ -14,10 +16,12 @@ sources, merged newest first:
   sentinel  the instruments' open findings that need a human, unless an
             operator dismissed that opening of it
 
-Approve labels the issue `approved` (the chair or the host carries it out on
-its next tick); Dismiss acknowledges a finding until it clears and opens again.
+Approve applies a planner proposal as the engine's App, at once, and records
+how it went (a failed one stays, to be approved again or rejected); it labels
+a mechanic remedy `approved` (the host carries it out on its next tick).
+Dismiss acknowledges a finding until it clears and opens again.
 Reject (#932, Q7) is the real "no" for every source: a planner proposal is
-labelled `rejected`, commented and closed; a mechanic remedy is labelled
+dismissed in the store, with the reason; a mechanic remedy is labelled
 `rejected` and `done` (remedy_pass skips `done`), commented and closed; a
 sentinel finding is acknowledged as Dismiss does. A fourth source, `world`,
 is a stopped training queue (floor/world.py): Retry or Remove. A fifth, `ask`
@@ -38,7 +42,7 @@ import subprocess
 import sys
 import time
 
-from floor import engine, planner as host_planner
+from floor import engine, plans
 from floor.fleets import list_fleets
 from floor.roster import CONFIG_DIR, CREW_ROOT
 
@@ -99,7 +103,8 @@ def mechanic_items(issues, home):
 # answers, and the Needs you ref Dismiss retries it by. The mechanic's ref
 # stays "service-gave-up", as it was.
 SERVICE_ROLES = {"mechanic": ("diagnoses", "service-gave-up"),
-                 "sentinel": ("findings", "sentinel-service-gave-up")}
+                 "sentinel": ("findings", "sentinel-service-gave-up"),
+                 "planner": ("its plans, requests and escalations", "planner-service-gave-up")}
 
 
 def service_gave_up(mdir, role="mechanic"):
@@ -366,12 +371,11 @@ def order_items(fleets=None):
 
 def snapshot():
     items, errors = [], []
-    pl = host_planner.snapshot()
-    for p in pl.get("proposals") or []:
-        items.append({"source": "planner", "kind": "proposal", "ref": p["number"], "repo": pl.get("home"),
-                      "title": p["title"], "url": p["url"], "at": p["updated"], "actions": ["approve", "reject"]})
-    if pl.get("error"):
-        errors.append("planner: " + pl["error"])
+    try:
+        items.extend(plans.needs_items())
+    except (Exception, SystemExit) as e:                    # noqa: BLE001
+        # SystemExit: the planner's store newer than this crew (store.connect).
+        errors.append("planner: %s: %s" % (type(e).__name__, e))
     home = _chair_home("mechanic")
     if home:
         try:
@@ -418,11 +422,15 @@ def snapshot():
 
 def approve(source, ref, actor):
     if source == "planner":
-        return host_planner.approve(ref, actor)
+        try:
+            return plans.approve(ref, actor)
+        except SystemExit as e:
+            return 503, {"ok": False, "error": "the planner's store cannot be opened: %s" % e}
     if source == "mechanic":
         home = _chair_home("mechanic")
         if not home:
             return 404, {"ok": False, "error": "no mechanic on this host (crew mechanic init)"}
+        from floor import planner as host_planner
         return host_planner.approve(ref, actor, repo=home)
     return 400, {"ok": False, "error": "only a planner proposal or a mechanic remedy is approved"}
 
@@ -492,7 +500,14 @@ def reject(source, ref, actor, reason=""):
         status, body = dismiss(str(ref or ""), actor)
         _journal_reject(actor, source, ref, status == 200, reason)
         return status, body
-    if source not in ("planner", "mechanic"):
+    if source == "planner":
+        try:
+            status, body = plans.dismiss(ref, actor, reason)
+        except SystemExit as e:
+            status, body = 503, {"ok": False, "error": "the planner's store cannot be opened: %s" % e}
+        _journal_reject(actor, source, ref, status == 200, reason)
+        return status, body
+    if source != "mechanic":
         return 400, {"ok": False, "error": "source is planner, mechanic or sentinel, not %r" % (source,)}
     home = _chair_home(source)
     if not home:
@@ -502,7 +517,7 @@ def reject(source, ref, actor, reason=""):
     except (TypeError, ValueError):
         return 400, {"ok": False, "error": "a %s's item is an issue number" % source}
     url = "https://github.com/%s/issues/%d" % (home, n)
-    labels = ["rejected"] if source == "planner" else ["rejected", "done"]
+    labels = ["rejected", "done"]
     try:
         tok = engine.token_for(home.split("/", 1)[0])
         st, js = engine._request("POST", "/repos/%s/issues/%d/labels" % (home, n), bearer=tok,
@@ -521,7 +536,6 @@ def reject(source, ref, actor, reason=""):
         _journal_reject(actor, source, n, False, reason)
         return 400, {"ok": False, "url": url, "error": str(e)}
     _journal_reject(actor, source, "%s#%d" % (home, n), True, reason)
-    host_planner.snapshot(fresh=True)
     return 200, {"ok": True, "url": url, "labels": labels}
 
 
@@ -587,6 +601,18 @@ def main(argv):
             return 0
         sys.stderr.write("crew queue answer: %s\n" % body.get("error", "refused"))
         return 2 if status == 400 else 1
+    if argv[:1] == ["approve"]:
+        args = argv[1:]
+        if len(args) != 2:
+            sys.stderr.write("usage: crew queue approve <planner|mechanic> <ref>\n")
+            return 2
+        actor = os.environ.get("CREW_ACTOR") or os.environ.get("SUDO_USER") or os.environ.get("USER") or "cli"
+        status, body = approve(args[0], args[1], actor)
+        if status == 200:
+            print("approved: %s %s%s" % (args[0], args[1], (" — " + body["message"]) if body.get("message") else ""))
+            return 0
+        sys.stderr.write("crew queue approve: %s\n" % body.get("error", "refused"))
+        return 1
     if argv[:1] == ["reject"]:
         args, reason = argv[1:], ""
         if "--reason" in args:
@@ -607,7 +633,8 @@ def main(argv):
         sys.stderr.write("crew queue reject: %s\n" % body.get("error", "refused"))
         return 2 if status == 400 and "is " in body.get("error", "") and "source" in body.get("error", "") else 1
     if argv not in ([], ["--json"]):
-        sys.stderr.write("usage: crew queue [--json] | crew queue reject <source> <ref> [--reason <text>]"
+        sys.stderr.write("usage: crew queue [--json] | crew queue approve <source> <ref>"
+                         " | crew queue reject <source> <ref> [--reason <text>]"
                          " | crew queue answer <box>:<id> (--option <id> | --text <words>)\n")
         return 2
     snap = snapshot()

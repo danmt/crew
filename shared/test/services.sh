@@ -426,7 +426,7 @@ t "wake: ...and the planted one never ran" absent "$([ -e "$W/home/planted-ran" 
 chmod u+w "$TREE/shared/bin" "$TREE/shared/bin/crew-mcp-mechanic.py"
 refuse_wake "a server script the role can write" 1 "writable by this user"
 chmod a-w "$TREE/shared/bin/crew-mcp-mechanic.py" "$TREE/shared/bin"
-t "wake: an unknown role is a usage error" 2 "$(wake planner host >/dev/null 2>&1; echo $?)"
+t "wake: an unknown role is a usage error" 2 "$(wake triage host >/dev/null 2>&1; echo $?)"
 
 # --- 3. the user and the folder ----------------------------------------------------
 # shellcheck source=shared/lib/services.sh

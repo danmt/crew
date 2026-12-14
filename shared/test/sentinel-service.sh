@@ -617,7 +617,7 @@ t "host: off leaves the mechanic's switch alone" 0 "$(grep -c 'MECHANIC_SERVICE_
 capture sentinel retire
 t "host: retire refused without the switch" "1 1" "$RC $(grep -c 'the sentinel does not run as a service (SENTINEL_SERVICE_BOX is unset)' <<<"$OUT")"
 capture planner service
-t "host: the planner has no service yet" 2 "$RC"
+t "host: the planner's service needs its chair (#1042)" "1 1" "$RC $(grep -c 'the planner: none on this host' <<<"$OUT")"
 
 # init --service: a box crew did not mint is refused; one minted for the
 # mechanic is shared; the switch set last, the mechanic's untouched.

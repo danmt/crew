@@ -83,6 +83,9 @@ source "$CREW_ROOT/shared/lib/host/rolesvc.sh"
 source "$CREW_ROOT/shared/lib/host/mechsvc.sh"
 # shellcheck source=shared/lib/host/sentsvc.sh
 source "$CREW_ROOT/shared/lib/host/sentsvc.sh"
+# The planner as a service (#1042), its records in the host store.
+# shellcheck source=shared/lib/host/plannersvc.sh
+source "$CREW_ROOT/shared/lib/host/plannersvc.sh"
 # The suite's fixture role (shared/test/mechanic-service.sh): a descriptor and
 # hooks the role-agnostic layer is driven with beside the mechanic.
 # shellcheck disable=SC1090

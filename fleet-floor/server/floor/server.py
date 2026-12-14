@@ -160,6 +160,27 @@ class Handler(BaseHTTPRequestHandler):
                 status, result = 405, {"ok": False, "error": "method not allowed"}
             self.send_json(status, result)
             return True
+        if path == "/api/planner/request":
+            # An operator's request to the planner (#1042), for crew-world:
+            # {text}, by the login this request authenticated as, stored
+            # in the planner's store (floor/plans.py) for its next wake.
+            if method != "POST":
+                self.send_bytes(405, "text/plain; charset=utf-8", b"method not allowed\n")
+                return True
+            why = world.csrf_refusal(self)
+            if why:
+                self.send_json(403, {"ok": False, "error": why})
+                return True
+            body = self.read_json_body()
+            if body is None:
+                return True
+            from floor import plans
+            try:
+                status, result = plans.request(body.get("text"), self.actor())
+            except SystemExit as e:
+                status, result = 503, {"ok": False, "error": "the planner's store cannot be opened: %s" % e}
+            self.send_json(status, result)
+            return True
         if path in ("/api/planner", "/api/planner/approve"):
             # The host's planner (#938): host-wide, like the policy.
             from floor import planner as host_planner
@@ -875,17 +896,26 @@ def serve(bind, port, user, password, interval):
             # the role's own unix user, never as the box's agent.
             # The sentinel's `diagnosis` likewise (SENTINEL_SERVICE_BOX, the
             # sentinel's chair fleet; floor/diagnosis.py).
-            from floor import diagnosis, remedy, services
+            # The planner's `planner-*` types likewise (PLANNER_SERVICE_BOX,
+            # the planner's chair fleet; floor/plans.py, #1042).
+            from floor import diagnosis, plans, remedy, services
             remedy.register()
             diagnosis.register()
+            plans.register()
             if services.configured():
                 fleet.on_box_up.append(services.poker(services.bus([remedy.on_message, ask.on_message,
-                                                                   diagnosis.on_message]).start()))
+                                                                   diagnosis.on_message, plans.on_message]).start()))
                 for kind in (remedy, diagnosis):
                     try:
                         kind.recover()
                     except Exception as e:                  # noqa: BLE001
                         print("floor: %s asks could not be recovered: %s: %s" % (kind.TYPE, type(e).__name__, e),
+                              file=sys.stderr)
+                if "planner" in [r for _b, r, _f in services.configured()]:
+                    try:
+                        plans.recover()
+                    except (Exception, SystemExit) as e:    # noqa: BLE001
+                        print("floor: the planner's messages could not be recovered: %s: %s" % (type(e).__name__, e),
                               file=sys.stderr)
         # A push or a `release` label change on a pull request of a
         # repository on `driver=crew` runs its pass at once, so the release

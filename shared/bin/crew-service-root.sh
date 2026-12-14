@@ -5,7 +5,7 @@
 # Nothing else.
 #
 #   crew-service-root.sh provision <role> <fleet>
-#   crew-service-root.sh stage <role> <fleet> <agent|credential|diagnoses.json|findings.json>   (the file on stdin;
+#   crew-service-root.sh stage <role> <fleet> <agent|credential|diagnoses.json|findings.json|planner.json>   (the file on stdin;
 #                                                 the input only the role's own: services.sh service_input)
 #   crew-service-root.sh install-unit
 #   crew-service-root.sh unit <role> host <MemoryHigh> <MemoryMax> <CPUWeight> <deadline s> [wake args…]
@@ -56,7 +56,7 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 022
 
 die() { echo "crew-service-root: $1" >&2; exit "${2:-1}"; }
-USAGE="usage: crew-service-root.sh provision <role> <fleet> | stage <role> <fleet> <agent|credential|diagnoses.json|findings.json> | install-unit | unit <role> host <MemoryHigh> <MemoryMax> <CPUWeight> <deadline s> [wake args…] | ended <role> | result <role>"
+USAGE="usage: crew-service-root.sh provision <role> <fleet> | stage <role> <fleet> <agent|credential|diagnoses.json|findings.json|planner.json> | install-unit | unit <role> host <MemoryHigh> <MemoryMax> <CPUWeight> <deadline s> [wake args…] | ended <role> | result <role>"
 usage() { die "$USAGE" 2; }      # as it always was: an older tree's answer to `unit` too
 badargs() { die "$USAGE" 3; }    # #1040's steps called wrong: never read as an older tree
 

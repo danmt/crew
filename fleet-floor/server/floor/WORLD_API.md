@@ -19,7 +19,8 @@ versioned `/api/v1/…`, in [API.md](API.md) (#1046).
   every `/api/world…` route with `404` and the host job verbs with `400`; the
   page asks the front (`/api/world…`, never `/f/<id>/api/world…`).
 - **Mutations.** `PUT /api/world`, every `POST` and `DELETE` under
-  `/api/world/`, `POST /api/queue/reject` and `POST /api/queue/answer` require:
+  `/api/world/`, `POST /api/queue/reject`, `POST /api/queue/answer` and
+  `POST /api/planner/request` require:
   - `Content-Type: application/json` (anything else: `403`);
   - `X-Crew-Floor: 1` (missing: `403`), which no form can send and which forces a
     CORS preflight the floor never grants;
@@ -276,8 +277,9 @@ beside its `step`.
 
 ## Needs you: `POST /api/queue/reject`
 
-`{"source": "planner" | "mechanic" | "sentinel", "ref": <issue number | finding id>, "reason"?: "<text>"}`
-→ `200 {"ok": true, ...}`. A planner proposal is labelled `rejected`; a mechanic
+`{"source": "planner" | "mechanic" | "sentinel", "ref": <"P-<n>" | issue number | finding id>, "reason"?: "<text>"}`
+→ `200 {"ok": true, ...}`. A planner proposal (#1042) is dismissed in the host
+store with the reason, which its next wake reads; a mechanic
 remedy `rejected` and `done`; each gets a comment (`Rejected by <login>:
 <reason>`) and is closed as not planned, through the engine's App. A sentinel
 finding is dismissed until it clears. Journalled in the engine's
@@ -286,6 +288,19 @@ no planner or mechanic on the host, or no App to write with, `400`. `crew queue
 reject <source> <ref> [--reason <text>]` is the same from the CLI. Planner and
 mechanic items in `GET /api/queue` now offer `actions: ["approve", "reject"]`;
 training items (`source: "world"`) offer `["retry", "remove"]`.
+
+## The planner's proposals and requests (#1042)
+
+A planner proposal in `GET /api/queue` is `source: "planner"`, `ref: "P-<n>"`,
+`kind` and `class` its action class (`priority`, `comment`, `block` or
+`escalation`), `state` (`proposed`, or `failed` when applying it did not
+work: approving it again retries), `untrusted: true` with `title` and
+`detail` the planner's words. `POST /api/queue/approve`
+`{"source": "planner", "ref": "P-<n>"}` applies it at once as the engine's
+App: `200 {"ok": true, "state": "applied"}`, or `400` with why, the card left
+`failed`. `POST /api/planner/request` `{"text": "<at most 2000 characters>"}`
+stores an operator's request for the planner's next wake: `200 {"ok": true,
+"ref": "R-<n>"}`; empty, too long or holding a control character, `400`.
 
 ## Needs you: asks, `POST /api/queue/answer`
 

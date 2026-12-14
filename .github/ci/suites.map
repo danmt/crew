@@ -22,7 +22,7 @@ shared/bin/ready-push-check.sh	ready-push-check,builder,push-gate
 shared/lib/ready-ci.sh	review,builder,common
 shared/lib/jq/ready-ci.jq	review,builder
 shared/test/data/981-workflows/*	review
-shared/test/data/svc-unit/*	mechanic-service,sentinel-service,services
+shared/test/data/svc-unit/*	mechanic-service,sentinel-service,services,planner-service
 shared/test/lib.sh	full
 shared/test/run.sh	full
 .github/ci/*	full
@@ -47,9 +47,9 @@ shared/lib/duty-review.sh	review,mirror
 shared/lib/duty-hygiene.sh	hygiene,triage
 shared/lib/duty-reaper.sh	reaper
 shared/lib/duty-release.sh	release,builder
-shared/lib/duty-planner.sh	host-sched
+shared/lib/duty-planner.sh	host-sched,planner-service
 shared/lib/duty-chairs.sh	host-sched,sentinel-service
-shared/lib/services.sh	services,mechanic-service,sentinel-service,cli-config
+shared/lib/services.sh	services,mechanic-service,sentinel-service,cli-config,planner-service
 shared/lib/jq/*	builder,review,triage,builder-flow
 shared/lib/box-entry.sh	box-entry,cli-lifecycle,cli-reset,cli-store,cli-fleets,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,install-lifecycle,install-drill,drill,drill-teardown,floor-no-browser
 shared/lib/box-mint.sh	cli-lifecycle,cli-reset,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,box-entry,services
@@ -57,19 +57,21 @@ shared/lib/install-payload.sh	install-lifecycle,artifact,install-drill
 shared/lib/platform.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,cli-lifecycle,cli-reset,cli-store,host-tick,boot-gate,box-entry,drill-provision
 shared/lib/version-skew.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,cli-lifecycle,boot-gate,box-entry,install-lifecycle
 shared/bin/push-gate.sh	push-gate,common/session,install-manifest,install-lifecycle,artifact,hostpush
+shared/bin/crew-mcp-planner.py	planner-service,maintain
 shared/bin/*	full
 shared/prompts/planner.txt	host-sched,builder,triage
 shared/prompts/sentinel.txt	host-sched,builder,triage
 shared/prompts/mechanic.txt	host-sched,builder,triage
 shared/prompts/mechanic-service.txt	services,builder,mechanic-service
 shared/prompts/sentinel-service.txt	sentinel-service,mechanic-service
+shared/prompts/planner-service.txt	planner-service
 shared/prompts/plan.txt	host-sched,builder
 shared/prompts/fragment-escalate.txt	triage,host-sched,builder
 shared/prompts/fragment-ask.txt	triage,host-sched,builder
 shared/prompts/fragment-wt-rules.txt	builder,review,triage,hygiene,release,push-gate
 shared/prompts/*	builder,review,triage,hygiene,release
 shared/conf/fleet.defaults.conf	cli-config,conf,model-prices,common/conf,boot-gate,vitals,credentials,host-tick,cli-fleets,reaper,review,mechanic-service,sentinel-service,services
-shared/conf/systemd/crew-svc@.service	mechanic-service,sentinel-service,services
+shared/conf/systemd/crew-svc@.service	mechanic-service,sentinel-service,services,planner-service
 shared/conf/agents/*	conf,model-prices,common/conf,boot-gate,vitals,credentials,services,mechanic-service,sentinel-service
 shared/conf/*	conf,model-prices,common/conf,boot-gate,vitals,credentials
 shared/host-crontab.example	cli-lifecycle,cli-reset,host-tick
@@ -84,8 +86,9 @@ shared/lib/host/engine.sh	engine,host-tick,cli-lifecycle,service
 shared/lib/host/maintain.sh	maintain,host-tick,cli-lifecycle,service,cli-fleets
 shared/lib/host/sched.sh	host-sched,host-tick,cli-fleets,cli-disk,mechanic-service,sentinel-service,cli-config
 shared/lib/host/mechsvc.sh	mechanic-service,host-sched,host-tick,cli-host,cli-config
-shared/lib/host/rolesvc.sh	mechanic-service,sentinel-service,host-sched,host-tick,cli-host,cli-config
+shared/lib/host/rolesvc.sh	mechanic-service,sentinel-service,host-sched,host-tick,cli-host,cli-config,planner-service
 shared/lib/host/sentsvc.sh	sentinel-service,mechanic-service,host-tick,cli-host
+shared/lib/host/plannersvc.sh	planner-service,mechanic-service,host-tick,cli-host
 shared/lib/host/policy.sh	host-sched,host-tick,cli-fleets,cli-disk,cli-config
 shared/lib/host/backup.sh	cli-backup,drill-backup,cli-host,service
 shared/lib/host/wake.sh	host-tick,host-sched,cli-lifecycle
@@ -102,8 +105,8 @@ shared/lib/host/*	host-tick,cli-lifecycle
 fleet-floor/server/probe.sh	floor-no-browser,cli-store,host-tick,release,cli-disk
 # The CLI: its entry point and the modules it sources (#1058) need the same suites:
 # every suite with a guard that reads the CLI's text (CREW_CLI_SOURCES) is here.
-cli/crew	cli-config,mechanic-service,sentinel-service,cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool,cli-backup,drill-backup,cli-disk,maintain,mirror,drill,release,vitals,artifact,install-lifecycle
-cli/lib/*	cli-config,mechanic-service,sentinel-service,cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool,cli-backup,drill-backup,cli-disk,maintain,mirror,drill,release,vitals,artifact,install-lifecycle
+cli/crew	cli-config,mechanic-service,sentinel-service,cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool,cli-backup,drill-backup,cli-disk,maintain,mirror,drill,release,vitals,artifact,install-lifecycle,planner-service
+cli/lib/*	cli-config,mechanic-service,sentinel-service,cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool,cli-backup,drill-backup,cli-disk,maintain,mirror,drill,release,vitals,artifact,install-lifecycle,planner-service
 drill/*	drill,drill-backup,install-drill,drill-teardown,box-entry,drill-provision,drill-creds,rehearsal-legs,rehearsal-notify,drill-install,host-engine
 install.sh	install-lifecycle,artifact,install-drill,service,install-manifest
 shared/install.sh	install-lifecycle,artifact,install-drill,boot-gate,host-engine,install-manifest,drill-install,bus
@@ -147,6 +150,8 @@ fleet-floor/server/floor/ask.py	maintain,bus,floor-no-browser,cli-host,cli-world
 fleet-floor/test/ask.py	maintain
 fleet-floor/server/floor/diagnosis.py	maintain,floor-no-browser
 fleet-floor/test/diagnosis.py	maintain
+fleet-floor/server/floor/plans.py	maintain,planner-service,floor-no-browser
+fleet-floor/test/plans.py	maintain
 shared/bin/crew-service-outbox-watch.py	bus
 fleet-floor/server/floor/releaseguard.py	maintain,floor-no-browser
 fleet-floor/test/releaseguard.py	maintain

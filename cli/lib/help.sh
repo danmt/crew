@@ -34,9 +34,9 @@ CMDS=(
   "host^[--json]^The host's CPUs, memory and pool beside what every box is allotted^cmd_host"
   "disk^[--json] | trim <box>... | trim --all | release | gate <box> [<what>]^The storage pool against its warn and critical marks, each box's disk, snapshots and last trim, and the gap no instance accounts for; trim a guest now^cmd_disk"
   "operator^list | add <name> [--generate] | rm <name>^The floor's logins, one per person: the password on stdin, stored hashed, never read back^cmd_operator"
-  "planner^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--login <gh-login>]]^The host's planner of fleets: make its reserved fleet and member, or say where it stands^cmd_planner"
-  "sentinel^[--json] | init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--service [--box <b>]] | service [off|retry] | retire^The sentinel: its instruments' open findings, or make the chair that diagnoses them; it never acts; or run it as a service in a host box (#994)^cmd_sentinel"
-  "mechanic^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--service [--box <b>]] | service [off|retry] | retire]^The mechanic: make the chair that turns a diagnosis into one named remedy, run by the host once approved; or run it as a service in a host box (#994)^cmd_mechanic"
+  "planner^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--login <gh-login>] [--service [--box <b>]] | service [off|retry|restart] | retire | request <text> | autonomy [<class> propose|direct]]^The host's planner of fleets: make its reserved fleet and member, or say where it stands; run it as a service in a host box with its records in the host store (#1042); ask it something; set what it may do without you^cmd_planner"
+  "sentinel^[--json] | init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--service [--box <b>]] | service [off|retry|restart] | retire^The sentinel: its instruments' open findings, or make the chair that diagnoses them; it never acts; or run it as a service in a host box (#994)^cmd_sentinel"
+  "mechanic^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--service [--box <b>]] | service [off|retry|restart] | retire]^The mechanic: make the chair that turns a diagnosis into one named remedy, run by the host once approved; or run it as a service in a host box (#994)^cmd_mechanic"
   "policy^[--json] | set <KEY=VALUE>...^The host's policy: the memory budget and reserve, CPU ratio, shares per fleet, the planner's autonomy^cmd_policy"
   "config^get <fleet> [<KEY>] [--json] | set <fleet> <KEY=VALUE>... [--dry-run] [--json] | unset <fleet> <KEY>... [--dry-run] [--json] | alert <fleet> [--host-only] [--json]^A fleet's settings: each key's effective value and whether it is the default or set here; set or unset the console-writable ones in its fleet.conf, sleep.<member> on its roster line; where its alerts go now^cmd_config"
   "pressure^[--json] [--hours <n>]^How much the host's limits slow the work: waits by cause, time to wake, memory against the budget, each login's headroom^cmd_pressure"
@@ -73,7 +73,7 @@ CMDS=(
   "box^rm <box> [--logout] [--yes]^Discharge a member: unhire it, stop it, delete its box and everything belonging to it but its history^cmd_box"
   "fleet^rm <id> [--chair] [--yes] | migrate-repo [--keep <owner/name>] [--accept-widen]^Delete an empty fleet: its roster, registries, store and journals; a host chair needs --chair, last built first. migrate-repo moves a fleet's repos.txt to FLEET_REPO (#1014)^cmd_fleet"
   "mirror^[status] | sync | feed [--force] <box>^The host copy of the fleet's repository (HOST_MIRROR=1): where it is and how fresh, fetch it now, or feed a member's replica now (--force: past its seed cap and its wait)^cmd_mirror"
-  "queue^[--json] | reject <planner|mechanic|sentinel> <ref> [--reason <text>] | answer <box>:<id> (--option <id> | --text <words>)^Needs you: what waits on the operator, the operator's no to a proposal, a remedy or a finding, and the answer to an ask^cmd_queue"
+  "queue^[--json] | approve <planner|mechanic> <ref> | reject <planner|mechanic|sentinel> <ref> [--reason <text>] | answer <box>:<id> (--option <id> | --text <words>)^Needs you: what waits on the operator, the operator's yes or no to a proposal, a remedy or a finding, and the answer to an ask^cmd_queue"
   "profiles^^List the role and agent profiles this crew resolves^cmd_profiles"
   "help^[<command>]^This help, or 'crew help <command>' for one command^cmd_help"
 )
@@ -203,6 +203,10 @@ SEVERAL FLEETS ON ONE HOST (#814)
                                       belonging to it deleted (its history kept)
       crew fleet rm <id> [--yes]      delete an EMPTY fleet; a host chair needs
                                       --chair, mechanic, sentinel, planner in turn
+      crew queue approve <source> <ref>
+                                      say yes to a planner proposal (P-<n>: the
+                                      engine applies it as its App) or a mechanic
+                                      remedy (Needs you)
       crew queue reject <source> <ref> [--reason <text>]
                                       say no to a planner proposal, a mechanic
                                       remedy or a sentinel finding (Needs you)
