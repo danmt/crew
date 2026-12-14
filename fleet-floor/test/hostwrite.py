@@ -767,9 +767,11 @@ t("killed-after-push-began-says-check", True, "Check the fork" in got[2])
 time.sleep(0.3)
 left = subprocess.run(["pgrep", "-fx", "sleep " + MARK], capture_output=True, text=True).stdout.split()
 t("killed-run-leaves-no-step", [], left)
-got = recv_of("( exec timeout 40 sleep 39.4322 ) & printf 'pushed %s\\n' " + SHA)
+# A marker of its own, this run's pid in it too (round 5, L7).
+MARK2 = "38.%07d" % os.getpid()
+got = recv_of("( exec timeout 40 sleep %s ) & printf 'pushed %%s\\n' %s" % (MARK2, SHA))
 time.sleep(0.3)
-left = subprocess.run(["pgrep", "-fx", "sleep 39.4322"], capture_output=True, text=True).stdout.split()
+left = subprocess.run(["pgrep", "-fx", "sleep " + MARK2], capture_output=True, text=True).stdout.split()
 t("ended-run-leaves-no-step", ("pushed", []), (got[0], left))
 t("time-before-push-began", ("refused", "time"), recv_of("sleep 30", timeout=1)[:2])
 t("no-verdict-after-push-began-unknown", ("refused", "unknown"), recv_of("touch \"$HOME/pushing\"; exit 1")[:2])
@@ -930,10 +932,15 @@ hostpush.EMIT_HELD_S = keep_held
 GH3 = GH({"api --method=GET -- repos/bot-one/app": (0, FORK)})
 keep = (hostpush.EMIT_TIMEOUT_S, hostpush.RUN_BASE_S)
 hostpush.EMIT_TIMEOUT_S, hostpush.RUN_BASE_S = 20, 9
+# A hand-over the reserve's cap cuts off is the box's own pace: `time`,
+# answered and penalised, never requeued (round 5, L4: a box that stalls it
+# would buy a regular worker ahead of every other box).
 t0 = time.time()
-got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("exec sleep 30"), mirror_base=STATE, fleet="f1",
-                      cap_s=1)
-t("reserve-cap-cuts-the-hand-over", ("requeue", True), (got[0], time.time() - t0 < 15))
+fp = FakePool3(True)
+got = hostpush.settle(fp, "b1", "m1", push_msg(), hostpush.answer(
+    "b1", "m1", push_msg(), gh=GH3, command=cmd("exec sleep 30"), mirror_base=STATE, fleet="f1", cap_s=1), 1)
+t("reserve-cap-cuts-the-hand-over", ("time", [], [("b1", hostpush.PENALTY_S)], True),
+  (hostpush.gate_of(got), fp.requeued, fp.penalized, time.time() - t0 < 15))
 slow = os.path.join(TMP, "slow-recv.sh")
 open(slow, "w").write("sleep 30\n")
 t0 = time.time()
@@ -984,11 +991,11 @@ recv_of("echo 'refused unknown: x'", timeout=5, fired=fired)
 t("run-recv-own-unknown-not-fired", [], fired)
 
 # The disk: every push under way holds its share: the bundle, its fetch into
-# the scratch, the fork's fetch, and the gate's three files (round 4).
-t("push-disk-counts-every-write", 2 * hostpush.MAX_BUNDLE + hostpush.MAX_FETCH + 3 * hostpush.GATE_DISK,
+# the scratch, the fork's fetch, and the gate's two files (round 5, L3): 2 GiB.
+t("push-disk-counts-every-write", 2 * hostpush.MAX_BUNDLE + hostpush.MAX_FETCH + 2 * hostpush.GATE_DISK,
   hostpush.PUSH_DISK)
-t("push-disk-defaults", (512 << 20, 512 << 20, 512 << 20, 1 << 30),
-  (hostpush.MAX_BUNDLE, hostpush.MAX_FETCH, hostpush.GATE_DISK, hostpush.GATE_BYTES))
+t("push-disk-defaults", (512 << 20, 512 << 20, 256 << 20, 1 << 30, 2 << 30),
+  (hostpush.MAX_BUNDLE, hostpush.MAX_FETCH, hostpush.GATE_DISK, hostpush.GATE_BYTES, hostpush.PUSH_DISK))
 renv = hostpush.recv_env("tok", tempfile.mkdtemp(dir=TMP))
 t("recv-env-carries-the-disk-caps", (str(hostpush.MAX_BUNDLE), str(hostpush.GATE_DISK), str(hostpush.GATE_BYTES)),
   (renv["CREW_PUSH_MAX_BYTES"], renv["CREW_PUSH_GATE_DISK"], renv["CREW_PUSH_GATE_BYTES"]))
@@ -1099,7 +1106,7 @@ SW = os.path.join(TMP, "sweep", "pushes", "f1")
 left = os.path.join(SW, "push.dead1")
 os.makedirs(os.path.join(left, "r.git"))
 os.makedirs(os.path.join(SW, "other"))
-orphan = subprocess.Popen(["sh", "-c", "cd r.git && exec sleep 39.%07d" % (os.getpid() + 1)], cwd=left,
+orphan = subprocess.Popen(["sh", "-c", "cd r.git && exec sleep 37.%07d" % os.getpid()], cwd=left,
                           start_new_session=True)
 time.sleep(0.3)
 t("sweep-removes-left-scratch", 1, hostpush.sweep(SW))
@@ -1111,6 +1118,50 @@ t("sweep-kills-the-run-in-it", (False, True, -9), (os.path.exists(left), os.path
                                                   orphan.returncode))
 t("sweep-nothing-left", 0, hostpush.sweep(SW))
 t("sweep-no-dir", 0, hostpush.sweep(os.path.join(TMP, "sweep", "none")))
+# Round 5, L2: a scratch a live floor holds (its .owner locked) is never
+# swept, nor the run in it: a second floor started for the same fleet
+# leaves the first one's pushes be. Once its floor is gone (the lock let
+# go), it is swept.
+live, owner = hostpush.own_scratch(SW)
+t("scratch-owner-locked", True, os.path.isfile(os.path.join(live, hostpush.OWNER)))
+run = subprocess.Popen(["sh", "-c", "exec sleep 36.%07d" % os.getpid()], cwd=live, start_new_session=True)
+dead = os.path.join(SW, "push.dead2")
+os.makedirs(dead)
+open(os.path.join(dead, hostpush.OWNER), "w").close()
+time.sleep(0.3)
+t("sweep-skips-a-held-scratch", (1, True, None, False), (hostpush.sweep(SW), os.path.isdir(live), run.poll(),
+                                                        os.path.exists(dead)))
+os.close(owner)
+t("sweep-takes-it-once-let-go", 1, hostpush.sweep(SW))
+try:
+    run.wait(10)
+except subprocess.TimeoutExpired:
+    run.kill()
+t("sweep-let-go-run-killed", (False, -9), (os.path.exists(live), run.returncode))
+# ...and end to end: a live push, its push-recv.sh still running, while a
+# second floor for the same fleet starts (register(), whose sweep runs on
+# the configured state dir): the push lands; a dead floor's scratch beside
+# it goes (the register() call is what runs the sweep: py-sweep-not-registered).
+slow2 = os.path.join(TMP, "slow-recv2.sh")
+open(slow2, "w").write("sleep 3; printf 'pushed %s\\n' " + SHA + "\n")
+keep_sd, keep_fo = hostpush.state_dir, hostpush.fleet_of
+hostpush.state_dir, hostpush.fleet_of = (lambda: STATE), (lambda *a: "f1")
+lp = os.path.join(STATE, "pushes", "f1")
+os.makedirs(os.path.join(lp, "push.deadfloor"), exist_ok=True)
+box = {}
+th = threading.Thread(target=lambda: box.setdefault("r", hostpush.answer(
+    "b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1", script=slow2)))
+th.start()
+deadline = time.time() + 10
+while time.time() < deadline and len([d for d in os.listdir(lp) if d.startswith("push.")]) < 2:
+    time.sleep(0.05)
+time.sleep(0.5)
+hostpush.register()
+th.join(30)
+hostpush.state_dir, hostpush.fleet_of = keep_sd, keep_fo
+t("second-floor-start-live-push-lands", ("pushed", False), (reply_of(box.get("r"))["outcome"],
+                                                           os.path.exists(os.path.join(lp, "push.deadfloor"))))
+t("second-floor-start-nothing-left", [], [d for d in os.listdir(lp) if d.startswith("push.")])
 
 
 # Round 4, M1: boxes that are NEVER penalised (a regular run held up to
@@ -1165,8 +1216,11 @@ def smartstarve(nh, need, hold, gap, hours=4):
             if t_ - msg[hostpush.ACCEPTED] > may:
                 running.append((t_, box, mid, t_, res(mid, "host"), msg))
             elif box != "honest":
-                running.append((t_ + (cap or hold), box, mid, t_, ("requeue", "cut") if cap else res(mid, "bundle"),
-                                msg))
+                # On the reserve, the cap on a hand-over is `time`, penalised
+                # (round 5, L4): a box that is never penalised ends its run
+                # before it, `refused bundle`.
+                running.append((t_ + (hold if cap is None else min(hold, cap - 1)), box, mid, t_,
+                                res(mid, "bundle"), msg))
             elif cap is not None and need > cap:
                 running.append((t_ + cap, box, mid, t_, ("requeue", "cut"), msg))
             else:

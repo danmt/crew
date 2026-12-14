@@ -59,15 +59,29 @@ WHAT THE ENGINE DOES, nothing taken on the box's word:
 Turns: WORKERS run pushes, one per box at once; the last RESERVE of them only
 for a box that has not used the pool for HEAVY_S lately, so two boxes that
 keep their pushes slow never hold every worker and a third box's push runs.
-A push the reserved worker's cap (RESERVE_RUN_S) cuts off before its push to
-GitHub began is no fault of its box: it is queued again, for a regular
-worker only and ahead of other boxes' asks, with no penalty (round 3, M3;
-round 4, M1). A push that landed is never penalised for its length.
+A push the reserved worker's cap (RESERVE_RUN_S) cuts off in the host's own
+work (push-recv.sh), before its push to GitHub began, is no fault of its
+box: it is queued again, for a regular worker only and ahead of other boxes'
+asks, with no penalty (round 3, M3; round 4, M1). A hand-over the cap cuts
+off is the box's own pace, and its `time`, penalised: a box that stalls its
+hand-over never buys that place in the queue (round 5, L4). A push that
+landed is never penalised for its length.
+
+DISK: each push under way holds PUSH_DISK of the host's state disk (the
+bundle, its fetch into the scratch, the fork's fetch, the gate's two
+scratch files): 2 GiB with the default caps. A push is taken only while
+MIN_FREE (512 MiB) is left beside every hold, so one push needs 2.5 GiB
+free and WORKERS at once 6.5 GiB; short of it the push is refused `host`
+("push again later"), with no penalty. Each push's scratch is
+<state>/pushes/<fleet>/push.*, locked by its floor for its life
+(work/.owner, flock): a floor's start removes only the scratches no live
+floor holds (round 5, L2).
 
 The bus keeps no payload for this type: the event log says a member pushed.
 Disabled with the switch: a fleet without HOST_MIRROR=1 refuses every push.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -126,17 +140,23 @@ MAX_FETCH = _env_int("CREW_PUSH_MAX_FETCH", MAX_BUNDLE)
 # What the secrets gate may read (push-recv.sh's budget), and what each file
 # of its own scratch may hold (`ulimit -f`; past it, `refused size`: round 4,
 # H1). The gate writes out each added line once (none too short to hold a
-# token) and each file's name once, so a push of up to about 500 MiB of new
-# text passes. Its scratch is at most three such files at once: what it
-# reads out of the commits, its stderr, and a fetch of the upstream.
+# token) and each file's name once, so a push of up to about 250 MiB of new
+# text passes; past it, `refused size`. Its scratch is at most two such
+# files at once: what it reads out of the commits, and its stderr (the
+# upstream's fetch goes to the copy; no line goes through a temporary file:
+# round 5, L3).
 GATE_BYTES = _env_int("CREW_PUSH_GATE_BYTES", 1024 * 1024 * 1024)
-GATE_DISK = _env_int("CREW_PUSH_GATE_DISK", 512 * 1024 * 1024)
+GATE_DISK = _env_int("CREW_PUSH_GATE_DISK", 256 * 1024 * 1024)
 # What one push may write: the bundle, the scratch's fetch of it (`ulimit
 # -f` at MAX_BUNDLE: round 4, L2), the fetch from the fork, and the gate's
 # scratch. Each push under way holds that much of the disk (reserved, not
 # only checked: round 3); a push is taken only while the free disk, less
-# every reservation, still leaves MIN_FREE once it holds its own.
-PUSH_DISK = 2 * MAX_BUNDLE + MAX_FETCH + 3 * GATE_DISK
+# every reservation, still leaves MIN_FREE once it holds its own. With the
+# defaults that is 2 GiB a push, so the host's state disk needs 2.5 GiB free
+# for one push at a time and 6.5 GiB for all WORKERS at once; short of it,
+# a push is refused `host` ("short of disk … push again later"), never
+# penalised.
+PUSH_DISK = 2 * MAX_BUNDLE + MAX_FETCH + 2 * GATE_DISK
 MIN_FREE = _env_int("CREW_PUSH_MIN_FREE", MAX_BUNDLE)
 MAX_OUT = 64 * 1024
 MAX_ERR = 16 * 1024
@@ -148,8 +168,9 @@ HEAVY_S = 60.0
 # long behind any one box. A push that ends in a cap (time, size, the gate's
 # budget, unknown), or that ran past LONG_S and was refused, makes its box
 # heavy for PENALTY_S with no decay (round 2, M-B) — but never the reserve's
-# own cap: that push is queued again for a regular worker (round 3, M3;
-# settle()), nor a push that landed (round 4, M1).
+# own cap on the host's work: that push is queued again for a regular worker
+# (round 3, M3; settle()), nor a push that landed (round 4, M1). The cap on
+# a hand-over is the box's `time` (round 5, L4).
 RESERVE_RUN_S = 150
 LONG_S = 240
 PENALTY_S = 900
@@ -172,13 +193,11 @@ Refused = ghread.Refused
 
 
 class Gated(Refused):
-    """A refusal with a gate of its own (time, size, host) for the reply;
-    LATE: a deadline, not the box's pace, stopped it."""
+    """A refusal with a gate of its own (time, size, host) for the reply."""
 
-    def __init__(self, gate, why, late=False):
+    def __init__(self, gate, why):
         Refused.__init__(self, why)
         self.gate = gate
-        self.late = late
 
 
 _disk_lock = threading.Lock()
@@ -470,7 +489,7 @@ def take_bundle(box, nonce, dest, command=None, cap=None, timeout=None, min_rate
                 now = time.time()
                 left = end - now
                 if left <= 0:
-                    raise Gated("time", "the box did not hand over its bundle within %ds" % timeout, late=True)
+                    raise Gated("time", "the box did not hand over its bundle within %ds" % timeout)
                 # A box that trickles holds a worker: past the grace, at least
                 # MIN_RATE a second on average, or it is cut off.
                 if now - start > grace and size < (now - start - grace) * min_rate:
@@ -487,7 +506,7 @@ def take_bundle(box, nonce, dest, command=None, cap=None, timeout=None, min_rate
         try:
             rc = p.wait(max(1, end - time.time()))
         except subprocess.TimeoutExpired:
-            raise Gated("time", "the box did not hand over its bundle within %ds" % timeout, late=True)
+            raise Gated("time", "the box did not hand over its bundle within %ds" % timeout)
     finally:
         if p.poll() is None:
             _killpg(p)
@@ -687,9 +706,11 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
     ("refuse", why) for an ask the host would not take up. Never raises.
     CAP_S: the most the bundle and the checks may take together (a push on
     the reserved worker). When CAP_S, not the push's own deadlines, stopped
-    it: ("requeue", why) before its push to GitHub began, and after, its
-    `unknown` answer with True appended to the list CUT (no penalty)."""
-    work = None
+    push-recv.sh: ("requeue", why) before its push to GitHub began, and
+    after, its `unknown` answer with True appended to the list CUT (no
+    penalty). A hand-over CAP_S cut short is the box's `time` (round 5,
+    L4)."""
+    work = owner = None
     t_start = time.time()
     try:
         if not ghread.enabled(config_dir):
@@ -712,16 +733,14 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
             raise Refused("%s is the fork's default branch; push a branch of your own" % default)
         parent = os.path.join(mirror_base or state_dir(), "pushes", fid)
         os.makedirs(parent, exist_ok=True)
-        work = tempfile.mkdtemp(prefix="push.", dir=parent)
+        work, owner = own_scratch(parent)
         hold_disk(parent, work)
         bundle = os.path.join(work, "in.bundle")
         emit_s = EMIT_TIMEOUT_S if cap_s is None else max(5, min(EMIT_TIMEOUT_S, cap_s - (time.time() - t_start)))
-        try:
-            size = take_bundle(box, req["nonce"], bundle, command, timeout=emit_s)
-        except Gated as e:
-            if e.late and emit_s < EMIT_TIMEOUT_S:
-                return ("requeue", "the reserved worker's %ds ran out while the box handed over its bundle" % cap_s)
-            raise
+        # A hand-over late on the reserve is the box's `time`, as anywhere
+        # else: never requeued, or a box that stalls it buys a regular
+        # worker ahead of every other box (round 5, L4).
+        size = take_bundle(box, req["nonce"], bundle, command, timeout=emit_s)
         argv = ["bash", script or recv_script(), mirror, work, bundle, box, msg_id, upstream, fork, default,
                 req["branch"], req["head"], req["base"] or "-", "1" if req["force"] else "0", str(size)]
         t0 = time.time()
@@ -761,6 +780,8 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
             free_disk(work)
             if not keep:
                 shutil.rmtree(work, ignore_errors=True)
+        if owner is not None:
+            os.close(owner)
 
 
 def record_refusal(box, reason, store_path=None, now=None):
@@ -823,13 +844,77 @@ def _sessions_in(dirs):
     return sids
 
 
+OWNER = ".owner"
+SWEEP_LOCK = ".sweep.lock"
+
+
+def _lock_parent(parent):
+    """PARENT's sweep lock, held (an fd to close), or None."""
+    try:
+        fd = os.open(os.path.join(parent, SWEEP_LOCK), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def own_scratch(parent):
+    """A new push scratch in PARENT, and the fd of its lock (WORK/.owner,
+    flock'd for the scratch's whole life: the caller closes it after the
+    scratch is gone). Made under PARENT's sweep lock, so a sweep never sees
+    a scratch whose lock is not yet held (round 5, L2). The fd is never
+    inherited (O_CLOEXEC): a floor that dies lets its lock go, though its
+    push-recv.sh lives on."""
+    plock = _lock_parent(parent)
+    if plock is None:
+        raise Gated("host", "the host could not lock its push scratch; push again later")
+    work = fd = None
+    try:
+        work = tempfile.mkdtemp(prefix="push.", dir=parent)
+        fd = os.open(os.path.join(work, OWNER), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if fd is not None:
+            os.close(fd)
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+        raise Gated("host", "the host could not make its push scratch; push again later")
+    finally:
+        os.close(plock)
+    return work, fd
+
+
+def _orphaned(d):
+    """An fd holding D's owner lock when no live floor holds it (D is a dead
+    floor's), else None. A scratch with no lock file is a dead floor's too:
+    own_scratch() makes and locks it under the sweep lock the caller holds."""
+    try:
+        fd = os.open(os.path.join(d, OWNER), os.O_RDWR | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return -1
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def sweep(parent=None):
     """At the floor's start: every push scratch of this fleet's (PARENT,
-    pushes/<fleet>) goes, and every run still in one is killed first. None
-    is this floor's: answer() removes its own when it ends, so one left is a
-    dead floor's, and its push-recv.sh, in a session of its own, outlives
-    it, writing where no hold of this floor's counts it (round 4, L3). The
-    number of scratches removed; never raises."""
+    pushes/<fleet>) that no live floor holds goes, and every run still in
+    one is killed first. answer() removes its own when it ends, so one left
+    unheld is a dead floor's, and its push-recv.sh, in a session of its own,
+    outlives it, writing where no hold of this floor's counts it (round 4,
+    L3). One whose lock (WORK/.owner) a live floor holds — a second floor
+    started for the same fleet — is never touched (round 5, L2). The number
+    of scratches removed; never raises."""
     try:
         if parent is None:
             parent = os.path.join(state_dir(), "pushes", fleet_of())
@@ -838,14 +923,31 @@ def sweep(parent=None):
         return 0
     if not dirs:
         return 0
-    killed = _sessions_in([os.path.realpath(d) for d in dirs])
-    for sid in killed:
-        _kill_session(sid)
-    for d in dirs:
-        shutil.rmtree(d, ignore_errors=True)
-    bus._log("push: %d scratch(es) a stopped floor left under %s removed, %d run(s) in them killed" % (
-        len(dirs), parent, len(killed)))
-    return len(dirs)
+    plock = _lock_parent(parent)
+    if plock is None:
+        return 0
+    held = {}
+    try:
+        for d in dirs:
+            fd = _orphaned(d)
+            if fd is not None:
+                held[d] = fd
+        if not held:
+            return 0
+        killed = _sessions_in([os.path.realpath(d) for d in held])
+        for sid in killed:
+            _kill_session(sid)
+        for d in held:
+            shutil.rmtree(d, ignore_errors=True)
+        bus._log("push: %d scratch(es) a stopped floor left under %s removed, %d run(s) in them killed%s" % (
+            len(held), parent, len(killed),
+            "; %d a live floor holds kept" % (len(dirs) - len(held)) if len(held) < len(dirs) else ""))
+        return len(held)
+    finally:
+        for fd in held.values():
+            if fd >= 0:
+                os.close(fd)
+        os.close(plock)
 
 
 def pool():
