@@ -116,16 +116,23 @@ try:
     os.makedirs(unwritable)
     with open(os.path.join(unwritable, "feed"), "w") as fh:
         fh.write("a file, not a directory")
-    mem = feed.Log(os.path.join(unwritable, "feed", "events.sqlite"), clock=clk)
-    t("log: an unwritable state dir keeps the log in memory and says so", (False, True),
-      (mem.persisted, mem.append([ev()])[0]["id"] > int(clk.t * 1000) - 1))
+    try:
+        mem = feed.Log(os.path.join(unwritable, "feed", "events.sqlite"), clock=clk)
+        got_mem = (mem.persisted, mem.append([ev()])[0]["id"] > int(clk.t * 1000) - 1)
+    except (OSError, feed.sqlite3.Error) as e:
+        got_mem = "it raised %s" % type(e).__name__
+    t("log: an unwritable state dir keeps the log in memory and says so", (False, True), got_mem)
     if os.geteuid() != 0:          # root writes a 0444 file all the same
         rodb = os.path.join(TMP, "rofile", "events.sqlite")
         feed.Log(rodb, clock=clk).conn.close()
         os.chmod(rodb, 0o444)
         rolog = feed.Log(rodb, clock=clk)
+        try:
+            got_ro = (rolog.persisted, "in memory" in rolog.error, len(rolog.append([ev()])))
+        except feed.sqlite3.Error as e:
+            got_ro = "it raised %s" % type(e).__name__
         t("log: a log file that opens but cannot be written is in memory, and says so (persisted false)",
-          (False, True, 1), (rolog.persisted, "in memory" in rolog.error, len(rolog.append([ev()]))))
+          (False, True, 1), got_ro)
         os.chmod(rodb, 0o644)
 
     # The collector's baseline and its events land together, or neither.
@@ -305,6 +312,19 @@ try:
     evs, ss = feed.read_sentinel_log(ss, slog)
     t("alerts: a log that shrank is read from its start, its old lines not sent again", ["silent:e"],
       [e["subject"]["id"] for e in evs])
+    # Replaced before any new line was read: what is new is told from the
+    # first sight's last line, not lost and not sent again.
+    rlog = os.path.join(TMP, "replaced.jsonl")
+    old_line = json.dumps({"at": "2026-12-14T09:00:00Z", "event": "opened", "id": "silent:r0"}) + "\n"
+    with open(rlog, "w") as fh:
+        fh.write(old_line)
+    _, rs = feed.read_sentinel_log(None, rlog)
+    os.link(rlog, rlog + ".old")
+    with open(rlog + ".new", "w") as fh:
+        fh.write(old_line + json.dumps({"at": "2026-12-14T09:01:00Z", "event": "opened", "id": "silent:r1"}) + "\n")
+    os.replace(rlog + ".new", rlog)
+    t("alerts: a log replaced before its next line sends only what is new", ["silent:r1"],
+      [e["subject"]["id"] for e in feed.read_sentinel_log(rs, rlog)[0]])
 
     a0 = [{"at": "2026-12-14T10:00:00Z", "source": "job", "fleet": "alpha", "box": "", "text": "one", "level": "info"}]
     _, acur = feed.diff_activity(None, a0)
