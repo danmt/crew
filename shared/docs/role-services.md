@@ -875,12 +875,16 @@ as for the mechanic. What differs:
   body and its newest comment that is not the App's own (never its
   `updatedAt`: the App's routing comment moves that, and would hand the
   planner the same escalation again). Its comments are read only when its
-  `updatedAt` or comment count moved since the last pass, and a comment
-  moves its key at most once an hour (the newest then; an edit of its
-  title or body at once), so a run of comments buys one wake. A route, or
+  `updatedAt` or comment count moved since the last pass, and its key
+  moves at most once an hour, whatever moved it (a comment or an edit of
+  its title or body, anyone's): then to what it says now. So no one buys
+  more than one wake, and one card, an hour per escalation, and nothing
+  is lost, only held. A route, or
   a `record_decision` naming the escalation ("left as is"), answers it. An
   escalation left as is is never silent: `crew planner`, `crew queue` and
-  the floor's Needs you show it, with the planner's why, for 7 days.
+  the floor's Needs you show it, with the planner's why, for 7 days (the
+  CLI prints the planner's words with control characters and direction
+  overrides escaped; the tools refuse them).
   At most 8 a wake. The staging (`planner.json`) adds each project
   repository's open issues (and, on a plan or digest wake, what merged,
   closed and was released), the store's current plan, digest, recent
@@ -907,10 +911,15 @@ as for the mechanic. What differs:
   proposed once: while one waits, is being applied or failed, and once
   applied it is a `duplicate`, never a second card or a second comment: a
   route to the same owner while the escalation's key is the one it
-  answered (after a person spoke, it is a card again); a priority for 7
-  days while its issue still holds it (one the operator moved back by
-  hand is a card again, under `direct` too); a comment or a block for 7
-  days.
+  answered (after a person spoke, it is a card again); a priority while
+  its issue still holds it (one the operator moved back by hand is a card
+  again, under `direct` too, however long ago it was applied); a comment
+  or a block for 7 days. A change the operator rejected stays rejected:
+  the same again is a `duplicate` until its issue changes (for a route,
+  until the escalation's key moves). A route re-proposed after a person's
+  follow-up while its card still waits is that card, with the newest why;
+  rejecting it puts the escalation before the planner again, so the
+  follow-up is never lost.
 - **Exactly once, through a restart.** The App's comment ends with a
   marker naming the store and `P-<n>`, looked for among the App's own
   comments since the proposal was made before anything is posted. One
