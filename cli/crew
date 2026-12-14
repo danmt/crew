@@ -298,6 +298,12 @@ if [ "${CREW_EXPECT_OPERATOR_CONFIG:-0}" = 1 ] && [ "$CONFIG_IS_OPERATOR" -ne 1 
   echo "crew: operator-config mode required, but resolution selected '$CONFIG_DIR' (CONFIG_IS_OPERATOR=0)" >&2
   exit 1
 fi
+
+# The CLI's modules (#1058): this file is the entry point, the verbs and their
+# helpers live in cli/lib/. core.sh comes first and here, where its code stood:
+# it resolves the fleet's files and globals as it loads. The rest only define.
+# A module's file name is its own in the tree: shared/test/lib.sh's pipefail
+# guard follows a source line to every shell file of the same name.
 # config_file NAME — the fleet definition's own copy of NAME, or the shipped
 # `examples/` one when the definition has none. This is the fallback the floor
 # resolves too (`floor/registry.py`'s `_fleet_source`), so a definition
@@ -1549,6 +1555,8 @@ install_root() {
   dirname "$versions_dir"
 }
 
+# crew_bin_links stays in this file: ${BASH_SOURCE[0]} names the file a
+# function is defined in, and the PATH link points at cli/crew (#1058).
 crew_bin_links() {
   [ -L "${BASH_SOURCE[0]}" ] && printf '%s\n' "${BASH_SOURCE[0]}"
   [ -n "${CREW_BIN:-}" ] && printf '%s\n' "$CREW_BIN/crew"
