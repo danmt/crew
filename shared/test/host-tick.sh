@@ -2280,7 +2280,7 @@ rs_iss="$RS_I"; for i in $(seq 100 120); do rs_iss="$rs_iss"$'\n'"I $i 2026-10-2
 ht_board "$rs_iss" "$RS_P" ''; rs_comment User danmt 2026-10-24T12:00:00Z 61
 capture tick
 rs_why="$(grep -o 'alpha: starting why=.*' <<<"$OUT" | head -1 | sed 's/^alpha: starting why=//')"
-t review-sleep-a-long-why-is-cut-by-the-box 1 "$([ "${#rs_why}" -gt 200 ] && echo 1 || echo 0)"
+t review-sleep-the-comment-wake-rides-first 1 "$(case "$rs_why" in 'comment#o/r#61'|'comment#o/r#61,'*) echo 1 ;; *) echo 0 ;; esac)"
 t review-sleep-the-box-sees-the-comment-wake 1 "$(printf '%s\n' "$rs_why" | head -c 200 | tr -d '\r\n' | tr ',' '\n' | grep -cx 'comment#o/r#61')"
 echo stopped >"$STATE/alpha.state"; rm -f "$RS_FILE" "$RS_SEEN" "$STATE"/board.comments* "$STATE/board.direct"
 sed -i '/^FLEET_BENCH="panelist"$/d' "$CONF/fleet.conf"
