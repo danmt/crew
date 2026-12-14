@@ -968,6 +968,9 @@ for name, cap in (("regular", None), ("reserve-own-deadline", 100)):
     t("run-late-%s-is-time" % name, ("time", [], [("b1", hostpush.PENALTY_S)]),
       (hostpush.gate_of(got), fp.requeued, fp.penalized))
 open(slow, "w").write("echo 'refused unknown: the push did not finish'\n")
+# The reserve's cap well under the run's own deadline (run_s < full_s), as a
+# cut would need: push-recv.sh's own verdict, at once, is still no cut.
+hostpush.RUN_BASE_S = 100
 cut = []
 got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
                       script=slow, cap_s=6, cut=cut)
