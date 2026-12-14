@@ -218,15 +218,20 @@ cache (`GET /api/traffic` on that floor), never a GitHub read per request.
   own pull request, else the open pull request at its head, else `null`.
 - A pull request in flight: an open one; `state` `open` or `draft`; `release`
   when it carries the `release` label.
-- Deploys are the runs in the `deploy` lane; releases are GitHub releases.
+- Deploys are the runs in the `deploy` lane (a deploy on merge and a ChatOps
+  `/deploy` among them); releases are GitHub releases.
 
 ### The lane
 
-crew's classification of a run, from the run's own facts, first match wins:
+crew's classification of a run, from the run's own facts, first match wins.
+`untrusted` means a fork's code or a pull request's; a deploy a maintainer
+started on the repository's own head is not that.
 
 | lane | when |
 | --- | --- |
-| `untrusted` | started by `pull_request`, `pull_request_target`, `pull_request_review`, `pull_request_review_comment` or `issue_comment` (a comment can run a pull request's code: the ok-to-test pattern), or its head lives in a fork, or a `workflow_run` whose head repository is gone (a deleted fork): it runs code that has not landed. First, so a dynamic workflow on a fork's pull request is `untrusted` too |
+| `untrusted` | a fork's: its head lives in a fork, or a pull request the run lists has a fork's head; or its head repository is not known and it was started by a pull request event, `issue_comment` or `workflow_run` (a deleted fork); or it was started by `pull_request_target`, `pull_request_review` or `pull_request_review_comment`, which a fork's pull request starts on the base's own head. First, so a dynamic workflow on a fork's pull request is `untrusted` too |
+| `deploy` | a deploy workflow (a word of its file name or name starts with `deploy`) started by `pull_request` or `issue_comment` on the repository's own head: the deploy on merge (`pull_request` closed) and a maintainer's ChatOps `/deploy` (GitHub runs an `issue_comment` workflow on the default branch; who may comment is the workflow's own check). The run's facts do not say which `pull_request` action started it, so a deploy workflow on an open pull request from the repository's own branch is here too |
+| `untrusted` | any other run started by `pull_request` (a pull request's code) or `issue_comment` (a comment can run a pull request's code: the ok-to-test pattern) |
 | `hosted` | a GitHub-run dynamic workflow: its path is `dynamic/…` (Pages, CodeQL default setup, Dependabot), not a file of the repository |
 | `deploy` | started by `deployment` / `deployment_status`, or a word of its workflow file's name or its name starts with `deploy` |
 | `release` | started by `release`, or a word of its file name or name starts with `release`, or its head branch is a version tag (`v1.2.3`, `1.2.3`) |
