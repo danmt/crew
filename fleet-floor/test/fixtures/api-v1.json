@@ -1,0 +1,248 @@
+{
+  "_comment": "Sample answers of the /api/v1 routes (#1046), in the order API.md names them. floor/world.sh holds a live front's answers to these keys and types; values are examples. Not generated: edit by hand with API.md.",
+  "/api/v1/version": {
+    "api": "v1",
+    "version": "0.0.0",
+    "floor": "floor@0.0.0",
+    "routes": [
+      "/api/v1/events",
+      "/api/v1/events/log",
+      "/api/v1/heartbeat",
+      "/api/v1/traffic",
+      "/api/v1/version"
+    ],
+    "kinds": [
+      "unit",
+      "queue",
+      "alert",
+      "job",
+      "activity",
+      "ask",
+      "bus",
+      "ci",
+      "heartbeat",
+      "reset"
+    ],
+    "sevs": [
+      "critical",
+      "warning",
+      "info"
+    ],
+    "limits": {
+      "streams": 16,
+      "buffer": 512,
+      "retain_s": 86400,
+      "retain_max": 20000,
+      "replay_max": 2000,
+      "heartbeat_s": 5,
+      "max_age_s": 3600
+    }
+  },
+  "/api/v1/heartbeat": {
+    "id": null,
+    "at": "2026-12-01T12:02:00Z",
+    "kind": "heartbeat",
+    "fleet": "",
+    "box": "",
+    "sev": "info",
+    "subject": null,
+    "repeat": "heartbeat",
+    "payload": {
+      "now": 1796000520.0,
+      "last_id": 1796000000001,
+      "oldest_id": 1796000000001,
+      "host": {
+        "name": "crew-host",
+        "up": true,
+        "uptime_s": 86400
+      },
+      "floor": {
+        "uptime_s": 3600,
+        "version": "0.0.0"
+      },
+      "persisted": true,
+      "streams": {
+        "open": 1,
+        "max": 16
+      },
+      "collector": {
+        "at": "2026-12-01T12:02:00Z",
+        "error": ""
+      }
+    }
+  },
+  "/api/v1/events/log": {
+    "api": "v1",
+    "events": [
+      {
+        "id": 1796000000001,
+        "at": "2026-12-01T12:02:00Z",
+        "kind": "unit",
+        "fleet": "alpha",
+        "box": "alpha-build",
+        "sev": "warning",
+        "subject": {
+          "kind": "unit",
+          "id": "alpha/alpha-build"
+        },
+        "repeat": "unit:alpha/alpha-build",
+        "payload": {
+          "op": "change",
+          "plate": "STUCK"
+        }
+      }
+    ],
+    "reset": {
+      "id": 1796000000001,
+      "at": "2026-12-01T12:02:00Z",
+      "kind": "reset",
+      "fleet": "",
+      "box": "",
+      "sev": "info",
+      "subject": null,
+      "repeat": "reset",
+      "payload": {
+        "reason": "events after 5 are no longer kept (the log keeps 86400s, 20000 events)",
+        "asked": "5",
+        "last_id": 1796000000001,
+        "oldest_id": 1796000000001
+      }
+    },
+    "last_id": 1796000000001,
+    "oldest_id": 1796000000001
+  },
+  "/api/v1/traffic": {
+    "api": "v1",
+    "at": "2026-12-01T12:02:00Z",
+    "fleets": [
+      {
+        "fleet": "alpha",
+        "repo": "acme/site",
+        "source": "app",
+        "error": "",
+        "at": "2026-12-01T12:02:00Z",
+        "runs": [
+          {
+            "id": 101,
+            "fleet": "alpha",
+            "repo": "acme/site",
+            "workflow": "ci",
+            "path": ".github/workflows/ci.yml",
+            "event": "pull_request",
+            "lane": "untrusted",
+            "lane_why": "started by pull_request",
+            "pr": 7,
+            "head_sha": "abc",
+            "head_branch": "feat",
+            "attempt": 1,
+            "state": "done",
+            "status": "completed",
+            "conclusion": "success",
+            "ok": true,
+            "queued": "2026-12-01T11:00:00Z",
+            "started": "2026-12-01T11:00:05Z",
+            "ended": "2026-12-01T11:04:00Z",
+            "url": "https://github.com/acme/site/actions/runs/101"
+          },
+          {
+            "id": 102,
+            "fleet": "alpha",
+            "repo": "acme/site",
+            "workflow": "deploy",
+            "path": ".github/workflows/deploy.yml",
+            "event": "push",
+            "lane": "deploy",
+            "lane_why": "its workflow is named for a deploy",
+            "pr": null,
+            "head_sha": "zzz",
+            "head_branch": "main",
+            "attempt": 1,
+            "state": "running",
+            "status": "in_progress",
+            "conclusion": null,
+            "ok": null,
+            "queued": "2026-12-01T12:00:00Z",
+            "started": "2026-12-01T12:00:04Z",
+            "ended": null,
+            "url": "https://github.com/acme/site/actions/runs/102"
+          }
+        ],
+        "prs": [
+          {
+            "number": 7,
+            "fleet": "alpha",
+            "repo": "acme/site",
+            "head": "abc",
+            "head_ref": "feat",
+            "base": "main",
+            "state": "open",
+            "release": true,
+            "opened": "2026-12-01T10:00:00Z",
+            "updated": "2026-12-01T11:00:00Z",
+            "url": "https://github.com/acme/site/pull/7"
+          }
+        ],
+        "releases": [
+          {
+            "id": 9,
+            "fleet": "alpha",
+            "repo": "acme/site",
+            "tag": "v1.0.0",
+            "draft": false,
+            "prerelease": false,
+            "created": "2026-11-30T09:00:00Z",
+            "published": "2026-11-30T09:05:00Z",
+            "url": "https://github.com/acme/site/releases/tag/v1.0.0"
+          }
+        ],
+        "deploys": [
+          {
+            "id": 102,
+            "fleet": "alpha",
+            "repo": "acme/site",
+            "workflow": "deploy",
+            "path": ".github/workflows/deploy.yml",
+            "event": "push",
+            "lane": "deploy",
+            "lane_why": "its workflow is named for a deploy",
+            "pr": null,
+            "head_sha": "zzz",
+            "head_branch": "main",
+            "attempt": 1,
+            "state": "running",
+            "status": "in_progress",
+            "conclusion": null,
+            "ok": null,
+            "queued": "2026-12-01T12:00:00Z",
+            "started": "2026-12-01T12:00:04Z",
+            "ended": null,
+            "url": "https://github.com/acme/site/actions/runs/102"
+          }
+        ],
+        "reads": {
+          "runs": {
+            "at": "2026-12-01T12:02:00Z",
+            "status": 200,
+            "error": ""
+          },
+          "pulls": {
+            "at": "2026-12-01T12:02:00Z",
+            "status": 200,
+            "error": ""
+          },
+          "releases": {
+            "at": "2026-12-01T12:02:00Z",
+            "status": 200,
+            "error": ""
+          }
+        },
+        "budget": {
+          "per_hour": 150,
+          "used": 3,
+          "held": 0
+        },
+        "interval": 60
+      }
+    ]
+  }
+}

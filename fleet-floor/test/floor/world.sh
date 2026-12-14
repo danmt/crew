@@ -520,6 +520,68 @@ t "page: a HEAD on / is answered" 200 "$(curl -s -I -o /dev/null -u "$USER:$PASS
 rm -f "$WD_PAGE/phone/index.html"
 t "phone: an unbuilt phone app says so" "503 1" "$(wdstatus GET /phone/) $(wdbody GET /phone/ | grep -c 'phone page is not built')"
 
+# ---- the v1 API (#1046): the push channel, off this front ---------------------
+t "v1: every route is behind auth" "401 401 401 401 401" \
+  "$(for p in /api/v1/events /api/v1/events/log /api/v1/heartbeat /api/v1/traffic /api/v1/version; do
+       curl -s -o /dev/null --max-time 5 -w '%{http_code} ' "http://127.0.0.1:$WD_PORT$p"; done | sed 's/ $//')"
+WD_V1V="$(wdbody GET /api/v1/version)"
+t "v1: version names the API, its routes and its kinds" "v1 5 True" \
+  "$(jqf "d['api']+' '+str(len(d['routes']))+' '+str('ci' in d['kinds'])" <<<"$WD_V1V")"
+WD_V1H="$(wdbody GET /api/v1/heartbeat)"
+t "v1: heartbeat is a heartbeat, the host up, the log on disk" "heartbeat True True" \
+  "$(jqf "d['kind']+' '+str(d['payload']['host']['up'])+' '+str(d['payload']['persisted'])" <<<"$WD_V1H")"
+WD_V1T="$(wdbody GET /api/v1/traffic)"
+# Every fleet the world lists, the chairs with theirs (staffed or not).
+t "v1: traffic answers every fleet, read from no GitHub (no App here)" "alpha:none legacy:none mechanic:none planner:none sentinel:none" \
+  "$(jqf "' '.join(sorted(f['fleet']+':'+f['source'] for f in d['fleets']))" <<<"$WD_V1T")"
+t "v1: traffic for one fleet, and a fleet that is not here" "1 404" \
+  "$(wdbody GET '/api/v1/traffic?fleet=alpha' | jqf "len(d['fleets'])") $(wdstatus GET '/api/v1/traffic?fleet=nope')"
+WD_V1L="$(wdbody GET '/api/v1/events/log?after=5')"
+# The stream: a resume from an id this log never gave is a reset, then a
+# heartbeat; curl holds it open until --max-time, which is the point.
+WD_SSE="$(curl -sN --max-time 3 -u "$USER:$PASSWD" -H 'Last-Event-ID: 5' "http://127.0.0.1:$WD_PORT/api/v1/events"; true)"
+t "v1: the stream says how long to wait before a reconnect" 1 "$(grep -c '^retry: ' <<<"$WD_SSE")"
+t "v1: a stream resumed from an unknown id opens with a reset, then a heartbeat" "reset heartbeat" \
+  "$(sed -n 's/^data: //p' <<<"$WD_SSE" | head -2 | python3 -c 'import json,sys; print(" ".join(json.loads(l)["kind"] for l in sys.stdin))')"
+t "v1: the reset carries the last id as its SSE id, the heartbeat none" 1 "$(grep -c '^id: ' <<<"$WD_SSE")"
+t "v1: an unknown kind is refused" 400 "$(wdstatus GET '/api/v1/events?kinds=weather')"
+t "v1: a fleet's own floor does not answer the API" 404 "$(wdstatus GET /f/legacy/api/v1/version)"
+# The contract: every key fixtures/api-v1.json shows is in the live answer,
+# with the same type (a null on either side is not held to a type).
+printf '%s' "$WD_V1V" >"$WD/v1-version.json"; printf '%s' "$WD_V1H" >"$WD/v1-heartbeat.json"
+printf '%s' "$WD_V1T" >"$WD/v1-traffic.json"; printf '%s' "$WD_V1L" >"$WD/v1-log.json"
+WD_V1GAP="$(python3 - "$HERE/fixtures/api-v1.json" "$WD" <<'PY'
+import json, os, sys
+fx = json.load(open(sys.argv[1]))
+gaps = []
+def tname(v):
+    return "number" if isinstance(v, (int, float)) and not isinstance(v, bool) else type(v).__name__
+def cmp(f, l, path):
+    if f is None or l is None:
+        return
+    if tname(f) != tname(l):
+        gaps.append("%s: %s, not %s" % (path, tname(l), tname(f))); return
+    if isinstance(f, dict):
+        for k, v in f.items():
+            if k not in l:
+                gaps.append("%s.%s missing" % (path, k))
+            else:
+                cmp(v, l[k], "%s.%s" % (path, k))
+    elif isinstance(f, list) and f:
+        for i, item in enumerate(l[:3]):
+            cmp(f[0], item, "%s[%d]" % (path, i))
+for route, name in (("/api/v1/version", "version"), ("/api/v1/heartbeat", "heartbeat"),
+                    ("/api/v1/traffic", "traffic"), ("/api/v1/events/log", "log")):
+    cmp(fx[route], json.load(open(os.path.join(sys.argv[2], "v1-%s.json" % name))), route)
+live = json.load(open(os.path.join(sys.argv[2], "v1-version.json")))
+for k in ("routes", "kinds", "sevs"):
+    if live[k] != fx["/api/v1/version"][k]:
+        gaps.append("/api/v1/version.%s: %r, the fixture says %r" % (k, live[k], fx["/api/v1/version"][k]))
+print("; ".join(gaps) or "none")
+PY
+)"
+t "v1: every key the fixture shows is in the live answers, with its type" none "$WD_V1GAP"
+
 kill "$SRV11" 2>/dev/null
 wait "$SRV11" 2>/dev/null
 unset SRV11
