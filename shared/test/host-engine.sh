@@ -317,7 +317,7 @@ else
 fi
 t install-no-second-role-registry single-source "$r1"
 if grep -q -- "--box '\$b'" "$ROOT/cli/crew" || grep -q "install_identity_args.*\\\$b" "$ROOT/cli/crew"; then
-  r1=box-keyed
+  r1="box-keyed"
 else
   r1=UNKEYED
 fi

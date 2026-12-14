@@ -488,7 +488,7 @@ if grep -q 'green|none)' "$SHARED/lib/duty-builder.sh"; then r1=green-gated; els
 t engine-request-green-gated green-gated "$r1"
 # Drafts excluded: the request rides the my_open list, built non-draft.
 # shellcheck disable=SC2016
-if grep -q 'select(.isDraft | not)' "$SHARED/lib/duty-builder.sh"; then r1=draft-excluded; else r1=EXPOSED; fi
+if grep -q 'select(.isDraft | not)' "$SHARED/lib/duty-builder.sh"; then r1="draft-excluded"; else r1="EXPOSED"; fi
 t engine-request-excludes-drafts draft-excluded "$r1"
 # #155: GitHub rejects connection pages above 100 instead of truncating them.
 # Pin the live API ceiling across shared/, not only the query that exposed it.
