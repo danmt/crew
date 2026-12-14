@@ -304,10 +304,11 @@ CREATE TABLE IF NOT EXISTS proposals (
   target TEXT, summary TEXT, why TEXT, read_json TEXT,
   state TEXT NOT NULL CHECK(state IN ('proposed','approved','applied','failed','dismissed')),
   level TEXT, proposed_by TEXT, proposed_at TEXT, wake TEXT, msg_id TEXT UNIQUE,
-  acted_by TEXT, acted_at TEXT, reason TEXT, applied_ref TEXT);
+  acted_by TEXT, acted_at TEXT, reason TEXT, applied_ref TEXT, item_key TEXT);
 CREATE TABLE IF NOT EXISTS decisions (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, by TEXT, question TEXT,
-  options_json TEXT, choice TEXT, why TEXT, refs_json TEXT, wake TEXT, msg_id TEXT UNIQUE);
+  options_json TEXT, choice TEXT, why TEXT, refs_json TEXT, wake TEXT, msg_id TEXT UNIQUE,
+  escalation TEXT, item_key TEXT);
 CREATE TABLE IF NOT EXISTS planner_requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, by TEXT, text TEXT NOT NULL,
   state TEXT NOT NULL CHECK(state IN ('open','answered','closed')),

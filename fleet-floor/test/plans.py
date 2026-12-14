@@ -144,8 +144,13 @@ class GH:
         self.lost = set(lost)
         self.lists = {}
         self.ids = 1000
+        self.paged = False                  # comments read a page of per_page at a time
+        self.gate = None                    # (entered, release): a write waits on release
 
     def __call__(self, method, path, token, body=None):
+        if self.gate is not None and method != "GET":
+            self.gate[0].set()
+            self.gate[1].wait(20)
         self.calls.append((method, path, body))
         for (m, frag), st in list(self.fail.items()):
             if m == method and frag in path:
@@ -166,7 +171,12 @@ class GH:
         if method == "GET" and len(parts) == 6:
             return (200, self.issues[ref]) if ref in self.issues else (404, None)
         if method == "GET" and p.endswith("/comments"):
-            return 200, list(self.comments.get(ref, []))
+            cs = list(self.comments.get(ref, []))
+            if self.paged:
+                qs = urllib.parse.parse_qs(path.partition("?")[2])
+                per, page = int(qs.get("per_page", ["30"])[0]), int(qs.get("page", ["1"])[0])
+                cs = cs[(page - 1) * per:page * per]
+            return 200, cs
         if method == "POST" and p.endswith("/comments"):
             self.ids += 1
             self.comments.setdefault(ref, []).append({"id": self.ids, "body": body["body"],
@@ -575,16 +585,23 @@ try:
         plans.set_autonomy(k, "propose", "dan")
 
     # H3: an approved route's own App comment never hands the escalation back.
-    marked.clear()
     route = dict(escalation="acme/a#3", owner="acme/b", summary="b owns the API", why="the endpoint is b's")
-    c0 = len(g2.comments.get("acme/a#3", []))
     g2.lists["/repos/acme/a/issues"] = [{"number": 3, "title": "needs b", "body": "the API", "comments": 0,
                                          "updated_at": "2026-12-14T09:00:00Z", "labels": [{"name": "cross-repo"}]}]
     g2.lists["/repos/acme/b/issues"] = []
     k_before = [i["key"] for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token) if i["kind"] == "escalation"]
+    # Review round 2, M1: routed and applied under one key, the same route
+    # under a new key (a person spoke since) is a card again, never absorbed.
+    r0 = run2("planner-route", route, gh=g2)
+    t("esc: a re-route to the same owner after the escalation's key moved is a card again",
+      ("proposed", True), (r0["outcome"], any(c["ref"] == r0["proposal"] for c in plans.needs_items(STORE))))
+    t("esc: ...recording the key it answers", [(ESC_KEY,)], q("SELECT item_key FROM proposals WHERE id=?", int(r0["proposal"][2:])))
+    t("esc: ...approved, it is applied", 200, plans.approve(r0["proposal"], "dan", gh=g2, token_of=token, repos=REPOS)[0])
+    marked.clear()
+    c0 = len(g2.comments.get("acme/a#3", []))
     r = run2("planner-route", route, gh=g2)
-    t("loop: a re-route of an escalation already routed and applied is a duplicate", ("duplicate", "applied"),
-      (r["outcome"], pstate(r["proposal"])))
+    t("loop: a re-route with the key unchanged since its applied route is a duplicate", ("duplicate", r0["proposal"]),
+      (r["outcome"], r["proposal"]))
     t("loop: ...its escalation still marked handed", [("planner", ESC_KEY)], marked)
     t("loop: ...no new card", False, any(c["class"] == "escalation" for c in plans.needs_items(STORE)))
     t("loop: ...nothing posted again", c0, len(g2.comments.get("acme/a#3", [])))
@@ -598,10 +615,24 @@ try:
     k_human = [i["key"] for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token) if i["kind"] == "escalation"]
     t("loop: ...a person's comment moves it (staged again)", (True, True),
       (k_human != k_before, k_human[0].endswith(".7")))
+    # L4: an escalation that did not move (updated_at, comment count) is not read again.
+    n_calls = len(g2.calls)
+    k_same = [i["key"] for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token) if i["kind"] == "escalation"]
+    t("reads: an escalation that has not moved since the last pass: its comments unread, its key the same",
+      (0, k_human), (len([c_ for c_ in g2.calls[n_calls:] if "/comments" in c_[1]]), k_same))
+    # L5: a second comment within ESC_COOLDOWN_S of the first move waits; past it, the key moves to the newest.
+    g2.comments["acme/a#3"].append({"id": 9, "body": "and b agrees", "user": {"login": "dev2", "type": "User"}})
+    g2.lists["/repos/acme/a/issues"][0].update(comments=3, updated_at="2026-12-14T09:10:00Z")
+    k_soon = [i["key"] for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token) if i["kind"] == "escalation"]
+    k_later = [i["key"] for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token,
+                                             now=time.time() + plans.ESC_COOLDOWN_S + 1) if i["kind"] == "escalation"]
+    t("cooldown: a comment soon after the last move leaves the key (no wake per comment)", k_human, k_soon)
+    t("cooldown: ...past ESC_COOLDOWN_S it moves, to the newest comment", (True, True),
+      (k_later != k_human, k_later[0].endswith(".9")))
     g2.lists["/repos/acme/a/issues"] = [{"number": 3, "title": "needs b", "body": "the API changed", "comments": 0}]
     t("loop: ...and so does an edit of its body", True,
       [i["key"] for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token) if i["kind"] == "escalation"]
-      not in (k_before, k_human))
+      not in (k_before, k_human, k_soon, k_later))
     g2.fail = {("GET", "/repos/acme/a/issues/3/comments"): 502}
     g2.lists["/repos/acme/a/issues"][0]["comments"] = 1
     t("loop: an escalation whose comments are unread is left out this pass", [],
@@ -616,6 +647,16 @@ try:
       (r["outcome"], marked))
     t("loop: ...its escalation among the decision's refs", '["acme/b#12"]',
       q("SELECT refs_json FROM decisions WHERE question='route acme/b#12?'")[0][0])
+    # Review round 2, M1: left as is is never silent.
+    t("left: the outcome says it, with the why (the log)", True, "acme/b#12 left as is" in r["reason"] and "it moves" in r["reason"])
+    t("left: crew planner shows it, with its why", 1,
+      len([ln for ln in plans.show(STORE) if "acme/b#12" in ln and ln.endswith(": it moves")]))
+    t("left: ...counted", True, any(ln.startswith("escalations left as is (7 days): ") for ln in plans.show(STORE)))
+    lf = [d for d in plans.left_as_is(STORE) if d["escalation"] == "acme/b#12"]
+    t("left: Needs you carries it, the planner's words untrusted", (1, "it moves", True, "https://github.com/acme/b/issues/12"),
+      (len(lf), lf[0]["why"] if lf else None, lf[0]["untrusted"] if lf else None, lf[0]["url"] if lf else None))
+    t("left: ...for LEFT_SHOWN_S only", [], [d for d in plans.left_as_is(STORE, now=time.time() + plans.LEFT_SHOWN_S + 60)
+                                             if d["escalation"] == "acme/b#12"])
     r = run2("planner-decision", dict(leave, escalation="acme/a#8"))
     t("loop: a decision naming no staged escalation is refused", ("refused", True),
       (r["outcome"], "escalation" in r["reason"]))
@@ -669,6 +710,24 @@ try:
             j()
     t("stuck: ...and it is applied", ("applied", ["priority:p1"]),
       (pstate(p9), [x["name"] for x in g2.issues["acme/a#9"]["labels"]]))
+    # Review round 2, L3: a priority the operator moved back by hand is proposed again, never a silent duplicate.
+    t("undone: the same priority while its issue holds it is a duplicate", "duplicate", run2("planner-act", prio9, gh=g2)["outcome"])
+    g2.issues["acme/a#9"]["labels"] = [{"name": "priority:p2"}]
+    r = run2("planner-act", prio9, gh=g2)
+    t("undone: ...moved back by hand, it is proposed again, a card", ("proposed", True, True),
+      (r["outcome"], "no longer holds" in r["reason"], any(c["ref"] == r.get("proposal") for c in plans.needs_items(STORE))))
+    plans.dismiss(r["proposal"], "dan", "p2 is right")
+    plans.set_autonomy("priority", "direct", "dan")
+    n_w = len(g2.writes())
+    r = run2("planner-act", prio9, gh=g2)
+    t("undone: ...under direct too it is a card, never applied over the operator", ("proposed", 0),
+      (r["outcome"], len(g2.writes()) - n_w))
+    plans.dismiss(r["proposal"], "dan", "still p2")
+    plans.set_autonomy("priority", "propose", "dan")
+    g2.fail = {("GET", "/repos/acme/a/issues/9"): 502}
+    t("undone: ...its issue unread, a duplicate (never a card per wake)", "duplicate",
+      run2("planner-act", prio9, gh=g2)["outcome"])
+    g2.fail = {}
     # Under direct, a comment the floor posted just before it stopped: found by its marker, never posted twice.
     plans.set_autonomy("comment", "direct", "dan")
     c10 = dict(com8, change={"issue": "acme/a#10", "body": "auth first"}, summary="tell a10")
@@ -714,6 +773,84 @@ try:
       (plans.apply_proposal(int(p13[2:]), gh=g2, token_of=token, repos=REPOS, prefix="priority:"),
        len([x for x in g2.writes() if "/13/" in x[1]])))
 
+    # Review round 2: one apply at a time. Two applies of one row at once post once.
+    def approved_comment(n, body):
+        pid_ = run2("planner-act", dict(com8, change={"issue": "acme/a#%d" % n, "body": body}, summary="c%d" % n),
+                    gh=g2)["proposal"]
+        c_ = store.connect(STORE)
+        c_.execute("UPDATE proposals SET state='approved', acted_by='dan', acted_at=? WHERE id=?", (store.now_iso(), int(pid_[2:])))
+        c_.close()
+        return pid_
+    g6 = GH({"acme/a#10": issue(10), "acme/a#11": issue(11)})
+    pl = approved_comment(10, "lock test")
+    g6.gate = (threading.Event(), threading.Event())
+    res6 = {}
+
+    def apply6(name):
+        res6[name] = plans.apply_proposal(int(pl[2:]), gh=g6, token_of=token, repos=REPOS, prefix="priority:")
+    th1 = threading.Thread(target=apply6, args=("first",))
+    th1.start()
+    g6.gate[0].wait(10)                     # the first apply is posting now
+    th2 = threading.Thread(target=apply6, args=("second",))
+    th2.start()
+    th2.join(1.5)                           # under the lock it waits; without one it would post too
+    g6.gate[1].set()
+    th1.join(20)
+    th2.join(20)
+    g6.gate = None
+    t("lock: two applies of one row at once post once", 1, len([c_ for c_ in g6.writes() if c_[0] == "POST"]))
+    t("lock: ...the second finds it applied, and says so", (True, True),
+      (res6.get("second", (None, ""))[0], "already applied" in res6.get("second", (None, ""))[1]))
+
+    # L1: a stuck row while an apply runs: no card, and reject or approve wait for it, refusing clearly.
+    plans.set_autonomy("comment", "direct", "dan")
+    g7 = GH({"acme/a#11": issue(11)})
+    g7.gate = (threading.Event(), threading.Event())
+    out7 = {}
+    th = threading.Thread(target=lambda: out7.update(r=run2("planner-act", dict(com8, change={"issue": "acme/a#11", "body": "slow"},
+                                                                            summary="slow a11"), gh=g7)))
+    th.start()
+    g7.gate[0].wait(10)
+    p7 = "P-%d" % q("SELECT MAX(id) FROM proposals")[0][0]
+    c = store.connect(STORE)
+    c.execute("UPDATE proposals SET acted_at=? WHERE id=?", (store.now_iso(time.time() - plans.STUCK_S - 1), int(p7[2:])))
+    c.close()
+    card7 = [x for x in plans.needs_items(STORE) if x["ref"] == p7]
+    rj = plans.dismiss(p7, "dan", "looks stuck")
+    ap = plans.approve(p7, "dan", gh=g7, token_of=token, repos=REPOS, prefix="priority:")
+    g7.gate[1].set()
+    th.join(20)
+    g7.gate = None
+    plans.set_autonomy("comment", "propose", "dan")
+    t("busy: a stuck row is no card while an apply runs", [], card7)
+    t("busy: ...reject refuses it clearly, changing nothing", (400, True), (rj[0], "being applied now" in rj[1].get("error", "")))
+    t("busy: ...approve too", (400, True), (ap[0], "being applied now" in ap[1].get("error", "")))
+    t("busy: ...the apply ends applied, its comment posted once", ("applied", 1, True),
+      (pstate(p7), len(g7.comments.get("acme/a#11", [])), out7["r"].get("applied")))
+    t("busy: ...no dismiss on the log", [], q("SELECT 1 FROM events WHERE kind='planner-dismiss' AND msg_id=?", p7))
+
+    # L2: an apply lock that cannot be opened: a failed apply (a card at once), never an error over an accepted outcome.
+    S3 = os.path.join(TMP, "l2", "fleet.sqlite")
+    os.makedirs(os.path.join(TMP, "l2", "planner-apply.lock"))   # a directory: open() fails
+    store.init(S3)
+    plans.set_autonomy("comment", "direct", "dan", path=S3)
+    g8 = GH({"acme/a#10": issue(10)})
+    r8 = plans.handle(KEY, "planner-act", mid(), dict(msg("planner-act", **dict(com8, change={"issue": "acme/a#10", "body": "x"})),
+                                                         wake=WAKE2), path=S3, repos=REPOS, gh=g8, token_of=token, mark=mark,
+                      prefix="priority:")
+    c = store.connect(S3)
+    try:
+        st8 = [tuple(x) for x in c.execute("SELECT state FROM proposals")]
+        ev8 = [tuple(x) for x in c.execute("SELECT verdict FROM events WHERE kind='planner-outcome'")]
+    finally:
+        c.close()
+    t("lockfail: a direct act is accepted, its apply failed, said once", ("accepted", False, True, [("failed",)], [("accepted",)], 0),
+      (r8["outcome"], r8.get("applied"), "apply lock cannot be opened" in r8["reason"], st8, ev8, len(g8.writes())))
+    t("lockfail: ...a card at once", 1, len([x for x in plans.needs_items(S3) if x["state"] == "failed"]))
+    st9, js9 = plans.approve("P-1", "dan", path=S3, gh=g8, token_of=token, repos=REPOS, prefix="priority:")
+    t("lockfail: approve answers it failed, no traceback, nothing posted", (400, True, 0),
+      (st9, "apply lock cannot be opened" in js9.get("error", ""), len(g8.writes())))
+
     # L1-L3: the App's own comment, by its login or its id; never a person's; never another store's.
     def row_(cls, change, pid=900, **kw):
         r_ = {"id": pid, "class": cls, "change_json": json.dumps(change), "acted_by": "dan", "why": "w",
@@ -743,6 +880,21 @@ try:
     except plans.Refused as e:
         why = str(e)
     t("app: no login and no id: nothing posted", (True, 1), ("nothing posted" in why, len(g3.comments["acme/a#8"])))
+    # In production the token names no app_id: the App's id is engine.load()'s (the fallback).
+    from floor import engine as floor_engine
+    real_load = floor_engine.load
+    floor_engine.load = lambda: {"id": 4242, "slug": "crew-engine"}
+    try:
+        plans.apply_change(row_("comment", {"issue": "acme/a#8", "body": "hi"}), gh=g3, repos=REPOS, ident=IDENT,
+                           token_of=lambda r_: {"token": "x", "actor": ""})
+        why = "ok"
+    except plans.Refused as e:
+        why = str(e)
+    finally:
+        floor_engine.load = real_load
+    t("app: no login, the token no id: the configured App's id finds its comment", ("ok", 1), (why, len(g3.comments["acme/a#8"])))
+    t("app: a person whose login is the App's is not the App", False,
+      plans._is_app({"user": {"login": APP, "type": "User"}, "body": "x"}, APP, None))
     g3.comments["acme/a#8"] = [{"id": 1, "body": "x\n\n" + plans.marker(900, "0123456789ab"),
                                 "user": {"login": APP, "type": "Bot"}}]
     plans.apply_change(row_("comment", {"issue": "acme/a#8", "body": "hi"}), gh=g3, token_of=token, repos=REPOS, ident=IDENT)
@@ -782,6 +934,36 @@ try:
     plans.items(STORE, REPOS, hour=25, gh=g4, token_of=token)
     t("url: escalations are read past the first page, at most ESC_LIST_PAGES", plans.ESC_LIST_PAGES,
       len([x for x in g4.calls if x[1].startswith("/repos/acme/a/issues?labels=")]))
+
+    # The stamp reads the newest page of comments (more than 100), and the one before when that is all the App's.
+    S4 = os.path.join(TMP, "s4.sqlite")
+    store.init(S4)
+    g9 = GH()
+    g9.paged = True
+    g9.lists["/repos/acme/a/issues"] = [{"number": 40, "title": "long", "body": "b", "comments": 150,
+                                         "updated_at": "2026-12-14T09:00:00Z", "labels": [{"name": "cross-repo"}]}]
+    g9.lists["/repos/acme/b/issues"] = []
+    g9.comments["acme/a#40"] = [{"id": i, "body": "c", "user": {"login": "u", "type": "User"}} for i in range(1, 151)]
+    ek = lambda its: [i["key"] for i in its if i["kind"] == "escalation"]       # noqa: E731
+    t("stamp: past 100 comments, the newest page's newest", True,
+      ek(plans.items(S4, REPOS, hour=25, gh=g9, token_of=token))[0].endswith(".150"))
+    for cm in g9.comments["acme/a#40"][100:]:
+        cm["user"] = {"login": APP, "type": "Bot"}
+    g9.lists["/repos/acme/a/issues"][0]["updated_at"] = "2026-12-14T09:01:00Z"
+    t("stamp: ...the newest page all the App's: the page before", True,
+      ek(plans.items(S4, REPOS, hour=25, gh=g9, token_of=token, now=time.time() + plans.ESC_COOLDOWN_S + 1))[0].endswith(".100"))
+    # The reader's App id: in production engine.load()'s (no bot login, the token no id).
+    g9.comments["acme/a#40"] = [{"id": 5, "body": "c", "user": {"login": "u", "type": "User"}},
+                                {"id": 6, "body": "routed", "user": {"login": "other-name[bot]", "type": "Bot"},
+                                 "performed_via_github_app": {"id": 4242}}]
+    g9.lists["/repos/acme/a/issues"][0].update(comments=2, updated_at="2026-12-14T09:02:00Z")
+    floor_engine.load = lambda: {"id": 4242}
+    try:
+        k9 = ek(plans.items(S4, REPOS, hour=25, gh=g9, token_of=lambda r_: {"token": "x", "actor": ""},
+                            now=time.time() + 3 * plans.ESC_COOLDOWN_S))
+    finally:
+        floor_engine.load = real_load
+    t("stamp: the App known by the configured id: its comment never moves the key", True, k9[0].endswith(".5"))
 
     # GitHub's rate limit is a retry; a plain 403 is not.
     g5 = GH({"acme/a#8": issue(8)}, fail={("GET", "/repos/acme/a/issues/8"): (403, {"message": "API rate limit exceeded"})})
@@ -851,7 +1033,8 @@ try:
     with open(conf) as f:
         conf_text = f.read()
     try:
-        on = [i["ref"] for i in queue.snapshot()["items"] if i["source"] == "planner"]
+        snap_on = queue.snapshot()
+        on = [i["ref"] for i in snap_on["items"] if i["source"] == "planner"]
         with open(conf, "w") as f:
             f.write(conf_text.replace("PLANNER_SERVICE_BOX=hostbox\n", ""))
         off = [i["ref"] for i in queue.snapshot()["items"] if i["source"] == "planner"]
@@ -864,6 +1047,8 @@ try:
         (queue._cli_json, queue._chair_home, queue.host_planner.snapshot, queue.host_planner.approve,
          queue.engine.token_for, queue.engine._request) = real_q
     t("box: the switch set, Needs you lists the store's cards only", False, 12 in on)
+    t("left: GET /api/queue carries what the planner left as is", True,
+      any(d["escalation"] == "acme/b#12" for d in snap_on.get("planner_left_as_is") or []))
     t("box: the switch unset, the planner box's proposal is listed by its number", True, 12 in off)
     t("box: ...approve of its number labels it approved, as before", (200, ("approve", "12", None)), (st_a, hp_calls[0]))
     t("box: ...reject of its number labels it rejected and closes it", (200, True),
@@ -920,6 +1105,8 @@ try:
         t("page %s: approve sends the floor's header" % page, 1,
           src.count('fetch(apiURL(approve?"/api/queue/approve":"/api/queue/dismiss"),{method:"POST",headers:'
                     '{"Content-Type":"application/json","X-Crew-Floor":"1"}'))
+        t("page %s: Needs you shows what the planner left as is, its why as text" % page, 1,
+          src.count("(QUEUE&&QUEUE.planner_left_as_is)||[]).map(function(d){") and src.count("as is ('+esc(d.ref)+'): '+esc(d.why)+'"))
         fn = [ln for ln in src.splitlines() if ln.startswith("function qbody(") or ln.startswith("function qref(")]
         node = shutil.which("node")
         if node and len(fn) == 2:

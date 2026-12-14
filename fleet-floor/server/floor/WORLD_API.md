@@ -305,6 +305,9 @@ App: `200 {"ok": true, "state": "applied"}`, or `400` with why, the card left
 `failed`. `POST /api/planner/request` `{"text": "<at most 2000 characters>"}`
 stores an operator's request for the planner's next wake: `200 {"ok": true,
 "ref": "R-<n>"}`; empty, too long or holding a control character, `400`.
+`GET /api/queue` also carries `planner_left_as_is`: the escalations the
+planner left as is in the last 7 days (`escalation`, `ref` "D-<n>", `at`,
+`why`, `url`; `untrusted: true`), shown under the list, never a card.
 Every write of Needs you (`/api/queue/approve`, `/dismiss`, `/reject`,
 `/answer`) and `/api/planner/request` is the world's door: JSON and
 `X-Crew-Floor: 1` only, never cross-site (`403`).

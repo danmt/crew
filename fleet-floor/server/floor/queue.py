@@ -389,9 +389,12 @@ def _store_ref(ref):
 
 
 def snapshot():
-    items, errors = [], []
+    items, errors, notes = [], [], []
     try:
         items.extend(plans.needs_items())
+        # The escalations the planner left as is, with its why: no card (it
+        # asks nothing), but never silent (#1042).
+        notes = plans.left_as_is()
     except (Exception, SystemExit) as e:                    # noqa: BLE001
         # SystemExit: the planner's store newer than this crew (store.connect).
         errors.append("planner: %s: %s" % (type(e).__name__, e))
@@ -445,7 +448,8 @@ def snapshot():
     except Exception as e:                                  # noqa: BLE001
         errors.append("world: %s" % e)
     items.sort(key=lambda x: x.get("at") or "", reverse=True)
-    return {"items": items, "errors": errors, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    return {"items": items, "errors": errors, "planner_left_as_is": notes,
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
 
 def approve(source, ref, actor):
@@ -688,6 +692,8 @@ def main(argv):
                     "%s%s" % (i, " (recommended)" if i == q.get("recommended") else "") for i in ids))
             if it.get("url"):
                 print("            %s" % it["url"])
+    for d in snap.get("planner_left_as_is") or []:
+        print("  planner left %s as is (%s, %s): %s" % (d["escalation"], d["ref"], d["at"], " ".join(d["why"].split())))
     for e in snap["errors"]:
         print("  (unreadable) %s" % e)
     return 0

@@ -48,14 +48,20 @@ and every repository a project fleet's, read now. Then:
     approving one only comments the planner's routing on the escalation,
     as the App. Its escalation is marked handed;
   - a decision is stored (one naming a staged escalation answers it, "left
-    as is", marked handed); an answer closes its request, marked handed.
+    as is", marked handed, and is shown with its why in `crew planner` and
+    Needs you for LEFT_SHOWN_S: left_as_is); an answer closes its request,
+    marked handed.
 
 The same change is proposed once (store_proposal): while one waits, is
-being applied or failed, and once applied (a route of an escalation to the
-same owner always; any other act within DUP_APPLIED_S), it is `duplicate`,
-and a route's escalation is still marked handed. An escalation's item key
-moves only with what a person says (_esc_stamp), never with the App's own
-routing comment.
+being applied or failed, and once applied it is `duplicate` (a route's
+escalation still marked handed): a route of an escalation to the same owner
+while the escalation's item key is the one that route answered; a priority
+within DUP_APPLIED_S while its issue still holds it (one an operator moved
+back by hand is a card again, _undone); any other act within DUP_APPLIED_S.
+An escalation's item key moves only with what a person says, never with the
+App's own routing comment, and with a comment at most once in
+ESC_COOLDOWN_S (_esc_key); its comments are read only when it moved
+(_esc_cache).
 
 APPROVE (Needs you: queue.approve, `crew queue approve planner P-<n>`) moves a
 proposed or failed proposal to approved, as one event, then applies what was
@@ -69,7 +75,8 @@ the proposal was made, before it is posted; a label move is a no-op once it
 holds. One apply runs at a time (the store's apply lock). A proposal left
 `approved` by a floor that stopped mid-apply is applied again when the floor
 starts (recover); one left by a CLI that stopped is a card again after
-STUCK_S. DISMISS (queue.reject) moves it to dismissed, with the operator's
+STUCK_S, while no apply holds the lock, and approve or dismiss of it takes
+the lock first (one held says so, and nothing changes). DISMISS (queue.reject) moves it to dismissed, with the operator's
 reason. The next wake is staged
 the recent outcomes, so the planner sees what became of what it proposed.
 
@@ -146,9 +153,19 @@ MAX_PAGES = 10
 # approve is stuck (the process applying it died): a card again, and approve
 # or reject act on it. No apply takes this long (each GitHub call is bounded).
 STUCK_S = 900
-# An act applied this recently is a duplicate when proposed again (a route of
-# an escalation to the same owner, once applied, always is).
+# An act applied this recently is a duplicate when proposed again; a priority
+# only while its issue still holds it (an operator who moved it back by hand
+# sees the planner disagree). A route of an escalation to the same owner is
+# one while the escalation's item key is the applied route's: a person who
+# spoke since (a new key) gets a card again.
 DUP_APPLIED_S = 7 * 86400
+# An escalation left as is (a decision naming it) is shown this long: in
+# `crew planner` and in the floor's Needs you, with the planner's why.
+LEFT_SHOWN_S = 7 * 86400
+# An escalation's key moves with a comment at most once in this long (the
+# newest comment then): a run of comments buys one wake, not one each. An
+# edit of its title or body moves it at once.
+ESC_COOLDOWN_S = 3600
 # The App's own comments are looked for since the proposal was made, less this.
 SINCE_SLACK_S = 600
 # A cross-repo label's open issues, at most this many pages of 100.
@@ -722,30 +739,69 @@ def store_plan(conn, box, msg_id, wake, ask, spend=None):
     return pid, version
 
 
-def store_proposal(conn, box, msg_id, wake, ask, level):
+def store_proposal(conn, box, msg_id, wake, ask, level, undone=False):
     """A proposal row: `proposed`. Returns (id, duplicate id or None). The
     same change is a duplicate while one waits (proposed), is being applied
     (approved) or failed, and once applied: a route of that escalation to
-    that owner always, any other within DUP_APPLIED_S (so `direct` never
-    posts one comment again and again, and an applied change never comes
-    back as a card)."""
+    that owner while the escalation's item key is the one that route
+    answered (the App's own comment never moves it; a person's does, and
+    the new route is a card again); any other within DUP_APPLIED_S (so
+    `direct` never posts one comment again and again), unless UNDONE (the
+    target no longer holds what was applied: _undone)."""
     change = json.dumps(ask["change"], sort_keys=True)
+    if ask["class"] == ESCALATION:
+        applied, args = "(state='applied' AND item_key IS ?)", (ask.get("key"),)
+    elif undone:
+        applied, args = "0", ()
+    else:
+        applied, args = "(state='applied' AND acted_at >= ?)", (now_iso(time.time() - DUP_APPLIED_S),)
     dup = conn.execute("SELECT id FROM proposals WHERE class=? AND change_json=? AND (state IN ('proposed','approved',"
-                       "'failed') OR (state='applied' AND (class=? OR acted_at >= ?))) ORDER BY id DESC LIMIT 1",
-                       (ask["class"], change, ESCALATION, now_iso(time.time() - DUP_APPLIED_S))).fetchone()
+                       "'failed') OR %s) ORDER BY id DESC LIMIT 1" % applied, (ask["class"], change) + args).fetchone()
     if dup:
         return None, dup[0]
     cur = conn.execute("INSERT INTO proposals(class, change_json, target, summary, why, read_json, state, level,"
-                       " proposed_by, proposed_at, wake, msg_id) VALUES(?,?,?,?,?,?, 'proposed', ?,?,?,?,?)",
+                       " proposed_by, proposed_at, wake, msg_id, item_key) VALUES(?,?,?,?,?,?, 'proposed', ?,?,?,?,?,?)",
                        (ask["class"], change, ask["target"], ask["summary"], ask["why"], json.dumps(ask["read"]),
-                        level, box, now_iso(), wake, msg_id))
+                        level, box, now_iso(), wake, msg_id, ask.get("key")))
     return cur.lastrowid, None
 
 
-def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None):
+def _undone(ask, path=None, gh=None, token_of=None, prefix=None):
+    """True when ASK (an act) sets a priority that was applied within
+    DUP_APPLIED_S, on an issue that no longer holds it (an operator moved it
+    back by hand): proposed again, never a silent duplicate. Read now, as the
+    App; anything else, or what cannot be read, is False (a duplicate)."""
+    if ask.get("class") != "priority":
+        return False
+    conn = _connect(path)
+    try:
+        row = conn.execute("SELECT 1 FROM proposals WHERE class='priority' AND change_json=? AND state='applied' AND"
+                           " acted_at >= ?", (json.dumps(ask["change"], sort_keys=True),
+                                              now_iso(time.time() - DUP_APPLIED_S))).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return False
+    from floor import engine
+    repo, n = REF_RE.match(ask["change"]["issue"]).groups()
+    try:
+        tok = (token_of or engine.repo_token)(repo)
+        if not tok:
+            return False
+        st, js = (gh or _gh)("GET", "/repos/%s/issues/%s" % (repo, n), tok["token"])
+    except Exception:                                       # noqa: BLE001 — unread: a duplicate
+        return False
+    if st != 200 or not isinstance(js, dict):
+        return False
+    want = (prefix if prefix is not None else priority_prefix()) + ask["change"]["priority"]
+    return want not in _labels(js)
+
+
+def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None, undone=False):
     """The message's effect in the store, with its outcome, in ONE
     transaction. Returns (res, proposal id to apply now or None). Marks the
-    staged item it answered handed once committed (the host's ledger)."""
+    staged item it answered handed once committed (the host's ledger).
+    UNDONE: the act's target no longer holds what an earlier one applied."""
     # A weekly plan's spend reads every fleet's store: read before the write
     # lock is taken, never under it.
     spend = _spend() if mtype == T_PLAN and ask["kind"] == "weekly" else None
@@ -764,8 +820,10 @@ def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None):
                            plan=pid, version=version)
                 rec.update(plan=pid, version=version)
             elif mtype in (T_ACT, T_ROUTE):
-                lv = "propose" if ask["class"] == ESCALATION else (level or autonomy(c)[ask["class"]])
-                pid, dup = store_proposal(c, box, msg_id, wake, ask, lv)
+                # An act the operator undid by hand comes back as a card,
+                # whatever its class's level: theirs is the last word.
+                lv = "propose" if ask["class"] == ESCALATION or undone else (level or autonomy(c)[ask["class"]])
+                pid, dup = store_proposal(c, box, msg_id, wake, ask, lv, undone)
                 if mtype == T_ROUTE:
                     key = ask["key"]
                 if dup:
@@ -784,11 +842,20 @@ def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None):
                             "proposal": "P-%d" % (pid or dup)})
             elif mtype == T_DECISION:
                 cur = c.execute("INSERT OR IGNORE INTO decisions(at, by, question, options_json, choice, why, refs_json,"
-                                " wake, msg_id) VALUES(?,?,?,?,?,?,?,?,?)",
+                                " wake, msg_id, escalation, item_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                                 (now_iso(), box, ask["question"], json.dumps(ask["options"]), ask["choice"],
-                                 ask["why"], json.dumps(ask["refs"]), wake, msg_id))
+                                 ask["why"], json.dumps(ask["refs"]), wake, msg_id, ask.get("escalation"),
+                                 ask.get("key")))
                 key = ask.get("key")
-                res = _res("stored", "decision D-%d recorded" % cur.lastrowid, decision=cur.lastrowid)
+                if ask.get("escalation"):
+                    # Left as is: never silent. Its why is in the outcome
+                    # (the log), in `crew planner` and in Needs you
+                    # (left_as_is) for LEFT_SHOWN_S.
+                    res = _res("stored", "decision D-%d recorded: %s left as is, shown to the operator with its why: %s"
+                               % (cur.lastrowid, ask["escalation"], ask["why"]), decision=cur.lastrowid)
+                    rec.update(escalation=ask["escalation"], left_as_is=ask["why"], key=key)
+                else:
+                    res = _res("stored", "decision D-%d recorded" % cur.lastrowid, decision=cur.lastrowid)
             else:
                 row = c.execute("SELECT state FROM planner_requests WHERE id=?", (ask["request"],)).fetchone()
                 if row is None:
@@ -1013,26 +1080,64 @@ def _finish(path, pid, ok, why, attempt):
 def _apply_lock(path):
     """The store's apply lock (beside it): one apply at a time on this host,
     the floor's and the CLI's alike, so a retry never runs beside the apply
-    it retries."""
+    it retries. Raises OSError when it cannot be opened."""
     p = path or store_path()
+    if not p:
+        raise OSError("no planner store on this host")
     return open(os.path.join(os.path.dirname(p) or ".", "planner-apply.lock"), "a")
 
 
-def apply_proposal(pid, path=None, gh=None, token_of=None, repos=None, prefix=None):
-    """Apply an `approved` proposal and record how it went, under the apply
-    lock: the row is read again once it is held, so a proposal another apply
-    finished meanwhile is not applied twice. Returns (ok, why)."""
-    lk = _apply_lock(path)
+def _hold(path):
+    """(the apply lock, held, None) when it was free; (None, why) when an
+    apply holds it now, or it cannot be opened."""
     try:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+        lk = _apply_lock(path)
+    except OSError as e:
+        return None, "the apply lock cannot be opened (%s)" % e
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lk, None
+    except OSError:
+        lk.close()
+        return None, "an apply runs now"
+
+
+def _attempt(conn, pid):
+    return conn.execute("SELECT COUNT(*) FROM events WHERE kind IN ('planner-applied','planner-failed')"
+                        " AND msg_id LIKE ?", ("P-%d:%%" % pid,)).fetchone()[0] + 1
+
+
+def apply_proposal(pid, path=None, gh=None, token_of=None, repos=None, prefix=None, lock=None):
+    """Apply an `approved` proposal and record how it went, under the apply
+    lock (LOCK: already held by the caller, else taken here, waiting): the
+    row is read again once it is held, so a proposal another apply finished
+    meanwhile is not applied twice. Returns (ok, why); never raises for the
+    lock: one that cannot be opened is a failed apply (a card at once)."""
+    lk = lock
+    if lk is None:
+        try:
+            lk = _apply_lock(path)
+        except OSError as e:
+            why = "the apply lock cannot be opened (%s): nothing was applied" % e
+            conn = _connect(path)
+            try:
+                attempt = _attempt(conn, pid)
+            finally:
+                conn.close()
+            _finish(path, pid, False, why, attempt)
+            return False, why
+    try:
+        if lock is None:
+            fcntl.flock(lk, fcntl.LOCK_EX)
         conn = _connect(path)
         try:
             row = conn.execute("SELECT * FROM proposals WHERE id=?", (pid,)).fetchone()
-            attempt = conn.execute("SELECT COUNT(*) FROM events WHERE kind IN ('planner-applied','planner-failed')"
-                                   " AND msg_id LIKE ?", ("P-%d:%%" % pid,)).fetchone()[0] + 1
+            attempt = _attempt(conn, pid)
             ident = store_ident(conn)
         finally:
             conn.close()
+        if row is not None and row["state"] == "applied":
+            return True, "P-%d was already applied: %s" % (pid, row["applied_ref"] or "")
         if row is None or row["state"] != "approved":
             return False, "P-%d is not approved" % pid
         try:
@@ -1048,7 +1153,8 @@ def apply_proposal(pid, path=None, gh=None, token_of=None, repos=None, prefix=No
         _finish(path, pid, ok, why, attempt)
         return ok, why
     finally:
-        lk.close()
+        if lock is None:
+            lk.close()
 
 
 def priority_prefix():
@@ -1073,12 +1179,15 @@ def _pid(ref):
     return int(m.group(1)) if m else None
 
 
-def _actionable(row, now=None):
+def _actionable(row, now=None, busy=None):
     """None when the operator may act on ROW (proposed, failed, or approved
-    and stuck: its apply never finished, STUCK_S on); else why not."""
+    and stuck: its apply never finished, STUCK_S on, and no apply holds the
+    apply lock: BUSY says why one may); else why not."""
     if row["state"] in ("proposed", "failed"):
         return None
     if row["state"] == "approved" and (now or time.time()) - _epoch(row["acted_at"]) >= STUCK_S:
+        if busy:
+            return "P-%d may be being applied now (%s): wait for it, then look again" % (row["id"], busy)
         return None
     return "P-%d is already %s" % (row["id"], row["state"])
 
@@ -1092,27 +1201,35 @@ def approve(ref, actor, path=None, gh=None, token_of=None, repos=None, prefix=No
         conn = _connect(path)
     except Refused as e:
         return 404, {"ok": False, "error": str(e)}
+    # The apply lock, held from the approve to the end of its apply when it
+    # is free: a stuck row is acted on only while no apply holds it, and no
+    # other apply can slip in between.
+    lk, busy = _hold(path)
     try:
-        def put(c):
-            row = c.execute("SELECT id, state, acted_at FROM proposals WHERE id=?", (pid,)).fetchone()
-            if row is None:
-                return "no P-%d" % pid
-            why = _actionable(row)
-            if why:
-                return why
-            n = c.execute("SELECT COUNT(*) FROM events WHERE kind='planner-approve' AND msg_id LIKE ?",
-                          ("P-%d:%%" % pid,)).fetchone()[0]
-            _event(c, "planner-approve", _operator(actor), "P-%d:%d" % (pid, n + 1), "approved",
-                   payload={"from": row["state"]})
-            c.execute("UPDATE proposals SET state='approved', acted_by=?, acted_at=? WHERE id=?",
-                      (actor or "-", now_iso(), pid))
-            return None
-        err = _txn(conn, put)
+        try:
+            def put(c):
+                row = c.execute("SELECT id, state, acted_at FROM proposals WHERE id=?", (pid,)).fetchone()
+                if row is None:
+                    return "no P-%d" % pid
+                why = _actionable(row, busy=busy)
+                if why:
+                    return why
+                n = c.execute("SELECT COUNT(*) FROM events WHERE kind='planner-approve' AND msg_id LIKE ?",
+                              ("P-%d:%%" % pid,)).fetchone()[0]
+                _event(c, "planner-approve", _operator(actor), "P-%d:%d" % (pid, n + 1), "approved",
+                       payload={"from": row["state"]})
+                c.execute("UPDATE proposals SET state='approved', acted_by=?, acted_at=? WHERE id=?",
+                          (actor or "-", now_iso(), pid))
+                return None
+            err = _txn(conn, put)
+        finally:
+            conn.close()
+        if err:
+            return (404 if err.startswith("no ") else 400), {"ok": False, "error": err}
+        ok, why = apply_proposal(pid, path=path, gh=gh, token_of=token_of, repos=repos, prefix=prefix, lock=lk)
     finally:
-        conn.close()
-    if err:
-        return (404 if err.startswith("no ") else 400), {"ok": False, "error": err}
-    ok, why = apply_proposal(pid, path=path, gh=gh, token_of=token_of, repos=repos, prefix=prefix)
+        if lk is not None:
+            lk.close()
     if not ok:
         return 400, {"ok": False, "ref": "P-%d" % pid, "state": "failed",
                      "error": "approved, but applying it failed: %s (it waits in Needs you: approve retries, "
@@ -1130,12 +1247,15 @@ def dismiss(ref, actor, reason="", path=None):
         conn = _connect(path)
     except Refused as e:
         return 404, {"ok": False, "error": str(e)}
+    # A stuck row is dismissed only under the apply lock: never while an
+    # apply that may still post runs, and none starts on it meanwhile.
+    lk, busy = _hold(path)
     try:
         def put(c):
             row = c.execute("SELECT id, state, acted_at FROM proposals WHERE id=?", (pid,)).fetchone()
             if row is None:
                 return "no P-%d" % pid
-            why = _actionable(row)
+            why = _actionable(row, busy=busy)
             if why:
                 return why
             _event(c, "planner-dismiss", _operator(actor), "P-%d" % pid, "dismissed", reason or None,
@@ -1146,6 +1266,8 @@ def dismiss(ref, actor, reason="", path=None):
         err = _txn(conn, put)
     finally:
         conn.close()
+        if lk is not None:
+            lk.close()
     if err:
         return (404 if err.startswith("no ") else 400), {"ok": False, "error": err}
     return 200, {"ok": True, "ref": "P-%d" % pid, "state": "dismissed"}
@@ -1179,8 +1301,17 @@ def needs_items(path=None):
                             " acted_at <= ?) ORDER BY id", (now_iso(time.time() - STUCK_S),)).fetchall()
     finally:
         conn.close()
+    # A stuck row is no card while an apply runs (it may be that row's).
+    busy = False
+    if any(r["state"] == "approved" for r in rows):
+        lk, why = _hold(p)
+        if lk is not None:
+            lk.close()
+        busy = why == "an apply runs now"
     out = []
     for r in rows:
+        if busy and r["state"] == "approved":
+            continue
         ch = json.loads(r["change_json"])
         target = ch.get("escalation") or ch.get("issue") or ""
         m = REF_RE.match(target)
@@ -1201,6 +1332,36 @@ def needs_items(path=None):
                     "at": (r["acted_at"] if failed or stuck else r["proposed_at"]) or "",
                     "actions": ["approve", "reject"], "untrusted": True,
                     "untrusted_fields": ["title", "detail"]})
+    return out
+
+
+def left_as_is(path=None, now=None, conn=None):
+    """The escalations the planner left as is (a decision naming one) in the
+    last LEFT_SHOWN_S, newest first: what `crew planner` and Needs you show,
+    so a person's follow-up is never absorbed unseen. The planner's words
+    (why) are untrusted, for whatever draws them."""
+    now = time.time() if now is None else now
+    own = conn is None
+    if own:
+        try:
+            p = path or store_path()
+        except Exception:                                   # noqa: BLE001
+            return []
+        if not p or not os.path.exists(p):
+            return []
+        conn = fleet_store.connect(p)
+    try:
+        rows = conn.execute("SELECT id, at, escalation, choice, why FROM decisions WHERE escalation IS NOT NULL AND"
+                            " at >= ? ORDER BY id DESC LIMIT 20", (now_iso(now - LEFT_SHOWN_S),)).fetchall()
+    finally:
+        if own:
+            conn.close()
+    out = []
+    for r in rows:
+        m = REF_RE.match(r["escalation"] or "")
+        out.append({"ref": "D-%d" % r["id"], "escalation": r["escalation"], "at": r["at"], "choice": r["choice"] or "",
+                    "why": r["why"] or "", "url": "https://github.com/%s/issues/%s" % m.groups() if m else "",
+                    "untrusted": True, "untrusted_fields": ["choice", "why"]})
     return out
 
 
@@ -1240,19 +1401,29 @@ def handle(box, mtype, msg_id, msg, path=None, sdir=None, repos=None, gh=None, t
             if newer:
                 raise Refused("the host has moved past %s: a later staging owes the %s plan for %s"
                               % (ask["period"], ask["kind"], newer), "invalid")
-        res, to_apply = accept(box, msg_id, mtype, m["wake"], ask, path=path, mark=mark)
+        undone = mtype == T_ACT and _undone(ask, path, gh, token_of, prefix)
+        res, to_apply = accept(box, msg_id, mtype, m["wake"], ask, path=path, mark=mark, undone=undone)
         if res is None:
             return None
-        if to_apply:
-            ok, why = apply_proposal(to_apply, path=path, gh=gh, token_of=token_of, repos=repos, prefix=prefix)
-            res = dict(res, applied=ok, reason=res["reason"] + ("; applied: %s" % why if ok else
-                                                                 "; applying it FAILED (Needs you): %s" % why))
-        return res
+        if undone and res["outcome"] != "duplicate":
+            res["reason"] += " (proposed again: its issue no longer holds what was applied before)"
     except Refused as e:
         res = _res("refused" if e.kind == "invalid" else "error", str(e))
+        refuse(box, msg_id, mtype, res, path)
+        return res
     except Exception as e:                                  # noqa: BLE001
         res = _res("error", "%s: %s" % (type(e).__name__, e))
-    refuse(box, msg_id, mtype, res, path)
+        refuse(box, msg_id, mtype, res, path)
+        return res
+    # Accepted and recorded: nothing after this reports over that outcome.
+    if to_apply:
+        try:
+            ok, why = apply_proposal(to_apply, path=path, gh=gh, token_of=token_of, repos=repos, prefix=prefix)
+        except Exception as e:                              # noqa: BLE001
+            ok, why = False, ("%s: %s (it stays approved: a stuck card in %ds, or applied again when the floor "
+                              "starts)" % (type(e).__name__, e, STUCK_S))
+        res = dict(res, applied=ok, reason=res["reason"] + ("; applied: %s" % why if ok else
+                                                             "; applying it FAILED (Needs you): %s" % why))
     return res
 
 
@@ -1368,13 +1539,23 @@ def _labels(i):
     return [(lb or {}).get("name") for lb in i.get("labels") or [] if isinstance(lb, dict)]
 
 
-def _esc_stamp(gh, repo, i, token, app, app_id):
-    """What an escalation's item key changes with: its title and body, and
-    its newest comment that is not the App's own — never its updated_at, which
-    the App's routing comment moves (that would hand the planner the same
-    escalation again, and again). None when its comments cannot be read."""
+def _esc_hash(i):
+    """An escalation's title and body, hashed: the first half of its stamp."""
     h = hashlib.sha256(("%s\n%s" % (i.get("title") or "", i.get("body") or "")).encode("utf-8", "replace")).hexdigest()
-    n = i.get("comments") if isinstance(i.get("comments"), int) and not isinstance(i.get("comments"), bool) else 0
+    return h[:12]
+
+
+def _esc_count(i):
+    n = i.get("comments")
+    return n if isinstance(n, int) and not isinstance(n, bool) else 0
+
+
+def _esc_cid(gh, repo, i, token, app, app_id):
+    """The id of an escalation's newest comment that is not the App's own (0:
+    none), the second half of its stamp: never its updated_at, which the App's
+    routing comment moves (that would hand the planner the same escalation
+    again, and again). None when its comments cannot be read."""
+    n = _esc_count(i)
     cid, last = 0, (max(n, 0) + 99) // 100
     for page in (last, last - 1):
         if page < 1:
@@ -1387,16 +1568,58 @@ def _esc_stamp(gh, repo, i, token, app, app_id):
         if theirs:
             cid = max(theirs)
             break
-    return "%s.%d" % (h[:12], cid)
+    return cid
+
+
+def _esc_cache_path(path):
+    """The escalations' stamps of the last pass, beside the store."""
+    return os.path.splitext(path)[0] + ".planner-esc.json"
+
+
+def _esc_cache(path):
+    try:
+        with open(_esc_cache_path(path), encoding="utf-8") as f:
+            js = json.load(f)
+        return js if isinstance(js, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _esc_cache_write(path, cache):
+    """Best effort: a cache that cannot be written costs reads, never a key."""
+    p = _esc_cache_path(path)
+    try:
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(cache, f, sort_keys=True)
+        os.replace(p + ".tmp", p)
+    except OSError as e:
+        sys.stderr.write("planner: the escalations' stamps could not be kept (%s); read again next pass\n" % e)
+
+
+def _esc_key(ent, h, cid, now):
+    """(the key's stamp, when it last moved) for an escalation now at title
+    and body hash H, newest comment not the App's CID, last pass ENT. An edit
+    of its title or body moves it at once; a comment, at most once in
+    ESC_COOLDOWN_S (the newest one then), so a run of comments buys one wake."""
+    fresh = "%s.%d" % (h, cid)
+    old = ent.get("key") if isinstance(ent, dict) and isinstance(ent.get("key"), str) else None
+    since = ent.get("since") if isinstance(ent, dict) and isinstance(ent.get("since"), (int, float)) else 0
+    if old is None or old == fresh:
+        return fresh, (since if old else 0)
+    if not old.startswith(h + ".") or now - since >= ESC_COOLDOWN_S:
+        return fresh, now
+    return old, since
 
 
 def items(path, repos, cross="cross-repo", hour=6, now=None, gh=None, token_of=None):
     """Every OPEN item the planner answers, as the layer's ledger wants them
     ({key, label, kind, …}): today's plan from the host's hour until the
     store holds it; the week's digest from Monday's hour until it holds
-    that; each open request; each open escalation (`<repo>#<n> <stamp>`,
-    _esc_stamp: a new key when a person, never the App, says more).
-    Unreadable repositories are left out, said on stderr."""
+    that; each open request; each open escalation (`<repo>#<n> <stamp>`:
+    a new key when a person, never the App, says more, _esc_key). Its
+    comments are read only when its updated_at or comment count moved since
+    the last pass (_esc_cache): a pass costs the list reads, not two reads
+    per escalation. Unreadable repositories are left out, said on stderr."""
     now = time.time() if now is None else now
     day, week, h, wday = _period(now)
     gh = gh or _gh
@@ -1416,10 +1639,15 @@ def items(path, repos, cross="cross-repo", hour=6, now=None, gh=None, token_of=N
         out.append({"key": "request:%d" % r["id"], "label": "R-%d" % r["id"], "kind": "request", "id": r["id"],
                     "text": _cut(r["text"], REQUEST_MAX), "by": r["by"] or "", "at": r["at"]})
     tok = _reader(token_of)
+    cache = _esc_cache(path)
+    kept = {}
     for repo in sorted(repos):
         token, why = tok(repo)
+        # What this pass does not read keeps its last stamps.
+        mine = {k: v for k, v in cache.items() if k.rsplit("#", 1)[0] == repo}
         if not token:
             sys.stderr.write("planner: %s's escalations unread (%s)\n" % (repo, why))
+            kept.update(mine)
             continue
         esc, st = [], 200
         for page in range(1, ESC_LIST_PAGES + 1):
@@ -1432,19 +1660,31 @@ def items(path, repos, cross="cross-repo", hour=6, now=None, gh=None, token_of=N
                 break
         if st != 200 or not isinstance(js, list):
             sys.stderr.write("planner: %s's escalations unread (%s)\n" % (repo, st))
+            kept.update(mine)
             continue
         app, app_id = tok.app(repo)
         for i in esc:
             if not isinstance(i, dict) or i.get("pull_request") or not isinstance(i.get("number"), int):
                 continue
             ref = "%s#%d" % (repo, i["number"])
-            stamp = _esc_stamp(gh, repo, i, token, app, app_id)
-            if stamp is None:
+            ent = mine.get(ref) if isinstance(mine.get(ref), dict) else {}
+            h, u, nc = _esc_hash(i), i.get("updated_at"), _esc_count(i)
+            if u and ent.get("u") == u and ent.get("n") == nc and ent.get("h") == h and isinstance(ent.get("cid"), int):
+                cid = ent["cid"]
+            else:
+                cid = _esc_cid(gh, repo, i, token, app, app_id)
+            if cid is None:
                 sys.stderr.write("planner: %s's comments unread; left out this pass\n" % ref)
+                if ent:
+                    kept[ref] = ent
                 continue
+            stamp, since = _esc_key(ent, h, cid, now)
+            kept[ref] = {"u": u, "n": nc, "h": h, "cid": cid, "key": stamp, "since": since}
             out.append({"key": "esc:%s %s" % (ref, stamp), "label": ref, "kind": "escalation",
                         "ref": ref, "title": _cut(i.get("title"), TITLE_MAX),
                         "body": _cut(i.get("body"), ESCALATION_BODY), "labels": _labels(i)})
+    if kept != cache:
+        _esc_cache_write(path, kept)
     return out
 
 
@@ -1504,14 +1744,15 @@ def store_view(path):
         props = conn.execute("SELECT id, class, change_json, summary, state, acted_by, reason FROM proposals"
                              " ORDER BY (state IN ('proposed','failed')) DESC, id DESC LIMIT ?",
                              (STAGE_PROPOSALS,)).fetchall()
-        decs = conn.execute("SELECT id, at, question, choice FROM decisions ORDER BY id DESC LIMIT ?",
+        decs = conn.execute("SELECT id, at, question, choice, escalation FROM decisions ORDER BY id DESC LIMIT ?",
                             (STAGE_DECISIONS,)).fetchall()
         return {"plan": plan("daily"), "digest": plan("weekly"),
                 "proposals": [{"ref": "P-%d" % p["id"], "class": p["class"], "change": json.loads(p["change_json"]),
                                "summary": p["summary"], "state": p["state"], "by": p["acted_by"],
                                "reason": _cut(p["reason"], REASON_MAX)} for p in props],
-                "decisions": [{"ref": "D-%d" % d["id"], "at": d["at"], "question": d["question"],
-                               "choice": d["choice"]} for d in decs]}
+                "decisions": [dict({"ref": "D-%d" % d["id"], "at": d["at"], "question": d["question"],
+                                    "choice": d["choice"]}, **({"escalation": d["escalation"]} if d["escalation"] else {}))
+                              for d in decs]}
     finally:
         conn.close()
 
@@ -1576,6 +1817,7 @@ def show(path):
         dig = conn.execute("SELECT id, version FROM plans WHERE kind='weekly' AND superseded_at IS NULL"
                            " ORDER BY period DESC LIMIT 1").fetchone()
         reqs = conn.execute("SELECT COUNT(*) FROM planner_requests WHERE state='open'").fetchone()[0]
+        left = left_as_is(conn=conn)
     finally:
         conn.close()
     yield "plan: %s" % ("%s v%d — %s" % (plan["id"], plan["version"], plan["summary"]) if plan else "none yet")
@@ -1583,6 +1825,10 @@ def show(path):
     yield "proposals: %d waiting, %d failed, %d applied, %d dismissed" % (
         cnt.get("proposed", 0), cnt.get("failed", 0), cnt.get("applied", 0), cnt.get("dismissed", 0))
     yield "requests: %d open" % reqs
+    yield "escalations left as is (%d days): %d" % (LEFT_SHOWN_S // 86400, len(left))
+    for d in left:
+        # The planner's why, on one line: it wrote it, so it is shown as data.
+        yield "  %s %s — %s: %s" % (d["at"], d["escalation"], d["ref"], " ".join(d["why"].split())[:WHY_MAX])
     yield "autonomy: %s" % " ".join("%s=%s" % kv for kv in sorted(autonomy(path=path).items()))
 
 

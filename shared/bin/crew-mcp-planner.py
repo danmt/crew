@@ -132,7 +132,7 @@ TOOLS = [
     {"name": "record_decision",
      "description": "Record a decision that acts on nothing: the question, the options weighed (2-4, one line each), "
                     "the one chosen (as written among them), and why. Name a staged escalation (`escalation`) to "
-                    "answer it by leaving it as it is.",
+                    "answer it by leaving it as it is: the operator is shown it with your why.",
      "inputSchema": {"type": "object", "additionalProperties": False,
                      "required": ["question", "options", "choice", "why"],
                      "properties": {"question": _TEXT, "options": {"type": "array", "items": _TEXT},

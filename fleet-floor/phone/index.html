@@ -3541,6 +3541,8 @@ function paintQueue(){
         return '<div class="lprop q-'+esc(it.source)+(it.kind==="critical"?' crit':'')+'">'+(it.url?'<a href="'+esc(it.url)+'" target="_blank" rel="noopener">'+lbl+'</a>':'<span>'+lbl+'</span>')+act+'</div>';}).join('')
       :'<div class="lnote">Nothing waits on you.</div>')
     +(dec?'<div class="ldec">the planner\'s last decision: <a href="'+esc(dec.url)+'" target="_blank" rel="noopener">'+esc(dec.title)+'</a></div>':'')
+    /* #1042: an escalation the planner left as is, with its why (its words, shown as text): no card, never silent */
+    +((QUEUE&&QUEUE.planner_left_as_is)||[]).map(function(d){return '<div class="ldec">the planner left <a href="'+esc(d.url)+'" target="_blank" rel="noopener">'+esc(d.escalation)+'</a> as is ('+esc(d.ref)+'): '+esc(d.why)+'</div>';}).join('')
     +'</div>';
 }
 document.addEventListener("click",function(e){
