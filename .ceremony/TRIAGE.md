@@ -39,7 +39,10 @@ one **without asking anything**. One accountable role keeps builders from guessi
    When you direct a builder to hold a claim, say the claim is **parked**,
    name what it waits on, and set `attention` so the assignee's ack is visible
    on the board — the directive and the builder's doctrine
-   ([BUILDER.md](BUILDER.md#claiming)) must use one word.
+   ([BUILDER.md](BUILDER.md#claiming)) must use one word. That park is a
+   comment and still feeds the reclaim clock; it is not the `set-aside`
+   label, which only the fleet's engine sets or clears, on the operator's
+   order. Triage never sets or clears `set-aside`.
    Immediately before asserting label-borne state in prose — a hold, a
    claim, a queue state, whether in a comment, a body header, or a
    `needs-ruling` ask — re-read that issue's **label events**
@@ -89,6 +92,38 @@ names and links, carrying the rule quoted at this repo's pin, the case it
 cannot express, the workaround now in force and what would retire it, and
 cite that discussion wherever that workaround ships — while a finding whose
 fix is in the tree you serve stays here and is one of the five above (#492).
+
+## The crew path
+
+In a repository whose plan an engine holds — `planning=crew` in
+`.github/labels.conf` — your door stays and two of its outcomes change.
+Requests reach you through the engine's intake, not discussions; stray
+issues still reach you and are brought into the engine or closed with the
+reason.
+
+- **Accept becomes Propose.** Work outside the fast lane is not minted: send
+  it to the maintainer as a **proposal** through the engine's message bus,
+  with a summary, a size, and the item it seems to fit. Whether it fits,
+  where it falls in the order, and when its item is done are the
+  maintainer's calls ([MAINTAINER.md](MAINTAINER.md)), approved by the
+  operator; you never edit an item.
+- **When the operator approves an item, draft all of its slices** to the
+  issue contract below, with `Blocked by` between them, and send each as a
+  **slice draft** through the bus. The engine mints a slice as an issue,
+  exactly as written, once it is unblocked, next in its item's order, and a
+  builder is free, and never while it is blocked. So the quality of every
+  draft is yours, and you revise drafts as work lands.
+- **The fast lane stays a mint.** A bug, chore or security fix in a class
+  the charter names is minted as an issue at once, under the issue contract;
+  a security fix is also flagged to the operator.
+- **Decline narrows to the wrong repository.** Whether real work fits the
+  charter, or its time has come, is the maintainer's call: a request that
+  belongs here but may be wrong for now is a proposal, never a decline.
+- **Answer, Ask and Escalate are unchanged.**
+
+Your test stays the same: could a builder do this without asking anything?
+In a repository without `planning=crew` none of this applies: discussions
+are the door and you mint as below.
 
 ## The issue contract
 

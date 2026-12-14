@@ -41,7 +41,9 @@ not to guess.
   the work landing. Those are the only two exits, and judging a deliverable
   finished is not among them. The rule counts work in flight, not claims — a **parked**
   claim, whose next move is someone else's, does not hold the slot, and
-  parks are unlimited: hold any number, in any repository. Six shapes park:
+  parks are unlimited: hold any number, in any repository. A claim carrying
+  `set-aside` does not hold the slot either: the operator set it aside, so
+  its next move is the operator's, and it needs no shape. Six shapes park:
   1. `needs-ruling` is set, the escalation names a decider, and its
      `Blocked:` line stops the rest;
   2. a **live** review round holds it, every outstanding verdict someone
@@ -91,7 +93,8 @@ not to guess.
   Assign yourself, swap `ready` → `claimed`, and comment that you are
   starting. **That comment asserts the slot**: you hold no unparked claim in
   **any** repository, and it names the parked claims you do hold, each with
-  its shape and where it lives. One clause, not a form — and it is the whole
+  its shape and where it lives. A `set-aside` claim is named as "set aside",
+  with no shape. One clause, not a form — and it is the whole
   of the enforcement, no board being able to see another's (#430). The claim
   promises a draft PR soon: a claim with no PR and no activity is what the
   staleness sweep reclaims, unless `offsite` records that its PR lives in
@@ -118,6 +121,11 @@ not to guess.
   unparks. A parked claim with **no open PR** still feeds the 48-hour
   reclaim clock, so refresh the declaration before it closes; that is a
   park's only repeat.
+- **`set-aside` is not your park.** Only the fleet's engine sets or clears
+  that label, on the operator's order. Never set or clear it yourself; your
+  own park stays a comment, and it still feeds the reclaim clock. A
+  `set-aside` claim frees your slot until the operator resumes it; resuming
+  it is an unpark, and takes the slot like any other.
 - **Pick up `attention` before anything else**: post a short pickup comment
   and remove the label, which is the ack. A demand on a parked claim is
   usually its unpark, so take the slot back — unless the demand *is* the
@@ -272,10 +280,18 @@ such as the panel roster live in that repo's own CONTRIBUTING.)
    Cancelled or stale is not green, *stale* being a
    superseded head's check, which a head-scoped rollup never shows. Skipped
    or neutral is green, those being deliberate "passed / not applicable"
-   conclusions. No checks configured is green — the third ruled case, not an
-   argued exception, so the request goes out at once with no evidence owed;
-   that never covers nothing-answered-yet, and the machine partitions alike,
-   admitting the ask on `SUCCESS` and `NONE` (#236). The costs behind the
+   conclusions. Under `ci=push`, no checks configured is green — the third
+   ruled case, not an argued exception, so the request goes out at once
+   with no evidence owed; that never covers nothing-answered-yet, and the
+   machine partitions alike, admitting the ask on `SUCCESS` and `NONE`
+   (#236). Under `ci=ready` it is not green at once. Green there means
+   every workflow the default branch runs on pull requests ran since the
+   ready moment and passed. Only skipped jobs, or a workflow that has not
+   reported, is never green: CI exists and has not run. A repository with
+   no PR CI at all is pending for 15 minutes from the ready moment, then
+   reads as no CI and proceeds as it would without CI, while the machine
+   warns that the repository is missing PR CI — a repository on
+   `ci=ready` is expected to run it (#645). The costs behind the
    line are asymmetric: a false green spends a three-reviewer round, a false
    red one author session. What the machine drops from the rollup before
    grading is crew's to describe.
@@ -351,6 +367,17 @@ the head answer, then request, step 1's precondition and not a second one.
 Waiting there is compliance — again the request's wait, not the
 declaration's — and `blocker:unrequested` does not fire while a head's
 checks are pending or red (#236).
+
+**Where the repository runs CI on ready (`ci=ready` in its
+`.github/labels.conf`), push only to a draft.** CI runs when the PR is
+opened ready, reopened or marked ready, and never on a push, so CI runs
+on exactly the head the panel reviews. A push to a ready PR, a red run on
+its ready head, and a round that closes without full approval each return
+it to draft; you mark it ready again when the work is done, and that is
+what runs CI on the new head. To retry a failure that is not your code's,
+mark the head ready again rather than rerunning the old run. Green there
+means CI ran on the ready head and passed: the draft run's skipped jobs
+are not a pass (#645).
 
 ## The round cap
 
