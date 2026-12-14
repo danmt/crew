@@ -1034,6 +1034,7 @@ next wake, the host tick at its next pass, the floor at its next alert.
 | the human and the alert | `FLEET_HUMAN`, `FLEET_ALERT_NOTIFIER` (`off`, `ntfy`, `webhook`), `FLEET_ALERT_DEST` |
 | running and sleep | `FLEET_MAX_RUNNING`, `IDLE_TICKS_BEFORE_STOP`, `TICK_BLIND_TICKS` |
 | budgets and limits | `BUDGET_WINDOW`, `SESSION_BUDGET_ALERT_PCT`, `BUDGET_SESSIONS_ATTENTION`, `BUDGET_MINUTES_ATTENTION`, `OPERATING_LIMIT_WARN_PCT`, `SESSION_MEM_MAX_PCT` (and `_TRIAGE`, `_BUILDER`, `_REVIEWER`), `VITALS_DISK_LOW_PCT`, `VITALS_MEMORY_LOW_PCT` |
+| role services (#1040) | `SVC_MEMORY_HIGH` (`50%`), `SVC_MEMORY_MAX` (`60%`), `SVC_CPU_WEIGHT` (`100`), and per role `MECHANIC_SVC_*`, `SENTINEL_SVC_*` (empty: the fleet's): a run's unit limits, read at the next wake (role-services.md, "The unit") |
 | deep sleep per member | `sleep.<member>`: `7d`, `36h`, `0` or `never`, on its roster line's `sleep=` token |
 
 Everything else — labels, marks, timeouts, doctrine, releases, housekeeping,

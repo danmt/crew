@@ -164,3 +164,83 @@ service_stage_file() {
     rm -f "$tmp"; return 1
   fi
 }
+
+# A role service's memory limit (#1040): a share of the box's memory, 10% to
+# 100%; bytes with K, M, G or T (powers of 1024), 256M to 64T; or infinity.
+# Below the floor no wake runs at all (the CLI alone needs more): such a
+# value is a slip, refused here and by `crew config` (fleetconf.sh).
+SERVICE_MEM_HINT="a share of the box's memory from 10% to 100%, bytes from 256M to 64T (K, M, G or T), or infinity"
+# service_mem_bytes V — V as a number: N for N%, bytes for a size, `inf`;
+# 1 when V is no memory limit at all.
+service_mem_bytes() {
+  local n sh b
+  case "$1" in
+    infinity) echo inf; return 0 ;;
+  esac
+  if [[ "$1" =~ ^([1-9][0-9]{0,2})%$ ]]; then echo "${BASH_REMATCH[1]}%"; return 0; fi
+  [[ "$1" =~ ^([1-9][0-9]{0,14})([KMGT]?)$ ]] || return 1
+  n="${BASH_REMATCH[1]}"
+  case "${BASH_REMATCH[2]}" in K) sh=10 ;; M) sh=20 ;; G) sh=30 ;; T) sh=40 ;; *) sh=0 ;; esac
+  b=$(( n << sh ))
+  if [ $(( b >> sh )) -ne "$n" ] || [ "$b" -le 0 ]; then echo big; return 0; fi
+  echo "$b"
+}
+# service_mem_ok V — V is a memory limit within the bounds above.
+service_mem_ok() {
+  local v
+  v="$(service_mem_bytes "$1")" || return 1
+  case "$v" in
+    inf) return 0 ;;
+    big) return 1 ;;
+    *%) [ "${v%\%}" -ge 10 ] && [ "${v%\%}" -le 100 ] ;;
+    *) [ "$v" -ge $((256 << 20)) ] && [ "$v" -le $((64 << 40)) ] ;;
+  esac
+}
+# service_mem_pair HIGH MAX — HIGH is not above MAX (both shares, or both
+# sizes; a share and a size depend on the box, and pass). MAX infinity takes
+# any HIGH; HIGH infinity under a finite MAX is refused.
+service_mem_pair() {
+  local h m
+  h="$(service_mem_bytes "$1")" && m="$(service_mem_bytes "$2")" || return 1
+  [ "$m" != inf ] || return 0
+  [ "$h" != inf ] || return 1
+  case "$h:$m" in
+    *%:*%) [ "${h%\%}" -le "${m%\%}" ] ;;
+    *%:*|*:*%) return 0 ;;
+    *) [ "$h" -le "$m" ] ;;
+  esac
+}
+
+# THE UNIT (#1040). A role's runs are one systemd unit in its box, the
+# template crew-svc@.service (shared/conf/systemd) instanced by role; the host
+# readies each run with the instance's two drop-ins (crew-service-root.sh
+# unit), rendered here — a file systemd reads as root, so every value is
+# checked against a narrow alphabet first.
+#
+# service_unit_limits MEMORYHIGH MEMORYMAX CPUWEIGHT DEADLINE — limits.conf on
+# stdout: memory a percentage (1-100%), bytes (K, M, G, T) or infinity; the
+# weight 1 to 10000; the deadline (TimeoutStartSec=: a oneshot's run is its
+# start) whole seconds. 2, said, when a value is not one it takes.
+service_unit_limits() {
+  local m
+  for m in "$1" "$2"; do
+    service_mem_ok "$m" || { echo "services: '$m' is not a memory limit ($SERVICE_MEM_HINT)" >&2; return 2; }
+  done
+  service_mem_pair "$1" "$2" || { echo "services: MemoryHigh=$1 is above MemoryMax=$2 (the run would be killed before it is ever throttled)" >&2; return 2; }
+  { [[ "$3" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$3" -le 10000 ]; } || { echo "services: '$3' is not a CPU weight (1 to 10000)" >&2; return 2; }
+  [[ "$4" =~ ^[1-9][0-9]{0,6}$ ]] || { echo "services: '$4' is not a deadline in whole seconds" >&2; return 2; }
+  printf '%s\n' "# crew-service-root.sh unit (#1040): this role's limits and its deadline, the host's settings." \
+    "[Service]" "MemoryHigh=$1" "MemoryMax=$2" "CPUWeight=$3" "TimeoutStartSec=$4"
+}
+
+# service_unit_wake ARGS... — wake.conf on stdout: the wake's own arguments,
+# each letters, digits and ._:- only, as CREW_SVC_WAKE_ARGS (the template's
+# ExecStart= splits it into words). 2, said, otherwise.
+service_unit_wake() {
+  local a
+  for a in "$@"; do
+    [[ "$a" =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || { echo "services: '$a' is not a wake argument (letters, digits and ._:- only)" >&2; return 2; }
+  done
+  printf '%s\n' "# crew-service-root.sh unit (#1040): the wake's own arguments." \
+    "[Service]" "Environment=\"CREW_SVC_WAKE_ARGS=$*\""
+}

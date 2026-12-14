@@ -6,6 +6,8 @@
 # (--autonomy is the mechanic's alone: the sentinel never acts.)
 #
 # Run AS THE ROLE'S OWN USER (shared/lib/services.sh: crew-svc-<role>-<fleet>),
+# as the host runs it: its systemd unit, crew-svc@<role>.service (#1040: User=
+# the role's user, ExecStart= this from env -i); or by hand, as the drill does,
 # e.g. by root in the box: env -i runuser -u crew-svc-mechanic-host -- crew-service-wake.sh mechanic host
 #
 # It is the same headless CLI call every member makes, with these things

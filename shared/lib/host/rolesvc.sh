@@ -29,23 +29,47 @@
 # the next tick: the role's box is a chair candidate again — a retired box
 # included, since retiring only stopped it.
 #
-# THE WAKE, run directly, never through a shell, as root in the box:
+# THE WAKE is one run of the role's systemd unit in the box (#1040, #1031
+# model A): the template crew-svc@.service (shared/conf/systemd), its instance
+# the role, Type=oneshot, as the role's user, the wake from env -i:
 #
-#     box exec BOX -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
-#       /usr/sbin/runuser -u crew-svc-<role>-host -- \
-#       /opt/crew/shared/bin/crew-service-wake.sh <role> host [the role's own args]
+#     ExecStart=/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+#       /opt/crew/shared/bin/crew-service-wake.sh %i host $CREW_SVC_WAKE_ARGS
 #
-# `env -i` is the MUST of shared/docs/role-services.md: runuser without -l
-# passes root's environment through, and until the wake's first line runs a
-# process of the role's uid could read it. The PATH given is the wake's own
-# allow-list. The wake runs in the background (it may take minutes); one at a
-# time, by its own lock in the box and by the host's pid file here — and one
-# per BOX across the roles that share it (svc_box_busy): the host box is 2 CPU
-# and 4GiB. For a role without a ledger, only a wake that ends 0 marks what
-# it was handed (woken.digest, written by the background watcher): a wake
-# that failed is woken again on the next pass. A role with a ledger never
-# writes woken.digest: its ledger alone says what was answered. The tick's unit is KillMode=process
-# (shared/lib/host/service.sh) so the wake outlives the tick that started it.
+# `env -i` is the MUST of shared/docs/role-services.md: nothing of the
+# environment systemd gives the role's user reaches the wake. The PATH given
+# is the wake's own allow-list. Each wake, the host (svc_pass):
+#   - readies the unit (crew-service-root.sh unit, as root): the instance's
+#     drop-ins — its limits (svc_limits) and its deadline (svc_wake_max) in
+#     limits.conf, the role's own args in wake.conf — rewritten only when they
+#     change, and a failed last run reset;
+#   - starts it: `systemctl start --no-block crew-svc@<role>.service` through
+#     `box exec`, and records the run in service/wake.run. Nothing of the
+#     wake is the tick's: the tick returns, the run goes on in the box's
+#     systemd, and no host process waits for it;
+#   - reads it on every later pass (svc_settle): `systemctl show` says only
+#     whether it runs — a start job on record, or ActiveState activating, is
+#     a wake in flight. How it ended is the run's own record, made as root
+#     by its ExecStopPost= once it ended, whatever ended it (systemd's
+#     $SERVICE_RESULT: success, exit-code, signal, timeout, oom-kill…, with
+#     $EXIT_CODE, $EXIT_STATUS and $INVOCATION_ID), read back with the box's
+#     boot (crew-service-root.sh result). Never `show`'s Result=: an unloaded
+#     or never-run instance reads `Result=success` too. A run with no record,
+#     or whose box booted again since it started, or whose box is stopped or
+#     gone, was cut off: an interrupted wake (service/interrupted), counted.
+#     One at a time per role, and one per BOX across the roles that share it
+#     (svc_box_busy): the host box is 2 CPU and 4GiB.
+# For a role without a ledger, only a run that ended in success marks what it
+# was handed (woken.digest, written when the run is settled): a wake that failed
+# is woken again on the next pass. A role with a ledger never writes
+# woken.digest: its ledger alone says what was answered.
+#
+# A HOST SET UP BEFORE #1040 has no unit in its box (and an older tree there).
+# `crew <role> init --service` installs both, and records it on the host
+# (service/unit.<box>). Without that record the service is NOT woken: the
+# role's box answers meanwhile, as with the switch unset (svc_unit_why; the
+# tick and stage_fleet_definition in cli/crew), and the tick, `crew <role>
+# service` and init say to re-run init.
 #
 # THE LEDGER, for a role that keeps one (SVC_LEDGER=1): an exit 0 says only
 # that the CLI ended well, never which items it answered — it may answer 3 of
@@ -66,7 +90,8 @@
 # `crew <role> service off|retry` and `init --service` clear the ledger.
 #
 # THE TREE, /opt/crew in the box: crew's files every service runs from
-# (SVC_FILES: all roles', since one box may host several), root's and not
+# (SVC_FILES: all roles', since one box may host several; the unit's template
+# among them, installed at /etc/systemd/system), root's and not
 # group- or other-writable, with every folder above them root's too — what
 # the wake's own checks and the floor's check_tree (floor/services.py)
 # require. `crew <role> init --service` installs it, and the agent's CLI on
@@ -106,9 +131,19 @@
 #                          line, and each one's identity
 #   credential.<box>.digest  the login's digest that box holds (forgotten at
 #                          each install: a new folder holds none)
-#   wake.pid, last-wake.log, last-wake.rc  the wake's watcher in flight, the
-#                          wake's output, and how it ended
-#   wake.failures, gave-up, .failures.lock  the backoff (below)
+#   wake.run               the run in flight: its box, deadline, start, items'
+#                          digest, MemoryMax and the box's boot, until it is
+#                          settled
+#   wake.box               the box the last run started in (its mtime: when)
+#   last-wake.log, last-wake.rc, last-wake.result  the run's journal (its own
+#                          invocation's lines), and how it ended: an rc, and
+#                          systemd's $SERVICE_RESULT as the run itself recorded
+#                          it (or interrupted, or unreachable)
+#   unit.<box>             init installed the unit in that box (#1040)
+#   no-unit                the switch is set and no unit is on record: what
+#                          to run, for Needs you (written by each such pass)
+#   wake.failures, gave-up, timed-out, oom-killed, interrupted, .failures.lock
+#                          the backoff and its reasons (below)
 #
 # A ROLE plugs in with (see mechsvc.sh):
 #   svc_role_<role>                 sets the descriptor: SVC_IN (what it
@@ -151,12 +186,10 @@ SVC_BOX_RE='^[a-z0-9][a-z0-9-]{0,62}$'
 SVC_ROLES="sentinel mechanic"
 # What the services run from, and nothing else of crew's: the wake, each
 # role's MCP server and prompt, the floor's outbox watcher, the root helper,
-# the services library and the agent profiles.
+# the services library, the agent profiles and the unit's template.
 SVC_FILES="VERSION shared/bin/crew-service-wake.sh shared/bin/crew-service-root.sh shared/bin/crew-mcp-mechanic.py
 shared/bin/crew-mcp-sentinel.py shared/bin/crew-service-outbox-watch.py shared/lib/services.sh shared/conf/agents
-shared/prompts/mechanic-service.txt shared/prompts/sentinel-service.txt"
-# The wake's own PATH allow-list (crew-service-wake.sh WAKE_PATH).
-SVC_WAKE_PATH=/usr/local/bin:/usr/bin:/bin
+shared/conf/systemd/crew-svc@.service shared/prompts/mechanic-service.txt shared/prompts/sentinel-service.txt"
 
 # A role is one word of lowercase letters: its user (crew-svc-<role>-host)
 # and its switch (<ROLE>_SERVICE_BOX) must read back one way, so a name with
@@ -233,21 +266,20 @@ svc_switch_write_locked() {
   fleetconf_journal "$dir/.config-journal.log" "$(date -u '+%Y-%m-%dT%H:%M:%SZ') service $([ -n "${3:-}" ] && echo set || echo unset) $(fleetconf_actor) key=$key before=$(fleetconf_q "$before") after=$(fleetconf_q "${3:-}")" 2>/dev/null || true
 }
 
-# svc_killmode_why — nothing when a wake can outlive the tick that starts it;
-# else why not, with what to run. The tick's systemd unit
-# (<prefix>-tick.service, written by `crew service setup`) must be
-# KillMode=process: under a oneshot's default every process the tick left is
-# killed when it ends, the wake among them — every wake would die, and be
-# retried, while the role's box stands down. A host with no such unit (no
-# systemd, or ticks from cron) kills nothing. CREW_SYSTEMCTL: the suite's.
-svc_killmode_why() {
-  local unit out load km
-  unit="$(service_conf_value CREW_UNIT_PREFIX 2>/dev/null)"; unit="${unit:-crew}-tick.service"
-  out="$("${CREW_SYSTEMCTL:-systemctl}" show -p LoadState -p KillMode "$unit" 2>/dev/null)" || return 0
-  load="$(sed -n 's/^LoadState=//p' <<<"$out")"; km="$(sed -n 's/^KillMode=//p' <<<"$out")"
-  [ "$load" = loaded ] || return 0
-  [ "$km" = process ] && return 0
-  echo "$unit is KillMode=${km:-unknown}, which kills the wake when the tick ends — run: sudo crew service setup (it rewrites the unit with KillMode=process and reloads systemd)"
+# svc_unit_why ROLE [DIR] — nothing when the role's service may be woken as
+# its unit, or the switch is unset; else why not, with what to run. A host
+# set up before #1040 has no unit in its service's box (nor the tree that
+# readies it): init installs both and records it (service/unit.<box>). The
+# record is the host's own, read without a box call: the tick and the chair's
+# staging ask it every pass, and while it is missing the role's box answers,
+# as with the switch unset.
+svc_unit_why() {
+  local role="$1" dir="${2:-}" box
+  [ -n "$dir" ] || dir="$(svc_dir_of "$role")"
+  box="$(svc_box "$role" "$dir")"
+  [ -n "$box" ] || return 0
+  [ ! -f "$dir/service/unit.$box" ] || return 0
+  echo "the $role service in $box has no systemd unit yet (it was set up before #1040) — re-run: crew $role init --service"
 }
 
 svc_state_dir() { # DIR
@@ -262,14 +294,14 @@ svc_root() {
   box exec "$box" -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin "$SVC_TREE/shared/bin/crew-service-root.sh" "$@"
 }
 
-# svc_wake_argv ROLE BOX [ARGS...] — sets SVC_WAKE_ARGV: the wake, as root in
-# the box (root is box's default door), into the role's user by runuser, from
-# env -i. No shell anywhere in it.
-svc_wake_argv() {
-  local role="$1" box="$2"; shift 2
-  SVC_WAKE_ARGV=(box exec "$box" -- /usr/bin/env -i "PATH=$SVC_WAKE_PATH" LANG=C.UTF-8
-    /usr/sbin/runuser -u "crew-svc-$role-$SVC_FLEET" -- "$SVC_TREE/shared/bin/crew-service-wake.sh"
-    "$role" "$SVC_FLEET" "$@")
+# svc_unit ROLE — the role's unit, the template's instance.
+svc_unit() { printf 'crew-svc@%s.service\n' "$1"; }
+
+# svc_systemctl BOX ARGS... — systemctl in BOX, as root, run directly from a
+# clean environment, bounded: a wedged box never holds the tick.
+svc_systemctl() {
+  local box="$1"; shift
+  timeout -k 5 "${SVC_BOX_CALL_S:-60}" box exec "$box" -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin systemctl "$@" </dev/null
 }
 
 # svc_payload — the tree's files, as base64 of a gzipped tar.
@@ -332,7 +364,9 @@ else
 fi
 $SVC_TREE/shared/bin/crew-service-root.sh provision $role $SVC_FLEET
 printf '%s\n' $agent | $SVC_TREE/shared/bin/crew-service-root.sh stage $role $SVC_FLEET agent
-echo "crew-install: ok \$(cat $SVC_TREE/VERSION) — $SVC_TREE, /usr/local/bin/$agent, $user"
+# The unit its runs are (#1040): the template, root's, and systemd reloaded.
+$SVC_TREE/shared/bin/crew-service-root.sh install-unit
+echo "crew-install: ok \$(cat $SVC_TREE/VERSION) — $SVC_TREE, /usr/local/bin/$agent, $user, crew-svc@$role.service"
 EOF
 }
 
@@ -382,45 +416,78 @@ svc_credential() (
   echo "sent $entry"
 )
 
-# svc_awake SD — the wake in flight: its host-side watcher still alive.
-svc_awake() {
-  local pid
+# svc_awake_watcher SD — a wake a host from before #1040 started, under its
+# host-side watcher (wake.pid), still running: an upgrade never starts a run
+# beside it.
+svc_awake_watcher() {
+  local pid cmd
   pid="$(cat "$1/wake.pid" 2>/dev/null)"
-  local cmd
   [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
   cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" || return 1
   [[ "$cmd" == *crew-service-wake* ]]
 }
 
-# The watcher the wake runs under (bash -c's program; its $0 names it so
-# svc_awake knows it): the wake's output in last-wake.log, how it ended in
-# last-wake.rc, and a failed wake counted. A wake that ended 0 marks what it
-# was handed (woken.digest) and clears the count ONLY for a role without a
-# ledger: with one (LEDGER=1), the ledger's settling decides (THE LEDGER,
-# above), and an exit 0 says nothing. The lock not had in
-# CREW_SVC_WATCH_LOCK_S (30) is said in the wake's log, and the count
-# written anyway: a failed wake is never lost.
-#
-# THE DEADLINE. The wake ends itself (crew-service-wake.sh --timeout, 900s),
-# but a wedged box can hold `box exec` open for good — svc_awake true, no
-# role sharing the box woken again. So the host gives the wake SVC_WAKE_MAX_S
-# (CREW_SVC_WAKE_MAX_S, 1800), then ends it (TERM, KILL 30s on), stops what
-# the role's user still runs in the box (pkill as root, itself bounded), and
-# records it in service/timed-out: a failed wake, said in the tick, `crew
-# <role> service` and Needs you until a wake does its work or a person
-# clears it.
-#
-# Only the HOST's deadline is one: the wake's own timeout ends it 124 (or
-# 137 by its KILL), and the kernel's OOM killer gives 137 too — those are a
-# failed wake like any other. So the watcher decides by the time the wake
-# took (its own clock, at least SVC_WAKE_MAX_S) with timeout's rc, never by
-# the rc alone.
+# svc_run_state BOX UNIT — the unit's run, by `systemctl show` in BOX:
+# `running` (a start job on record — queued or running — or the oneshot
+# still activating), else `stopped <LoadState>`. Never how a run ended: an
+# unloaded or never-run instance reads `inactive`, `Result=success` too, so
+# that is the run's own record's (svc_ended). 1 when BOX did not answer.
+svc_run_state() {
+  local out load active job
+  out="$(svc_systemctl "$1" show -p LoadState -p ActiveState -p Job "$2" 2>/dev/null)" || return 1
+  load="$(sed -n 's/^LoadState=//p' <<<"$out")"; active="$(sed -n 's/^ActiveState=//p' <<<"$out")"
+  job="$(sed -n 's/^Job=//p' <<<"$out")"
+  [ -n "$load" ] && [ -n "$active" ] || return 1
+  case "$active" in activating|deactivating|reloading) echo running; return 0 ;; esac
+  [ -z "$job" ] || { echo running; return 0; }
+  echo "stopped $load"
+}
+
+# svc_ended BOX ROLE — the last run's own record of how it ended, and the
+# box's boot, by the root helper in BOX (`result`, bounded): two lines,
+# `boot=<id>` and `ended=<SERVICE_RESULT> <EXIT_CODE> <EXIT_STATUS>
+# <INVOCATION_ID>` (empty: none). 1 when BOX did not answer.
+svc_ended() {
+  timeout -k 5 "${SVC_BOX_CALL_S:-60}" box exec "$1" -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+    "$SVC_TREE/shared/bin/crew-service-root.sh" result "$2" </dev/null 2>/dev/null
+}
+
+# svc_box_gone BOX — BOX is stopped, or there is no such box: nothing of a
+# run in it is still going (box_state; 1 when that cannot be told).
+svc_box_gone() {
+  declare -F box_state >/dev/null || return 1
+  case "$(box_state "$1")" in stopped|"?") return 0 ;; *) return 1 ;; esac
+}
+
+# svc_awake SD — a wake in flight: the run service/wake.run records has not
+# ended in its box (or a run whose box does not answer, unless the box is
+# stopped or gone: nothing is started beside a run nobody can see), or a
+# watcher from before #1040 still runs.
+svc_awake() {
+  local wbox unit _r st
+  if [ -f "$1/wake.run" ] && read -r wbox unit _r 2>/dev/null <"$1/wake.run"; then
+    if st="$(svc_run_state "$wbox" "$unit")"; then [ "$st" = running ]; return; fi
+    ! svc_box_gone "$wbox"; return
+  fi
+  svc_awake_watcher "$1"
+}
+
+# THE DEADLINE is systemd's (#1040): the unit's TimeoutStartSec= — a
+# oneshot's run is its start, so RuntimeMaxSec= would not bound it — set to
+# SVC_WAKE_MAX_S (CREW_SVC_WAKE_MAX_S, 1800) in the instance's limits.conf.
+# Past it systemd ends every process of the run (TERM, then KILL
+# TimeoutStopSec=30 later: the run's cgroup, so nothing of the role's user is
+# left) and says Result=timeout — systemd's own clock and its own word, never
+# the host's guess from an rc and the wall clock (#1037). A timeout is
+# recorded in service/timed-out: a failed wake, said in the tick, `crew
+# <role> service` and Needs you until a wake does its work or a person clears
+# it. The wake's own timeout (900s) ends it with an ordinary exit-code.
 #
 # SVC_WAKE_MAX_S must outlast the wake's own limit, its KILL grace and a
-# margin (SVC_WAKE_MIN_S: 900 + 10 + 50): a value that is no whole number,
-# or under that, is said in the tick and the default used (svc_wake_max).
+# margin (SVC_WAKE_MIN_S: 900 + 10 + 50, fixed): a value that is no whole
+# number, or under that, is said in the tick and the default used.
 SVC_WAKE_MAX_DEFAULT=1800
-SVC_WAKE_MIN_S="${CREW_SVC_WAKE_MIN_S:-960}"   # the suite lowers it, to run a deadline in a second
+SVC_WAKE_MIN_S=960
 # svc_wake_max ROLE — sets SVC_WAKE_MAX_S from CREW_SVC_WAKE_MAX_S, checked; says
 # (stdout, the tick's) when the value was refused.
 svc_wake_max() {
@@ -430,31 +497,153 @@ svc_wake_max() {
   if [[ "$v" =~ ^[1-9][0-9]{0,6}$ ]] && [ "$v" -ge "$SVC_WAKE_MIN_S" ]; then SVC_WAKE_MAX_S="$v"; return 0; fi
   echo "  $1 service: CREW_SVC_WAKE_MAX_S=${v:0:20} is not a whole number of seconds of at least $SVC_WAKE_MIN_S (the wake's own 900s, its 10s KILL grace and a margin) — the default ${SVC_WAKE_MAX_DEFAULT}s is used"
 }
-# shellcheck disable=SC2016  # expanded by the watcher's own bash
-SVC_WATCH='sd=$1; digest=$2; ledger=$3; max=$4; box=$5; user=$6; shift 6
-start=$(date +%s)
-timeout -k 30 "$max" "$@" >"$sd/last-wake.log" 2>&1 </dev/null
-rc=$?
-took=$(( $(date +%s) - start ))
-if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$took" -ge "$max" ]; then
-  echo "crew-service-wake-watch: the wake ran past its deadline (${max}s) and was ended (rc $rc); stopping what $user still runs in $box" >>"$sd/last-wake.log"
-  timeout -k 5 60 box exec "$box" -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin pkill -KILL -u "$user" </dev/null >>"$sd/last-wake.log" 2>&1
-  printf "%s %s %s\n" "$(date +%s)" "$max" "$box" >"$sd/timed-out"
-fi
-printf "%s\n" "$rc" >"$sd/last-wake.rc"
-{
-  flock -w "${CREW_SVC_WATCH_LOCK_S:-30}" 9 \
-    || echo "crew-service-wake-watch: $sd/.failures.lock not had in ${CREW_SVC_WATCH_LOCK_S:-30}s — how the wake ended is recorded without it" >>"$sd/last-wake.log"
-  if [ "$rc" -eq 0 ] && [ "$ledger" = 1 ]; then
-    :
-  elif [ "$rc" -eq 0 ]; then
-    printf "%s\n" "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures" "$sd/gave-up" "$sd/timed-out"
-  else
-    n=0; read -r c _ <"$sd/wake.failures" 2>/dev/null && [[ "$c" =~ ^[0-9]+$ ]] && n=$c
-    printf "%s %s\n" "$((n + 1))" "$(date +%s)" >"$sd/wake.failures"
+
+# THE LIMITS of a run (#1040), the same defaults for every role, from the
+# role's chair fleet's settings (`crew config`, shared/lib/host/fleetconf.sh):
+#   <ROLE>_SVC_MEMORY_HIGH, else SVC_MEMORY_HIGH (50%)  MemoryHigh=: past it
+#                                                       the run is throttled
+#   <ROLE>_SVC_MEMORY_MAX,  else SVC_MEMORY_MAX  (60%)  MemoryMax=: past it
+#                                                       the run is killed
+#                                                       (Result=oom-kill)
+#   <ROLE>_SVC_CPU_WEIGHT,  else SVC_CPU_WEIGHT  (100)  CPUWeight=: a fair
+#                                                       share under contention
+# A percentage is of the box's memory. No CPUQuota: a cap would waste the
+# box's idle cores. A value crew config would refuse is said in the tick and
+# the default used.
+SVC_LIMIT_DEFAULTS="MEMORY_HIGH=50% MEMORY_MAX=60% CPU_WEIGHT=100"
+
+# svc_conf DIR KEY — KEY as the fleet at DIR reads it: the last assignment,
+# fleet.conf after the shipped defaults, `export` and quotes off.
+svc_conf() {
+  { sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?$2=//p" "$CREW_ROOT/shared/conf/fleet.defaults.conf" 2>/dev/null
+    sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?$2=//p" "$1/fleet.conf" 2>/dev/null
+  } | tail -1 | tr -d "\"'\r"
+}
+
+# svc_limits ROLE DIR — sets SVC_LIM_MEMORY_HIGH, SVC_LIM_MEMORY_MAX and
+# SVC_LIM_CPU_WEIGHT: the role's own key, else the fleet's, else the shipped
+# default. A value crew config would refuse is said (stdout, the tick's) and
+# passed over for the next.
+svc_limits() {
+  local role="$1" dir="$2" pair name key v got
+  for pair in $SVC_LIMIT_DEFAULTS; do
+    name="${pair%%=*}"; got="${pair#*=}"
+    for key in "${role^^}_SVC_$name" "SVC_$name"; do
+      v="$(svc_conf "$dir" "$key")"
+      [ -n "$v" ] || continue
+      if fleetconf_valid "$key" "$v"; then got="$v"; break; fi
+      echo "  $role service: $key=${v:0:20} is not a value it takes ($(fleetconf_hint "$key")) — passed over"
+    done
+    printf -v "SVC_LIM_$name" '%s' "$got"
+  done
+  # A MemoryHigh above the MemoryMax (written by hand: crew config refuses
+  # it): said, and the shipped pair used.
+  if ! fleetconf_services service_mem_pair "$SVC_LIM_MEMORY_HIGH" "$SVC_LIM_MEMORY_MAX"; then
+    echo "  $role service: MemoryHigh=$SVC_LIM_MEMORY_HIGH is above MemoryMax=$SVC_LIM_MEMORY_MAX — passed over for the shipped $(svc_limit_default MEMORY_HIGH) and $(svc_limit_default MEMORY_MAX)"
+    SVC_LIM_MEMORY_HIGH="$(svc_limit_default MEMORY_HIGH)"; SVC_LIM_MEMORY_MAX="$(svc_limit_default MEMORY_MAX)"
   fi
-} 9>>"$sd/.failures.lock"
-exit "$rc"'
+}
+svc_limit_default() { local p; for p in $SVC_LIMIT_DEFAULTS; do [ "${p%%=*}" != "$1" ] || echo "${p#*=}"; done; }
+
+# How long past its deadline a run whose box does not answer still counts as
+# in flight. Then it is settled as one that ran past it: the box is wedged.
+SVC_UNREACHABLE_GRACE_S=300
+
+# svc_settle ROLE SD — the run service/wake.run records, settled once it has
+# ended: its journal in last-wake.log, how it ended in last-wake.rc (its
+# exit status; 124 for a timeout, 137 for an OOM kill, 128+N for signal N)
+# and last-wake.result (systemd's Result=), and a failed wake counted. A wake
+# that ended in success marks what it was handed (woken.digest) and clears
+# the count ONLY for a role without a ledger: with one (SVC_LEDGER=1), the
+# ledger's settling decides (THE LEDGER, above). The lock not had in
+# CREW_SVC_SETTLE_LOCK_S (30) is said in the wake's log, and the count written
+# anyway: a failed wake is never lost. Returns 0 when no run is in flight
+# (any that ended is recorded), 2 while one runs, 3 while one runs whose box
+# does not answer. Says (stdout, the tick's) how a failed run ended.
+svc_settle() {
+  local role="$1" sd="$2" wbox unit max at digest memmax boot st load out nboot ended result code status inv rc why
+  if [ ! -f "$sd/wake.run" ]; then
+    if svc_awake_watcher "$sd"; then return 2; fi
+    return 0
+  fi
+  read -r wbox unit max at digest memmax boot 2>/dev/null <"$sd/wake.run"
+  [[ "$max" =~ ^[0-9]+$ ]] || max="$SVC_WAKE_MAX_DEFAULT"
+  [[ "$at" =~ ^[0-9]+$ ]] || at=0
+  result=""
+  if st="$(svc_run_state "$wbox" "$unit")"; then
+    [ "$st" != running ] || return 2
+    load="${st#stopped }"
+    if ! out="$(svc_ended "$wbox" "$role")" || ! grep -q '^boot=' <<<"$out"; then
+      # It ran, the box answers systemctl, but not the helper: said once it
+      # is past its deadline's grace as the box answering nothing would be.
+      [ $(( $(date +%s) - at )) -ge $(( max + SVC_UNREACHABLE_GRACE_S )) ] || return 3
+      result=unreachable
+    fi
+  elif svc_box_gone "$wbox"; then
+    result=interrupted; why="$wbox is $(box_state "$wbox" | sed 's/^?$/gone/') — the run ended with it"
+  else
+    [ $(( $(date +%s) - at )) -ge $(( max + SVC_UNREACHABLE_GRACE_S )) ] || return 3
+    result=unreachable
+  fi
+  if [ -z "$result" ]; then
+    nboot="$(sed -n 's/^boot=//p' <<<"$out" | head -1)"
+    ended="$(sed -n 's/^ended=//p' <<<"$out" | head -1)"
+    read -r result code status inv <<<"$ended"
+    if [ -n "$boot" ] && [ "$nboot" != "$boot" ]; then
+      result=interrupted; why="$wbox restarted while it ran (its boot is not the run's) — it never ended on its own"
+    elif [ -z "$result" ]; then
+      result=interrupted
+      if [ "$load" != loaded ]; then why="its unit is $load in $wbox — nothing ran to its end"
+      else why="it left no record of how it ended in $wbox (its systemd or the box restarted, or it never ran)"; fi
+    fi
+  fi
+  local raw="${status:-}"
+  [[ "${status:-}" =~ ^[0-9]+$ ]] || status="$(kill -l "${status:-}" 2>/dev/null)" || status=""  # Decision-path empty fallback: neither a number nor a signal name, so read as 0 just below (the record is said whole in last-wake.log)
+  [[ "$status" =~ ^[0-9]+$ ]] || status=0
+  case "$result" in
+    success) rc=0; why="" ;;
+    exit-code) rc="$status"; [ "$rc" -ne 0 ] || rc=1; why="it exited $status" ;;
+    signal|core-dump) rc=$((128 + status)); why="it was ended by signal $status" ;;
+    timeout) rc=124; why="it ran past its deadline (${max}s), and systemd stopped it" ;;
+    oom-kill) rc=137; why="it was killed for memory (MemoryMax=${memmax:-?})" ;;
+    unreachable) rc=124; why="$wbox did not answer for ${SVC_UNREACHABLE_GRACE_S}s past its deadline (${max}s) — the box may be wedged" ;;
+    interrupted) rc=1 ;;
+    *) rc=1; why="systemd says $result" ;;
+  esac
+  {
+    case "$result" in
+      unreachable|interrupted) ;;
+      *) # Its own journal: this run's lines (its invocation), else the unit's since it started.
+         if [[ "${inv:-}" =~ ^[0-9a-f]{32}$ ]]; then set -- "_SYSTEMD_INVOCATION_ID=$inv"; else set -- -u "$unit" --since "@$at"; fi
+         timeout -k 5 "${SVC_BOX_CALL_S:-60}" box exec "$wbox" -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+           journalctl "$@" -n 60 -o cat --no-pager </dev/null 2>/dev/null ;;
+    esac
+    echo "crew-service-settle: $unit in $wbox ended: Result=$result${code:+ EXIT_CODE=$code EXIT_STATUS=$raw} (rc $rc)${why:+ — $why}"
+  } >"$sd/last-wake.log"
+  {
+    flock -w "${CREW_SVC_SETTLE_LOCK_S:-30}" 9 \
+      || echo "crew-service-settle: $sd/.failures.lock not had in ${CREW_SVC_SETTLE_LOCK_S:-30}s — how the wake ended is recorded without it" >>"$sd/last-wake.log"
+    printf '%s\n' "$rc" >"$sd/last-wake.rc"
+    printf '%s\n' "$result" >"$sd/last-wake.result"
+    case "$result" in
+      timeout|unreachable) printf '%s %s %s\n' "$(date +%s)" "$max" "$wbox" >"$sd/timed-out" ;;
+      oom-kill) printf '%s %s %s\n' "$(date +%s)" "${memmax:-?}" "$wbox" >"$sd/oom-killed" ;;
+      interrupted) printf '%s %s %s\n' "$(date +%s)" "$wbox" "$why" >"$sd/interrupted" ;;
+    esac
+    if [ "$rc" -eq 0 ] && [ "$SVC_LEDGER" = 1 ]; then
+      :
+    elif [ "$rc" -eq 0 ]; then
+      printf '%s\n' "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures" "$sd/gave-up" "$sd/timed-out" "$sd/oom-killed" "$sd/interrupted"
+    else
+      local n=0 c
+      read -r c _ 2>/dev/null <"$sd/wake.failures" && [[ "$c" =~ ^[0-9]+$ ]] && n=$c
+      printf '%s %s\n' "$((n + 1))" "$(date +%s)" >"$sd/wake.failures"
+    fi
+    rm -f "$sd/wake.run"
+  } 9>>"$sd/.failures.lock"
+  [ -z "$why" ] || echo "  $role service: its last wake failed — $why (its output: $sd/last-wake.log)"
+  return 0
+}
 
 # The backoff after failed wakes: the waits after the 1st, 2nd, 3rd...
 # failure IN A ROW, in seconds, whatever items each wake was handed (the
@@ -462,19 +651,38 @@ exit "$rc"'
 # update a fresh run of sessions). Past the last wait the host gives up —
 # said in the tick, `crew <role> service` and Needs you — until a person
 # clears it (`crew <role> service retry`, `init --service`, `service off`).
-# Only a wake that ends 0 (with a ledger: one that answered all it was
-# handed) clears it on its own. A wake that times out costs
+# Only a wake that ends in success (with a ledger: one that answered all it
+# was handed) clears it on its own. A wake that times out costs
 # a whole session on the subscription: never every tick, never forever.
 # CREW_<ROLE>_WAKE_BACKOFF overrides (the suite).
 SVC_BACKOFF_DEFAULT="300 900 3600 14400"
 
 # svc_timed_out_line ROLE SD PREFIX — the last wake's deadline, said, when it
-# ran past it (service/timed-out, the watcher's).
+# ran past it (service/timed-out, svc_settle's).
 svc_timed_out_line() {
   local at max wbox
-  read -r at max wbox <"$2/timed-out" 2>/dev/null || return 0
+  read -r at max wbox 2>/dev/null <"$2/timed-out" || return 0
   [[ "$at" =~ ^[0-9]+$ ]] || return 0
   echo "${3}a wake ran past its deadline (${max}s) in ${wbox:-its box} at $(date -u -d "@$at" +%Y-%m-%dT%H:%MZ) and was stopped — counted as a failed wake (Needs you; crew $1 service retry clears it)"
+}
+
+# svc_oom_line ROLE SD PREFIX — the last wake killed for memory, said
+# (service/oom-killed, svc_settle's: systemd's Result=oom-kill).
+svc_oom_line() {
+  local at mx wbox
+  read -r at mx wbox 2>/dev/null <"$2/oom-killed" || return 0
+  [[ "$at" =~ ^[0-9]+$ ]] || return 0
+  echo "${3}a wake was killed for memory (MemoryMax=${mx:-?}) in ${wbox:-its box} at $(date -u -d "@$at" +%Y-%m-%dT%H:%MZ) — counted as a failed wake (Needs you; crew config set $1 ${1^^}_SVC_MEMORY_MAX=… raises it, crew $1 service retry clears it)"
+}
+
+# svc_interrupted_line ROLE SD PREFIX — the last wake cut off before it ended
+# on its own (service/interrupted, svc_settle's: no record of its end, a
+# restarted or stopped box).
+svc_interrupted_line() {
+  local at wbox why
+  read -r at wbox why 2>/dev/null <"$2/interrupted" || return 0
+  [[ "$at" =~ ^[0-9]+$ ]] || return 0
+  echo "${3}a wake was cut off in ${wbox:-its box} at $(date -u -d "@$at" +%Y-%m-%dT%H:%MZ): ${why:-it never ended on its own} — counted as a failed wake (Needs you; crew $1 service retry clears it)"
 }
 
 svc_backoff_waits() { # ROLE — the waits, as words
@@ -486,7 +694,7 @@ svc_backoff_waits() { # ROLE — the waits, as words
 # row, or "0 0".
 svc_failures() {
   local c at
-  if read -r c at <"$1/wake.failures" 2>/dev/null && [[ "$c" =~ ^[0-9]+$ ]] && [[ "$at" =~ ^[0-9]+$ ]]; then
+  if read -r c at 2>/dev/null <"$1/wake.failures" && [[ "$c" =~ ^[0-9]+$ ]] && [[ "$at" =~ ^[0-9]+$ ]]; then
     echo "$c $at"
   else
     echo "0 0"
@@ -500,7 +708,7 @@ svc_failures() {
 svc_clear_failures() {
   # The ledger too: a person asked for a fresh start, so every open item is
   # staged again.
-  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/timed-out" "$2/blocked" "$2/woken.digest" "$2/handed" "$2/handing"; } 9>>"$2/.failures.lock" 2>/dev/null; then
+  if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/timed-out" "$2/oom-killed" "$2/interrupted" "$2/blocked" "$2/no-unit" "$2/woken.digest" "$2/handed" "$2/handing"; } 9>>"$2/.failures.lock" 2>/dev/null; then
     echo "$1 service: could not take $2/.failures.lock (not writable, or held over 30s) — the failed wakes are NOT cleared; run it again" >&2
     return 1
   fi
@@ -554,7 +762,7 @@ svc_box_busy() {
 svc_order() {
   local r t
   for r in $SVC_ROLES; do
-    t="$(stat -c %Y "$(svc_dir_of "$r")/service/wake.pid" 2>/dev/null)" || t=0
+    t="$(stat -c %Y "$(svc_dir_of "$r")/service/wake.box" 2>/dev/null)" || t=0
     printf '%s %s\n' "${t:-0}" "$r"
   done | sort -s -n -k1,1 | awk '{print $2}' | paste -sd' ' -
 }
@@ -593,7 +801,7 @@ svc_ledger() {
     # still open and was never answered.
     if [ -f "$sd/handing" ] && [ "$dry" -eq 0 ]; then
       rc="$(cat "$sd/last-wake.rc" 2>/dev/null)"
-      c=0; read -r c0 _ <"$sd/wake.failures" 2>/dev/null && [[ "$c0" =~ ^[0-9]+$ ]] && c=$c0
+      c=0; read -r c0 _ 2>/dev/null <"$sd/wake.failures" && [[ "$c0" =~ ^[0-9]+$ ]] && c=$c0
       if [ -n "$rc" ]; then
         missing="$(jq -R -s --argjson open "$open" --argjson h "$pruned" '
           split("\n") | map(select(length > 0)) | map(select(. as $k | ($open | index([$k])) and ($h | index([$k]) | not)))' "$sd/handing")" || exit 1
@@ -604,7 +812,7 @@ svc_ledger() {
           # rc (an answer sent, then a crash on the way out): its count,
           # give-up and deadline cleared, and an rc not 0 said.
           [ "$rc" = 0 ] || [ "$c" -eq 0 ] || echo "  $role service: its last wake ended $rc but answered all it was handed — its failed wakes are cleared (its output: $sd/last-wake.log)"
-          rm -f "$sd/wake.failures" "$sd/gave-up" "$sd/timed-out"
+          rm -f "$sd/wake.failures" "$sd/gave-up" "$sd/timed-out" "$sd/oom-killed" "$sd/interrupted"
         elif [ "$age" -lt "$SVC_SETTLE_GRACE_S" ]; then
           echo "  $role service: its last wake ended ${age}s ago with $n of what it was handed not yet answered — the floor may still be taking its answers; settled ${SVC_SETTLE_GRACE_S}s after it ended, nothing staged meanwhile"
           echo settling; exit 0
@@ -612,9 +820,9 @@ svc_ledger() {
           printf '%s %s\n' "$((c + 1))" "$(date +%s)" >"$sd/wake.failures"
           echo "  $role service: its last wake ended 0 but left $n of what it was handed unanswered — counted as a failed wake; they stay open and are staged again"
         fi
-        # An rc not 0 with items unanswered: the watcher counted it already.
+        # An rc not 0 with items unanswered: svc_settle counted it already.
       else
-        # The watcher never said how the wake ended (killed): a failed wake.
+        # No run settled since it was handed (one never started): a failed wake.
         printf '%s %s\n' "$((c + 1))" "$(date +%s)" >"$sd/wake.failures"
       fi
       rm -f "$sd/handing"
@@ -638,11 +846,29 @@ svc_pass() {
     echo "  $role service: $(fleet_repo_missing "$dir") — not woken"; return 0
   fi
   sd="$(svc_state_dir "$dir")" || { echo "  $role service: cannot write $dir/service — not woken"; return 0; }
-  local km
-  km="$(svc_killmode_why)"
-  [ -z "$km" ] || { echo "  $role service: NOT WOKEN — $km; the $role box answers meanwhile"; return 0; }
-  if svc_awake "$sd"; then echo "  $role service: awake in $box — nothing staged while its wake runs"; return 0; fi
+  local nounit
+  nounit="$(svc_unit_why "$role" "$dir")"
+  if [ -n "$nounit" ]; then
+    # For Needs you too (service/no-unit): an operator who never read the
+    # changelog sees what to run.
+    [ "$dry" -eq 1 ] || printf '%s %s %s\n' "$(date +%s)" "$box" "$nounit" >"$sd/no-unit"
+    echo "  $role service: NOT WOKEN — $nounit; the $role box answers meanwhile"; return 0
+  fi
+  [ "$dry" -eq 1 ] || rm -f "$sd/no-unit"
+  # The last run: still going, or settled now (how it ended, recorded). A dry
+  # run only looks.
+  local src=0 wbox
+  if [ "$dry" -eq 1 ]; then svc_awake "$sd" && src=2; else svc_settle "$role" "$sd" || src=$?; fi
+  if [ "$src" -ne 0 ]; then
+    # A watcher's wake from before #1040 records no run: it ran in the switch's box.
+    read -r wbox _ 2>/dev/null <"$sd/wake.run" || wbox="$box"
+    if [ "$src" -eq 3 ]; then echo "  $role service: awake in ${wbox:-$box} (its unit's state could not be read) — nothing staged while its wake runs"
+    else echo "  $role service: awake in ${wbox:-$box} — nothing staged while its wake runs"; fi
+    return 0
+  fi
   svc_timed_out_line "$role" "$sd" "  $role service: "
+  svc_oom_line "$role" "$sd" "  $role service: "
+  svc_interrupted_line "$role" "$sd" "  $role service: "
   local other
   if other="$(svc_box_busy "$box" "$role")"; then
     echo "  $role service: the $other service's wake is running in $box (one wake a box) — woken once it ends"; return 0
@@ -654,8 +880,13 @@ svc_pass() {
   local blocked
   if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$home")"; then
     if [ "$dry" -eq 0 ]; then
-      rm -f "$sd/handing"
-      printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$blocked" | svc_write_lines "$sd/blocked" || true
+      # Under the lock, and only while the switch is still set there (#1037):
+      # a `service off` that cleared it meanwhile is never undone.
+      ( flock -w 30 9 || exit 3
+        [ -n "$(svc_box "$role" "$dir")" ] || exit 4
+        rm -f "$sd/handing"
+        printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$blocked" | svc_write_lines "$sd/blocked"
+      ) 9>>"$sd/.failures.lock" 2>/dev/null || true
     fi
     echo "  $role service: NOT WOKEN — $blocked; nothing is counted against its wakes"; return 0
   fi
@@ -734,6 +965,27 @@ svc_pass() {
   if ! printf '%s\n' "$staged" | svc_root "$box" stage "$role" "$SVC_FLEET" "$SVC_STAGE" >/dev/null 2>&1; then
     echo "  $role service: staging into $box failed (crew $role init --service installs its tree) — not woken"; return 0
   fi
+  # The unit, readied for this run (crew-service-root.sh unit): its limits,
+  # its deadline and the wake's own args in the instance's drop-ins. A box
+  # whose unit is not this tree's (rc 4), or whose tree has no such step (an
+  # older one: rc 2), is one init has not set up since #1040: its record goes,
+  # so the role's box answers from the next tick until init is re-run. A
+  # value it refused (rc 3) is said, and nothing else changes. It says the
+  # box's boot, kept with the run: a run whose box restarted never ended on
+  # its own (svc_settle).
+  svc_wake_max "$role"
+  svc_limits "$role" "$dir"
+  SVC_WAKE_EXTRA=(); SVC_WAKE_NOTE=""
+  "${role}svc_wake_extra"
+  local urc=0 uout
+  uout="$(svc_root "$box" unit "$role" "$SVC_FLEET" "$SVC_LIM_MEMORY_HIGH" "$SVC_LIM_MEMORY_MAX" "$SVC_LIM_CPU_WEIGHT" \
+    "$SVC_WAKE_MAX_S" ${SVC_WAKE_EXTRA[@]+"${SVC_WAKE_EXTRA[@]}"} </dev/null 2>&1)" || urc=$?
+  case "$urc" in
+    0) ;;
+    2|4) rm -f "$sd/unit.$box"
+         echo "  $role service: NOT WOKEN — $box has no crew-svc@.service of this tree's ($(tail -1 <<<"$uout" | cut -c1-200)); re-run: crew $role init --service — the $role box answers meanwhile"; return 0 ;;
+    *) echo "  $role service: its unit could not be readied in $box (rc $urc: $(tail -1 <<<"$uout" | cut -c1-200)) — not woken"; return 0 ;;
+  esac
   # The ledger: what this wake is handed, settled by the next pass against
   # what the floor accepted. Written whole, and checked: a wake whose handing
   # is not on record is not woken. last-wake.rc goes first, so the settling
@@ -759,23 +1011,25 @@ svc_pass() {
     find "$sd/staged.d" -maxdepth 1 -name '*.json' -printf '%f\n' | sort | head -n "-$SVC_HISTORY" \
       | while read -r f; do rm -f "$sd/staged.d/$f"; done
   fi
-  svc_wake_max "$role"
-  SVC_WAKE_EXTRA=(); SVC_WAKE_NOTE=""
-  "${role}svc_wake_extra"
-  svc_wake_argv "$role" "$box" ${SVC_WAKE_EXTRA[@]+"${SVC_WAKE_EXTRA[@]}"}
-  # In the background, holding nothing of the tick's: every descriptor above
-  # stderr is closed first — the host maintenance lock among them, which a
-  # wake of minutes would otherwise hold past the tick and skip the next one.
-  # The watcher's pid is written here, before the tick goes on: the next pass
-  # sees the wake in flight however soon it runs.
-  (
-    for fd in /proc/"$BASHPID"/fd/*; do
-      fd="${fd##*/}"; [[ "$fd" =~ ^[0-9]+$ ]] && [ "$fd" -gt 2 ] && eval "exec $fd>&-" 2>/dev/null
-    done
-    exec setsid -w bash -c "$SVC_WATCH" crew-service-wake-watch "$sd" "$digest" "$SVC_LEDGER" "$SVC_WAKE_MAX_S" "$box" "$SVC_USER" "${SVC_WAKE_ARGV[@]}" </dev/null >/dev/null 2>&1
-  ) &
-  printf '%s\n' "$!" >"$sd/wake.pid"
-  # The box it runs in, whatever the switch says later (svc_box_busy).
+  # The run: started in the box's systemd and left there (--no-block), nothing
+  # of it the tick's. Recorded before the tick goes on, so the next pass —
+  # however soon — reads it (svc_settle). A start systemd refused ran nothing
+  # and is a failed wake, counted as any other.
+  local unit sout boot
+  unit="$(svc_unit "$role")"
+  boot="$(sed -n 's/.* boot=\([0-9a-f-]*\)$/\1/p' <<<"$uout" | tail -1)"
+  if ! sout="$(svc_systemctl "$box" start --no-block "$unit" 2>&1)"; then
+    rm -f "$sd/handing"
+    { flock -w 30 9 || true
+      local n=0 c
+      read -r c _ 2>/dev/null <"$sd/wake.failures" && [[ "$c" =~ ^[0-9]+$ ]] && n=$c
+      printf '%s %s\n' "$((n + 1))" "$(date +%s)" >"$sd/wake.failures"
+    } 9>>"$sd/.failures.lock"
+    echo "  $role service: $unit did not start in $box ($(tail -1 <<<"$sout" | cut -c1-200)) — counted as a failed wake"; return 0
+  fi
+  printf '%s %s %s %s %s %s %s\n' "$box" "$unit" "$SVC_WAKE_MAX_S" "$(date +%s)" "$digest" "$SVC_LIM_MEMORY_MAX" "$boot" >"$sd/wake.run"
+  # The box it runs in, whatever the switch says later (svc_box_busy); its
+  # mtime is when the role last woke (svc_order).
   printf '%s\n' "$box" >"$sd/wake.box"
   echo "  $role service: staged $nums and woke it in $box as $SVC_USER${SVC_WAKE_NOTE:+ ($SVC_WAKE_NOTE)}${why:+; $why}"
 }
@@ -918,9 +1172,6 @@ svc_init() {
     die "the service would answer nothing: $blocked — nothing set up; re-run crew $role init --service once it can"
   fi
   [ "$(box_entry_mode)" = user ] || die "a service needs box 0.11.0 or later (box exec --user) — upgrade box first"
-  local km
-  km="$(svc_killmode_why)"
-  [ -z "$km" ] || die "the service's wake would not survive the tick: $km; then re-run crew $role init --service"
   state="$(box_state "$box")"
   if [ "$state" = "?" ]; then
     if ! out="$(box list --json </dev/null 2>/dev/null)" || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$out"; then
@@ -964,8 +1215,16 @@ svc_init() {
   echo "$role: installing crew's files at $SVC_TREE in $box, root's (and $agent at /usr/local/bin)"
   out="$(svc_install_script "$role" "$agent" "$(svc_payload)" | box root "$box" 2>&1)" || true
   exec {lk}>&-
-  grep -q '^crew-install: ok ' <<<"$out" || die "the install in $box failed: $(grep '^crew-install:' <<<"$out" | tail -1 | cut -c1-300)"
+  if ! grep -q '^crew-install: ok ' <<<"$out"; then
+    rm -f "$sd/unit.$box"
+    die "the install in $box failed: $( { grep -E '^(crew-install|crew-service-root):' <<<"$out" || echo "no word from it"; } | tail -1 | cut -c1-300)"
+  fi
   grep '^crew-install: ' <<<"$out" | sed "s/^crew-install: /$role: /"
+  # The unit is in the box (#1040): recorded, so the tick wakes it as one. A
+  # run recorded before is over (no wake runs: checked above under the lock).
+  ( umask 077; printf '%s\n' "$(sed -n 's/^crew-install: ok \([^ ]*\).*/\1/p' <<<"$out" | tail -1)" >"$sd/unit.$box" ) \
+    || die "could not record the unit in $sd/unit.$box"
+  rm -f "$sd/wake.run"
   # The folder may be new (a box minted again): the login is sent, not assumed.
   rm -f "$sd/credential.$box.digest"
   # A person set it up again: what failed before is tried afresh.
@@ -1000,9 +1259,9 @@ svc_retire() {
   svc_role "$role" || die "the $role does not run as a service"
   box="$(svc_box "$role" "$dir")"
   [ -n "$box" ] || die "the $role does not run as a service ($SVC_KEY is unset) — retiring its box would leave no $role; crew $role init --service first"
-  local km
-  km="$(svc_killmode_why)"
-  [ -z "$km" ] || die "the service cannot be woken, so retiring its box would leave no $role: $km"
+  local nounit
+  nounit="$(svc_unit_why "$role" "$dir")"
+  [ -z "$nounit" ] || die "the service cannot be woken, so retiring its box would leave no $role: $nounit"
   while read -r name _rest; do
     [ -n "$name" ] || continue
     # The caller runs as the role's chair fleet (cli/crew re-executes so):
@@ -1027,9 +1286,15 @@ svc_status() {
   sd="$(svc_state_dir "$dir")"
   echo "$role service: on, in $box ($SVC_KEY)"
   echo "  user: $SVC_USER · tree: $SVC_TREE · staged: $(jq -r "$SVC_LIST_JQ" "$sd/$role-staged.json" 2>/dev/null || echo nothing)"
-  if svc_awake "$sd"; then echo "  awake now"; else echo "  asleep; last wake: $(tail -1 "$sd/last-wake.log" 2>/dev/null || echo none)$([ ! -s "$sd/last-wake.rc" ] || echo " (rc $(cat "$sd/last-wake.rc"))")"; fi
+  local nounit
+  nounit="$(svc_unit_why "$role" "$dir")"
+  if [ -z "$nounit" ] && svc_awake "$sd"; then echo "  awake now ($(svc_unit "$role"))"
+  elif [ -f "$sd/wake.run" ]; then echo "  asleep; its last wake ended, and the next tick records how"
+  else echo "  asleep; last wake: $(tail -1 "$sd/last-wake.log" 2>/dev/null || echo none)$([ ! -s "$sd/last-wake.rc" ] || echo " (rc $(cat "$sd/last-wake.rc"))")"; fi
   [ ! -f "$sd/box-retired" ] || echo "  the $role box was retired $(cat "$sd/box-retired")"
   svc_timed_out_line "$role" "$sd" "  "
+  svc_oom_line "$role" "$sd" "  "
+  svc_interrupted_line "$role" "$sd" "  "
   # Nothing it answers could land (<role>svc_blocked): said, and why.
   local blocked
   if declare -F "${role}svc_blocked" >/dev/null && blocked="$("${role}svc_blocked" "$(fleet_repo_of "$dir")")"; then
@@ -1047,7 +1312,7 @@ svc_status() {
       echo "  wakes failing: $c in a row — next try after $(date -u -d "@$((at + waits[c - 1]))" +%Y-%m-%dT%H:%MZ); gives up after $n (crew $role service retry tries at once)"
     fi
   fi
-  [ -z "$(svc_killmode_why)" ] || echo "  NOT WOKEN: $(svc_killmode_why)"
+  [ -z "$nounit" ] || echo "  NOT WOKEN: $nounit; the $role box answers meanwhile"
 }
 
 # svc_retry ROLE DIR — `crew <role> service retry`: the failed wakes and a

@@ -1957,12 +1957,13 @@ stage_fleet_definition() { # BOX
     # The planner's autonomy and planning hour (#938), from the host's policy.
     printf '\n# Staged from the host policy (host.conf, #938).\n'
     printf 'PLANNER_AUTONOMY="%s"\nPLANNER_PLAN_HOUR="%s"\nMECHANIC_AUTONOMY="%s"\n' "$(policy_value PLANNER_AUTONOMY)" "$(policy_value PLANNER_PLAN_HOUR)" "$(policy_value MECHANIC_AUTONOMY)"
-    # A role as a service whose wake the tick's unit would kill (#994): the
-    # box answers instead, so its duty is not told to stand down.
+    # A role as a service that cannot be woken yet — its box has no unit, set
+    # up before #1040 (svc_unit_why): the box answers instead, so its duty is
+    # not told to stand down.
     local _svr
     for _svr in $SVC_ROLES; do
-      if [ -n "$(svc_box "$_svr" "$CONFIG_DIR")" ] && [ -n "$(svc_killmode_why)" ]; then
-        printf '\n# The %s service cannot be woken (the tick unit'"'"'s KillMode): this box answers.\n%s_SERVICE_BOX=\n' "$_svr" "${_svr^^}"
+      if [ -n "$(svc_unit_why "$_svr" "$CONFIG_DIR")" ]; then
+        printf '\n# The %s service cannot be woken (no unit in its box yet: crew %s init --service): this box answers.\n%s_SERVICE_BOX=\n' "$_svr" "$_svr" "${_svr^^}"
       fi
     done
   } >"$runtime_conf"
@@ -6661,11 +6662,12 @@ tick_run() { # DRY_RUN
   # A chair as a service (#994): while its switch names a box, the chair's
   # box is never woken nor a candidate — the service answers.
   ! svc_is_role "$fleet_id" || svc_box="$(svc_box "$fleet_id" "$CONFIG_DIR")"
-  # ...unless the tick's unit would kill every wake (KillMode, #994): then
-  # the service cannot answer, and the chair's box does, as with the switch
-  # unset — its staging says so (stage_fleet_definition), so its duty answers.
+  # ...unless the service cannot be woken yet — its box has no unit, set up
+  # before #1040 (svc_unit_why): then the chair's box answers, as with the
+  # switch unset — its staging says so (stage_fleet_definition), so its duty
+  # answers — until `crew <role> init --service` is re-run.
   local svc_broken=""
-  if [ -n "$svc_box" ] && svc_broken="$(svc_killmode_why)" && [ -n "$svc_broken" ]; then
+  if [ -n "$svc_box" ] && svc_broken="$(svc_unit_why "$fleet_id" "$CONFIG_DIR")" && [ -n "$svc_broken" ]; then
     echo "  the $fleet_id service in $svc_box cannot be woken ($svc_broken) — the $fleet_id box answers meanwhile"
     svc_box=""
   fi

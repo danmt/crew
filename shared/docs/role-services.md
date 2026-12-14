@@ -151,7 +151,11 @@ box (and later each fleet box):
     through. From the moment the wake is a process of the role's uid until
     its first line runs, another process of that uid can read its
     environment in `/proc/<pid>/environ`. Nothing inside the script can close
-    that window; only the caller can. The drill starts it this way.
+    that window; only the caller can. The drill starts it this way. Since
+    #1040 the host starts it as a systemd unit run, whose `ExecStart=` is
+    `/usr/bin/env -i PATH=… LANG=C.UTF-8 crew-service-wake.sh …` with
+    `User=` the role's user: the same clean start (systemd's own variables
+    for a service hold no secret, and `env -i` drops them).
   - As a backstop, the wake runs as `bash -p` (its `#!` line), so `BASH_ENV`,
     `ENV` and exported functions are never read. It refuses to go on if it was
     started some other way with `BASH_ENV` or `ENV` set. Then it re-executes
@@ -362,9 +366,9 @@ mechanic box answers diagnoses as before.
 ## Running the mechanic as a service (part 2, PR B)
 
 The host's half lives in `shared/lib/host/rolesvc.sh`, the role-agnostic
-layer every host chair's service shares (the switch, staging, the wake and
-its watcher, backoff and give-up, the KillMode fallback, init, retire and
-the way back, as `svc_* <role>`), and `shared/lib/host/mechsvc.sh`, the
+layer every host chair's service shares (the switch, staging, the wake as
+a run of its systemd unit, backoff and give-up, the no-unit fallback, init,
+retire and the way back, as `svc_* <role>`), and `shared/lib/host/mechsvc.sh`, the
 mechanic's descriptor and hooks on it: what it answers (the open
 diagnoses), what it stages (`diagnoses.json`) and its wake's own argument
 (`--autonomy`). A later role plugs in with its own descriptor and hooks
@@ -387,18 +391,15 @@ a role that answers items one by one:
   A wake counts in the box it was started in (`service/wake.box`), whatever
   the switch says since; and `init --service` refuses while the role's own
   wake runs, even after `service off`.
-- **A deadline on every wake.** The wake ends itself after 900 s, but a
-  wedged box can hold `box exec` open forever. The host gives a wake
-  `CREW_SVC_WAKE_MAX_S` (1800 s), then ends it, stops what the role's user
-  still runs in the box (`pkill` as root, itself bounded), counts a failed
-  wake, and records `service/timed-out`: said in the tick, `crew <role>
-  service` and Needs you until a wake does its work or a person runs
-  `crew <role> service retry`. Only the host's own deadline counts as one,
-  judged by the time the wake took: the wake's own timeout (124, or 137
-  by its KILL) and an OOM kill (137) are an ordinary failed wake. A
-  `CREW_SVC_WAKE_MAX_S` that is no whole number, or under 960 s (the
-  wake's 900 s, its 10 s KILL grace and a margin), is said in the tick and
-  the default used.
+- **A deadline on every wake, systemd's** (#1040, below: the unit). The
+  wake ends itself after 900 s; the unit's own deadline is
+  `CREW_SVC_WAKE_MAX_S` (1800 s). Past it systemd ends every process of the
+  run and says `Result=timeout`: a failed wake, recorded in
+  `service/timed-out` and said in the tick, `crew <role> service` and Needs
+  you until a wake does its work or a person runs `crew <role> service
+  retry`. A `CREW_SVC_WAKE_MAX_S` that is no whole number, or under 960 s
+  (the wake's 900 s, its 10 s KILL grace and a margin; fixed, never read
+  from the environment), is said in the tick and the default used.
   The roles pass in turn: the one whose last wake started longest ago goes
   first, so no role starves another.
 - **The box is checked each time.** Before a pass sends the login or wakes
@@ -430,12 +431,7 @@ order:
      project member, another chair);
    - `--box` names a box that exists but that crew did not mint for the
      service. Root installs into the box and the service's login lives
-     there, so only a box crew made for this is used;
-   - the tick's systemd unit (`<prefix>-tick.service`) is loaded and is
-     not `KillMode=process`. Under a oneshot's default kill mode, systemd
-     kills everything the tick started when it ends, the wake included.
-     The refusal names the fix: `sudo crew service setup`. A host with no
-     such unit (ticks from cron) kills nothing and passes.
+     there, so only a box crew made for this is used.
 2. **It mints the box when it is absent.** The box gets the agent's tenant,
    2 CPU, 4 GiB of memory and 20 GiB of disk (`box_mint_fresh`, as the drill
    does). The mint is recorded in `<mechanic fleet>/service/minted`, with
@@ -456,7 +452,8 @@ order:
      otherwise nothing is installed.
    - The files ship as a tar: the wake, the role's server, the floor's
      watcher, the root helper, `services.sh`, the agent profiles, the
-     prompt and `VERSION`. Nothing else of crew's is copied.
+     prompt, the unit's template (`shared/conf/systemd/crew-svc@.service`)
+     and `VERSION`. Nothing else of crew's is copied.
    - The tar is extracted into `/opt/crew.new` with no owner or mode of its
      own, then made `root:root` and `go-w`. Two renames swap it in: the
      old tree moves to `/opt/crew.old`, then the new one to `/opt/crew`.
@@ -473,9 +470,13 @@ order:
    - It is read as the tenant (`runuser -u claude -- cat`), never as root.
      A link swapped in after the checks can only read what the tenant
      could already read.
-5. **It provisions the service user and folder and stages the agent's
-   name.** It uses `shared/bin/crew-service-root.sh`, root's helper in the
-   box, which does only `provision` and `stage` (both from `services.sh`).
+5. **It provisions the service user and folder, stages the agent's name,
+   and installs the unit.** It uses `shared/bin/crew-service-root.sh`,
+   root's helper in the box, which does only `provision`, `stage`,
+   `install-unit` and `unit` (the last two #1040's, below). `install-unit`
+   puts the tree's template at `/etc/systemd/system/crew-svc@.service`,
+   root's, and reloads systemd; a box systemd does not run refuses the
+   install. The host records it in `service/unit.<box>`.
 6. **It sends the login.** The mechanic member's own `agent:` pool entry
    goes over stdin into the folder's `credential`. Its kind must be the one
    the wake exports: claude's `oauth-token`. If the mechanic box exists, it
@@ -543,23 +544,24 @@ collects the service's outbox.
     and each diagnosis's number, title and body.
   - It sends the login again only when the box does not hold its current
     value. The digest is kept per box and forgotten at each install.
-  - It wakes the mechanic in the background, run directly, as root in the
-    box, into the role's user, from a clean environment:
+  - It wakes the mechanic as one run of its unit (#1040, below): the
+    instance's drop-ins readied (`crew-service-root.sh unit`), then
+    `systemctl start --no-block crew-svc@mechanic.service` through
+    `box exec`. systemd runs, as `crew-svc-mechanic-host`:
 
     ```
-    box exec <box> -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
-      /usr/sbin/runuser -u crew-svc-mechanic-host -- \
+    /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
       /opt/crew/shared/bin/crew-service-wake.sh mechanic host --autonomy <propose|ring1>
     ```
 
-    The background wake closes every descriptor the tick holds (the host
-    maintenance lock among them) before it starts. It runs under a watcher
-    whose pid the tick records before it goes on. The tick's unit is
-    `KillMode=process`, so the wake outlives the tick that started it.
+    Nothing of the run is the tick's: the tick records it
+    (`service/wake.run`) and goes on, and no host process waits for it.
 - **It wakes once per set of diagnoses** (their numbers and `updatedAt`),
-  never while a wake runs, and never on a home it could not read. A set
-  counts as handed only when its wake ends 0: the watcher writes
-  `woken.digest` and `last-wake.rc`.
+  never while a wake runs, and never on a home it could not read. The next
+  pass reads how the run ended from systemd and records it (`last-wake.rc`,
+  `last-wake.result`, `last-wake.log` from the journal). A set counts as
+  handed only when its run ended in success: that pass writes
+  `woken.digest`.
 - **A wake that fails is retried with backoff.** A failed wake can cost a
   whole session on the subscription (a timeout is 15 minutes), so it is
   never retried every tick or forever:
@@ -573,7 +575,7 @@ collects the service's outbox.
   - The give-up shows in the tick, in `crew mechanic service` and in Needs
     you (`service/gave-up`). Dismissing it there runs
     `crew mechanic service retry`.
-  - Only a wake that ends 0 clears the count (and a give-up) on its own.
+  - Only a wake that ends in success clears the count (and a give-up) on its own.
     A person clears it with `crew mechanic service retry`,
     `crew mechanic init --service` or `crew mechanic service off`. If the
     lock cannot be had, these say so, naming it, and fail.
@@ -581,18 +583,25 @@ collects the service's outbox.
     `service/.failures.lock`. The tick writes a give-up only if the count
     still calls for one under that lock, so a retry that lands while a
     tick decides is not undone.
-- **While the tick's unit has the wrong kill mode, the mechanic box
-  answers.** Each tick checks `KillMode` again. While it is not `process`,
-  the service is not woken and the tick says what to run.
+- **While the service has no unit, the mechanic box answers** (#1040: a
+  host set up before it, until `crew mechanic init --service` is re-run).
+  Each tick checks the host's record (`service/unit.<box>`). While it is
+  missing, the service is not woken and the tick says what to run.
   - The box path resumes as if the switch were unset: the box is woken and
     is a candidate, and a stopped box is started on a diagnosis.
   - Every staging of the box (its start, its wake, and at once when it is
     up) ends its `fleet.conf` with `MECHANIC_SERVICE_BOX=`, so its own
     duty answers rather than standing down.
   - An up box is re-staged once, and only while on duty. The tick marks it
-    with `service/restaged.<box>`, and the marks go once the kill mode is
-    right again or the service is off.
+    with `service/restaged.<box>`, and the marks go once the unit is on
+    record again or the service is off.
   - `retire` is refused.
+  - A record whose box turns out to hold no unit of this tree's (the root
+    helper's `unit` step ends 4, or 2 from an older tree) is dropped by the
+    pass that finds it, nothing counted: the box answers from the next tick.
+  (Before #1040 this fallback was keyed on the tick unit's `KillMode`: the
+  wake was the tick's child then. It no longer is, and the tick's unit is
+  back on systemd's default kill mode.)
 - **The service's box is started when it is down,** like any member.
 - **The remedies come back through PR A:** the floor posts them as the App,
   and `remedy_pass` runs them once approved.
@@ -615,10 +624,115 @@ retry` clears failed wakes and a give-up.
 **Upgrades are manual** while upgrade convergence is off (crew#1001). After
 crew is upgraded on the host, re-run `crew mechanic init --service`. It
 installs the tree again, whole (built beside the old one, then swapped in
-by two renames), refreshes the system CLI from the tenant's copy, and sends
-the login again. The service runs from
+by two renames), refreshes the system CLI from the tenant's copy, installs
+the unit's template again, and sends the login again. The service runs from
 `/opt/crew`, never from the host's crew, so until that re-run it runs the
-version it was installed with.
+version it was installed with. An upgrade across #1040 is the exception:
+the service is not woken at all until init is re-run, and the mechanic box
+answers meanwhile (above).
+
+### The unit (#1040)
+
+A role service's runs are one systemd unit in its box (#1031, model A): the
+template `crew-svc@.service` (`shared/conf/systemd/`), instanced by role
+(`crew-svc@mechanic.service`, `crew-svc@sentinel.service`). Nothing of
+crew's runs between runs, and nothing enables the unit: only the host
+starts a run.
+
+- **The template**, root's at `/etc/systemd/system`: `Type=oneshot`,
+  `User=`/`Group=` `crew-svc-%i-host`, the wake from `env -i` (above),
+  `KillMode=control-group` (every process of the run is in its cgroup and
+  ends with it), `OOMPolicy=stop`, `MemorySwapMax=0` (past `MemoryMax` a run
+  is killed, never slowed on swap until its deadline), `TimeoutStopSec=30`,
+  the journal for its output, and `ExecStopPost=+crew-service-root.sh ended
+  %i` (below: how the run ended).
+- **Two drop-ins per instance**, written by `crew-service-root.sh unit`
+  before every run, only when they change (systemd is reloaded then, or when
+  it says `NeedDaemonReload=yes`), so a changed limit never rewrites the
+  template:
+  - `crew-svc@<role>.service.d/limits.conf`: `MemoryHigh=`, `MemoryMax=`,
+    `CPUWeight=` and the deadline, `TimeoutStartSec=`;
+  - `crew-svc@<role>.service.d/wake.conf`: the wake's own arguments
+    (`CREW_SVC_WAKE_ARGS`, the mechanic's `--autonomy`).
+  The helper checks every value first (`services.sh` `service_unit_limits`,
+  `service_unit_wake`: a narrow alphabet, the memory bounds below), resets a
+  failed last run, forgets the last run's ending, and prints the box's boot
+  id, which the host keeps with the run. Its exits: 2 is "no such step" only
+  (an older tree: the host drops its unit record, and the box answers until
+  init is re-run); 3 is a value or arguments refused (said; nothing else
+  changes); 4 is "the template is not installed, or not this tree's" (the
+  record dropped, as for 2).
+- **The deadline is `TimeoutStartSec=`, not `RuntimeMaxSec=`.** A oneshot's
+  run is its start; systemd documents that `RuntimeMaxSec=` has no effect
+  on `Type=oneshot` (systemd.service(5)). It is `CREW_SVC_WAKE_MAX_S`,
+  checked as before.
+- **The limits are settings**, the same defaults for every role, read from
+  the role's own fleet and listed and set by `crew config`:
+
+  | Setting | Default | Unit |
+  |---|---|---|
+  | `SVC_MEMORY_HIGH` | `50%` | `MemoryHigh=`: throttled past it |
+  | `SVC_MEMORY_MAX` | `60%` | `MemoryMax=`: killed past it |
+  | `SVC_CPU_WEIGHT` | `100` | `CPUWeight=`: a fair share under contention |
+
+  `<ROLE>_SVC_MEMORY_HIGH`, `_MEMORY_MAX` and `_CPU_WEIGHT`
+  (`MECHANIC_SVC_MEMORY_MAX=…`) override them for one role; empty, the
+  fleet's `SVC_*` holds. Memory is a share of the box's memory from 10% to
+  100%, bytes from 256M to 64T (`2G`), or `infinity`; below that floor no
+  wake runs at all. A role's `MemoryHigh` above its `MemoryMax` (both shares,
+  or both sizes) is refused too: the run would be killed before it is ever
+  throttled. There is no `CPUQuota`: a cap would waste the box's idle cores.
+  A hand-written value `crew config` would refuse is said in the tick and
+  passed over (the fleet's, then the default; a pair, for the shipped pair).
+- **How a run ended is the run's own record, systemd's words.** The host
+  starts a run with `systemctl start --no-block` and returns. Every later
+  pass asks `systemctl show` only whether it runs: a start job on record
+  (`Job=`, queued or running) or `ActiveState=activating` is a wake in
+  flight. Once it is not, the host reads how it ended from the record the
+  run left as it stopped, whatever stopped it: the template's
+  `ExecStopPost=+` runs `crew-service-root.sh ended <role>` as root, which
+  keeps systemd's `$SERVICE_RESULT`, `$EXIT_CODE`, `$EXIT_STATUS` and
+  `$INVOCATION_ID` in `/run/crew-svc/<role>.ended` (root's, 0700; the role
+  cannot write or fake it). `crew-service-root.sh result <role>` reads it
+  back with the box's boot id. `show`'s own `Result=` is never the word: an
+  instance that was unloaded, or never ran, reads `inactive`,
+  `Result=success` as well.
+
+  | `$SERVICE_RESULT` | What the host does | `last-wake.rc` |
+  |---|---|---|
+  | `success` | a good wake | 0 |
+  | `exit-code` | an ordinary failed wake (the wake's own 900 s timeout among them) | its status |
+  | `signal`, `core-dump` | an ordinary failed wake | 128 + the signal |
+  | `timeout` | ran past its deadline: `service/timed-out`, Needs you | 124 |
+  | `oom-kill` | killed for memory: `service/oom-killed`, said in the tick, the status and Needs you, naming `MemoryMax` | 137 |
+  | none recorded, or a new boot | **cut off** (below): `service/interrupted`, said in the tick, the status and Needs you | 1 |
+  | anything else | a failed wake, said | 1 |
+
+  **A run cut off is never a success.** A run whose box booted again since
+  it started (the boot id kept with the run is not the box's), one that left
+  no record of its end (its systemd lost it, or it never ran), and one whose
+  box is stopped or gone (`box info`) never ended on its own: an interrupted
+  wake, counted as a failed one, and what it was handed is never marked. A
+  start systemd refuses is a failed wake. A box that does not answer keeps
+  the run in flight (nothing starts beside a run nobody can see) until 300 s
+  past its deadline; then it is settled as one that ran past it
+  (`service/timed-out`): the box may be wedged. `last-wake.log` is the run's
+  own journal: its invocation's lines (`journalctl
+  _SYSTEMD_INVOCATION_ID=…`), else the unit's since it started.
+- **A service that is on with no unit on record** (set up before #1040) is
+  said in the tick and `crew <role> service`, and is in Needs you
+  (`service/no-unit`) with what to run: `crew <role> init --service`.
+- **Assumed, checked by the drill on a real host** (`drill/mechanic-service.sh`
+  section 5): a cgroup v2 box with systemd as PID 1; `Job=` is shown while
+  a start job is queued or running and the oneshot is `activating`
+  meanwhile; `ExecStopPost=+` runs as root after every end (an exit, a
+  signal, the deadline, the OOM killer) with `$SERVICE_RESULT`,
+  `$EXIT_CODE`, `$EXIT_STATUS` and `$INVOCATION_ID` set, and its record is
+  what each probe reads back; `TimeoutStartSec=` gives `timeout` and ends
+  the whole cgroup; `MemoryMax=` (with `MemorySwapMax=0`) gives `oom-kill`
+  under `OOMPolicy=stop`; `$CREW_SVC_WAKE_ARGS` empty expands to no
+  argument; and percentages in `MemoryHigh=`/`MemoryMax=` are of the box's
+  memory.
 
 ## Running the sentinel as a service
 
@@ -626,7 +740,7 @@ The sentinel is the second host chair on the role-agnostic layer
 (`shared/lib/host/rolesvc.sh`); its descriptor and hooks are
 `shared/lib/host/sentsvc.sh`. Everything above for the mechanic holds for it,
 word for word, with `sentinel` for `mechanic`. The steps, the box rules, the
-tree, the login, the KillMode fallback, the backoff and give-up, `retire` and
+tree, the login, the unit and its limits, the no-unit fallback, the backoff and give-up, `retire` and
 `service off` all work the same way. What differs:
 
 - **The switch** is `SENTINEL_SERVICE_BOX=<box>` in the sentinel chair

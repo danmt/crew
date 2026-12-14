@@ -17,10 +17,10 @@
 # mechanic fleet collects its outbox and posts each remedy as the engine's
 # App (PR A); remedy_pass runs it as before.
 #
-# THE WAKE, as rolesvc.sh runs it:
+# THE WAKE, as rolesvc.sh runs it: one run of crew-svc@mechanic.service in
+# the box (#1040), as crew-svc-mechanic-host, which runs
 #
-#     box exec BOX -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
-#       /usr/sbin/runuser -u crew-svc-mechanic-host -- \
+#     /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
 #       /opt/crew/shared/bin/crew-service-wake.sh mechanic host --autonomy <propose|ring1>
 
 # shellcheck disable=SC2034  # the descriptor, read by rolesvc.sh
@@ -61,7 +61,6 @@ mechanicsvc_wake_extra() {
 # --- the names the rest of crew calls (sched.sh, cli/crew) ----------------------
 mechsvc_mdir() { svc_dir_of mechanic; }
 mechsvc_box() { svc_box mechanic "$@"; }
-mechsvc_killmode_why() { svc_killmode_why; }
 mechsvc_pass() { svc_pass mechanic "$@"; }
 mechsvc_standdown() { svc_standdown mechanic "$@"; }
 mechsvc_init() { svc_init mechanic "$@"; }

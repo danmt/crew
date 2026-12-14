@@ -25,10 +25,10 @@
 # updates each diagnosis as its App.
 #
 # THE WAKE, as rolesvc.sh runs it (no args of its own: the sentinel has no
-# autonomy, it never acts):
+# autonomy, it never acts): one run of crew-svc@sentinel.service in the box
+# (#1040), as crew-svc-sentinel-host, which runs
 #
-#     box exec BOX -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
-#       /usr/sbin/runuser -u crew-svc-sentinel-host -- \
+#     /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
 #       /opt/crew/shared/bin/crew-service-wake.sh sentinel host
 
 # The service's finding ids, as crew-mcp-sentinel.py and the wake take them.

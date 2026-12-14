@@ -212,10 +212,15 @@ echo "not a key" >"$CREW_HOST_STATE_DIR/engine/app.pem"
 FLEETS="$CREW_DATA_DIR/fleets"
 SECRET='sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789'
 # box: as mechanic-service.sh's shim, cut to what the sentinel's host pass
-# runs (states, start/down/new, root, and exec of the root helper and the wake).
+# runs (states, start/down/new, root, and exec of the root helper), with the
+# service box's systemd shared/test/data/svc-unit/box-systemd.sh's (#1040): a
+# run started records wake.argv; it ends SS_WAKE_RC (0: success, else
+# Result=exit-code with that status), or SU_RESULT/SU_STATUS.
 cat >"$SHIM/box" <<'EOF'
 #!/usr/bin/env bash
 set -u
+# shellcheck source=shared/test/data/svc-unit/box-systemd.sh
+. "$SU_HELPER"
 cmd="${1:-}"; shift || true
 state_of() { if [ -e "$SS_STATE/$1.absent" ]; then echo absent; else cat "$SS_STATE/$1.state" 2>/dev/null || echo stopped; fi; }
 count() { local n; n="$(cat "$SS_STATE/$1.n" 2>/dev/null || echo 0)"; n=$((n + 1)); echo "$n" >"$SS_STATE/$1.n"; echo "$n"; }
@@ -236,6 +241,7 @@ case "$cmd" in
   root)
     n="$(count root)"; cat >"$SS_STATE/root.$n.sh"
     if grep -q 'crew-service-root.sh provision' "$SS_STATE/root.$n.sh"; then
+      ! grep -q 'crew-service-root.sh install-unit$' "$SS_STATE/root.$n.sh" || su_install "$1"
       echo "crew-install: ok 9.9.9 — /opt/crew, /usr/local/bin/claude, crew-svc-sentinel-host"
     fi ;;
   exec)
@@ -243,12 +249,18 @@ case "$cmd" in
     name="$1"; shift; [ "${1:-}" = -- ] && shift
     [ "$(state_of "$name")" = running ] || exit 1
     case "$*" in
+      *"crew-service-root.sh unit "*|*"crew-service-root.sh result "*|*" systemctl "*|*" journalctl "*)
+        printf '%s\n' "exec $name -- $*" >>"$SS_STATE/exec.log"
+        [ "${SS_WAKE_RC:-0}" = 0 ] || export SU_RESULT="${SU_RESULT:-exit-code}" SU_STATUS="${SU_STATUS:-$SS_WAKE_RC}"
+        su_exec "$name" "$@"; rc=$?
+        if [ "$rc" -eq 0 ] && [[ "$*" == *" systemctl start "* ]]; then
+          l="unit $name -- $(tail -1 "$(su_dir "$name")/starts" | cut -d' ' -f2-)"
+          printf '%s\n' "$l" >>"$SS_STATE/exec.log"; printf '%s\n' "$l" >"$SS_STATE/wake.argv"
+        fi
+        exit "$rc" ;;
       *crew-service-root.sh*)
-        n="$(count exec)"; printf '%s\n' "exec $name -- $*" >>"$SS_STATE/exec.log"; cat >"$SS_STATE/stdin.$n"
+        printf '%s\n' "exec $name -- $*" >>"$SS_STATE/exec.log"; cat >"$SS_STATE/stdin.$(wc -l <"$SS_STATE/exec.log")"
         case "$*" in *" stage sentinel host findings.json") [ -z "${SS_STAGE_FAIL:-}" ] || exit 1 ;; esac ;;
-      *crew-service-wake.sh*)
-        printf '%s\n' "exec $name -- $*" >>"$SS_STATE/exec.log"; printf '%s\n' "exec $name -- $*" >"$SS_STATE/wake.argv"
-        exit "${SS_WAKE_RC:-0}" ;;
       *"/etc/passwd"*) echo claude ;;
       *) script="${*: -1}"
          case "$script" in *'$HOME/duty/conf/fleet.conf'*) cat >"$SS_STATE/conf.$name"; exit 0 ;; esac
@@ -270,11 +282,16 @@ cat >"$SHIM/gh" <<'EOF'
 case "$*" in "auth status"*) exit 0 ;; "issue list"*|"pr list"*|"api graphql"*) exit 0 ;; *) exit 1 ;; esac
 EOF
 chmod +x "$SHIM/gh"
-cat >"$SHIM/systemctl" <<'EOF'
+# flock: the real one; SS_RACE_OFF=FILE: the failures lock's first taker
+# finds the switch gone from FILE (a `service off` landing just before).
+cat >"$SHIM/flock" <<'EOF'
 #!/usr/bin/env bash
-printf 'KillMode=%s\nLoadState=loaded\n' "${SS_KILLMODE:-process}"
+if [ -n "${SS_RACE_OFF:-}" ] && [ "$*" = "-w 30 9" ] && [ ! -e "$SS_STATE/raced" ]; then
+  : >"$SS_STATE/raced"; sed -i '/^SENTINEL_SERVICE_BOX=/d' "$SS_RACE_OFF"
+fi
+exec /usr/bin/flock "$@"
 EOF
-chmod +x "$SHIM/systemctl"
+chmod +x "$SHIM/flock"
 # The instruments (CREW_SENTINEL_PY): `run` finds nothing new; `list` and
 # `evidence` read the findings the suite sets (SS_STATE/evidence.json).
 # SS_EVIDENCE_FAIL: evidence cannot be read.
@@ -288,13 +305,20 @@ case "${1:-}" in
 esac
 EOF
 chmod +x "$SHIM/sentinel-py"
-export CREW_SENTINEL_PY="$SHIM/sentinel-py" CREW_SYSTEMCTL="$SHIM/systemctl" PATH="$SHIM:$PATH"
+export CREW_SENTINEL_PY="$SHIM/sentinel-py" PATH="$SHIM:$PATH"
+export SU_HELPER="$ROOT/shared/test/data/svc-unit/box-systemd.sh" SU_STATE="$STATE" SU_TREE="$ROOT"
 capture() { OUT="$(bash "$CLI" "$@" 2>&1)"; RC=$?; }
 calls() { grep -c "^$1" "$STATE/calls" 2>/dev/null || true; }
 stdin_of() { local n; n="$(grep -n "crew-service-root.sh" "$STATE/exec.log" | grep " stage sentinel host $1\$" | tail -1 | cut -d: -f1)"; [ -n "$n" ] && cat "$STATE/stdin.$n"; }
 reset() { rm -f "$STATE/exec.log" "$STATE"/stdin.* "$STATE/exec.n" "$STATE/wake.argv" "$STATE/calls"; : >"$STATE/calls"; }
-wait_asleep() { local _i pid; pid="$(cat "$SVC/wake.pid" 2>/dev/null)"; [ -n "$pid" ] || return 0
-  for _i in $(seq 1 600); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.05; done; return 1; }
+# A run's end is recorded by the next pass's first step (svc_settle); the
+# suite runs that step alone to read it before the tick that follows.
+wait_asleep() {
+  CREW_ROOT="$ROOT" bash -c '
+    fleets_dir() { printf "%s\n" "$1"; }
+    source "$CREW_ROOT/shared/lib/host/rolesvc.sh"; source "$CREW_ROOT/shared/lib/host/sentsvc.sh"
+    svc_role sentinel && svc_settle sentinel "$1/sentinel/service"' _ "$FLEETS" >/dev/null 2>&1
+}
 finding() { # ID SINCE — one finding with evidence (60 duty-log lines, one long)
   jq -cn --arg id "$1" --arg since "$2" '{id: $id, kind: ($id | split(":")[0]), subject: ($id | split(":")[1]), fleet: "b",
     severity: "critical", what: "\($id) fired", since: $since, last: $since, needs_human: true, evidence: {n: 1},
@@ -333,6 +357,9 @@ printf 'SENTINEL_SERVICE_BOX=crew-host\n' >>"$FLEETS/sentinel/fleet.conf"
 # crew minted crew-host for the service (a record from before identities:
 # trusted once, it takes the box's).
 ( umask 077; mkdir -p "$SVC" ) && echo crew-host >"$SVC/minted"
+# init installed its unit (#1040): the template in the box, and the host's
+# record of it.
+bash -c '. "$1"; su_install crew-host' _ "$SU_HELPER"; echo 9.9.9 >"$SVC/unit.crew-host"
 printf '%s' "$SECRET" | bash "$CLI" --fleet sentinel creds add agent sentlogin claude >/dev/null 2>&1
 bash "$CLI" --fleet sentinel creds assign sent-1 agent:sentlogin >/dev/null 2>&1
 reset
@@ -353,9 +380,18 @@ t "host: staged through the root helper from env -i" 1 \
   "$(grep -c '^exec crew-host -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /opt/crew/shared/bin/crew-service-root.sh stage sentinel host findings.json$' "$STATE/exec.log")"
 t "host: the login goes on stdin" "$SECRET" "$(stdin_of credential)"
 t "host: the login is on no command line" 0 "$(grep -c "$SECRET" "$STATE/exec.log")"
+# The run (#1040): its unit readied with the same default limits every role
+# starts on, and no args of its own; started, never waited for.
+t "host: the unit is readied with the default limits" 1 \
+  "$(grep -c '^exec crew-host -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /opt/crew/shared/bin/crew-service-root.sh unit sentinel host 50% 60% 100 1800$' "$STATE/exec.log")"
+t "host: ...its drop-ins" "MemoryHigh=50%|MemoryMax=60%|CPUWeight=100|TimeoutStartSec=1800|Environment=\"CREW_SVC_WAKE_ARGS=\"" \
+  "$(cat "$STATE/box.crew-host/etc/crew-svc@sentinel.service.d/"{limits,wake}.conf | grep -E '^[A-Z]' | paste -sd'|' -)"
+t "host: the run is started in the box's systemd" 1 \
+  "$(grep -c '^exec crew-host -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin systemctl start --no-block crew-svc@sentinel.service$' "$STATE/exec.log")"
 t "host: the wake is the sentinel's user from env -i, run directly" \
-  "exec crew-host -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 /usr/sbin/runuser -u crew-svc-sentinel-host -- /opt/crew/shared/bin/crew-service-wake.sh sentinel host" \
+  "unit crew-host -- User=crew-svc-sentinel-host /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 /opt/crew/shared/bin/crew-service-wake.sh sentinel host" \
   "$(cat "$STATE/wake.argv")"
+t "host: its end is systemd's, recorded by the next pass" "0 success" "$(cat "$SVC/last-wake.rc") $(cat "$SVC/last-wake.result")"
 t "host: stages the wake's id" 1 "$(jq -r .wake <<<"$STAGED" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9]+$')"
 t "host: ...and keeps that wake's copy by it" "$STAGED" "$(cat "$SVC/staged.d/$(jq -r .wake <<<"$STAGED").json" 2>/dev/null)"
 
@@ -502,6 +538,14 @@ t "host: off clears it" "0 absent" "$RC $([ -e "$SVC/blocked" ] && echo left || 
 reset; capture tick
 t "host: ...and a pass while off never writes it back" "absent 0" \
   "$([ -e "$SVC/blocked" ] && echo left || echo absent) $(grep -c '^  sentinel service:' <<<"$OUT")"
+# ...nor one that read the switch just before `service off` landed (#1037):
+# the record is written under the failures lock, and only while the switch
+# is still set there (the flock shim unsets it as the pass takes the lock).
+cp "$TMP/sent.conf.keep" "$FLEETS/sentinel/fleet.conf"
+reset; rm -f "$STATE/raced"
+SS_RACE_OFF="$FLEETS/sentinel/fleet.conf" capture tick
+t "host: ...nor a pass that raced off" "1 absent 1" \
+  "$(grep -c '^  sentinel service: NOT WOKEN — no engine App' <<<"$OUT") $([ -e "$SVC/blocked" ] && echo left || echo absent) $([ -e "$STATE/raced" ] && echo 1 || echo 0)"
 cp "$TMP/sent.conf.keep" "$FLEETS/sentinel/fleet.conf"
 mv "$TMP/app.json.away" "$CREW_HOST_STATE_DIR/engine/app.json"
 reset
@@ -542,14 +586,17 @@ t "host: an up sentinel box is staged the switch" 1 "$(grep -cx 'SENTINEL_SERVIC
 t "host: ...drained and stopped" "drain sent-1|down sent-1" "$(grep -E '^(drain|down) sent-1' "$STATE/calls" | paste -sd'|' -)"
 t "host: ...never woken" 0 "$(calls 'wake sent-1')"
 t "host: the mechanic box is not touched" 0 "$(grep -c 'mech-1' "$STATE/calls")"
-# KillMode wrong: not woken, and the sentinel box answers (its staging says so).
+# Set up before #1040 (no unit on the host's record): not woken, nothing run
+# in its box, and the sentinel box answers (its staging says so).
 F6="$(finding silent:b-yy 2026-12-11T15:00:00Z)"; findings "$F6"
 echo running >"$STATE/sent-1.state"; rm -f "$STATE/conf.sent-1"
+mv "$SVC/unit.crew-host" "$TMP/sentinel-unit.keep"
 reset
-SS_KILLMODE=control-group capture tick
-t "host: killmode, not woken" 1 "$(grep -c '^  sentinel service: NOT WOKEN — crew-tick.service is KillMode=control-group.*; the sentinel box answers meanwhile$' <<<"$OUT")"
-t "host: killmode, the sentinel box answers" 1 "$(grep -c '^  the sentinel service in crew-host cannot be woken (.*) — the sentinel box answers meanwhile$' <<<"$OUT")"
-t "host: killmode, its staging unsets the switch" "" "$(sed -n 's/^SENTINEL_SERVICE_BOX=//p' "$STATE/conf.sent-1" 2>/dev/null | tail -1)"
+capture tick
+t "host: no unit, not woken" "1 0" "$(grep -c '^  sentinel service: NOT WOKEN — the sentinel service in crew-host has no systemd unit yet (it was set up before #1040) — re-run: crew sentinel init --service; the sentinel box answers meanwhile$' <<<"$OUT") $(grep -c ' systemctl ' "$STATE/exec.log" 2>/dev/null || echo 0)"
+t "host: no unit, the sentinel box answers" 1 "$(grep -c '^  the sentinel service in crew-host cannot be woken (.*) — the sentinel box answers meanwhile$' <<<"$OUT")"
+t "host: no unit, its staging unsets the switch" "" "$(sed -n 's/^SENTINEL_SERVICE_BOX=//p' "$STATE/conf.sent-1" 2>/dev/null | tail -1)"
+mv "$TMP/sentinel-unit.keep" "$SVC/unit.crew-host"
 echo stopped >"$STATE/sent-1.state"
 
 # Status, retry, off, retire.
