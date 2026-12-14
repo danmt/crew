@@ -458,6 +458,28 @@ btc="$(git -C "$BOX" commit-tree "$bt" -p "$b2" -m trees)"
 bundle "$btc"
 t recv-budget-trees-counted "refused unscanned" "$(CREW_PUSH_GATE_BYTES=1048576 recv bigbase "$btc" | cut -d: -f1)"
 git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD bigbase
+# ...nor anything the host's copy holds: a fork far behind its upstream,
+# and a push on top of the upstream's big history.
+G2="$TMP/github2"
+git init -q --bare -b main "$G2/acme/app.git"
+git -C "$TMP/seed" push -q "$G2/acme/app.git" main
+git clone -q --bare "$G2/acme/app.git" "$G2/bot-one/app.git"
+git clone -q "$G2/acme/app.git" "$TMP/up2"
+head -c 2000000 /dev/urandom >"$TMP/up2/up.bin"
+git -C "$TMP/up2" add up.bin && git -C "$TMP/up2" commit -qm up && git -C "$TMP/up2" push -q origin main
+M2="$TMP/state2/mirrors/f1/acme/app.git"
+git clone -q --mirror "$G2/acme/app.git" "$M2"
+printf 'tiny\n' >"$TMP/up2/t.txt"
+git -C "$TMP/up2" add t.txt && git -C "$TMP/up2" commit -qm tiny
+u2="$(git -C "$TMP/up2" rev-parse HEAD)"
+git -C "$TMP/up2" update-ref "refs/crew-push/$NONCE" "$u2"
+git -C "$TMP/up2" bundle create -q "$TMP/up2.bundle" "refs/crew-push/$NONCE" ^origin/main 2>/dev/null
+w="$(mktemp -d "$TMP/work.XXXXXX")"; cp "$TMP/up2.bundle" "$w/in.bundle"
+out="$(PATH="$TMP/ghbin:$PATH" CREW_PUSH_GITHUB="$G2" CREW_PUSH_TOKEN=tok GH_TOKEN=tok READY_PUSH_RECHECK_SECONDS=0 \
+  CREW_PUSH_GATE_BYTES=1048576 bash "$RECV" "$M2" "$w" "$w/in.bundle" b1 m-up acme/app bot-one/app main up-tiny "$u2" - 0 \
+  "$(stat -c %s "$w/in.bundle")" 2>/dev/null | tail -1)"
+rm -rf "$w"
+t recv-budget-copy-history-not-counted "pushed $u2" "$out"
 # The scanner's every exit but 0 refuses: 2 (malformed), anything else
 # (killed, timed out) as size.
 bundle "$c8"
