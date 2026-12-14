@@ -321,8 +321,9 @@ t recv-other-fork-branch-never-fetched no "$(git -C "$w/r.git" cat-file -e "$ob"
 t recv-fork-tips-listed yes "$(grep -q 'refs/heads/other-big' "$w/fork.tips" && echo yes || echo no)"
 rm -rf "$w"
 # A prerequisite the copy lacks, inside another branch of the fork (not its
-# tip): fetched by id, and counted as the fork's, so what the fork already
-# published is not scanned again.
+# tip): fetched by id, and READ by the gate, as GitHub would serve that id
+# from anywhere in the fork network (round 3, M1). A clean one pushes; one
+# that holds a secret is refused, though the fork has it already.
 git -C "$BOX" checkout -qb pub "$c1"
 p1="$(commit pub.txt "token=ghp_$(printf 'Pq7%.0s' {1..12})")"
 commit pub2.txt later >/dev/null
@@ -330,8 +331,68 @@ git -C "$BOX" push -q "$GH/bot-one/app.git" pub
 git -C "$BOX" checkout -qb on-pub "$p1"
 n1="$(commit n.txt clean)"
 bundle "$n1" "^$p1"
-t recv-prereq-inside-fork-branch "pushed $n1" "$(recv on-pub "$n1")"
-git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD pub on-pub
+t recv-prereq-inside-fork-branch-read "refused secrets" "$(recv on-pub "$n1" | cut -d: -f1)"
+git -C "$BOX" checkout -qb clean-pub "$c1"
+q1="$(commit q.txt clean)"
+commit q2.txt later >/dev/null
+git -C "$BOX" push -q "$GH/bot-one/app.git" clean-pub
+git -C "$BOX" checkout -qb on-clean "$q1"
+n2="$(commit n.txt clean)"
+bundle "$n2" "^$q1"
+t recv-prereq-inside-fork-branch-clean "pushed $n2" "$(recv on-clean "$n2")"
+# A prerequisite that IS a tip the fork listed is the fork's: not read again.
+git -C "$BOX" checkout -qb on-tip "$(git --git-dir="$GH/bot-one/app.git" rev-parse pub)"
+n3="$(commit n.txt on-tip)"
+bundle "$n3" "^$(git --git-dir="$GH/bot-one/app.git" rev-parse pub)"
+t recv-prereq-fork-tip-trusted "pushed $n3" "$(recv on-tip "$n3")"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD pub on-pub clean-pub on-clean on-tip
+# M1: a commit only in the fork NETWORK (another fork; one a force-push left
+# dangling), named as a prerequisite or as a head with nothing sent, is read.
+git init -q --bare "$GH/other/app.git"
+git -C "$BOX" checkout -qb net "$c1"
+ns="$(commit config.txt "AWS_KEY=AKIA$(printf 'ABCD%.0s' {1..4})")"
+git -C "$BOX" push -q "$GH/other/app.git" net
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD net
+echo "$GH/other/app.git/objects" >"$GH/bot-one/app.git/objects/info/alternates"
+git -C "$BOX" fetch -q "$GH/other/app.git" net
+git -C "$BOX" checkout -qb net-on "$ns"
+nn="$(commit mine.txt mine)"
+bundle "$nn" "^$ns"
+t recv-network-prereq-read "refused secrets" "$(recv net-pre "$nn" | cut -d: -f1)"
+rm -f "$TMP/in.bundle"
+t recv-network-head-read "refused secrets" "$(recv net-head "$ns" | cut -d: -f1)"
+t recv-network-not-on-fork "none none" "$(fork_sha net-pre) $(fork_sha net-head)"
+rm -f "$GH/bot-one/app.git/objects/info/alternates"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD net-on
+# M2: what the host fetches from the fork is capped, the prerequisites' and
+# the branch's alike.
+git -C "$BOX" checkout -qb fat "$c1"
+head -c 3000000 /dev/urandom >"$BOX/fat.bin"
+fat="$(commit fat.txt fat)"
+git -C "$BOX" push -q "$GH/bot-one/app.git" fat
+git -C "$BOX" rm -q fat.bin
+thin="$(commit fat.txt thin)"
+bundle "$thin" "^$fat"
+out="$(CREW_PUSH_MAX_FETCH=1048576 recv thin "$thin")"
+t recv-need-fetch-capped "refused size" "$(cut -d: -f1 <<<"$out")"
+t recv-need-fetch-capped-said yes "$(grep -q 'more than 1 MiB on the host' <<<"$out" && echo yes || echo "no: $out")"
+t recv-branch-fetch-capped "refused size" "$(CREW_PUSH_MAX_FETCH=1048576 recv fat "$thin" | cut -d: -f1)"
+t recv-fetch-within-cap "pushed $thin" "$(recv thin "$thin")"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD fat
+# At most 64 prerequisites are fetched by id; past that, `needs commits`
+# (crew-push.sh's cue to send again against the copy alone).
+mt="$(git -C "$BOX" rev-parse "$c1^{tree}")"
+ps=()
+for i in $(seq 1 65); do ps+=("$(git -C "$BOX" commit-tree "$mt" -p "$c1" -m "p$i")"); done
+pargs=(); for x in "${ps[@]}"; do pargs+=(-p "$x"); done
+pm="$(git -C "$BOX" commit-tree "$mt" "${pargs[@]}" -m all)"
+git -C "$BOX" push -q "$GH/bot-one/app.git" "$pm:refs/heads/many"
+ph="$(git -C "$BOX" commit-tree "$mt" "${pargs[@]}" -m mine)"
+bundle "$ph" "${ps[@]/#/^}"
+out="$(recv many-on "$ph")"
+t recv-need-cap-refused "refused bundle" "$(cut -d: -f1 <<<"$out")"
+t recv-need-cap-says-resend yes "$([[ "$out" == *"needs commits"*"past the 64"* ]] && echo yes || echo "no: $out")"
+t recv-need-cap-not-on-fork none "$(fork_sha many-on)"
 # M-B: the gate's byte budget. One commit naming one 1 MiB blob 300 times
 # would have the gate read 300 MiB: refused as unscanned, at once.
 git -C "$BOX" checkout -qb fan
@@ -346,6 +407,57 @@ t recv-gate-budget-said yes "$(grep -q 'would read more than 100 MiB' <<<"$out" 
 t recv-gate-budget-quick yes "$([ "$SECONDS" -lt 60 ] && echo yes || echo "no: ${SECONDS}s")"
 t recv-gate-budget-within "pushed $fc" "$(CREW_PUSH_GATE_BYTES=1073741824 recv fan "$fc")"
 git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD fan
+# The budget counts what the gate reads: both sides of a change (a big file
+# taken out), and nothing the fork already holds (round 3).
+git -C "$BOX" checkout -qb bigbase "$c1"
+head -c 2000000 /dev/urandom >"$BOX/base.bin"
+commit base.txt big >/dev/null
+git -C "$BOX" push -q "$GH/bot-one/app.git" bigbase
+git -C "$BOX" fetch -q fork bigbase:refs/remotes/fork/bigbase
+b1="$(commit base.txt small)"
+bundle "$b1"
+t recv-budget-fork-history-not-counted "pushed $b1" "$(CREW_PUSH_GATE_BYTES=1048576 recv bigbase "$b1")"
+git -C "$BOX" fetch -q fork bigbase:refs/remotes/fork/bigbase
+git -C "$BOX" rm -q base.bin
+b2="$(commit base.txt gone)"
+bundle "$b2"
+t recv-budget-old-side-counted "refused unscanned" "$(CREW_PUSH_GATE_BYTES=1048576 recv bigbase "$b2" | cut -d: -f1)"
+# Fail-closed: an object it cannot size, a step of it that fails.
+REALGIT="$(command -v git)"
+mkdir -p "$TMP/gitwrap"
+cat >"$TMP/gitwrap/git" <<WRAP
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = '--batch-check=%(objectsize)' ]; then
+    cat >/dev/null
+    case "\$(cat "$TMP/gitwrap/mode")" in
+      unsized) echo "x missing" ;;
+      fail) echo 5; exit 1 ;;
+    esac
+    exit 0
+  fi
+done
+exec "$REALGIT" "\$@"
+WRAP
+chmod +x "$TMP/gitwrap/git"
+bundle "$b2"
+echo unsized >"$TMP/gitwrap/mode"
+t recv-budget-unsized-refused "refused unscanned" "$(PATH="$TMP/gitwrap:$PATH" recv bigbase "$b2" | cut -d: -f1)"
+echo fail >"$TMP/gitwrap/mode"
+t recv-budget-step-failed-refused "refused unscanned" "$(PATH="$TMP/gitwrap:$PATH" recv bigbase "$b2" | cut -d: -f1)"
+t recv-budget-within "pushed $b2" "$(recv bigbase "$b2")"
+# A commit's message and its trees are read too: counted.
+head -c 2000000 /dev/zero | tr '\0' 'm' >"$TMP/msg"
+bm="$(git -C "$BOX" commit-tree "$(git -C "$BOX" rev-parse "$b2^{tree}")" -p "$b2" -F "$TMP/msg")"
+bundle "$bm"
+t recv-budget-message-counted "refused unscanned" "$(CREW_PUSH_GATE_BYTES=1048576 recv bigbase "$bm" | cut -d: -f1)"
+eb="$(git -C "$BOX" hash-object -w --stdin </dev/null)"
+bt="$(for i in $(seq 1 40000); do printf '100644 blob %s\tsub/e%06d\n' "$eb" "$i"; done | sed 's#sub/##' | git -C "$BOX" mktree)"
+bt="$(printf '040000 tree %s\tsub\n' "$bt" | git -C "$BOX" mktree)"
+btc="$(git -C "$BOX" commit-tree "$bt" -p "$b2" -m trees)"
+bundle "$btc"
+t recv-budget-trees-counted "refused unscanned" "$(CREW_PUSH_GATE_BYTES=1048576 recv bigbase "$btc" | cut -d: -f1)"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD bigbase
 # The scanner's every exit but 0 refuses: 2 (malformed), anything else
 # (killed, timed out) as size.
 bundle "$c8"
@@ -398,6 +510,23 @@ sleep 6
 t recv-slow-push-fork-untouched none "$(fork_sha slow)"
 rm -f "$GH/bot-one/app.git/hooks/pre-receive"
 git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD slow
+# The push step: GitHub refusing the branch is `push` (nothing landed); the
+# step's own deadline is `unknown`, never "nothing was pushed" (round 3).
+git -C "$BOX" checkout -qb hooked
+h1="$(commit h.txt hooked)"
+bundle "$h1"
+printf '#!/bin/sh\nexit 1\n' >"$GH/bot-one/app.git/hooks/pre-receive"
+chmod +x "$GH/bot-one/app.git/hooks/pre-receive"
+out="$(recv hooked "$h1")"
+t recv-push-rejected "refused push" "$(cut -d: -f1 <<<"$out")"
+t recv-push-rejected-names-it yes "$(grep -q 'pre-receive hook declined' <<<"$out" && echo yes || echo "no: $out")"
+printf '#!/bin/sh\nsleep 14\nexit 1\n' >"$GH/bot-one/app.git/hooks/pre-receive"
+out="$(CREW_PUSH_STEP_S=6 recv hooked "$h1")"
+t recv-push-step-deadline-unknown "refused unknown" "$(cut -d: -f1 <<<"$out")"
+t recv-push-step-deadline-says-check yes "$(grep -q 'Check the fork' <<<"$out" && echo yes || echo "no: $out")"
+sleep 10
+rm -f "$GH/bot-one/app.git/hooks/pre-receive"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD hooked
 
 # The host's copy is never written.
 t recv-copy-untouched "$before" "$(mirror_state)"

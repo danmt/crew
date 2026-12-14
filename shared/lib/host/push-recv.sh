@@ -32,7 +32,9 @@
 #   2. the fork's branch tips listed (ls-remote), and BRANCH alone fetched
 #      into refs/crew-push/fork/BRANCH, as the member: never every branch of
 #      the fork (round 2, M-C); a prerequisite the copy lacks is fetched
-#      from the fork by its id (at most 64), nothing more;
+#      from the fork by its id (at most 64), nothing more. Both fetches
+#      together write at most CREW_PUSH_MAX_FETCH bytes (512 MiB: `ulimit
+#      -f` on the one pack each writes; past it, `refused size`);
 #   3. the bundle's header read — v2 or v3, sha1, no filter, exactly one
 #      head `<HEAD> refs/crew-push/<hex>` — then, before git reads the pack,
 #      every object's size as git would expand it (bundle-scan.py: one object
@@ -46,14 +48,20 @@
 #   5. the secrets gate, #1006's _wt_push_gate_hits, on everything the fork
 #      and the upstream (this copy, through url.insteadOf) do not hold: the
 #      fork as a local view of the tips step 2 listed that this scratch
-#      holds (nothing fetched for it), and first a budget of the bytes the
-#      gate would read, file by file and commit by commit
-#      (CREW_PUSH_GATE_BYTES, 1 GiB; past it, `refused unscanned`);
+#      holds. A commit fetched by id is never in that view on its own:
+#      GitHub serves an id from the whole fork network (another fork, a
+#      commit a force-push left dangling), so its being there is the box's
+#      word, and the gate reads it (round 3, M1). First, a budget of the
+#      bytes the gate would read: each commit, and both sides of every file
+#      and directory it changes, as git diffs them (CREW_PUSH_GATE_BYTES,
+#      1 GiB; past it, or a step of it failing, `refused unscanned`);
 #   6. the ready-PR rule, #981's ready-push-check.sh, reading GitHub as the
 #      member;
 #   7. the push, with a lease on the fork's branch as step 2 read it; WORK/
 #      pushing is written first, so a run killed from here on is "unknown,
-#      check the fork" to the floor, never "nothing was pushed".
+#      check the fork" to the floor, never "nothing was pushed"; a push
+#      that fails without GitHub refusing its branch (its step's deadline,
+#      a dropped connection) is `refused unknown` too.
 #
 # Its last line on stdout is the verdict: `pushed <HEAD>` or
 # `refused <gate>: <reason>` (exit 0 either way); a reason never carries a
@@ -74,6 +82,7 @@ MAX_EXPANDED="$(cap CREW_PUSH_MAX_EXPANDED 536870912)"
 MAX_OBJECTS="$(cap CREW_PUSH_MAX_OBJECTS 1000000)"
 MEM_MB="$(cap CREW_PUSH_MEM_MB 2048)"
 GATE_BYTES="$(cap CREW_PUSH_GATE_BYTES 1073741824)"
+FETCH_BYTES="$(cap CREW_PUSH_MAX_FETCH 536870912)"
 SCAN="$LIB/host/bundle-scan.py"
 # A suite's stand-in scanner (the host's environment only; never the box's).
 [ -z "${CREW_PUSH_SCAN:-}" ] || SCAN="$CREW_PUSH_SCAN"
@@ -157,27 +166,47 @@ fi
 # 2. What the fork holds, read as the member: its tips, and BRANCH's objects alone.
 step git -C "$R" ls-remote --heads "$FORK_URL" >"$WORK/fork.tips" \
   || refuse fork "the host could not read $FORK as its owner"
+# fetch WHAT REFSPEC… — a fetch from the fork into the scratch, under the
+# step's deadline and memory cap, its one pack (fetch.unpackLimit=1: never
+# loose objects) at most what is left of FETCH_BYTES (`ulimit -f`; round 3,
+# M2). Past it, `refused size`; any other failure is the caller's to judge.
+fetched=0
+fetch() {
+  local what="$1" left kib b0 b1 rc; shift
+  left=$((FETCH_BYTES - fetched))
+  [ "$left" -gt 0 ] || refuse size "fetching $what from $FORK would write more than $((FETCH_BYTES >> 20)) MiB on the host, the most a push may fetch"
+  kib=$(( (left + 1023) / 1024 ))
+  b0="$(du -sb "$R/objects" 2>/dev/null | cut -f1)"
+  ( memcap || exit 125
+    ulimit -f "$kib" 2>/dev/null || [ "$(ulimit -f)" != unlimited ] || exit 125
+    exec timeout -k 5 "$STEP_S" git -C "$R" -c fetch.unpackLimit=1 fetch -q --no-tags --no-write-fetch-head "$FORK_URL" "$@"
+  ) </dev/null >/dev/null
+  rc=$?
+  b1="$(du -sb "$R/objects" 2>/dev/null | cut -f1)"
+  [[ "$b0" =~ ^[0-9]+$ && "$b1" =~ ^[0-9]+$ ]] || refuse host "the host could not measure its scratch"
+  fetched=$((fetched + b1 - b0))
+  if [ "$rc" -ne 0 ] && [ -n "$(find "$R/objects/pack" -maxdepth 1 -name 'tmp_pack_*' -size "+$((kib - 1))k" 2>/dev/null)" ]; then
+    refuse size "fetching $what from $FORK would write more than $((FETCH_BYTES >> 20)) MiB on the host, the most a push may fetch"
+  fi
+  find "$R/objects/pack" -maxdepth 1 -name 'tmp_pack_*' -delete 2>/dev/null
+  return "$rc"
+}
 if awk -v r="refs/heads/$BRANCH" '$2 == r { f = 1 } END { exit !f }' "$WORK/fork.tips"; then
-  step git -C "$R" fetch -q --no-tags --no-write-fetch-head "$FORK_URL" "+refs/heads/$BRANCH:refs/crew-push/fork/$BRANCH" >/dev/null \
+  fetch "its $BRANCH" "+refs/heads/$BRANCH:refs/crew-push/fork/$BRANCH" \
     || refuse fork "the host could not read $FORK's $BRANCH as its owner"
 fi
 
 # 3. The bundle: its header, every prerequisite, every object.
 # Commits the push names that the copy lacks are fetched from the fork by
-# id, those alone (never all its branches), and the gate counts them as the
-# fork's (fork.need).
+# id, those alone (never all its branches). They are only what the bundle
+# builds on: the gate still reads them, whoever served them (step 5).
 need() { # SHA… — fetch from the fork the commits named that the scratch lacks
   local s want=()
   for s in "$@"; do git -C "$R" cat-file -e "$s^{commit}" 2>/dev/null || want+=("$s"); done
   [ "${#want[@]}" -gt 0 ] || return 0
-  [ "${#want[@]}" -le 64 ] || refuse bundle "the bundle needs ${#want[@]} commits the host's copy lacks (push again; crew-push resends against the copy alone)"
-  step git -C "$R" fetch -q --no-tags --no-write-fetch-head "$FORK_URL" "${want[@]}" >/dev/null 2>&1 || return 0
-  for s in "${want[@]}"; do
-    git -C "$R" cat-file -e "$s^{commit}" 2>/dev/null && printf '%s\n' "$s" >>"$WORK/fork.need"
-  done
-  return 0
+  [ "${#want[@]}" -le 64 ] || refuse bundle "the bundle needs commits the host's copy lacks, ${#want[@]} of them, past the 64 the host fetches from $FORK (push again; crew-push resends against the copy alone)"
+  fetch "the commits the push builds on" "${want[@]}" || return 0
 }
-: >"$WORK/fork.need"
 if [ "$SIZE" -eq 0 ]; then
   need "$HEAD"
   [ "$(git -C "$R" cat-file -t "$HEAD" 2>/dev/null)" = commit ] \
@@ -231,29 +260,36 @@ fi
 
 # 5. The secrets gate, on what the fork and the upstream do not hold. The
 # fork, as the gate reads it: a local view (this scratch's objects) of the
-# tips step 2 listed that the scratch holds.
+# tips step 2 listed that the scratch holds. A commit need() fetched counts
+# only when it IS one of those tips (ls-remote read it from the fork itself);
+# one inside the fork's history, or anywhere else in its network, is read.
 V="$WORK/fork-view.git"
 if ! git init -q --bare "$V" || ! printf '%s\n' "$R/objects" >"$V/objects/info/alternates"; then
   refuse host "the host could not set up its view of $FORK"
 fi
-{ awk '$1 ~ /^[0-9a-f]{40}$/ && $2 ~ /^refs\/heads\// { print $1 }' "$WORK/fork.tips" | head -n 20000; cat "$WORK/fork.need"; } | sort -u \
+awk '$1 ~ /^[0-9a-f]{40}$/ && $2 ~ /^refs\/heads\// { print $1 }' "$WORK/fork.tips" | head -n 20000 | sort -u \
   | git -C "$R" cat-file --batch-check='%(objectname) %(objecttype)' \
   | awk '$2 == "commit" { printf "create refs/heads/t%d %s\n", NR, $1 }' | git -C "$V" update-ref --stdin \
   || refuse host "the host could not set up its view of $FORK"
-# The budget: every file of every commit the gate would read, as git diffs
-# them (both sides of a change), counted before it reads one.
+# The budget: every commit the gate would read (its message too), and both
+# sides of every file and directory each one changes, as git diffs them,
+# counted before it reads one. Fail-closed: a step of it that fails, or an
+# object it cannot size, is `refused unscanned` (round 3).
 { printf '%s\n' "$Q"; git -C "$V" for-each-ref --format='^%(objectname)' refs/heads/; } >"$WORK/gate.revs"
 # shellcheck disable=SC2016 # the program's own arguments, expanded by its bash
-read_bytes="$(step bash -c 'git -C "$1" log --stdin --no-renames --diff-merges=first-parent --format= --raw --no-abbrev \
+read_bytes="$(step bash -c 'set -o pipefail
+  git -C "$1" log --stdin --no-renames --diff-merges=first-parent --format=%H --raw -t --no-abbrev \
     --not --exclude="refs/crew-push/q/*" --all <"$2" \
-  | awk "/^:/ { if (\$3 !~ /^0+\$/) print \$3; if (\$4 !~ /^0+\$/) print \$4 }" \
+  | awk "length(\$0) == 40 && \$0 ~ /^[0-9a-f]+\$/ { print; next } /^:/ { if (\$3 !~ /^0+\$/) print \$3; if (\$4 !~ /^0+\$/) print \$4 }" \
   | git -C "$1" cat-file --batch-check="%(objectsize)" \
-  | awk -v cap="$3" "{ s += \$1; if (s > cap + 0) exit } END { print s + 0 }"' _ "$R" "$WORK/gate.revs" "$GATE_BYTES")" \
-  || refuse unscanned "the host could not count what its secrets gate would read"
-[[ "$read_bytes" =~ ^[0-9]+$ ]] || refuse unscanned "the host could not count what its secrets gate would read"
-if [ "$read_bytes" -gt "$GATE_BYTES" ]; then
-  refuse unscanned "the secrets gate would read more than $((GATE_BYTES >> 20)) MiB of file content for this push (each file of each commit, as git diffs it): push fewer or smaller changes at once"
+  | awk -v cap="$3" "\$1 !~ /^[0-9]+\$/ { bad = 1; exit } { s += \$1; if (s > cap + 0) exit } END { if (bad) print \"unsized\"; else print s + 0 }"' _ "$R" "$WORK/gate.revs" "$GATE_BYTES")"
+budget_rc=$?
+# Past the budget first: stopping there ends the steps before it with SIGPIPE.
+if [[ "$read_bytes" =~ ^[0-9]+$ ]] && [ "$read_bytes" -gt "$GATE_BYTES" ]; then
+  refuse unscanned "the secrets gate would read more than $((GATE_BYTES >> 20)) MiB for this push (each commit, and each file it changes, as git diffs it): push fewer or smaller changes at once"
 fi
+[ "$budget_rc" -eq 0 ] || refuse unscanned "the host could not count what its secrets gate would read"
+[[ "$read_bytes" =~ ^[0-9]+$ ]] || refuse unscanned "the host could not count what its secrets gate would read"
 hits="$(
   memcap || exit 2
   export DUTY_DIR="$WORK/duty"
@@ -290,6 +326,14 @@ err="$(READY_PUSH_REPO="$UPSTREAM" bash "$BIN/ready-push-check.sh" fork "https:/
 : >"$WORK/pushing" || refuse host "the host could not mark its push"
 # shellcheck disable=SC2031 # the gate's subshell above sets nothing of ours
 out="$(step git -C "$R" push --porcelain --no-verify "--force-with-lease=refs/heads/$BRANCH:$old" \
-  "$FORK_URL" "$Q:refs/heads/$BRANCH")" \
-  || refuse push "GitHub refused the push to $FORK's $BRANCH: $(grep -m1 '^!' <<<"$out" | cut -c1-300)"
+  "$FORK_URL" "$Q:refs/heads/$BRANCH")"
+push_rc=$?
+if [ "$push_rc" -ne 0 ]; then
+  # GitHub's own refusal of the branch (porcelain `!`): nothing landed.
+  # Anything else (the step's deadline, a dropped connection, no status
+  # line at all) may have landed: unknown, never "nothing was pushed".
+  rejected="$(awk -F'\t' -v r="$Q:refs/heads/$BRANCH" '$1 == "!" && $2 == r { print; exit }' <<<"$out" | cut -c1-300)"
+  [ -n "$rejected" ] || refuse unknown "the host's push to GitHub did not finish (rc $push_rc): whether it landed is unknown. Check the fork (git fetch fork; git log fork/$BRANCH) before pushing again"
+  refuse push "GitHub refused the push to $FORK's $BRANCH: $rejected"
+fi
 printf 'pushed %s\n' "$HEAD"
