@@ -192,7 +192,10 @@ def detect(fleets, state_dir, policy, now=None, was=None):
                     if refused and prev and acks.get(fid) == prev.get("since"):
                         # Dismissed: what it showed is acknowledged, and it
                         # clears now; a refusal after that opens it afresh.
-                        push_acked[box] = min(max(prev.get("evidence", {}).get("newest", ""), acked), soon)
+                        # Never past now: a box's line stamped ahead would
+                        # hide the host's refusals until then (round 3); it
+                        # opens the finding again instead, until its time.
+                        push_acked[box] = min(max(prev.get("evidence", {}).get("newest", ""), acked), _iso(now))
                         push_acked_changed = True
                         refused = []
                     if refused:

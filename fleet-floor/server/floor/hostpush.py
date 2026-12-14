@@ -59,6 +59,9 @@ WHAT THE ENGINE DOES, nothing taken on the box's word:
 Turns: WORKERS run pushes, one per box at once; the last RESERVE of them only
 for a box that has not used the pool for HEAVY_S lately, so two boxes that
 keep their pushes slow never hold every worker and a third box's push runs.
+A push the reserved worker's cap (RESERVE_RUN_S) cuts off before its push to
+GitHub began is no fault of its box: it is queued again, for a regular
+worker only, with no penalty (round 3, M3).
 
 The bus keeps no payload for this type: the event log says a member pushed.
 Disabled with the switch: a fleet without HOST_MIRROR=1 refuses every push.
@@ -97,22 +100,34 @@ MAX_EXPANDED = _env_int("CREW_PUSH_MAX_EXPANDED", MAX_BUNDLE)
 MEM_MB = _env_int("CREW_PUSH_MEM_MB", 2048)
 EMIT_TIMEOUT_S = _env_int("CREW_PUSH_EMIT_S", 120)
 EMIT_GRACE_S = 5
+# A hand-over that fails after holding the worker this long is the box's
+# `time`, penalised like a trickle cut off (round 3, M3).
+EMIT_HELD_S = 30
 EMIT_MIN_RATE = _env_int("CREW_PUSH_EMIT_MIN_RATE", 1024 * 1024)
 RUN_BASE_S = 120
 RUN_TIMEOUT_S = _env_int("CREW_PUSH_RUN_S", 600)
 QUEUE_MAX_S = _env_int("CREW_PUSH_QUEUE_S", 300)
+# A push the reserved worker cut off waits again, for a regular worker, at
+# most this much longer than QUEUE_MAX_S, from the bus's accepting it.
+REQUEUE_S = 220
 # The longest the host takes over an ask, from the bus's accepting it to its
 # reply: the box's crew-push.sh waits longer (CREW_PUSH_WAIT_S, 1500).
 # The gh calls before the bundle (the login, the fork: at most three, each
 # under ghread's own deadline) count too (round 2, L-D).
 GH_CALLS_S = 3 * int(ghread.RUN_TIMEOUT_S)
-HOST_DEADLINE_S = QUEUE_MAX_S + GH_CALLS_S + EMIT_TIMEOUT_S + RUN_TIMEOUT_S + 60
+HOST_DEADLINE_S = QUEUE_MAX_S + REQUEUE_S + GH_CALLS_S + EMIT_TIMEOUT_S + RUN_TIMEOUT_S + 60
 # What the box's crew-push.sh waits by default (its CREW_PUSH_WAIT_S): the
 # host warns when its own settings take it past this.
 BOX_WAIT_S = 1500
-# Free disk the host keeps before it takes a bundle: the bundle, the
-# scratch's fetch of it, and room to spare.
-MIN_FREE = _env_int("CREW_PUSH_MIN_FREE", 3 * MAX_BUNDLE)
+# What push-recv.sh may fetch from the fork (its branch, the commits the
+# bundle builds on), at most, on the host's disk (round 3, M2).
+MAX_FETCH = _env_int("CREW_PUSH_MAX_FETCH", MAX_BUNDLE)
+# What one push may write: the bundle, the scratch's fetch of it, and the
+# fetch from the fork. Each push under way holds that much of the disk
+# (reserved, not only checked: round 3); a push is taken only while the free
+# disk, less every reservation, still leaves MIN_FREE once it holds its own.
+PUSH_DISK = 2 * MAX_BUNDLE + MAX_FETCH
+MIN_FREE = _env_int("CREW_PUSH_MIN_FREE", MAX_BUNDLE)
 MAX_OUT = 64 * 1024
 MAX_ERR = 16 * 1024
 WORKERS = 3
@@ -122,7 +137,8 @@ HEAVY_S = 60.0
 # and the checks): an honest box waiting for that worker waits at most that
 # long behind any one box. A push that ends in a cap (time, size, the gate's
 # budget, unknown), or that ran past LONG_S, makes its box heavy for
-# PENALTY_S with no decay (round 2, M-B).
+# PENALTY_S with no decay (round 2, M-B) — but never the reserve's own cap:
+# that push is queued again for a regular worker (round 3, M3; settle()).
 RESERVE_RUN_S = 150
 LONG_S = 240
 PENALTY_S = 900
@@ -145,11 +161,37 @@ Refused = ghread.Refused
 
 
 class Gated(Refused):
-    """A refusal with a gate of its own (time, size, host) for the reply."""
+    """A refusal with a gate of its own (time, size, host) for the reply;
+    LATE: a deadline, not the box's pace, stopped it."""
 
-    def __init__(self, gate, why):
+    def __init__(self, gate, why, late=False):
         Refused.__init__(self, why)
         self.gate = gate
+        self.late = late
+
+
+_disk_lock = threading.Lock()
+_disk_held = {}                      # scratch -> bytes it holds of the disk
+
+
+def hold_disk(parent, key, need=None, free=None):
+    """Hold NEED bytes (PUSH_DISK) of PARENT's disk for KEY, or Gated host:
+    the free disk, less every push's hold, must leave MIN_FREE."""
+    need = PUSH_DISK if need is None else need
+    with _disk_lock:
+        free = shutil.disk_usage(parent).free if free is None else free
+        held = sum(_disk_held.values())
+        if free - held - need < MIN_FREE:
+            bus._log("push refused: %d MiB free under %s, %d MiB held by pushes under way, under the %d MiB"
+                     " a push needs and the %d MiB the host keeps" % (
+                         free >> 20, parent, held >> 20, need >> 20, MIN_FREE >> 20))
+            raise Gated("host", "the host is short of disk for a push just now; push again later")
+        _disk_held[key] = need
+
+
+def free_disk(key):
+    with _disk_lock:
+        _disk_held.pop(key, None)
 
 
 def branch_ok(b):
@@ -417,7 +459,7 @@ def take_bundle(box, nonce, dest, command=None, cap=None, timeout=None, min_rate
                 now = time.time()
                 left = end - now
                 if left <= 0:
-                    raise Gated("time", "the box did not hand over its bundle within %ds" % timeout)
+                    raise Gated("time", "the box did not hand over its bundle within %ds" % timeout, late=True)
                 # A box that trickles holds a worker: past the grace, at least
                 # MIN_RATE a second on average, or it is cut off.
                 if now - start > grace and size < (now - start - grace) * min_rate:
@@ -434,10 +476,14 @@ def take_bundle(box, nonce, dest, command=None, cap=None, timeout=None, min_rate
         try:
             rc = p.wait(max(1, end - time.time()))
         except subprocess.TimeoutExpired:
-            raise Gated("time", "the box did not hand over its bundle within %ds" % timeout)
+            raise Gated("time", "the box did not hand over its bundle within %ds" % timeout, late=True)
     finally:
         if p.poll() is None:
             _killpg(p)
+    held = time.time() - start
+    if rc != 0 and held > EMIT_HELD_S:
+        # It held the worker, then handed over nothing: the box's pace.
+        raise Gated("time", "the box held the host's worker %ds, then handed over no bundle (rc %d)" % (held, rc))
     if rc == 3:
         raise Refused("the box has no bundle for this push (posted by hand, or already taken)")
     if rc != 0:
@@ -467,7 +513,7 @@ def recv_env(token, work, config_dir=None):
             "PUSH_GATE_ALLOW_NAMES": ghread._conf_value("PUSH_GATE_ALLOW_NAMES", config_dir),
             "READY_PUSH_RECHECK_SECONDS": os.environ.get("CREW_PUSH_READY_RECHECK_S", "3"),
             "CREW_PUSH_MAX_OBJECT": str(MAX_OBJECT), "CREW_PUSH_MAX_EXPANDED": str(MAX_EXPANDED),
-            "CREW_PUSH_MEM_MB": str(MEM_MB)}
+            "CREW_PUSH_MAX_FETCH": str(MAX_FETCH), "CREW_PUSH_MEM_MB": str(MEM_MB)}
 
 
 # The memory cap over the whole of push-recv.sh, where the host can give one:
@@ -620,11 +666,13 @@ def reply_body(msg_id, outcome, sha="", gate="", reason=""):
 
 
 def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None, mirror_base=None,
-           fleet=None, script=None, keep=None, cap_s=None):
+           fleet=None, script=None, keep=None, cap_s=None, cut=None):
     """("answer", 0, reply-json bytes, b"") whatever the outcome, or
     ("refuse", why) for an ask the host would not take up. Never raises.
     CAP_S: the most the bundle and the checks may take together (a push on
-    the reserved worker)."""
+    the reserved worker). When CAP_S, not the push's own deadlines, stopped
+    it: ("requeue", why) before its push to GitHub began, and after, its
+    `unknown` answer with True appended to the list CUT (no penalty)."""
     work = None
     t_start = time.time()
     try:
@@ -634,9 +682,10 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
             raise Refused("the host will not name a scratch for this box or id")
         req = parse(msg)
         waited = time.time() - (msg.get(ACCEPTED) or time.time())
-        if waited > QUEUE_MAX_S:
+        may = QUEUE_MAX_S + (REQUEUE_S if msg.get(REQUEUED) is True else 0)
+        if waited > may:
             raise Refused("the push waited %ds in the host's queue, past the %ds it may; nothing was pushed: "
-                          "push again" % (waited, QUEUE_MAX_S))
+                          "push again" % (waited, may))
         token, login = ghread.credential_of(box, config_dir, roster)
         login = login_of(token, login, gh)
         upstream = upstream_of(box, req, config_dir)
@@ -647,15 +696,16 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
             raise Refused("%s is the fork's default branch; push a branch of your own" % default)
         parent = os.path.join(mirror_base or state_dir(), "pushes", fid)
         os.makedirs(parent, exist_ok=True)
-        free = shutil.disk_usage(parent).free
-        if free < MIN_FREE:
-            bus._log("%s: push %s refused: %d MiB free under %s, under the %d MiB a push keeps" % (
-                box, msg_id, free >> 20, parent, MIN_FREE >> 20))
-            raise Gated("host", "the host is short of disk for a push just now; push again later")
         work = tempfile.mkdtemp(prefix="push.", dir=parent)
+        hold_disk(parent, work)
         bundle = os.path.join(work, "in.bundle")
         emit_s = EMIT_TIMEOUT_S if cap_s is None else max(5, min(EMIT_TIMEOUT_S, cap_s - (time.time() - t_start)))
-        size = take_bundle(box, req["nonce"], bundle, command, timeout=emit_s)
+        try:
+            size = take_bundle(box, req["nonce"], bundle, command, timeout=emit_s)
+        except Gated as e:
+            if e.late and emit_s < EMIT_TIMEOUT_S:
+                return ("requeue", "the reserved worker's %ds ran out while the box handed over its bundle" % cap_s)
+            raise
         argv = ["bash", script or recv_script(), mirror, work, bundle, box, msg_id, upstream, fork, default,
                 req["branch"], req["head"], req["base"] or "-", "1" if req["force"] else "0", str(size)]
         t0 = time.time()
@@ -663,10 +713,15 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
         prefix = scope_prefix()
         if prefix:
             env.update(scope_env())
-        run_s = run_deadline(size)
+        full_s = run_s = run_deadline(size)
         if cap_s is not None:
             run_s = max(5, min(run_s, int(cap_s - (time.time() - t_start))))
         outcome, what, reason = run_recv(prefix + argv, env, run_s)
+        if run_s < full_s and outcome == "refused" and what in ("time", "unknown"):
+            if what == "time":
+                return ("requeue", "the reserved worker's %ds ran out before the push to GitHub began" % cap_s)
+            if cut is not None:
+                cut.append(True)
         bus._log("%s: push %s %s:%s %s %s (%d bytes, %.1fs)" % (
             box, msg_id, fork, req["branch"], outcome, what, size, time.time() - t0))
         if outcome == "refused" and what == "secrets":
@@ -681,8 +736,10 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
         return ("answer", 0, reply_body(msg_id, "refused", gate="host",
                                         reason="the host could not push: %s" % type(e).__name__).encode(), b"")
     finally:
-        if work and not keep:
-            shutil.rmtree(work, ignore_errors=True)
+        if work:
+            free_disk(work)
+            if not keep:
+                shutil.rmtree(work, ignore_errors=True)
 
 
 def record_refusal(box, reason, store_path=None, now=None):
@@ -751,14 +808,30 @@ def gate_of(result):
 
 
 def run_pooled(box, mid, msg, pushes=None, answer_fn=None, clock=time.time):
-    """One push on the pool: capped at RESERVE_RUN_S on the reserved worker;
-    a push that ended in a cap, or ran past LONG_S, makes its box heavy for
-    PENALTY_S."""
+    """One push on the pool: capped at RESERVE_RUN_S on the reserved worker,
+    then settled."""
     p = pushes or pool()
     cap = RESERVE_RUN_S if p.on_reserve(box) else None
     t0 = clock()
-    res = (answer_fn or answer)(box, mid, msg, cap_s=cap)
-    if should_penalize(gate_of(res), clock() - t0):
+    cut = []
+    res = (answer_fn or answer)(box, mid, msg, cap_s=cap, cut=cut)
+    return settle(p, box, mid, msg, res, clock() - t0, bool(cut))
+
+
+def settle(p, box, mid, msg, res, seconds, cut=False):
+    """What the pool does with a push's result RES: one the reserved
+    worker's cap stopped before its push began (`requeue`) is queued again,
+    for a regular worker only, and answered later (None now); one it
+    stopped after (CUT) is answered with no penalty, never the box's fault
+    (round 3, M3); any other that ended in a cap, or held its worker past
+    LONG_S, makes its box heavy for PENALTY_S."""
+    if res is not None and res[0] == "requeue":
+        again = dict(msg)
+        again[REQUEUED] = True
+        bus._log("%s: push %s requeued for a regular worker: %s" % (box, mid, res[1]))
+        p.requeue(box, mid, again)
+        return None
+    if not cut and should_penalize(gate_of(res), seconds):
         p.penalize(box, PENALTY_S)
     return res
 
@@ -774,13 +847,16 @@ def on_box_down(box):
 
 
 # When the bus accepted the ask, stamped by the HOST over anything the box
-# put in its message under that key.
+# put in its message under that key; and whether the host queued it again
+# (never the box's to say).
 ACCEPTED = "_crew_accepted"
+REQUEUED = "_crew_requeued"
 
 
 def on_message(box, mtype, msg, msg_id=None, pushes=None):
     if mtype != TYPE or not msg_id:
         return
     msg = dict(msg) if isinstance(msg, dict) else {}
+    msg.pop(REQUEUED, None)
     msg[ACCEPTED] = time.time()
     (pushes or pool()).submit(box, msg_id, msg)

@@ -110,8 +110,11 @@ RATE_WINDOW_S = 300.0
 # answered next however many busy boxes keep the pool full (round 3, F6).
 USAGE_HALF_LIFE_S = 120.0
 # A pool's penalties (Reads.penalize: a push that ended in a cap) count
-# against a box's turns, halving every STRIKE_HALF_LIFE_S.
+# against a box's turns, halving every STRIKE_HALF_LIFE_S: each one as
+# STRIKE_USAGE_S more use of the pool, never a rank of its own (a box struck
+# once is not behind every unstruck box for an hour: round 3, M3).
 STRIKE_HALF_LIFE_S = 3600.0
+STRIKE_USAGE_S = 300.0
 
 RE_REPO = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 RE_LOGIN = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
@@ -746,6 +749,7 @@ class Reads:
         self._reserved = {}                  # box -> its run under way holds a reserved worker
         self._penalty = {}                   # box -> heavy, whatever its use, until then
         self._strikes = {}                   # box -> (penalties, as of when), halving every STRIKE_HALF_LIFE_S
+        self._regular_only = set()           # ids queued again: never for a reserved worker
         self._run = run or (lambda box, mid, msg: answer(box, msg))
         self._deliver = deliver_fn or (lambda box, mid, rc, out, err: deliver(box, mid, rc, out, err))
         self._refuse = refuse or reply_refusal
@@ -815,7 +819,7 @@ class Reads:
         """BOXES (in turn order) sorted by use: the least used first, ties
         in turn order."""
         now = self._clock()
-        return sorted(boxes, key=lambda b: (self.strikes(b, now) >= 0.5, self.usage(b, now)))
+        return sorted(boxes, key=lambda b: self.usage(b, now) + STRIKE_USAGE_S * self.strikes(b, now))
 
     def load(self, box, now=None):
         """BOX's use of the pool with its run under way counted in; the
@@ -840,14 +844,23 @@ class Reads:
                 del self._strikes[b]
 
     def strikes(self, box, now=None):
-        """BOX's penalties lately, halving every STRIKE_HALF_LIFE_S: a box
-        that keeps ending in caps waits behind every box that does not, for
-        turns as for the reserve; the caller holds _cv."""
+        """BOX's penalties lately, halving every STRIKE_HALF_LIFE_S: each
+        counts as STRIKE_USAGE_S of use in the turn order; the caller holds
+        _cv."""
         n, at = self._strikes.get(box, (0.0, None))
         if at is None:
             return 0.0
         now = self._clock() if now is None else now
         return n * 0.5 ** (max(0.0, now - at) / STRIKE_HALF_LIFE_S)
+
+    def requeue(self, box, msg_id, msg):
+        """MSG_ID again, first in BOX's queue (past its limits: it was taken
+        once), for a regular worker only: a run the reserved worker's cap
+        cut off (#1024 PR 2, round 3)."""
+        with self._cv:
+            self._queues.setdefault(box, collections.deque()).appendleft((msg_id, msg))
+            self._regular_only.add(msg_id)
+            self._cv.notify_all()
 
     def on_reserve(self, box):
         """Whether BOX's run under way holds one of the reserved workers."""
@@ -871,6 +884,7 @@ class Reads:
         way ends on its own deadline)."""
         with self._cv:
             ids = [mid for mid, _ in self._queues.pop(box, ())] + [mid for mid, _ in self._answers.pop(box, ())]
+            self._regular_only.difference_update(ids)
             self._cv.notify_all()
         if ids:
             bus._log("%s: stopped; %d %s dropped" % (box, len(ids), self._what))
@@ -886,8 +900,10 @@ class Reads:
         for box in self._least_used(list(self._queues)):
             q = self._queues[box]
             if (q and self._running[box] < MAX_RUNNING and self._backlog(box) < DELIVER_BACKLOG
-                    and self._may_take(box)):
+                    and self._may_take(box)
+                    and not (q[0][0] in self._regular_only and self._takes_reserve())):
                 mid, msg = q.popleft()
+                self._regular_only.discard(mid)
                 if not q:
                     del self._queues[box]
                 else:

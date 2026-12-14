@@ -615,7 +615,7 @@ class FakePool:
 
 
 def fake_answer(gate):
-    def f(box, mid, msg, cap_s=None):
+    def f(box, mid, msg, cap_s=None, cut=None):
         f.cap = cap_s
         return ("answer", 0, hostpush.reply_body(mid, "refused" if gate else "pushed", sha="" if gate else SHA,
                                                  gate=gate, reason="x" if gate else "").encode(), b"")
@@ -788,8 +788,8 @@ t("bundle-past-cap-is-size", "size", gate_raised("b1", NONCE, dest, cmd("head -c
 t("bundle-late-is-time", "time", gate_raised("b1", NONCE, dest, cmd("printf x; exec sleep 30"), timeout=1))
 t("bundle-trickle-is-time", "time", gate_raised("b1", NONCE, dest, cmd("while :; do printf x; sleep 0.2; done"),
                                                 timeout=30, min_rate=1024, grace=1))
-t("host-deadline-counts-gh", True, hostpush.HOST_DEADLINE_S >= hostpush.QUEUE_MAX_S + hostpush.GH_CALLS_S
-  + hostpush.EMIT_TIMEOUT_S + hostpush.RUN_TIMEOUT_S)
+t("host-deadline-counts-gh", True, hostpush.HOST_DEADLINE_S >= hostpush.QUEUE_MAX_S + hostpush.REQUEUE_S
+  + hostpush.GH_CALLS_S + hostpush.EMIT_TIMEOUT_S + hostpush.RUN_TIMEOUT_S)
 t("host-deadline-under-box-wait", True, hostpush.HOST_DEADLINE_S < hostpush.BOX_WAIT_S)
 
 # L-A: a future-stamped line, dismissed, never hides the host's later refusals.
@@ -820,6 +820,214 @@ os.makedirs(os.path.join(SS2, "sentinel"))
 json.dump({"b1": "2099-01-01T00:00:00Z"}, open(os.path.join(SS2, "sentinel", "push-refused-acked.json"), "w"))
 out, _, _ = sentinel.run({"f": FL}, SS2, {})
 t("future-ack-held-to-now", True, "push-refused:b1" in out)
+
+# --- review round 3 ------------------------------------------------------------------
+# L-A: a dismissal never sets the acknowledgement past now, so a box's line
+# stamped minutes ahead hides none of the host's refusals after it.
+FL3 = os.path.join(TMP, "sfleet3")
+SS3 = os.path.join(TMP, "sstate3")
+os.makedirs(os.path.join(FL3, "store"))
+os.makedirs(os.path.join(SS3, "sentinel"))
+with open(os.path.join(FL3, "fleet.roster"), "w") as f:
+    f.write("b1 claude builder\n")
+SP3 = os.path.join(FL3, "store", "fleet.sqlite")
+c = store.connect(path=SP3)
+with c:
+    store._ingest_lines(c, "b1", [time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 300))
+                                  + " PUSH REFUSED check=host-secrets remote=fork url=crew: x"])
+c.close()
+out, _, _ = sentinel.run({"f": FL3}, SS3, {})
+t("near-future-line-counted", True, "push-refused:b1" in out)
+json.dump({"push-refused:b1": out["push-refused:b1"]["since"]} if "push-refused:b1" in out else {},
+          open(os.path.join(SS3, "sentinel", "acks.json"), "w"))
+sentinel.run({"f": FL3}, SS3, {})
+acked3 = json.load(open(os.path.join(SS3, "sentinel", "push-refused-acked.json"))).get("b1", "")
+t("ack-never-past-now", True, "" < acked3 <= time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 1)))
+hostpush.record_refusal("b1", "secrets: .env", store_path=SP3, now=time.time() + 2)
+out, _, _ = sentinel.run({"f": FL3}, SS3, {})
+t("host-refusal-after-near-future-line-raised", True,
+  any("source=host" in ln for ln in out.get("push-refused:b1", {}).get("evidence", {}).get("lines", [])))
+
+# M3: the reserved worker's cut-off is no penalty: queued again, for a
+# regular worker only; a cut-off after the push began is answered, unpenalised.
+class FakePool3(FakePool):
+    def __init__(self, reserve):
+        FakePool.__init__(self, reserve)
+        self.requeued = []
+
+    def requeue(self, box, mid, msg):
+        self.requeued.append((box, mid, msg))
+
+
+fp = FakePool3(True)
+got = hostpush.run_pooled("h", "m", {"x": 1}, pushes=fp, answer_fn=lambda *a, **k: ("requeue", "cut"))
+t("reserve-cut-requeued", (None, [("h", "m", {"x": 1, hostpush.REQUEUED: True})], []),
+  (got, fp.requeued, fp.penalized))
+
+
+def cut_unknown(box, mid, msg, cap_s=None, cut=None):
+    cut.append(True)
+    return ("answer", 0, hostpush.reply_body(mid, "refused", gate="unknown", reason="x").encode(), b"")
+
+
+fp = FakePool3(True)
+got = hostpush.run_pooled("h", "m", {}, pushes=fp, answer_fn=cut_unknown)
+t("reserve-cut-after-push-began-unpenalised", ("unknown", []), (hostpush.gate_of(got), fp.penalized))
+q = Box()
+hostpush.on_message("b1", "push", dict(push_msg(), **{hostpush.REQUEUED: True}), "m1", pushes=q)
+t("requeued-never-the-box-s-word", False, hostpush.REQUEUED in q.got[0])
+# A requeued ask waits up to REQUEUE_S longer than a fresh one.
+old = dict(push_msg(), **{hostpush.ACCEPTED: time.time() - hostpush.QUEUE_MAX_S - 10, hostpush.REQUEUED: True})
+r = reply_of(hostpush.answer("b1", "m1", old, gh=GH({"api --method=GET -- repos/bot-one/app": (0, FORK)}),
+                             command=cmd("exit 3"), mirror_base=STATE, fleet="f1"))
+t("requeued-waits-longer", (True, False), ("no bundle" in r["reason"], "waited" in r["reason"]))
+
+# The pool: a requeued id never takes a reserved worker; strikes count as use.
+clock = [5000.0]
+rq = ghread.Reads(run=None, deliver_fn=None, refuse=lambda *a: None, workers=3, deliverers=0, clock=lambda: clock[0],
+                  start=False, max_queued=4, rate_max=30, reserve=1, heavy_s=60.0)
+for b in ("x", "y"):
+    rq.submit(b, "m-" + b, {})
+    with rq._cv:
+        rq.take()
+rq.requeue("z", "m-z", {})
+with rq._cv:
+    t("requeued-skips-the-reserve", None, rq.take())
+rq.done("x", "m-x", None)
+with rq._cv:
+    t("requeued-takes-a-regular-worker", ("z", False), (rq.take()[0], rq._reserved.get("z")))
+rq.done("y", "m-y", None)
+rq.done("z", "m-z", None)
+rq.penalize("s", 1)
+rq.charge("u", ghread.STRIKE_USAGE_S + 100)
+clock[0] += 2
+rq.submit("u", "m-u", {})
+rq.submit("s", "m-s", {})
+with rq._cv:
+    t("struck-once-before-a-heavier-box", "s", rq.take()[0])
+    t("strike-counts-as-use", True, abs(rq.strikes("s") - 1.0) < 0.01)
+clock[0] += 10 * ghread.STRIKE_HALF_LIFE_S
+with rq._cv:
+    t("strike-decays", True, rq.strikes("s") < 0.002)
+
+# A hand-over that fails after holding the worker is the box's `time`.
+keep_held = hostpush.EMIT_HELD_S
+hostpush.EMIT_HELD_S = 1
+t("bundle-held-then-failed-is-time", "time",
+  gate_raised("b1", NONCE, dest, cmd("printf x; sleep 2; exit 1"), min_rate=1, grace=1))
+t("bundle-failed-at-once-is-host", "Refused", gate_raised("b1", NONCE, dest, cmd("exit 1")))
+hostpush.EMIT_HELD_S = keep_held
+
+# The reserve's cap reaches the hand-over and the run (answer itself).
+GH3 = GH({"api --method=GET -- repos/bot-one/app": (0, FORK)})
+keep = (hostpush.EMIT_TIMEOUT_S, hostpush.RUN_BASE_S)
+hostpush.EMIT_TIMEOUT_S, hostpush.RUN_BASE_S = 20, 9
+t0 = time.time()
+got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("exec sleep 30"), mirror_base=STATE, fleet="f1",
+                      cap_s=1)
+t("reserve-cap-cuts-the-hand-over", ("requeue", True), (got[0], time.time() - t0 < 15))
+slow = os.path.join(TMP, "slow-recv.sh")
+open(slow, "w").write("sleep 30\n")
+t0 = time.time()
+got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
+                      script=slow, cap_s=6)
+t("reserve-cap-cuts-the-run", ("requeue", True), (got[0], time.time() - t0 < 15))
+open(slow, "w").write('touch "$HOME/pushing"; sleep 30\n')
+fp, keep_cap = FakePool3(True), hostpush.RESERVE_RUN_S
+hostpush.RESERVE_RUN_S = 6
+got = hostpush.run_pooled("b1", "m1", push_msg(), pushes=fp, answer_fn=lambda *a, **k: hostpush.answer(
+    *a, gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1", script=slow, **k))
+hostpush.RESERVE_RUN_S = keep_cap
+t("reserve-cap-after-push-began", ("unknown", [], []), (hostpush.gate_of(got), fp.penalized, fp.requeued))
+got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
+                      script=slow, cap_s=None)
+t("uncapped-run-own-deadline-unknown", "unknown", hostpush.gate_of(got))
+hostpush.EMIT_TIMEOUT_S, hostpush.RUN_BASE_S = keep
+
+# The disk: every push under way holds its share.
+keep = (hostpush.PUSH_DISK, hostpush.MIN_FREE)
+hostpush.PUSH_DISK, hostpush.MIN_FREE = 100, 50
+hostpush.hold_disk(TMP, "w1", free=240)
+t("disk-held-second-refused", True, is_refused(hostpush.hold_disk, TMP, "w2", free=240))
+hostpush.free_disk("w1")
+t("disk-freed", False, is_refused(hostpush.hold_disk, TMP, "w2", free=240))
+hostpush.free_disk("w2")
+hostpush.PUSH_DISK, hostpush.MIN_FREE = keep
+
+# The scope probe: a limit it cannot read back is no scope.
+keep_run = hostpush.subprocess.run
+hostpush.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, b"max\n", b"")
+t("probe-unread-limit-no-scope", False, hostpush._probe_scope()[0])
+hostpush.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, b"67108864\n", b"")
+t("probe-limit-read-back", True, hostpush._probe_scope()[0])
+hostpush.subprocess.run = keep_run
+
+# A zombie of the session is no process to kill (it never goes away).
+z = subprocess.Popen(["sh", "-c", "sleep 0 & exec sleep 30"], start_new_session=True)
+time.sleep(0.5)
+t("session-zombie-not-counted", [z.pid], hostpush._session_pids(z.pid))
+z.kill()
+z.wait()
+
+
+# M3: two or three hostile boxes (each hand-over trickled 119 s, then rc 1)
+# never stop an honest push that needs more than the reserve's cap (the
+# review's bigstarve.py, on the real pool and the real settle()).
+def bigstarve(nh, need, hold=119.0, hours=6):
+    now = [0.0]
+    p = ghread.Reads(run=None, deliver_fn=None, refuse=lambda *a: None, workers=hostpush.WORKERS, deliverers=0,
+                     clock=lambda: now[0], start=False, max_queued=hostpush.MAX_QUEUED, rate_max=10 ** 9,
+                     reserve=hostpush.RESERVE, heavy_s=hostpush.HEAVY_S)
+    running, hostile, asked, out, k, pending = [], ["h%d" % i for i in range(nh)], {}, [0, 0], 0, False
+    for t_ in range(0, hours * 3600):
+        now[0] = float(t_)
+        for job in [j for j in running if j[0] <= t_]:
+            running.remove(job)
+            _, box, mid, st, res = job
+            p.charge(box, t_ - st)
+            r = hostpush.settle(p, box, mid, {}, res, t_ - st)
+            p.done(box, mid, None)
+            if box == "honest" and r is not None:
+                pending = False
+                out[0 if hostpush.gate_of(r) == "" else 1] += 1
+        for h in hostile:
+            with p._cv:
+                queued = len(p._queues.get(h, ())) + p._running.get(h, 0)
+            if queued < 2:
+                p.submit(h, "m%d" % t_, {})
+        if t_ >= 600 and not pending:
+            k += 1
+            asked["d%d" % k] = t_
+            p.submit("honest", "d%d" % k, {})
+            pending = True
+        while len(running) < hostpush.WORKERS:
+            with p._cv:
+                job = p.take()
+                regular_only = job is not None and job[1] in asked and job[2].get(hostpush.REQUEUED)
+                cap = hostpush.RESERVE_RUN_S if job is not None and p._reserved.get(job[0]) else None
+            if job is None:
+                break
+            box, mid, msg = job
+            if box == "honest":
+                may = hostpush.QUEUE_MAX_S + (hostpush.REQUEUE_S if regular_only else 0)
+                if t_ - asked[mid] > may:
+                    running.append((t_, box, mid, t_, ("answer", 0, hostpush.reply_body(
+                        mid, "refused", gate="host", reason="waited").encode(), b"")))
+                elif cap is not None and need > cap:
+                    running.append((t_ + cap, box, mid, t_, ("requeue", "cut")))
+                else:
+                    running.append((t_ + need, box, mid, t_, ("answer", 0, hostpush.reply_body(
+                        mid, "pushed", sha=SHA).encode(), b"")))
+            else:
+                d = hold if cap is None else min(hold, cap - 1)
+                running.append((t_ + d, box, mid, t_, ("answer", 0, hostpush.reply_body(
+                    mid, "refused", gate="time" if d > hostpush.EMIT_HELD_S else "host", reason="x").encode(), b"")))
+    return out[0], k
+
+
+for nh in (2, 3):
+    landed, asks = bigstarve(nh, 300)
+    t("bigstarve-%d-hostile-honest-lands" % nh, (True, True), (landed >= asks - 2, asks > 20))
 
 t("tool-reply-fits", True, bus.reply_fits(ghwrite.reply_body("m" * 120, "comment",
                                                              {"outcome": "failed", "reason": "é" * 4000})))
