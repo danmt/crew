@@ -1370,13 +1370,15 @@ try:
                             "actor": {"login": APP, "type": "Bot"}},
                            {"event": "labeled", "created_at": later, "label": {"name": "needs-info"},
                             "actor": {"login": FLEET_LOGIN, "type": "User"}},
+                           {"event": "labeled", "created_at": later, "label": {"name": "deps"},
+                            "actor": {"login": "renovate[bot]", "type": "Bot"}},
                            {"event": "mentioned", "created_at": later, "actor": {"login": "dev", "type": "User"}}]
         g4.comments[ref4] = [{"id": 41, "body": "x", "user": {"login": APP, "type": "Bot"}, "created_at": later,
                               "updated_at": later},
                              {"id": 42, "body": "y", "user": {"login": FLEET_LOGIN, "type": "User"}, "created_at": later,
                               "updated_at": later}]
         r2 = run4(a4, g4)
-        t("standing-no %s: under direct, the App's and a fleet's acts on its issue never lift the no" % cls,
+        t("standing-no %s: under direct, the App's, a fleet's and another bot's acts on its issue never lift the no" % cls,
           ("duplicate", r1["proposal"], True, 0), (r2["outcome"], r2.get("proposal"), "no stands" in r2["reason"],
                                                   len(g4.writes()) - n_w4))
         g4.fail = {("GET", "/repos/%s/issues/%s/events" % tuple(ref4.split("#"))): 502}
