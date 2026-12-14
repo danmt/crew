@@ -26,6 +26,6 @@ permissions:
 # GITHUB_TOKEN and GitHub fires no workflow for a ref that token creates.
 jobs:
   release:
-    uses: heavy-duty/ceremony/.github/workflows/release.yml@0.8.0
+    uses: heavy-duty/ceremony/.github/workflows/release.yml@0.8.1
     with:
       version-source: file

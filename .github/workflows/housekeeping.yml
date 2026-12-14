@@ -54,7 +54,7 @@ jobs:
       actions: write        # the trigger job's `gh workflow run` dispatch of the sweep caller (ceremony#209)
       issues: write
       pull-requests: write
-    uses: heavy-duty/ceremony/.github/workflows/labels.yml@0.8.0
+    uses: heavy-duty/ceremony/.github/workflows/labels.yml@0.8.1
     with:
       sweep_workflow: housekeeping.yml
   ci-rerun:
@@ -63,7 +63,7 @@ jobs:
       contents: read        # .github/labels.conf (the fleet roster) and the implementation — never the head
       actions: write        # the rerun no fork PR author can start; the whole reason this exists
       pull-requests: write  # remove rerun-owed, post the outcome
-    uses: heavy-duty/ceremony/.github/workflows/ci-rerun.yml@0.8.0
+    uses: heavy-duty/ceremony/.github/workflows/ci-rerun.yml@0.8.1
   sweep:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     permissions:
@@ -73,6 +73,6 @@ jobs:
       actions: read         # workflow-run nodes inside the check rollup — private repos do not imply it (incubator#60)
       issues: write
       pull-requests: write
-    uses: heavy-duty/ceremony/.github/workflows/labels-sweep.yml@0.8.0
+    uses: heavy-duty/ceremony/.github/workflows/labels-sweep.yml@0.8.1
     with:
       pr_workflow_name: housekeeping
