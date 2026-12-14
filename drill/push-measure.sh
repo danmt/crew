@@ -116,6 +116,8 @@ scenario() {
     d_bytes="$({ echo "$sha"; git -C "$box" for-each-ref --format='^%(objectname)' refs/remotes/fork/; } \
       | git -C "$box" pack-objects --revs --thin --stdout --delta-base-offset -q 2>/dev/null | wc -c)"
     t0="$(ms)"; git -C "$box" push -q fork "m-$name" || exit 1; d_ms=$(( $(ms) - t0 ))
+    # The direct push moved the box's tracking ref; the host's run starts as the direct one did.
+    git -C "$box" update-ref -d "refs/remotes/fork/m-$name"
     # host: the fork as it was, then the bundle and push-recv.sh.
     rm -rf "$S/fork.git"; git clone -q --bare "$GH/bot-one/app.git" "$S/fork.git"
     rm -rf "$GH/bot-one/app.git.real"; mv "$GH/bot-one/app.git" "$GH/bot-one/app.git.real"; mv "$S/fork.git" "$GH/bot-one/app.git"
