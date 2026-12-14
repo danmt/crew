@@ -29,6 +29,8 @@ from floor.jobs import HOST_VERBS, HostJobs, Jobs
 from floor import world
 from floor import engine
 from floor import bus
+from floor import feed
+from floor import traffic
 from floor.fleets import list_fleets
 from floor.boxentry import box_exec, require_entry_mode
 
@@ -308,6 +310,12 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    def v1_route(self, method):
+        """The host's /api/v1/… routes (#1046): the push channel, the
+        heartbeat, traffic and the version. The front's, behind the same auth."""
+        u = urlparse(self.path)
+        return feed.route(self, method, u.path, u.query)
+
     def world_route(self, method):
         """The host's /api/world… routes: the front's, behind the same auth as
         everything else (doc 09 §8.1)."""
@@ -470,6 +478,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.engine_route("GET"):
             return
+        if self.v1_route("GET"):
+            return
         if self.world_route("GET"):
             return
         if self.fleet_route("GET"):
@@ -495,6 +505,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/fleet":
             return self.send_json(200, self.fleet.get())
+
+        if path == "/api/traffic":
+            # This fleet's CI runs, pull requests and releases (#1046):
+            # floor/traffic.py's cache, never a GitHub read per request.
+            return self.send_json(200, traffic.snapshot())
 
         if path == "/api/registries":
             # Its own endpoint rather than a key on `/api/fleet`, because the
@@ -607,6 +622,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         if not self.authed():
             return self.deny()
+        if self.v1_route(self.command):
+            return
         if self.command in ("PUT", "DELETE") and self.world_route(self.command):
             return
         if self.fleet_route(self.command):
@@ -632,6 +649,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.policy_route("POST"):
             return
         if self.engine_route("POST"):
+            return
+        if self.v1_route("POST"):
             return
         if self.world_route("POST"):
             return
@@ -775,6 +794,8 @@ def serve(bind, port, user, password, interval):
         world.Ctx.home_fid, world.Ctx.host_jobs = Handler.home_fid, Handler.host_jobs
         world.TRAINER.start()
         threading.Thread(target=children.start_all, daemon=True).start()
+        # The push channel's collector (#1046): what crew records, as events.
+        feed.Collector().start()
 
     if os.environ.get("CREW_FLOOR_CHILD"):
         # A fleet's child lives exactly as long as the front that started it:
@@ -862,6 +883,9 @@ def serve(bind, port, user, password, interval):
         # floor/releaseguard.py).
         from floor import releaseguard
         releaseguard.Watch().start()
+        # This fleet's traffic (#1046): its runs, pull requests and releases,
+        # read through the engine's App on its own cadence and budget.
+        traffic.start(Handler.home_fid)
 
     httpd = ThreadingHTTPServer((bind, port), Handler)
     httpd.daemon_threads = True

@@ -1,0 +1,235 @@
+# crew's floor API, v1 (#1046)
+
+The routes under `/api/v1/` are the versioned contract between crew and the
+clients that draw it (crew-world's CrewSource first). crew is the execution
+side (#998, "Separation of concerns"): every route serves the real state crew
+records, never a world concept; what a client draws from it is the client's.
+
+Code: `floor/feed.py` (the event log, the streams, the collector, the routes)
+and `floor/traffic.py` (a fleet's CI runs, pull requests and releases). Pinned
+in-process by `fleet-floor/test/events.py`, read off a running front by
+`fleet-floor/test/floor/world.sh`, whose answers are held to
+`fleet-floor/test/fixtures/api-v1.json` (every key, the same type).
+
+The routes crew-world reads today (`GET /api/world/state`, `GET /api/sentinel`,
+`GET /api/world/activity`, WORLD_API.md) are unchanged: v1 adds, it does not
+replace.
+
+## The door
+
+- **Auth.** The floor's Basic login, as every route: no answer before it
+  (`401`).
+- **The front alone.** A fleet's child floor answers `/api/v1/…` with `404`.
+- **Read-only.** Every v1 route is `GET`; any other method is `405`, an
+  unknown path under `/api/v1/` is `404`.
+- **Errors** are `{"ok": false, "error": "<one sentence>"}`.
+
+## The event
+
+Every event, whatever made it, has this shape:
+
+```json
+{"id": 1765700000123, "at": "2026-12-14T10:00:00Z", "kind": "unit",
+ "fleet": "site", "box": "site-builder", "sev": "info",
+ "subject": {"kind": "unit", "id": "site/site-builder"},
+ "repeat": "unit:site/site-builder", "payload": {…}}
+```
+
+| field | value |
+| --- | --- |
+| `id` | an integer that only rises: the log's AUTOINCREMENT, which starts at the log's creation time in milliseconds. Stable across restarts; a log that was lost and made again starts above every id the old one gave. `null` on a heartbeat |
+| `at` | when crew recorded it (ISO, UTC); for a source with its own time (a sentinel line, a store row, an activity line) that time |
+| `kind` | `unit`, `queue`, `alert`, `job`, `activity`, `ask`, `bus`, `ci`, and on the stream `heartbeat` and `reset` |
+| `fleet`, `box` | the fleet id and member box it is about, or `""` (host-wide) |
+| `sev` | `critical`, `warning` or `info` |
+| `subject` | `{kind, id}`: what it is about (below), or `null` |
+| `repeat` | the key under which repeats of the same thing collapse (a client keeps the newest per key) |
+| `payload` | the kind's own fields (below) |
+
+### The kinds
+
+Each is a change the front's collector saw in what crew already records,
+compared with its last pass (kept in the log, so a restart compares with the
+last pass, not with nothing). The first sight of a source records it and
+says nothing: a client reads the state first, then the stream.
+
+| kind | source | subject | payload | sev |
+| --- | --- | --- | --- | --- |
+| `unit` | each fleet's `/api/fleet` units | `unit`, `<fleet>/<box>` | `op` (`added`, `changed`, `removed`), `changed` (the fields), `status`, `hired`, `behaviour`, `plate`, `role`, `session` (`"<kind> <key>"` of the running session, or `""`), `was` (the same fields before, or null) | `warning` for a STUCK, LIMITED, LOGIN NEEDED, SILENT, UNREACHABLE or WAITING ON A HUMAN plate |
+| `queue` | Needs you (`GET /api/queue`) | `need`, `<source>:<ref>` | `op` `add` with the whole `item`, or `resolve` with `id` and `source` | a sentinel item's `critical`/`warn` as `critical`/`warning` |
+| `alert` | the sentinel's log (`<state>/sentinel/log.jsonl`) | `finding`, its id (`<kind>:<subject>`) | `event` (`opened`, `cleared`, `dismissed`), `id`, `what`, `by`, `finding_kind`, `finding_subject`, `severity`, `needs_human` | `opened`: the finding's `critical` or `warning`; else `info` |
+| `job` | the host's one job slot (`floor-job.json`) | `job`, its id | `op` (`started`, `step`, `ended`), `id`, `fleet`, `verb`, `box`, `plan`, `argv`, `state`, `rc`, `started`, `ended`, `actor`, `step` | `warning` when it failed |
+| `activity` | `GET /api/world/activity` (not its `session` lines: those are `unit` events) | its `source`, `""` | `source`, `text`, `level` | `warning` for a `bad` line |
+| `ask` | a fleet store's event log (#984): an ask's message or its answer | `message`, `<box>:<msg id>` | `store_kind`, `type`, `verdict`, `reason`, `msg_id`, `seq` | `warning` when rejected |
+| `bus` | the same log's every other row | as `ask` | as `ask` | as `ask` |
+| `ci` | each fleet's traffic (below) | `run` (its id), `pr` (its number) or `release` (its id) | a run: the run record and `op: "run"`; a PR: the PR record and `op` (`opened`, `head`, `state`), or `op: "gone"` with `number`, `repo`, `head`, `state: "closed"` when it left the open list (closed or merged: the list does not say which); a release: the release record and `op: "release"` | `warning` for a run that ended not ok |
+
+An open ask is also a Needs you item: its admission is a `queue` add, and its
+message and answer are `ask` events.
+
+## `GET /api/v1/events`: the push channel
+
+Server-Sent Events (`text/event-stream; charset=utf-8`, `Cache-Control:
+no-store`, `Connection: close`). Each event is one frame with no `event:`
+name, so `EventSource.onmessage` receives every kind:
+
+```
+id: 1765700000123
+data: {"id":1765700000123,"kind":"unit",…}
+
+```
+
+The stream opens with `retry: 3000`, then:
+
+1. **A resume.** With `Last-Event-ID: <id>` (what `EventSource` sends on its
+   own when it reconnects) or `?last_event_id=<id>` (a first connection that
+   holds an id), every event after that id, in order.
+   A **`reset`** instead, when the log cannot resume from that id: it is not a
+   number, it is past the last id (another log), it is in the pruned range, or
+   more than REPLAY_MAX events are behind it. A reset means *re-read the state
+   (`/api/world/state`, …), then follow the stream*. It carries the last id as
+   its `id`, so the stream continues from there:
+   `{"id": <last>, "kind": "reset", "payload": {"reason", "asked", "last_id", "oldest_id"}}`.
+   With no id, no replay: the stream starts at now.
+2. **A heartbeat** (below), then one every HEARTBEAT_S (5 s), with no `id:`
+   line, so it never moves the client's Last-Event-ID.
+3. **Every new event**, as it is recorded.
+
+Query: `kinds=<kind>[,<kind>…]` sends only those kinds (an unknown kind is
+`400`); `fleet=<id>[,<id>…]` only those fleets' events (and the host-wide
+ones are not sent). `heartbeat` and `reset` are always sent.
+
+### The bounds
+
+| bound | default | knob | what happens |
+| --- | --- | --- | --- |
+| open streams | 16 | `CREW_EVENTS_MAX_STREAMS` | one more is `503` `{"ok": false, "error", "retry_after": 5}` with `Retry-After: 5` |
+| a stream's buffer | 512 events | `CREW_EVENTS_BUFFER` | a client that far behind is dropped: the connection closes, and it resumes with its Last-Event-ID |
+| a blocked write | 15 s | `CREW_EVENTS_WRITE_TIMEOUT_S` | a client that stops reading is dropped the same way |
+| a stream's life | 1 h | `CREW_EVENTS_MAX_AGE_S` | the connection closes; the client resumes |
+| replay | 2000 events | `CREW_EVENTS_REPLAY_MAX` | more behind than that is a `reset` |
+| retention | 24 h and 20000 events | `CREW_EVENTS_RETAIN_S`, `CREW_EVENTS_RETAIN_MAX` | older events are pruned; a resume from them is a `reset` |
+
+Each stream holds one of the server's request threads, and only one; the
+floor's server is threaded, so a held stream never waits on, or holds up,
+another request. A stream ends when its client goes away (seen on the next
+write, at most HEARTBEAT_S later), at a blocked write, at its age, or when
+dropped; its thread and its place end with it.
+
+The log is `<host state dir>/feed/events.sqlite` (`CREW_EVENTS_DB`
+overrides). A state dir that cannot be written keeps it in memory: the
+heartbeat says `persisted: false`, and a resume across a restart is then a
+`reset`.
+
+The collector runs every `CREW_EVENTS_COLLECT_S` (5 s) while a stream is open
+and every `CREW_EVENTS_IDLE_S` (30 s) otherwise; while no stream is open it
+reads Needs you and the policy only as the world's state last read them, so
+an idle host runs no extra CLI.
+
+## `GET /api/v1/events/log?after=<id>`: the same, as one page
+
+`{"api": "v1", "events": [<event>…], "reset": null | <reset event>,
+"last_id", "oldest_id"}`, with the same resume rules, `kinds` and `fleet`.
+With no `after`: no events, the ids alone. For a client that polls, and for
+tests.
+
+## `GET /api/v1/heartbeat`: the clock
+
+The heartbeat the stream sends, as one answer:
+
+```json
+{"id": null, "at": "<iso>", "kind": "heartbeat", "fleet": "", "box": "", "sev": "info",
+ "subject": null, "repeat": "heartbeat",
+ "payload": {"now": 1765700000.123, "last_id": 1765700000123, "oldest_id": 1765699990001,
+             "host": {"name": "<hostname>", "up": true, "uptime_s": 86400},
+             "floor": {"uptime_s": 3600, "version": "0.1.4-rc33-dev"},
+             "persisted": true, "streams": {"open": 1, "max": 16},
+             "collector": {"at": "<iso of its last pass>", "error": ""}}}
+```
+
+`now` is the server's clock (epoch seconds); `last_id` the newest id the log
+gave (the client's Last-Event-ID below it means it has events to read);
+`oldest_id` the oldest it still holds (`null` when it holds none). A
+`collector.at` that stops moving means the world is stale even though the
+floor answers.
+
+## `GET /api/v1/traffic[?fleet=<id>]`: each fleet's traffic
+
+`{"api": "v1", "at": "<iso>", "fleets": [<traffic>…]}`, one per fleet (the
+one asked for; an unknown fleet is `404`). Served from each fleet floor's
+cache (`GET /api/traffic` on that floor), never a GitHub read per request.
+
+```json
+{"fleet": "site", "repo": "acme/site", "source": "app", "error": "", "at": "<iso of the newest read>",
+ "runs": [{"id": 101, "fleet": "site", "repo": "acme/site", "workflow": "ci", "path": ".github/workflows/ci.yml",
+           "event": "pull_request", "lane": "untrusted", "lane_why": "started by pull_request", "pr": 7,
+           "head_sha": "…", "head_branch": "feat", "attempt": 1, "state": "done", "status": "completed",
+           "conclusion": "failure", "ok": false, "queued": "<iso>", "started": "<iso>", "ended": "<iso>", "url": "…"}],
+ "prs": [{"number": 7, "fleet": "site", "repo": "acme/site", "head": "<sha>", "head_ref": "feat", "base": "main",
+          "state": "open", "release": true, "opened": "<iso>", "updated": "<iso>", "url": "…"}],
+ "releases": [{"id": 9, "fleet": "site", "repo": "acme/site", "tag": "v1.0.0", "draft": false, "prerelease": false,
+               "created": "<iso>", "published": "<iso>", "url": "…"}],
+ "deploys": [<the runs whose lane is deploy>],
+ "reads": {"runs": {"at", "status", "error"}, "pulls": {…}, "releases": {…}},
+ "budget": {"per_hour": 150, "used": 12, "held": 0}, "interval": 60}
+```
+
+- `source`: `app` (read through the engine's App), `none` (no App on the host,
+  or no FLEET_REPO: `error` says which), `off` (`CREW_TRAFFIC_S=0`), `unread`
+  (the fleet's floor did not answer).
+- A run: `state` is `queued` (GitHub's queued, waiting, requested, pending),
+  `running` (in_progress) or `done` (completed), `status` GitHub's own; `ok`
+  is `true` for a `success`, `neutral` or `skipped` conclusion, `false` for any
+  other, `null` until done. `queued` is the run's creation, `started` its
+  `run_started_at`, `ended` its last update once completed. `pr` is the run's
+  own pull request, else the open pull request at its head, else `null`.
+- A pull request in flight: an open one; `state` `open` or `draft`; `release`
+  when it carries the `release` label.
+- Deploys are the runs in the `deploy` lane; releases are GitHub releases.
+
+### The lane
+
+crew's classification of a run, from the run's own facts, first match wins:
+
+| lane | when |
+| --- | --- |
+| `hosted` | a GitHub-run dynamic workflow: its path is `dynamic/…` (Pages, CodeQL default setup, Dependabot), not a file of the repository |
+| `untrusted` | started by `pull_request`, `pull_request_target`, `pull_request_review` or `pull_request_review_comment`, or its head lives in a fork: it runs code that has not landed |
+| `deploy` | started by `deployment` / `deployment_status`, or a word of its workflow file's name or its name starts with `deploy` |
+| `release` | started by `release`, or a word of its file name or name starts with `release`, or its head branch is a version tag (`v1.2.3`, `1.2.3`) |
+| `trusted` | anything else: a push, a schedule, a dispatch, a merge group, on the repository's own refs |
+
+`lane_why` names the fact that decided. The runs list carries no runner
+labels (one more read per run), so a runner is not a fact here.
+
+### What it costs GitHub
+
+Each fleet's floor reads its one repository (FLEET_REPO) through the engine's
+App (the read-only board token, `engine.token_for`), every `CREW_TRAFFIC_S`
+(60 s; `0` turns it off): one conditional GET each of the newest 30 runs and
+the open pull requests, and the newest 10 releases every fifth round. Each
+carries the last answer's ETag, so an unchanged list is a `304`, which costs
+no rate limit. Answers that are not a `304` are counted: past
+`CREW_TRAFFIC_READS_PER_HOUR` (150) in the last hour a list is not read until
+the hour frees room (`budget.held` counts the reads held back), and the cache
+is served. No App, no read: a person's login is never borrowed.
+
+## `GET /api/v1/version`
+
+```json
+{"api": "v1", "version": "0.1.4-rc33-dev", "floor": "floor@0.1.4-rc33-dev",
+ "routes": ["/api/v1/events", "/api/v1/events/log", "/api/v1/heartbeat", "/api/v1/traffic", "/api/v1/version"],
+ "kinds": ["unit", "queue", "alert", "job", "activity", "ask", "bus", "ci", "heartbeat", "reset"],
+ "sevs": ["critical", "warning", "info"],
+ "limits": {"streams": 16, "buffer": 512, "retain_s": 86400, "retain_max": 20000,
+            "replay_max": 2000, "heartbeat_s": 5, "max_age_s": 3600}}
+```
+
+`api` moves only when a v1 field is dropped or changes meaning; fields and
+kinds are added within v1, so a client ignores what it does not know.
+
+## Not yet (#1046's other asks)
+
+Alerts with stable history routes and a `seen` state (A3), Needs you ids and
+`seen` (A2), a unit's `since` (A1), per-box usage now (A10), job plans and
+output (A11) and serving the world's bundle (A18) are not in this version.
