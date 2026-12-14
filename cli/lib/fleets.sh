@@ -1035,3 +1035,6 @@ cmd_mirror() {
     *) usage_error "usage: $(synopsis_of mirror)" ;;
   esac
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

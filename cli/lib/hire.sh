@@ -829,3 +829,6 @@ cmd_up() {
   # A box the disk guard held (#993) is a short fleet too: never exit 0 on it.
   if [ "$dry" -eq 0 ] && { [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ] || [ "$disk_held" -ne 0 ]; }; then return 1; fi
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

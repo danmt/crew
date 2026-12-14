@@ -941,3 +941,6 @@ reset_run() { # CUT FORCE_SECONDS FORCE_HOURS TARGET...
   if [ "$failed" -ne 0 ]; then return "$EXIT_BOX_FAILED"; fi
   if [ "$skipped" -ne 0 ]; then return "$EXIT_SKIPPED_BUSY"; fi
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

@@ -133,3 +133,6 @@ $(cat "$CREW_ROOT/fleet-floor/server/probe.sh")" 2>/dev/null | tr -d '\r')" || r
 drain_hold_release() {
   bxn "$1" "$(sleep_hold_release_sh)" </dev/null >/dev/null 2>&1 || true
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

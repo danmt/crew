@@ -188,3 +188,6 @@ cmd_operator() {
     *) usage_error "usage: $(synopsis_of operator)" ;;
   esac
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

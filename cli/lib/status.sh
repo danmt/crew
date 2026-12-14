@@ -1300,3 +1300,6 @@ cmd_status() {
   disk_report "$(disk_survey_json)" 1 2>/dev/null || echo "disk — the survey could not be read"
   fleet_rules_report
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

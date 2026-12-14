@@ -1024,3 +1024,6 @@ cmd_maintain() {
     tick_maintain_logged "$dry" < <(fleet_walk_registries)
   fi
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

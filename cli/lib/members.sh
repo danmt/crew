@@ -541,3 +541,6 @@ cmd_unhire() {
   fi
   unhire_finish "$b"
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

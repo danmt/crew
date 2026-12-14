@@ -434,3 +434,6 @@ creds_push() {
   fi
   pool_fanout "$box" all "push" "$list"
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

@@ -555,3 +555,6 @@ cmd_finish() {
   fi
   echo "  $b: no new claims — it stays on duty, finishes what it holds and claims nothing new; 'crew start $b' lifts it"
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

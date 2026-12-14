@@ -613,3 +613,6 @@ box_agent() {
   bxn "$1" 'sed -n "s/^BOT_AGENT=//p" ~/duty/conf/instance.conf 2>/dev/null | head -1' 2>/dev/null \
     | tr -d '"'\''\r\n' || true
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

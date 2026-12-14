@@ -144,3 +144,6 @@ sys.path.insert(0, sys.argv[1])
 from floor import queue
 sys.exit(queue.main(sys.argv[2:]))' "$CREW_ROOT/fleet-floor/server" "$@"
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

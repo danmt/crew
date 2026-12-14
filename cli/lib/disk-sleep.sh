@@ -385,3 +385,6 @@ tick_evict() {
   rm -f -- "$(TICK_DIGEST_DIR)/$name".*.digest
   return 0
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

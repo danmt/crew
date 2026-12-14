@@ -491,3 +491,6 @@ cmd_down() {
   if [ "$failed" -ne 0 ]; then return 1; fi
   if [ "$waited" -ne 0 ]; then return 3; fi
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

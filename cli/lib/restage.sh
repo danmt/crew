@@ -405,3 +405,6 @@ tick_restage_for_duty() {
   if restage_owed "$1"; then member_restage_gate "$1"; return; fi
   tick_restage "$1" || true
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

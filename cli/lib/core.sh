@@ -587,3 +587,6 @@ max_args() {  # $1 = verb, $2 = how many it accepts, then "$@" as given
 # a box. Only the display wrapper tolerates its absence.
 crew_version() { head -1 "$CREW_ROOT/VERSION" | tr -d '\r\n'; }
 version() { echo "crew $(crew_version 2>/dev/null || echo unknown) ($CREW_ROOT)"; }
+
+# The last command is the status source returns, under set -e (#1058).
+:

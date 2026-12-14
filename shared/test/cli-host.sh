@@ -727,6 +727,15 @@ cli_stray="$(cd "$ROOT" || exit 1
   grep -vE '^cli/crew:[0-9]+:source "\$CREW_ROOT/cli/lib/[^"/]+\.sh"$' || true)"
 t cli-no-other-source-of-a-cli-path "" "$cli_stray"
 
+# Every module ends in a bare ":". source returns the status of a module's last
+# command and cli/crew runs under set -e, so a module ending in a guarded
+# default ([ -n "$X" ] && Y=1) would end every verb, silently, when X is unset.
+cli_tail=""
+for m in "$ROOT"/cli/lib/*.sh; do
+  [ "$(grep -vE '^[[:space:]]*(#|$)' "$m" | tail -n 1)" = ":" ] || cli_tail="$cli_tail ${m##*/}"
+done
+t cli-modules-end-in-a-colon "" "$cli_tail"
+
 # Every row's function EXISTS. This is the assertion that makes the table safe
 # to dispatch from: a row naming a function nobody wrote is a runtime
 # "command not found" on a verb the help advertises.

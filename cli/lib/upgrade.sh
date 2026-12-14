@@ -433,3 +433,6 @@ cmd_backup() {
     *) usage_error "usage: $(synopsis_of backup)" ;;
   esac
 }
+
+# The last command is the status source returns, under set -e (#1058).
+:

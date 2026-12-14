@@ -680,3 +680,6 @@ show_help() {   # "" → general help
 }
 
 cmd_help() { max_args help 1 "$@"; show_help "$(normalize_verb "${1:-}")"; }
+
+# The last command is the status source returns, under set -e (#1058).
+:
