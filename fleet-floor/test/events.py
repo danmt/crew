@@ -162,6 +162,23 @@ try:
     t("log: a log another writer holds at start stays on disk (busy, not read-only), its next append lands there",
       (True, "", 1), got_busy + (check.execute("SELECT COUNT(*) FROM feed").fetchone()[0],))
     check.close()
+    # One never seeded (its ids could not start at the clock) is not used.
+    ndb = os.path.join(TMP, "unseeded.sqlite")
+    holder = feed.sqlite3.connect(ndb, isolation_level=None)
+    holder.execute("PRAGMA journal_mode=WAL")
+    holder.executescript(feed.SCHEMA)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        try:
+            nl = feed.Log(ndb, clock=clk, busy_s=0.2)
+            got_new = (nl.persisted, nl.append([ev()])[0]["id"] >= int(clk.t * 1000))
+        except feed.sqlite3.Error as e:
+            got_new = "it raised %s" % type(e).__name__
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    t("log: a new log another writer holds before its ids are seeded is in memory, its ids still the clock's",
+      (False, True), got_new)
 
     # The collector's baseline and its events land together, or neither.
     atom = feed.Log(os.path.join(TMP, "atom.sqlite"), clock=clk)
@@ -748,9 +765,10 @@ try:
     m_ = cf.last_id()
     col.pass_once(active=False)
     got_ = cf.log.since(m_)[0]
+    resets_ = [e for e in got_ if e["kind"] == "reset"]
     t("collector: a journal grown past the 64 KiB read in fewer lines than the limit is a reset, naming it",
-      (True, True, True), (got_[0]["kind"] == "reset", "the host's jobs journal" in got_[0]["payload"]["reason"],
-                           0 < sum(e["kind"] == "activity" for e in got_) < 150))
+      (1, True, True), (len(resets_), any("the host's jobs journal" in e["payload"]["reason"] for e in resets_),
+                        0 < sum(e["kind"] == "activity" for e in got_) < 150))
     t("collector: and the next pass is quiet", (0, 0), pass_kinds())
     # Every file world.activity() reads, at the size it reads it, is one the
     # collector checks for a cut.
@@ -847,7 +865,7 @@ try:
     st, _h, body = get("/api/v1/version")
     v = json.loads(body)
     t("version: v1, the floor's version, the routes and kinds", (200, "v1", True, True),
-      (st, v["api"], "/api/v1/events" in v["routes"], "ci" in v["kinds"]))
+      (st, v.get("api"), "/api/v1/events" in v.get("routes", []), "ci" in v.get("kinds", [])))
     st, _h, body = get("/api/v1/heartbeat")
     hb = json.loads(body)
     t("heartbeat: the envelope, kind heartbeat, with server time, host up and the last id",

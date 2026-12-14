@@ -192,9 +192,31 @@ class Log:
                 self.conn.executescript(SCHEMA)
                 break
         if self.conn.execute("SELECT seq FROM sqlite_sequence WHERE name='feed'").fetchone() is None:
-            base = int(self.clock() * 1000)
+            try:
+                self._seed()
+            except sqlite3.OperationalError as e:
+                # A log never seeded that another writer holds: its ids could
+                # not start at the clock, so it is not used (memory, as above).
+                if not _busy(e):
+                    raise
+                self.conn.close()
+                self.persisted, self.error = False, "the event log is in memory: %s: %s" % (self.path, e)
+                log("events: %s" % self.error)
+                self.conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+                self.conn.executescript(SCHEMA)
+                self._seed()
+
+    def _seed(self):
+        """Ids start at the creation time in ms, and nothing before is held."""
+        base = int(self.clock() * 1000)
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
             self.conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('feed', ?)", (base,))
             self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('pruned_through', ?)", (str(base),))
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
 
     # -- reading -----------------------------------------------------------------
     def _meta(self, key, default=0):
