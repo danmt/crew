@@ -233,6 +233,20 @@ t board-981-the-grace-is-the-gates "notrun" \
   "$(READY_CI_GRACE_SECONDS=999999999 ht981_col 11 "$(ht981_pr false "$HT981_Q" "[$HT981_SKIP]" 2020-01-01T00:00:00Z)")"
 t board-981-a-draft-no-grade - "$(ht981_rv "[$HT981_QUEUED]" true)"
 t board-981-the-check-column-is-red-or-ok ok "$(ht981_col 8 "$(ht981_pr false "$HT981_Q" "[$HT981_QUEUED]")")"
+# #1061: the review state rides last — the newest review, `!` while an
+# author's latest opinionated review requests changes at the head.
+ht1061_rv() { # reviews-json -> column 13
+  ht981_col 13 "$(ht981_pr false '[]' '[]' | jq -c --argjson r "$1" '.headRefOid = "h2" | .reviews = $r')"
+}
+HT1061_CR1='{"author":{"login":"a"},"state":"CHANGES_REQUESTED","submittedAt":"2026-10-24T09:00:00Z","commit":{"oid":"h1"}}'
+HT1061_CR2='{"author":{"login":"a"},"state":"CHANGES_REQUESTED","submittedAt":"2026-10-24T09:00:00Z","commit":{"oid":"h2"}}'
+HT1061_CM='{"author":{"login":"b"},"state":"COMMENTED","submittedAt":"2026-10-24T10:00:00Z","commit":{"oid":"h2"}}'
+HT1061_AP='{"author":{"login":"a"},"state":"APPROVED","submittedAt":"2026-10-24T11:00:00Z","commit":{"oid":"h2"}}'
+t board-1061-no-review-is-a-dash - "$(ht1061_rv '[]')"
+t board-1061-the-newest-review-rides "commented@2026-10-24T10:00:00Z" "$(ht1061_rv "[$HT1061_CR1,$HT1061_CM]")"
+t board-1061-changes-at-the-head-are-owed "commented@2026-10-24T10:00:00Z!" "$(ht1061_rv "[$HT1061_CR2,$HT1061_CM]")"
+t board-1061-an-approval-since-answers-it "approved@2026-10-24T11:00:00Z" "$(ht1061_rv "[$HT1061_CR2,$HT1061_CM,$HT1061_AP]")"
+t board-1061-the-read-asks-for-reviews 1 "$(grep -c 'body,headRefOid,reviews' "$ROOT/shared/lib/host/wake.sh")"
 t board-read-asks-for-merge-state-and-checks 1 "$(grep -c 'json number,updatedAt,author,isDraft,reviewRequests,mergeable,statusCheckRollup' "$ROOT/shared/lib/host/wake.sh")"
 # The attention label is the conf's too.
 t attention-a-renamed-label-is-read 1 "$(LABEL_ATTENTION=atencion wake_reasons builder me o/r 'I 9 2026-10-23T10:00:00Z atencion me' | grep -c '^attention#o/r#9 ')"
