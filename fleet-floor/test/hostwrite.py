@@ -582,6 +582,19 @@ with rp._cv:
 rp.done("a", "m1", None)
 with rp._cv:
     t("pool-load-after-the-run", 0.0, rp.load("a"))
+# A box with a penalty lately goes behind one without, whatever their use.
+rp.submit("a", "m2", {})
+rp.charge("b", 50)
+rp.submit("b", "m3", {})
+rp.penalize("a", 1)
+clock[0] += 2
+with rp._cv:
+    t("pool-struck-box-goes-last", "b", rp.take()[0])
+rp.done("b", "m3", None)
+with rp._cv:
+    rp.take()
+rp.done("a", "m2", None)
+clock[0] += 20 * ghread.STRIKE_HALF_LIFE_S + 1
 rp.penalize("a", 900)
 with rp._cv:
     t("pool-penalized-heavy", True, rp.load("a") > 1e9)
@@ -761,14 +774,20 @@ r = reply_of(hostpush.answer("b1", "m1", push_msg(), gh=gh, command=no_exec, mir
 t("push-short-of-disk-refused", ("refused", "host", True), (r["outcome"], r["gate"], "short of disk" in r["reason"]))
 hostpush.MIN_FREE = keep_free
 # The bundle's caps are gates of their own.
-try:
-    hostpush.take_bundle("b1", NONCE, dest, cmd("head -c 300000 /dev/zero"), cap=100000)
-except hostpush.Gated as e:
-    t("bundle-past-cap-is-size", "size", e.gate)
-try:
-    hostpush.take_bundle("b1", NONCE, dest, cmd("printf x; exec sleep 30"), timeout=1)
-except hostpush.Gated as e:
-    t("bundle-late-is-time", "time", e.gate)
+def gate_raised(*a, **k):
+    try:
+        hostpush.take_bundle(*a, **k)
+    except hostpush.Gated as e:
+        return e.gate
+    except Exception as e:                                  # noqa: BLE001
+        return type(e).__name__
+    return "none"
+
+
+t("bundle-past-cap-is-size", "size", gate_raised("b1", NONCE, dest, cmd("head -c 300000 /dev/zero"), cap=100000))
+t("bundle-late-is-time", "time", gate_raised("b1", NONCE, dest, cmd("printf x; exec sleep 30"), timeout=1))
+t("bundle-trickle-is-time", "time", gate_raised("b1", NONCE, dest, cmd("while :; do printf x; sleep 0.2; done"),
+                                                timeout=30, min_rate=1024, grace=1))
 t("host-deadline-counts-gh", True, hostpush.HOST_DEADLINE_S >= hostpush.QUEUE_MAX_S + hostpush.GH_CALLS_S
   + hostpush.EMIT_TIMEOUT_S + hostpush.RUN_TIMEOUT_S)
 t("host-deadline-under-box-wait", True, hostpush.HOST_DEADLINE_S < hostpush.BOX_WAIT_S)
