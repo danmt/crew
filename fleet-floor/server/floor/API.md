@@ -29,6 +29,18 @@ replace.
   `EventSource` and `fetch` send): it is never loaded as an image, a frame
   or a script. A client that sends no `Sec-Fetch-*` header (curl, a native
   app) passes.
+- **The stream is asked for.** `GET /api/v1/events` is `406` unless its
+  `Accept` names `text/event-stream`, which `EventSource` always sends and
+  an `<img>`, a `<script>`, a frame or a form never does (`curl -H 'Accept:
+  text/event-stream'`; a `fetch` sets it). The other routes do not ask.
+- **What is still open.** These hurdles hold off another site's page; they
+  are not a same-site boundary. A page of the same site (another port of the
+  floor's host, a sibling subdomain: `Sec-Fetch-Site: same-site`) can open
+  the stream with `EventSource` and the browser's cached login, as can a page
+  in a browser that sends no `Sec-Fetch-*` header (Safari before 16.4). Such
+  a page reads nothing it could not read from the world's routes the same
+  way, but it can hold stream slots (at most 16, each for at most an hour).
+  Serve nothing else on the floor's host and port you do not trust.
 - **Errors** are `{"ok": false, "error": "<one sentence>"}`.
 
 ## The event
@@ -69,10 +81,10 @@ same change again.
 | --- | --- | --- | --- | --- |
 | `unit` | each fleet's `/api/fleet` units | `unit`, `<fleet>/<box>` | `op` (`added`, `changed`, `removed`), `changed` (the fields), `status`, `hired`, `behaviour`, `plate`, `role`, `session` (`"<kind> <key>"` of the running session, or `""`), `was` (the same fields before, or null) | `warning` for a STUCK, LIMITED, LOGIN NEEDED, SILENT, UNREACHABLE or WAITING ON A HUMAN plate |
 | `queue` | Needs you (`GET /api/queue`) | `need`, `<source>:<ref>` | `op` `add` with the whole `item`, or `resolve` with `id` and `source` | a sentinel item's `critical`/`warn` as `critical`/`warning` |
-| `alert` | the sentinel's log (`<state>/sentinel/log.jsonl`) | `finding`, its id (`<kind>:<subject>`) | `event` (`opened`, `cleared`, `dismissed`), `id`, `what`, `by`, `finding_kind`, `finding_subject`, `severity`, `needs_human`; a `cleared` carries the fleet, severity and subject the finding had while open. A log that was replaced (a restore) or shrank is read again from its start, but only its lines stamped after the newest already read are sent | `opened`: the finding's `critical` or `warning`; else `info` |
+| `alert` | the sentinel's log (`<state>/sentinel/log.jsonl`) | `finding`, its id (`<kind>:<subject>`) | `event` (`opened`, `cleared`, `dismissed`), `id`, `what`, `by`, `finding_kind`, `finding_subject`, `severity`, `needs_human`; a `cleared` carries the fleet, severity and subject the finding had while open. A log that was replaced is read again from its start, but only its lines stamped after the newest already read, or in that same second and not read then, are sent. Replaced means a new inode (a restore), a log that shrank, or one whose first 4 KiB are not what they were (a copy over it in place, a new file handed the old inode) | `opened`: the finding's `critical` or `warning`; else `info` |
 | `job` | the host's one job slot (`floor-job.json`) | `job`, its id | `op` (`started`, `step`, `ended`), `id`, `fleet`, `verb`, `box`, `plan`, `argv`, `state`, `rc`, `started`, `ended`, `actor`, `step` | `warning` when it failed |
 | `activity` | `GET /api/world/activity` (not its `session` lines: those are `unit` events) | its `source`, `""` | `source`, `text`, `level` | `warning` for a `bad` line |
-| `reset` | the collector, when a source gave it more than it can read in one pass (200 activity lines or more: older ones may be missed) | `null` | `reason`, `source` (what lost track, e.g. `activity`) | `warning` |
+| `reset` | the collector, when a source gave it more than it can read in one pass, so older lines may be missed: 200 activity lines or more (`GET /api/world/activity`'s most) of which the oldest is past the last pass's, or a line of its second not read yet (so a storm of 200 in one second is one reset, not one each pass); or a journal that grew more than the 64 KiB of its end that activity reads (long lines: a config journal's `before=` and `after=`) | `null` | `reason` (which, and which journal), `source` (what lost track, e.g. `activity`) | `warning` |
 | `ask` | a fleet store's event log (#984): an ask's message or its answer | `message`, `<box>:<msg id>` | `store_kind`, `type`, `verdict`, `reason`, `msg_id`, `seq` | `warning` when rejected |
 | `bus` | the same log's every other row | as `ask` | as `ask` | as `ask` |
 | `ci` | each fleet's traffic (below) | `run` (its id), `pr` (its number) or `release` (its id) | a run: the run record and `op: "run"`; a PR: the PR record and `op` (`opened`, `head`, `state`), or `op: "gone"` with `number`, `repo`, `head`, `state: "closed"` when it left the open list (closed or merged: the list does not say which); a release: the release record and `op: "release"` | `warning` for a run that ended not ok |
@@ -138,7 +150,9 @@ The log is `<host state dir>/feed/events.sqlite` (`CREW_EVENTS_DB`
 overrides). A state dir that cannot be written, or a log file that opens but
 cannot be written (it is tried once at start), keeps it in memory: the
 heartbeat says `persisted: false`, and a resume across a restart is then a
-`reset`.
+`reset`. A log another writer holds at start (the last front still
+draining) is busy, not unwritable: it stays on disk, and each write waits
+for it (`CREW_EVENTS_BUSY_S`, 10 s) and is tried again on the next pass.
 
 The collector runs every `CREW_EVENTS_COLLECT_S` (5 s) while a stream is open
 and every `CREW_EVENTS_IDLE_S` (30 s) otherwise; while no stream is open it

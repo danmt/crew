@@ -34,7 +34,8 @@ change. It invents nothing:
   ci        a fleet's traffic moved: a run's state, a pull request's head or
             state, a release (floor/traffic.py)
   reset     a source gave more than one pass reads (200 activity lines or
-            more): re-read the state
+            more, or a journal past the 64 KiB activity reads of it):
+            re-read the state
 
 The first sight of a source records it and says nothing: a client reads the
 state first and the stream after. A fleet whose floor has not polled yet is
@@ -95,6 +96,15 @@ PUBLISH_WAIT_S = 2
 # world.activity() answers at most this many lines: a pass that gets them all
 # may have missed older ones, and says so with a reset.
 ACTIVITY_LIMIT = 200
+# world.activity() reads at most this much of each journal's end (world._tail):
+# a journal that grew more between two passes may have lost lines, and the
+# pass says so with a reset too.
+TAIL_BYTES = 65536
+# The sentinel log's start is fingerprinted over this many bytes: the same
+# inode with another start is a log replaced in place (a restore).
+HEAD_BYTES = 4096
+# How long a write waits for another writer of the log (sqlite's busy timeout).
+BUSY_S = _env_int("CREW_EVENTS_BUSY_S", 10)
 STARTED = time.time()
 
 
@@ -118,6 +128,13 @@ CREATE TABLE IF NOT EXISTS seen (name TEXT PRIMARY KEY, value TEXT);
 """
 
 
+def _busy(e):
+    """Whether E is sqlite's "another connection holds the lock" (a wait, not
+    a log that cannot be written)."""
+    m = str(e).lower()
+    return isinstance(e, sqlite3.OperationalError) and ("locked" in m or "busy" in m)
+
+
 def feed_path():
     explicit = os.environ.get("CREW_EVENTS_DB")
     if explicit:
@@ -129,36 +146,51 @@ def feed_path():
 class Log:
     """The append-only event log: append, read since an id, prune."""
 
-    def __init__(self, path=None, retain_s=None, retain_max=None, clock=None):
+    def __init__(self, path=None, retain_s=None, retain_max=None, clock=None, busy_s=None, tries=3):
         self.clock = clock or time.time
         self.retain_s = RETAIN_S if retain_s is None else retain_s
         self.retain_max = RETAIN_MAX if retain_max is None else retain_max
         self.lock = threading.Lock()
         self.path, self.persisted, self.error = path or feed_path(), True, ""
-        conn = None
-        try:
-            os.makedirs(os.path.dirname(self.path) or ".", mode=0o700, exist_ok=True)
-            conn = sqlite3.connect(self.path, timeout=10, isolation_level=None, check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA)
-            # A file that opens but cannot be written (its owner changed in a
-            # restore, a sudo run) would fail every append while the heartbeat
-            # said `persisted: true`: write once, undone, to know.
-            conn.execute("BEGIN IMMEDIATE")
+        busy_s = BUSY_S if busy_s is None else busy_s
+        for attempt in range(max(1, tries)):
+            conn = None
             try:
-                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('write_probe', '1')")
-            finally:
-                conn.execute("ROLLBACK")
-            self.conn = conn
-        except (OSError, sqlite3.Error) as e:
-            # The stream still works, from memory: its ids still rise (they
-            # start at the clock), and a resume across a restart is a reset.
-            if conn is not None:
-                conn.close()
-            self.persisted, self.error = False, "the event log is in memory: %s: %s" % (self.path, e)
-            log("events: %s" % self.error)
-            self.conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
-            self.conn.executescript(SCHEMA)
+                os.makedirs(os.path.dirname(self.path) or ".", mode=0o700, exist_ok=True)
+                conn = sqlite3.connect(self.path, timeout=busy_s, isolation_level=None, check_same_thread=False)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.executescript(SCHEMA)
+                # A file that opens but cannot be written (its owner changed in a
+                # restore, a sudo run) would fail every append while the heartbeat
+                # said `persisted: true`: write once, undone, to know.
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError as e:
+                    if not _busy(e):
+                        raise
+                    # Another writer holds it (a front still draining, a
+                    # backup): a log that can be written, only busy now. It
+                    # stays on disk; each append waits its turn, as a pass does.
+                    log("events: the event log is busy at start, kept on disk: %s: %s" % (self.path, e))
+                else:
+                    try:
+                        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('write_probe', '1')")
+                    finally:
+                        conn.execute("ROLLBACK")
+                self.conn = conn
+                break
+            except (OSError, sqlite3.Error) as e:
+                if conn is not None:
+                    conn.close()
+                if _busy(e) and attempt + 1 < max(1, tries):
+                    continue                # busy while it was being set up: again
+                # The stream still works, from memory: its ids still rise (they
+                # start at the clock), and a resume across a restart is a reset.
+                self.persisted, self.error = False, "the event log is in memory: %s: %s" % (self.path, e)
+                log("events: %s" % self.error)
+                self.conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+                self.conn.executescript(SCHEMA)
+                break
         if self.conn.execute("SELECT seq FROM sqlite_sequence WHERE name='feed'").fetchone() is None:
             base = int(self.clock() * 1000)
             self.conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('feed', ?)", (base,))
@@ -623,6 +655,19 @@ def cross_site_refusal(handler, path):
     return ""
 
 
+def accept_refusal(handler, path):
+    """The stream answers only a client that asks for it: `Accept:
+    text/event-stream`, which EventSource always sends and an <img>, a
+    <script>, a frame or a form never does. One more hurdle for a page that
+    sends no Sec-Fetch header (an older browser), beside cross_site_refusal.
+    "" when the request passes."""
+    if path != "/api/v1/events":
+        return ""
+    if "text/event-stream" in (handler.headers.get("Accept") or "").lower():
+        return ""
+    return "the event stream answers a request that accepts text/event-stream (send Accept: text/event-stream)"
+
+
 def route(handler, method, path, query):
     """Answer a /api/v1/… request; False when the path is not one."""
     if not path.startswith("/api/v1/") and path != "/api/v1":
@@ -639,6 +684,10 @@ def route(handler, method, path, query):
     why = cross_site_refusal(handler, path)
     if why:
         handler.send_json(403, {"ok": False, "error": why})
+        return True
+    why = accept_refusal(handler, path)
+    if why:
+        handler.send_json(406, {"ok": False, "error": why})
         return True
     try:
         if path == "/api/v1/events":
@@ -764,41 +813,72 @@ def diff_job(was, rec):
              "payload": dict(pub, op=op)}], sig
 
 
-def _last_at(path, nbytes=65536):
-    """The `at` of the last line of the JSON-lines log PATH that has one."""
+def _line_key(line):
+    import hashlib
+    return hashlib.sha1(line.strip().encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _last_stamp(path, nbytes=65536):
+    """(at, keys): the `at` of the last line of the JSON-lines log PATH that
+    has one, and the keys of the lines stamped in that same second."""
     try:
         with open(path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             fh.seek(max(0, fh.tell() - nbytes))
             lines = fh.read().decode("utf-8", "replace").splitlines()
     except OSError:
-        return ""
+        return "", []
+    at, keys = "", []
     for line in reversed(lines):
         try:
             ev = json.loads(line)
         except ValueError:
             continue
-        if isinstance(ev, dict) and ev.get("at"):
-            return str(ev["at"])
-    return ""
+        if not isinstance(ev, dict) or not ev.get("at"):
+            continue
+        if at and str(ev["at"]) != at:
+            break
+        at = str(ev["at"])
+        keys.append(_line_key(line))
+    return at, keys[:SAME_SECOND_MAX]
+
+
+def _head(path, n):
+    """[fingerprint, bytes] of the first N bytes of PATH (fewer if shorter)."""
+    import hashlib
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(max(0, n))
+    except OSError:
+        return None
+    return [hashlib.sha1(data).hexdigest()[:16], len(data)]
 
 
 FINDING_META = ("fleet", "severity", "subject", "kind", "what", "needs_human")
 KNOWN_MAX = 2000
+# The lines of the newest second read, kept to tell them from a new line of
+# that same second when the log is read again from its start.
+SAME_SECOND_MAX = 500
 
 
 def read_sentinel_log(was, path, findings=None):
     """(events, now) for the sentinel's log.jsonl past the offset in WAS
-    ({"size", "ino", "at", "known"}). The first sight starts at the end.
+    ({"size", "ino", "head", "at", "keys", "known"}). The first sight starts
+    at the end.
 
     A line holds only at, event, id and what: the finding's fleet, severity
     and subject come from findings.json, which the sentinel rewrites WITHOUT
     a finding before it logs that finding `cleared`. So what each finding
     was is kept in `known` while it is open, and its clear carries it.
 
-    A log with a new inode (a restore, an editor) or one that shrank is read
-    from its start, but only its lines stamped after the newest line already
-    read (`at`) are new: the same lines are never sent twice as fresh alerts.
+    A log that was replaced is read from its start, but only its lines
+    stamped after the newest line already read (`at`), or in that same second
+    and not one of the lines already read then (`keys`), are new: the same
+    lines are never sent twice as fresh alerts, and a new one is not lost.
+    Replaced means a new inode (a restore, an editor), a log that shrank, or
+    one whose first HEAD_BYTES (`head`, as many as it had) are not what they
+    were: a copy over it in place, or a new file that was handed the old
+    inode, which may also be longer.
     """
     try:
         st = os.stat(path)
@@ -809,18 +889,25 @@ def read_sentinel_log(was, path, findings=None):
     for i, f in findings.items():
         if isinstance(f, dict):
             known[str(i)] = {k: f.get(k) for k in FINDING_META}
-    now = {"size": st.st_size, "ino": st.st_ino, "at": (was or {}).get("at") or "", "known": known}
+    if len(known) > KNOWN_MAX:
+        # Before any return: a pass that reads no line still keeps it bounded.
+        known = dict(list(known.items())[-KNOWN_MAX:])
+    now = {"size": st.st_size, "ino": st.st_ino, "head": _head(path, min(HEAD_BYTES, st.st_size)),
+           "at": (was or {}).get("at") or "", "keys": list((was or {}).get("keys") or []), "known": known}
     if was is None:
-        now["at"] = _last_at(path)
+        now["at"], now["keys"] = _last_stamp(path)
         return [], now
     same = was.get("ino") == st.st_ino and was.get("size", 0) <= st.st_size
+    head = was.get("head")
+    if same and isinstance(head, list) and len(head) == 2:
+        same = _head(path, head[1]) == head
     if not same and not now["at"]:
         # Replaced, and no line was ever read with a time to tell old from
         # new: start at its end, as on a first sight.
-        now["at"] = _last_at(path)
+        now["at"], now["keys"] = _last_stamp(path)
         return [], now
     start = was.get("size", 0) if same else 0
-    after = "" if same else now["at"]
+    after, after_keys = ("", set()) if same else (now["at"], set(now["keys"]))
     if start == st.st_size:
         return [], now
     out = []
@@ -841,10 +928,13 @@ def read_sentinel_log(was, path, findings=None):
         if not isinstance(ev, dict) or not ev.get("id"):
             continue
         at = str(ev.get("at") or "")
-        if after and at <= after:
+        key = _line_key(line)
+        if after and (at < after or (at == after and key in after_keys)):
             continue
         if at > now["at"]:
-            now["at"] = at
+            now["at"], now["keys"] = at, [key]
+        elif at and at == now["at"] and key not in now["keys"]:
+            now["keys"] = (now["keys"] + [key])[-SAME_SECOND_MAX:]
         fid = str(ev["id"])
         f = findings.get(fid) if isinstance(findings.get(fid), dict) else known.get(fid) or {}
         event = str(ev.get("event") or "")
@@ -860,50 +950,114 @@ def read_sentinel_log(was, path, findings=None):
                                 "by": ev.get("by") or "", "finding_subject": f.get("subject") or "",
                                 "finding_kind": f.get("kind") or fid.split(":", 1)[0],
                                 "severity": f.get("severity") or "", "needs_human": bool(f.get("needs_human"))}})
-    if len(known) > KNOWN_MAX:
-        now["known"] = dict(list(known.items())[-KNOWN_MAX:])
     return out, now
 
 
-def diff_activity(was, items, limit=None):
+def _activity_key(i):
+    import hashlib
+    return hashlib.sha1(json.dumps(i, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def diff_activity(was, items, limit=None, cut=None):
     """(events, now) for activity items newer than WAS ({"cursor", "keys"}).
     The member-session lines are the unit events' (their times are
     estimated from minutes ago, so they would repeat).
 
     ITEMS is world.activity()'s answer, which holds at most LIMIT lines (the
-    newest). An answer that full may have left older new lines out: those
-    are not silently lost, the pass opens with a `reset` (re-read the
-    activity), then sends the lines it has."""
-    import hashlib
-    full = was is not None and bool(limit) and len(items or []) >= limit
-    items = [i for i in items or [] if isinstance(i, dict) and i.get("source") != "session" and i.get("at")]
+    newest). An answer that full may have left older new lines out, and so
+    may a journal that grew more than world.activity() reads of it (CUT, the
+    journals activity_cut() names): those are not silently lost, the pass
+    opens with a `reset` (re-read the activity), then sends the lines it has.
+    A full answer is a reset only when what it left out could be new: its
+    oldest line is past the cursor, or a line of the cursor's own second is
+    one not read yet. So 200 lines or more in one second are a reset once,
+    not on every pass after."""
+    raw = [i for i in items or [] if isinstance(i, dict) and i.get("at")]
+    items = [i for i in raw if i.get("source") != "session"]
     cursor = max([i["at"] for i in items] or [""])
     if was is None:
-        keys = [hashlib.sha1(json.dumps(i, sort_keys=True).encode()).hexdigest()[:16]
-                for i in items if i["at"] == cursor]
-        return [], {"cursor": cursor, "keys": keys}
+        return [], {"cursor": cursor, "keys": [_activity_key(i) for i in items if i["at"] == cursor]}
     prev, seen = was.get("cursor", ""), set(was.get("keys") or [])
-    out, keys = [], []
-    if full:
+    full = bool(limit) and len(raw) >= limit and (
+        min(i["at"] for i in raw) > prev or any(i["at"] == prev and _activity_key(i) not in seen for i in items))
+    out = []
+    if full or cut:
+        why = []
+        if full:
+            why.append("%d activity lines or more since the last pass" % limit)
+        if cut:
+            why.append("more than %d KiB of %s since the last pass" % (TAIL_BYTES // 1024, ", ".join(cut)))
         out.append({"kind": "reset", "sev": "warning", "subject": None, "repeat": "reset",
-                    "payload": {"reason": "%d activity lines or more since the last pass: older ones may not have "
-                                          "been read; re-read the activity" % limit, "source": "activity"}})
+                    "payload": {"reason": "%s: older ones may not have been read; re-read the activity"
+                                          % "; ".join(why), "source": "activity"}})
     for i in sorted(items, key=lambda x: x["at"]):
         if i["at"] < prev:
             continue
-        k = hashlib.sha1(json.dumps(i, sort_keys=True).encode()).hexdigest()[:16]
-        if i["at"] == prev and k in seen:
+        if i["at"] == prev and _activity_key(i) in seen:
             continue
         out.append({"at": i["at"], "kind": "activity", "fleet": i.get("fleet", ""), "box": i.get("box", ""),
                     "sev": "warning" if i.get("level") == "bad" else "info",
                     "subject": {"kind": i.get("source", ""), "id": ""}, "repeat": "activity:%s" % i.get("source", ""),
                     "payload": {"source": i.get("source", ""), "text": i.get("text", ""), "level": i.get("level", "")}})
     newest = max([prev] + [i["at"] for i in items])
-    keys = [hashlib.sha1(json.dumps(i, sort_keys=True).encode()).hexdigest()[:16]
-            for i in items if i["at"] == newest]
+    keys = [_activity_key(i) for i in items if i["at"] == newest]
     if newest == prev:
-        keys = sorted(seen.union(keys))[-200:]
+        # What this answer holds of the cursor's second first, so a line it
+        # will hold again is never the one let go.
+        keys = (keys + sorted(seen.difference(keys)))[:2 * ACTIVITY_LIMIT]
     return out, {"cursor": newest, "keys": keys}
+
+
+def _activity_sources():
+    """[(label, path, json)]: every file world.activity() reads with its
+    64 KiB tail, in its order (events.py holds the two lists together)."""
+    from floor import world
+    from floor.jobs import host_state_dir
+    out = [("the host's jobs journal", os.path.join(host_state_dir(), ".host-jobs-journal.log"), False),
+           ("the world's journal", world._journal_path(), False)]
+    for f in world.fleet_list():
+        for name in (".jobs-journal.log", ".roster-journal.log", ".registry-journal.log",
+                     ".credentials-journal.log", ".config-journal.log"):
+            out.append(("%s's %s" % (f["id"], name.strip(".")), os.path.join(f["dir"], name), False))
+    try:
+        sd = os.path.dirname(((world.SECTIONS["policy"].value or {}).get("sched_dir") or ""))
+    except (AttributeError, KeyError, TypeError):
+        sd = ""
+    if sd:
+        out.append(("the sentinel's log", os.path.join(sd, "sentinel", "log.jsonl"), True))
+    return out
+
+
+def activity_cut(cursor):
+    """The activity sources (labels) whose last TAIL_BYTES, all that
+    world.activity() reads of each, start with a line stamped after CURSOR:
+    a line between the cursor and that one may never have been read."""
+    from floor import world
+    if not cursor:
+        return []
+    out = []
+    for label, path, is_json in _activity_sources():
+        try:
+            if os.path.getsize(path) <= TAIL_BYTES:
+                continue
+        except OSError:
+            continue
+        for line in world._tail(path, TAIL_BYTES):
+            at = ""
+            if is_json:
+                try:
+                    ev = json.loads(line)
+                    at = str(ev.get("at") or "") if isinstance(ev, dict) else ""
+                except ValueError:
+                    at = ""
+            else:
+                m = world.RE_TS.match(line)
+                at = m.group(1) if m else ""
+            if at:
+                if at > cursor:
+                    out.append(label)
+                break
+    return out
 
 
 def _before(iso):
@@ -1048,7 +1202,7 @@ class Collector:
                 was, os.path.join(d, "log.jsonl"), findings if isinstance(findings, dict) else {})))
         guard("activity", lambda: self._swap("activity", lambda was: diff_activity(
             was, world.activity(since=_before((was or {}).get("cursor", "")), limit=ACTIVITY_LIMIT)["items"],
-            ACTIVITY_LIMIT)))
+            ACTIVITY_LIMIT, activity_cut((was or {}).get("cursor", "")))))
         try:
             stores = ask.stores()
         except (Exception, SystemExit) as e:                # noqa: BLE001
