@@ -29,11 +29,13 @@ THE LANE of a run is crew's classification, from the run's own facts (its
 workflow file, its name, the event that started it, whether its head lives
 in a fork), first match wins:
 
+  untrusted  started by a pull request event (`pull_request`,
+             `pull_request_target`, `pull_request_review…`) or by
+             `issue_comment` (a comment can run a pull request's code), or
+             from a fork's head, or a `workflow_run` whose head repository is
+             gone (a deleted fork): it runs code that has not landed;
   hosted     a GitHub-run dynamic workflow (its path is `dynamic/…`: Pages,
              CodeQL default setup, Dependabot), not a file of the repository;
-  untrusted  started by a pull request event (`pull_request`,
-             `pull_request_target`, `pull_request_review…`) or from a fork's
-             head: it runs code that has not landed;
   deploy     the event is `deployment` / `deployment_status`, or a word of the
              workflow's file name or name starts with `deploy`;
   release    the event is `release`, or a word of the file name or name
@@ -66,6 +68,9 @@ PULLS = "/repos/%s/pulls?state=open&sort=updated&direction=desc&per_page=100"
 RELEASES = "/repos/%s/releases?per_page=10"
 LANES = ("untrusted", "trusted", "release", "deploy", "hosted")
 PR_EVENTS = ("pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment")
+# A comment starts these on a pull request's thread (the ok-to-test pattern
+# checks out its head): the run may hold code that has not landed.
+COMMENT_EVENTS = ("issue_comment",)
 OK_CONCLUSIONS = ("success", "neutral", "skipped")
 RE_TAG = re.compile(r"^v?\d+\.\d+\.\d+([.-].*)?$")
 RE_REPO = engine.RE_REPO
@@ -84,14 +89,20 @@ def lane(run):
     path = str(run.get("path") or "")
     name = str(run.get("name") or "")
     event = str(run.get("event") or "")
-    if path.startswith("dynamic/"):
-        return "hosted", "a GitHub-run dynamic workflow (%s)" % path
     head_repo = ((run.get("head_repository") or {}).get("full_name") or "").lower()
     repo = ((run.get("repository") or {}).get("full_name") or "").lower()
+    # What runs code that has not landed is untrusted before anything else,
+    # a GitHub-run dynamic workflow on a fork's pull request too.
     if event in PR_EVENTS:
         return "untrusted", "started by %s" % event
+    if event in COMMENT_EVENTS:
+        return "untrusted", "started by %s: a comment can run it on a pull request's code" % event
     if head_repo and repo and head_repo != repo:
         return "untrusted", "its head is in a fork (%s)" % head_repo
+    if event == "workflow_run" and not head_repo:
+        return "untrusted", "workflow_run whose head repository is gone (a deleted fork)"
+    if path.startswith("dynamic/"):
+        return "hosted", "a GitHub-run dynamic workflow (%s)" % path
     words = _words(os.path.basename(path).rsplit(".", 1)[0], name)
     if event in ("deployment", "deployment_status"):
         return "deploy", "started by %s" % event
