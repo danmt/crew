@@ -205,6 +205,22 @@ class Log:
                 self.conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
                 self.conn.executescript(SCHEMA)
                 self._seed()
+        # Reads take their own connection and lock (a WAL reader never waits
+        # on a writer): a heartbeat, a new stream's last id, a replay are
+        # never held behind an append waiting out another writer's lock.
+        self.rconn, self.rlock = self.conn, self.lock
+        if self.persisted:
+            try:
+                self.rconn = sqlite3.connect(self.path, timeout=busy_s, isolation_level=None, check_same_thread=False)
+                self.rlock = threading.Lock()
+            except (OSError, sqlite3.Error) as e:
+                log("events: reads share the writer's connection: %s: %s" % (self.path, e))
+
+    def close(self):
+        """Both connections, the reader's too."""
+        if self.rconn is not self.conn:
+            self.rconn.close()
+        self.conn.close()
 
     def _seed(self):
         """Ids start at the creation time in ms, and nothing before is held."""
@@ -219,8 +235,8 @@ class Log:
             raise
 
     # -- reading -----------------------------------------------------------------
-    def _meta(self, key, default=0):
-        row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    def _meta(self, key, default=0, conn=None):
+        row = (conn or self.conn).execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         try:
             return int(row[0]) if row else default
         except ValueError:
@@ -228,13 +244,25 @@ class Log:
 
     def bounds(self):
         """(oldest id held or None, last id given, pruned through)."""
-        with self.lock:
-            return self._bounds()
+        with self.rlock:
+            return self._read(self._bounds)
 
-    def _bounds(self):
-        last = self.conn.execute("SELECT seq FROM sqlite_sequence WHERE name='feed'").fetchone()
-        oldest = self.conn.execute("SELECT MIN(id) FROM feed").fetchone()[0]
-        return oldest, int(last[0]) if last else 0, self._meta("pruned_through")
+    def _read(self, fn):
+        """FN(conn) on the reader, in one read transaction (one snapshot)."""
+        c = self.rconn
+        if c is self.conn:
+            return fn(c)
+        c.execute("BEGIN")
+        try:
+            return fn(c)
+        finally:
+            c.execute("COMMIT")
+
+    def _bounds(self, conn=None):
+        conn = conn or self.conn
+        last = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='feed'").fetchone()
+        oldest = conn.execute("SELECT MIN(id) FROM feed").fetchone()[0]
+        return oldest, int(last[0]) if last else 0, self._meta("pruned_through", conn=conn)
 
     def since(self, after, limit=None):
         """(events after AFTER, reset reason or ""). A reset when AFTER is not
@@ -245,15 +273,19 @@ class Log:
             after = int(str(after).strip())
         except (TypeError, ValueError):
             return [], "the last event id %r is not an id this log gave" % (str(after)[:40],)
-        with self.lock:
-            _oldest, last, pruned = self._bounds()
-            if after > last:
-                return [], "the last event id %d is past this log's last (%d): the log was made again" % (after, last)
-            if after < pruned:
-                return [], "events after %d are no longer kept (the log keeps %ds, %d events)" % (
-                    after, self.retain_s, self.retain_max)
-            rows = self.conn.execute("SELECT * FROM feed WHERE id > ? ORDER BY id LIMIT ?",
-                                     (after, limit + 1)).fetchall()
+        def read(conn):
+            _oldest, last_, pruned_ = self._bounds(conn)
+            if after > last_ or after < pruned_:
+                return last_, pruned_, []
+            return last_, pruned_, conn.execute("SELECT * FROM feed WHERE id > ? ORDER BY id LIMIT ?",
+                                                (after, limit + 1)).fetchall()
+        with self.rlock:
+            last, pruned, rows = self._read(read)
+        if after > last:
+            return [], "the last event id %d is past this log's last (%d): the log was made again" % (after, last)
+        if after < pruned:
+            return [], "events after %d are no longer kept (the log keeps %ds, %d events)" % (
+                after, self.retain_s, self.retain_max)
         if len(rows) > limit:
             return [], "more than %d events since %d: re-read the state" % (limit, after)
         return [_row(r) for r in rows], ""
@@ -980,7 +1012,7 @@ def _activity_key(i):
     return hashlib.sha1(json.dumps(i, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def diff_activity(was, items, limit=None, cut=None):
+def diff_activity(was, items, limit=None, cut=None, count_at=None):
     """(events, now) for activity items newer than WAS ({"cursor", "keys"}).
     The member-session lines are the unit events' (their times are
     estimated from minutes ago, so they would repeat).
@@ -993,20 +1025,38 @@ def diff_activity(was, items, limit=None, cut=None):
     A full answer is a reset only when what it left out could be new: its
     oldest line is past the cursor, or a line of the cursor's own second is
     one not read yet. So 200 lines or more in one second are a reset once,
-    not on every pass after."""
+    not on every pass after.
+
+    COUNT_AT(at), when given, is how many lines the sources hold stamped AT
+    (activity_count): kept as `n` for the cursor's second, it tells a full
+    answer that holds only seen lines of that second from one that left a
+    line written in it after the last pass out (a reset, once)."""
     raw = [i for i in items or [] if isinstance(i, dict) and i.get("at")]
     items = [i for i in raw if i.get("source") != "session"]
     cursor = max([i["at"] for i in items] or [""])
     if was is None:
-        return [], {"cursor": cursor, "keys": [_activity_key(i) for i in items if i["at"] == cursor]}
+        keys = [_activity_key(i) for i in items if i["at"] == cursor]
+        capped = bool(limit) and len(raw) >= limit and count_at is not None
+        return [], {"cursor": cursor, "keys": keys, "n": count_at(cursor) if capped else len(keys)}
     prev, seen = was.get("cursor", ""), set(was.get("keys") or [])
-    full = bool(limit) and len(raw) >= limit and (
+    capped = bool(limit) and len(raw) >= limit
+    full = capped and (
         min(i["at"] for i in raw) > prev or any(i["at"] == prev and _activity_key(i) not in seen for i in items))
+    # A full answer whose oldest line is the cursor's second, every line of it
+    # seen: a line written in that second since may be the one cut. The count
+    # of that second's lines says whether one was.
+    n_prev = None
+    late = False
+    if capped and not full and count_at is not None and min(i["at"] for i in raw) == prev:
+        n_prev = count_at(prev)
+        late = isinstance(was.get("n"), int) and n_prev > was["n"]
     out = []
-    if full or cut:
+    if full or late or cut:
         why = []
         if full:
             why.append("%d activity lines or more since the last pass" % limit)
+        if late:
+            why.append("a line stamped %s, past the %d lines of that second the last pass read" % (prev, was["n"]))
         if cut:
             why.append("more than %d KiB of %s since the last pass" % (TAIL_BYTES // 1024, ", ".join(cut)))
         out.append({"kind": "reset", "sev": "warning", "subject": None, "repeat": "reset",
@@ -1023,11 +1073,16 @@ def diff_activity(was, items, limit=None, cut=None):
                     "payload": {"source": i.get("source", ""), "text": i.get("text", ""), "level": i.get("level", "")}})
     newest = max([prev] + [i["at"] for i in items])
     keys = [_activity_key(i) for i in items if i["at"] == newest]
+    # How many lines the newest second holds: all in this answer unless it
+    # was capped, then counted from the sources.
+    n = len(keys)
+    if capped and count_at is not None:
+        n = n_prev if (newest == prev and n_prev is not None) else count_at(newest)
     if newest == prev:
         # What this answer holds of the cursor's second first, so a line it
         # will hold again is never the one let go.
         keys = (keys + sorted(seen.difference(keys)))[:2 * ACTIVITY_LIMIT]
-    return out, {"cursor": newest, "keys": keys}
+    return out, {"cursor": newest, "keys": keys, "n": n}
 
 
 def _activity_sources():
@@ -1050,36 +1105,105 @@ def _activity_sources():
     return out
 
 
-def activity_cut(cursor):
-    """The activity sources (labels) whose last TAIL_BYTES, all that
-    world.activity() reads of each, start with a line stamped after CURSOR:
-    a line between the cursor and that one may never have been read."""
+def _line_at(line, is_json):
+    """The stamp world.activity() reads off one tail LINE ("" for none)."""
     from floor import world
-    if not cursor:
-        return []
+    if is_json:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return ""
+        return str(ev.get("at") or "") if isinstance(ev, dict) else ""
+    m = world.RE_TS.match(line)
+    return m.group(1) if m else ""
+
+
+def activity_count(at):
+    """How many lines the activity sources' tails hold stamped AT."""
+    from floor import world
+    n = 0
+    for _label, path, is_json in _activity_sources():
+        n += sum(1 for line in world._tail(path, TAIL_BYTES) if _line_at(line, is_json) == at)
+    return n
+
+
+def activity_sizes():
+    """{path: [inode, size]} of every activity source there is, taken before
+    a pass reads them (so never past what it read)."""
+    out = {}
+    for _label, path, _is_json in _activity_sources():
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        out[path] = [st.st_ino, st.st_size]
+    return out
+
+
+def _first_line_end(path, size):
+    """The offset where the first line world._tail keeps of PATH (SIZE bytes,
+    more than TAIL_BYTES) starts: it drops the window's first line."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(size - TAIL_BYTES)
+            k = fh.read(TAIL_BYTES).find(b"\n")
+    except OSError:
+        return 0
+    return size if k < 0 else size - TAIL_BYTES + k + 1
+
+
+def activity_cut(cursor, sizes=None):
+    """The activity sources (labels) that lost lines to world.activity()'s
+    TAIL_BYTES read since the last pass. SIZES, activity_sizes() of the last
+    pass, when there is one:
+      - the same file, grown: lost when the window now starts past where the
+        last pass's read ended, whatever the lines' stamps (a write of 64 KiB
+        or more in the cursor's own second, or on a first sight with nothing
+        in it, is a cut too);
+      - a file new since then, or replaced (another inode, or shorter): lost
+        when the window starts with a line stamped at or after CURSOR (a
+        line of the cursor's second before it may not have been read), or,
+        with no cursor yet, whenever it is past TAIL_BYTES."""
     out = []
     for label, path, is_json in _activity_sources():
         try:
-            if os.path.getsize(path) <= TAIL_BYTES:
-                continue
+            st = os.stat(path)
         except OSError:
             continue
-        for line in world._tail(path, TAIL_BYTES):
-            at = ""
-            if is_json:
-                try:
-                    ev = json.loads(line)
-                    at = str(ev.get("at") or "") if isinstance(ev, dict) else ""
-                except ValueError:
-                    at = ""
-            else:
-                m = world.RE_TS.match(line)
-                at = m.group(1) if m else ""
-            if at:
-                if at > cursor:
-                    out.append(label)
-                break
+        if st.st_size <= TAIL_BYTES:
+            continue
+        prev = (sizes or {}).get(path) if isinstance(sizes, dict) else None
+        if isinstance(prev, list) and len(prev) == 2 and prev[0] == st.st_ino and prev[1] <= st.st_size:
+            if _first_line_end(path, st.st_size) > prev[1]:
+                out.append(label)
+            continue
+        if not cursor:
+            if isinstance(sizes, dict):
+                out.append(label)
+            continue
+        at = next((a for a in (_line_at(line, is_json) for line in _tail(path)) if a), "")
+        if at and at >= cursor:
+            out.append(label)
     return out
+
+
+def _tail(path):
+    from floor import world
+    return world._tail(path, TAIL_BYTES)
+
+
+def activity_pass(was):
+    """(events, now) for one pass over the activity: the sources' sizes, then
+    world.activity() past the cursor, then what was cut since WAS."""
+    from floor import world
+    was = was if isinstance(was, dict) else None
+    cursor = (was or {}).get("cursor", "")
+    sizes = activity_sizes()
+    items = world.activity(since=_before(cursor), limit=ACTIVITY_LIMIT)["items"]
+    cut = activity_cut(cursor, was.get("sizes")) if was is not None else []
+    out, now = diff_activity(was, items, ACTIVITY_LIMIT, cut, count_at=activity_count)
+    now["sizes"] = sizes
+    return out, now
 
 
 def _before(iso):
@@ -1222,9 +1346,7 @@ class Collector:
                 findings = {}
             guard("alert", lambda: self._swap("sentinel", lambda was: read_sentinel_log(
                 was, os.path.join(d, "log.jsonl"), findings if isinstance(findings, dict) else {})))
-        guard("activity", lambda: self._swap("activity", lambda was: diff_activity(
-            was, world.activity(since=_before((was or {}).get("cursor", "")), limit=ACTIVITY_LIMIT)["items"],
-            ACTIVITY_LIMIT, activity_cut((was or {}).get("cursor", "")))))
+        guard("activity", lambda: self._swap("activity", activity_pass))
         try:
             stores = ask.stores()
         except (Exception, SystemExit) as e:                # noqa: BLE001

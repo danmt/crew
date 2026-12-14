@@ -76,7 +76,7 @@ try:
       ["at", "box", "fleet", "id", "kind", "payload", "repeat", "sev", "subject"], sorted(first[0]))
     t("log: a severity outside the three is info", "info", lg.append([ev(sev="loud")])[0]["sev"])
     last = first[-1]["id"] + 1
-    lg.conn.close()
+    lg.close()
     lg = feed.Log(db, retain_s=3600, retain_max=1000, clock=clk)
     t("log: ids are stable across a restart (the next follows the last)", last + 1, lg.append([ev()])[0]["id"])
     evs, why = lg.since(first[0]["id"])
@@ -124,7 +124,7 @@ try:
     t("log: an unwritable state dir keeps the log in memory and says so", (False, True), got_mem)
     if os.geteuid() != 0:          # root writes a 0444 file all the same
         rodb = os.path.join(TMP, "rofile", "events.sqlite")
-        feed.Log(rodb, clock=clk).conn.close()
+        feed.Log(rodb, clock=clk).close()
         os.chmod(rodb, 0o444)
         rolog = feed.Log(rodb, clock=clk)
         try:
@@ -148,7 +148,7 @@ try:
     # Another writer holds the log as a front starts (the last front still
     # draining): busy is a wait, not a log that cannot be written.
     bdb = os.path.join(TMP, "busy.sqlite")
-    feed.Log(bdb, clock=clk).conn.close()
+    feed.Log(bdb, clock=clk).close()
     holder = feed.sqlite3.connect(bdb, isolation_level=None)
     holder.execute("BEGIN IMMEDIATE")
     try:
@@ -162,6 +162,52 @@ try:
     t("log: a log another writer holds at start stays on disk (busy, not read-only), its next append lands there",
       (True, "", 1), got_busy + (check.execute("SELECT COUNT(*) FROM feed").fetchone()[0],))
     check.close()
+    # Busy while it is set up (a holder with an exclusive lock on a log not
+    # in WAL yet, longer than one busy wait): tried again, not memory.
+    sdb = os.path.join(TMP, "setup-busy.sqlite")
+    holder = feed.sqlite3.connect(sdb, isolation_level=None, check_same_thread=False)
+    holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+    holder.execute("BEGIN EXCLUSIVE")
+    holder.execute("CREATE TABLE IF NOT EXISTS other (a)")
+
+    def release():
+        time.sleep(1.5)
+        holder.execute("COMMIT")
+        holder.close()
+    rel = threading.Thread(target=release)
+    rel.start()
+    t0_ = time.time()
+    sl = feed.Log(sdb, clock=clk, busy_s=1, tries=4)
+    took = time.time() - t0_
+    rel.join()
+    t("log: busy while it is set up past one busy wait is tried again, and stays on disk",
+      (True, "", True), (sl.persisted, sl.error, took >= 1.0))
+    # An append waiting out another writer never holds a reader up: a
+    # heartbeat's bounds, a new stream's last id, a replay (review round 3, L-e).
+    wl = feed.Log(os.path.join(TMP, "readers.sqlite"), clock=clk, busy_s=2)
+    first_ = wl.append([ev()])[0]["id"]
+    holder = feed.sqlite3.connect(wl.path, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    waited = {}
+
+    def stuck():
+        t1_ = time.time()
+        try:
+            wl.append([ev()])
+        except feed.sqlite3.OperationalError as e:
+            waited["err"] = str(e)
+        waited["s"] = time.time() - t1_
+    ap = threading.Thread(target=stuck)
+    ap.start()
+    time.sleep(0.3)
+    t2_ = time.time()
+    rb = (wl.bounds()[1], len(wl.since(first_ - 1)[0]))
+    read_s = time.time() - t2_
+    ap.join()
+    holder.execute("ROLLBACK")
+    holder.close()
+    t("log: reads do not wait behind an append waiting on another writer", (True, 1, True, True),
+      (rb[0] > 0, rb[1], read_s < 1.0, waited.get("s", 0) >= 1.5))
     # One never seeded (its ids could not start at the clock) is not used.
     ndb = os.path.join(TMP, "unseeded.sqlite")
     holder = feed.sqlite3.connect(ndb, isolation_level=None)
@@ -479,6 +525,19 @@ try:
       ((1, 5), []), ((sum(e["kind"] == "reset" for e in evs), sum(e["kind"] == "activity" for e in evs)), evs2))
     t("activity: but one holding a line of that second not read yet is", ["reset", "activity"],
       [e["kind"] for e in feed.diff_activity(scur, storm[1:] + [dict(storm[0], text="s-new")], limit=5)[0]])
+    # A line written in the storm's second after its pass: the answer holds
+    # only seen lines of it, so only the count of that second's lines can
+    # tell (review round 3, L-b).
+    held = {"n": 5}
+    _e, lcur = feed.diff_activity(acur, storm, limit=5, count_at=lambda at: held["n"])
+    _e, lcur = feed.diff_activity(lcur, storm, limit=5, count_at=lambda at: held["n"])
+    held["n"] = 6
+    late_ = feed.diff_activity(lcur, storm, limit=5, count_at=lambda at: held["n"])
+    t("activity: a line of the storm's second written after its pass, not in a full answer, is a reset, once",
+      (["reset"], True, []), ([e["kind"] for e in late_[0]], any("2026-12-14T10:02:00Z" in e["payload"]["reason"] for e in late_[0][:1]),
+                              feed.diff_activity(late_[1], storm, limit=5, count_at=lambda at: held["n"])[0]))
+    t("activity: an answer under the limit never counts (it holds the whole second)", [],
+      feed.diff_activity(lcur, storm[:4], limit=5, count_at=lambda at: 1 / 0)[0])
     t("activity: a journal cut by the 64 KiB tail is a reset, naming it", ("reset", True),
       (lambda x: (x["kind"], "the host's jobs journal" in x["payload"]["reason"]))(
           feed.diff_activity(scur, [], limit=5, cut=["the host's jobs journal"])[0][0]))
@@ -532,14 +591,30 @@ try:
           "head_repository": R}, "trusted"),
         ({"path": ".github/workflows/ok-to-test.yml", "event": "issue_comment", "repository": R,
           "head_repository": R}, "untrusted"),
-        # A deploy a maintainer's comment or a merge started, on the
-        # repository's own head, is a deploy; every fork's case is not.
+        # A deploy workflow a comment or a pull request started, on the
+        # repository's own head, is a deploy only once it ran: the gate let it
+        # through. Skipped (an outsider's comment), cancelled, neutral,
+        # action_required or not finished, it is untrusted; every fork's case too.
         ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "issue_comment", "repository": R,
-          "head_repository": R, "head_branch": "main"}, "deploy"),
+          "head_repository": R, "head_branch": "main", "status": "completed", "conclusion": "success"}, "deploy"),
+        ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "issue_comment", "repository": R,
+          "head_repository": R, "head_branch": "main", "status": "completed", "conclusion": "failure"}, "deploy"),
+        ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "issue_comment", "repository": R,
+          "head_repository": R, "head_branch": "main", "status": "completed", "conclusion": "skipped"}, "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "issue_comment", "repository": R,
+          "head_repository": R, "head_branch": "main", "status": "in_progress", "conclusion": None}, "untrusted"),
         ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "pull_request", "repository": R,
-          "head_repository": R}, "deploy"),
+          "head_repository": R, "status": "completed", "conclusion": "success"}, "deploy"),
+        ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "pull_request", "repository": R,
+          "head_repository": R, "status": "completed", "conclusion": "skipped"}, "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "pull_request", "repository": R,
+          "head_repository": R, "status": "completed", "conclusion": "action_required"}, "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "pull_request", "repository": R,
+          "head_repository": R}, "untrusted"),
+        ({"path": ".github/workflows/deploy-preview.yml", "event": "pull_request_target", "repository": R,
+          "head_repository": R, "status": "completed", "conclusion": "success"}, "untrusted"),
         ({"path": ".github/workflows/deploy.yml", "event": "pull_request", "repository": R,
-          "head_repository": {"full_name": "fork/site"}}, "untrusted"),
+          "head_repository": {"full_name": "fork/site"}, "status": "completed", "conclusion": "success"}, "untrusted"),
         ({"path": ".github/workflows/deploy.yml", "event": "pull_request", "repository": R}, "untrusted"),
         ({"path": ".github/workflows/deploy.yml", "event": "issue_comment", "repository": R}, "untrusted"),
         ({"path": ".github/workflows/deploy.yml", "event": "issue_comment", "repository": R,
@@ -563,6 +638,14 @@ try:
           "head_repository": R}, "untrusted"),
     ]
     t("lanes: each run's lane from its own facts", [w for _r, w in lanes], [traffic.lane(r)[0] for r, _w in lanes])
+    t("lanes: a deployment's run is a deploy workflow's whatever its name; a ci run is not", (True, True, False),
+      (traffic.is_deploy({"event": "deployment", "path": ".github/workflows/x.yml", "name": "x"}),
+       traffic.is_deploy({"event": "deployment_status", "path": ".github/workflows/x.yml"}),
+       traffic.is_deploy({"event": "push", "path": ".github/workflows/ci.yml", "name": "ci"})))
+    t("lanes: a deploy workflow's comment run the gate skipped says why it is untrusted",
+      "a deploy workflow started by issue_comment that has not run (skipped)",
+      traffic.lane({"path": ".github/workflows/deploy.yml", "event": "issue_comment", "repository": R,
+                    "head_repository": R, "status": "completed", "conclusion": "skipped"})[1])
     t("lanes: every lane is one the contract names", True, all(traffic.lane(r)[0] in traffic.LANES for r, _w in lanes))
 
     pulls = [{"number": 7, "head": {"sha": "abc", "ref": "feat"}, "base": {"ref": "main"}, "draft": False,
@@ -603,8 +686,55 @@ try:
     t("traffic: a running run has no end and no verdict", ("running", None, None), (r102["state"], r102["ok"], r102["ended"]))
     t("traffic: pull requests in flight, a draft as such", [(7, "abc", "open", True), (8, "def", "draft", False)],
       [(p["number"], p["head"], p["state"], p["release"]) for p in snap["prs"]])
-    t("traffic: deploys are the deploy lane's runs, a ChatOps deploy's too", [102, 103],
+    t("traffic: deploys are the deploy workflows' runs that are trusted and ran, a ChatOps deploy's too", [102, 103],
       [r["id"] for r in snap["deploys"]])
+    t("traffic: every run says whether it is a deploy workflow's, beside its lane",
+      [(101, False), (102, True), (103, True)], [(r["id"], r["deploy"]) for r in snap["runs"]])
+
+    # Who may fill `deploys` (#1046 review round 3, M-a): a deploy workflow's
+    # run is there only if it is not untrusted and it ran (or is running on
+    # trusted ground); its lane is its trust, its `deploy` key its workflow.
+    FORK = {"full_name": "fork/site"}
+
+    def dr(i, event, conclusion, head=R, status="completed", path=".github/workflows/deploy.yml", **kw):
+        return dict({"id": i, "name": "Deploy", "path": path, "event": event, "status": status,
+                     "conclusion": conclusion, "head_sha": "s%d" % i, "head_branch": "main", "pull_requests": [],
+                     "repository": R, "head_repository": head}, **kw)
+    m_runs = [
+        dr(201, "issue_comment", "skipped"),                         # an outsider's /deploy on a public repo: the gate skipped it
+        dr(202, "issue_comment", None, status="in_progress",         # a comment on a fork's PR: a preview of its head, running
+           path=".github/workflows/deploy-preview.yml"),
+        dr(203, "issue_comment", "skipped", path=".github/workflows/deploy-preview.yml"),  # the same, refused
+        dr(204, "pull_request", "skipped"),                          # a collaborator's same-repo PR closed unmerged: `if: merged` skipped
+        dr(205, "pull_request", None, status="in_progress"),         # a same-repo PR's run, not finished
+        dr(206, "pull_request_target", "success"),                   # a fork can start it on the base's own head
+        dr(207, "pull_request", "success", head=FORK),               # a fork's pull request
+        dr(208, "pull_request", "success", head=None),               # a deleted fork's
+        dr(209, "issue_comment", "success"),                         # a maintainer's /deploy that ran
+        dr(210, "push", "success"),                                  # the deploy on merge: a push to the default branch
+        dr(211, "push", "cancelled"),
+        dr(212, "push", "neutral"),
+        dr(213, "push", "action_required"),
+        dr(214, "push", "skipped"),
+        dr(215, "push", "failure"),                                  # a failed deploy is a deploy
+        dr(216, "pull_request", "cancelled"),
+        dr(217, "workflow_dispatch", None, status="queued"),
+        dr(218, "push", "success", path=".github/workflows/ci.yml", name="ci"),
+    ]
+    mt = traffic.Traffic("alpha", repos=lambda: ["acme/site"], token=lambda repo: "tok",
+                         get=lambda path, tok, etag, timeout: ((200, {"workflow_runs": m_runs}, "e")
+                                                              if "/actions/runs" in path else (200, [], "e")),
+                         clock=Clock(), per_hour=50)
+    mt.round()
+    msnap = mt.snapshot()
+    t("deploys: only a trusted deploy workflow's run that ran or is on its way; never skipped, cancelled, "
+      "neutral, action_required, nor a fork's, a comment's or a pull request's that did not run",
+      [209, 210, 215, 217], [r["id"] for r in msnap["deploys"]])
+    t("deploys: each lane is the run's trust, apart from its deploy key",
+      [("untrusted", True)] * 8 + [("deploy", True)] * 7 + [("untrusted", True), ("deploy", True), ("trusted", False)],
+      [(r["lane"], r["deploy"]) for r in msnap["runs"]])
+    t("deploys: an untrusted deploy workflow's run is never there", [],
+      [r["id"] for r in msnap["deploys"] if r["lane"] == "untrusted"])
     t("traffic: releases with their times", [("v1.0.0", "c", "p")], [(r["tag"], r["created"], r["published"]) for r in snap["releases"]])
     calls.clear()
     tr.round()
@@ -774,6 +904,10 @@ try:
     t("collector: 250 lines in one second: one reset, then none on the passes after",
       [(1, feed.ACTIVITY_LIMIT), (0, 0), (0, 0)], [pass_kinds() for _ in range(3)])
     with open(jr, "a") as fh:
+        fh.write("%s job=late rc=0\n" % feed._iso(jt0 + 400))
+    t("collector: a line written in that second after its passes, cut from every answer, is a reset once, not lost",
+      [(1, 0), (0, 0)], [pass_kinds() for _ in range(2)])
+    with open(jr, "a") as fh:
         for i in range(150):
             fh.write("%s job=long%d rc=0 note=%s\n" % (feed._iso(jt0 + 500 + i), i, "y" * 600))
     m_ = cf.last_id()
@@ -784,6 +918,57 @@ try:
       (1, True, True), (len(resets_), any("the host's jobs journal" in e["payload"]["reason"] for e in resets_),
                         0 < sum(e["kind"] == "activity" for e in got_) < 150))
     t("collector: and the next pass is quiet", (0, 0), pass_kinds())
+    # The same, stamped in the cursor's own second (review round 3, L-c): the
+    # lines are not newer than the cursor, the bytes are.
+    cur_s = jt0 + 649
+    with open(jr, "a") as fh:
+        for i in range(150):
+            fh.write("%s job=same-second%d rc=0 note=%s\n" % (feed._iso(cur_s), i, "z" * 600))
+    k_ = pass_kinds()
+    t("collector: a journal grown past the 64 KiB read in the cursor's own second is a reset too",
+      (1, True), (k_[0], 0 < k_[1] < 150))
+    t("collector: and the next pass is quiet, though its kept lines start in the cursor's second", (0, 0), pass_kinds())
+    # Grown by just under 64 KiB: the read's window starts inside the last
+    # line the pass before read, so every new line is kept, and none is lost.
+    with open(jr, "a") as fh:
+        for i in range(102):
+            line = "%s job=fill%03d rc=0 note=" % (feed._iso(cur_s), i)
+            fh.write(line + "f" * (639 - len(line)) + "\n")
+    t("collector: a journal grown by just under 64 KiB loses nothing: no reset, every line", (0, 102), pass_kinds())
+    # A journal replaced (another inode) by one past 64 KiB: its kept lines
+    # start in the cursor's second, so one of that second before them may
+    # never have been read.
+    os.rename(jr, jr + ".old")
+    with open(jr, "w") as fh:
+        for i in range(150):
+            fh.write("%s job=rotated%d rc=0 note=%s\n" % (feed._iso(cur_s), i, "r" * 600))
+    k_ = pass_kinds()
+    t("collector: a journal replaced by one past 64 KiB whose kept lines start in the cursor's second is a reset",
+      (1, True), (k_[0], 0 < k_[1] < 150))
+    t("collector: and the next pass is quiet", (0, 0), pass_kinds())
+    with open(jr, "w") as fh:
+        for i in range(150):
+            fh.write("%s job=older%d rc=0 note=%s\n" % (feed._iso(cur_s - 60), i, "o" * 600))
+    t("collector: one replaced by older lines than the cursor is no reset", (0, 0), pass_kinds())
+    with open(jr, "a") as fh:
+        fh.write("%s job=after-older rc=0\n" % feed._iso(cur_s + 1))
+    t("collector: and its next line is sent", (0, 1), pass_kinds())
+    # A journal under 64 KiB is read whole: never a cut, though it is new and
+    # its first line newer than the cursor.
+    small = os.path.join(os.environ["CREW_CONFIG_DIR"], ".registry-journal.log")
+    t("collector: (the small journal is new)", False, os.path.exists(small))
+    with open(small, "w") as fh:
+        fh.write("%s registry=new rc=0\n" % feed._iso(cur_s + 2))
+    t("collector: a new journal under 64 KiB is read whole, no reset", (0, 1), pass_kinds())
+    # With no cursor yet (a first sight with no activity), a journal first
+    # seen past 64 KiB, or grown past it, is a cut; one that did not grow is not.
+    host_label = "the host's jobs journal"
+    t("cut: with no cursor yet, a journal past 64 KiB not seen before is a cut", (True, False),
+      (host_label in feed.activity_cut("", {}), host_label in feed.activity_cut("", None)))
+    st_ = os.stat(jr)
+    t("cut: with no cursor yet, a journal grown past 64 KiB is a cut; one that did not grow is not", (True, False),
+      (host_label in feed.activity_cut("", {jr: [st_.st_ino, 10]}),
+       host_label in feed.activity_cut("", {jr: [st_.st_ino, st_.st_size]})))
     # Every file world.activity() reads, at the size it reads it, is one the
     # collector checks for a cut.
     tailed, real_tail = [], world._tail
@@ -912,7 +1097,7 @@ try:
       get("/api/v1/version", {"Sec-Fetch-Site": "none", "Sec-Fetch-Dest": "document"})[0])
     t("accept: the stream answers only a request that accepts text/event-stream (406 else)", (406, 406, 406, 200),
       (status("/api/v1/events", {"Accept": "*/*"}), status("/api/v1/events", {"Accept": "image/avif,image/*,*/*"}),
-       get("/api/v1/events")[0], status("/api/v1/events", {"Accept": "text/html, Text/Event-Stream;q=0.9"})))
+       status("/api/v1/events", {"Accept": ""}), status("/api/v1/events", {"Accept": "text/html, Text/Event-Stream;q=0.9"})))
     t("accept: the other routes do not ask for it", 200, get("/api/v1/version", {"Accept": "text/html"})[0])
 
     base = F.emit([ev(), ev(kind="queue", fleet="beta")])

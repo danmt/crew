@@ -25,32 +25,42 @@ case is READS_PER_HOUR (default 150) per repository per hour, beside the
 5000 an installation has. A request never reads GitHub: every route answers
 from this cache.
 
-THE LANE of a run is crew's classification, from the run's own facts (its
-workflow file, its name, the event that started it, whether its head lives
-in a fork), first match wins. Untrusted means a fork's code or a pull
-request's: a run a fork started, or one that runs what has not landed.
+THE LANE of a run is crew's classification of its trust, from the run's own
+facts (its workflow file, its name, the event that started it, whether its
+head lives in a fork, whether it ran), first match wins. Untrusted means a
+fork's code or a pull request's: a run a fork started, or one that runs what
+has not landed, or one nobody vouched for.
 
   untrusted  its head is in a fork, or a pull request it names is a fork's;
              or its head repository is not known and it was started by a
              pull request event, `issue_comment` or `workflow_run` (a deleted
              fork); or `pull_request_target`, `pull_request_review…` (a fork
              starts them on the base's own head);
-  deploy     a deploy workflow (a word of the file name or name starts with
-             `deploy`) started by `pull_request` or `issue_comment` on the
-             repository's own head: the deploy on merge, a maintainer's
-             ChatOps `/deploy` (an issue_comment run is always on the default
-             branch; the workflow decides who may comment);
-  untrusted  any other run started by `pull_request` or `issue_comment`
-             (a comment can run a pull request's code: ok-to-test);
+  deploy     a deploy workflow started by `pull_request` or `issue_comment` on
+             the repository's own head that finished having run (a conclusion
+             other than skipped, cancelled, neutral, action_required, stale):
+             the workflow's own gate let it deploy, as a maintainer's ChatOps
+             `/deploy` or a deploy on merge does;
+  untrusted  any other run started by `pull_request` or `issue_comment`: an
+             outsider's comment the gate skipped, a comment's ok-to-test, a
+             run not finished yet (a comment can run a pull request's code);
   hosted     a GitHub-run dynamic workflow (its path is `dynamic/…`: Pages,
              CodeQL default setup, Dependabot), not a file of the repository;
-  deploy     the event is `deployment` / `deployment_status`, or a word of the
-             workflow's file name or name starts with `deploy`;
+  deploy     a deploy workflow (see DEPLOY below);
   release    the event is `release`, or a word of the file name or name
              starts with `release`, or its head branch is a tag-like
              `v1.2.3` / `1.2.3`;
   trusted    anything else: a push, a schedule, a dispatch, a merge group,
              on the repository's own refs.
+
+DEPLOY, a run's own key beside its lane, says the run is a deploy workflow's,
+whatever its trust: the event is `deployment` / `deployment_status`, or a
+word of the workflow's file name or name starts with `deploy`. `deploys`
+lists only the runs that are a deploy workflow's, are not untrusted, and ran
+or are running: never a skipped, cancelled, neutral, action_required or
+stale one. A comment on a fork's pull request that a deploy-preview workflow
+ran on is not told apart from a maintainer's `/deploy` by the run's facts
+(both run on the default branch); the workflow's gate decides both.
 
 `lane_why` says which fact decided. The runs list carries no runner labels
 (those are one read per run), so a self-hosted runner is not a lane here.
@@ -82,11 +92,14 @@ COMMENT_EVENTS = ("issue_comment",)
 # A fork's pull request starts these on the base repository's own head, so
 # the head says nothing of where they came from: never anything but untrusted.
 FORK_ON_BASE_EVENTS = ("pull_request_target", "pull_request_review", "pull_request_review_comment")
-# What a deploy workflow started by these on the repository's own head is:
-# the deploy on merge (`pull_request` closed) or ChatOps (`issue_comment`,
-# which GitHub runs on the default branch).
+# A deploy workflow started by these on the repository's own head is a
+# deploy only once it ran: the deploy on merge (`pull_request` closed) or
+# ChatOps (`issue_comment`, which GitHub runs on the default branch), whose
+# gate let it through. Until then, or when the gate skipped it, untrusted.
 DEPLOY_BY_EVENTS = ("pull_request", "issue_comment")
 OK_CONCLUSIONS = ("success", "neutral", "skipped")
+# A finished run with one of these did not do its work: never a deploy.
+NOT_RAN = ("skipped", "cancelled", "neutral", "action_required", "stale")
 RE_TAG = re.compile(r"^v?\d+\.\d+\.\d+([.-].*)?$")
 RE_REPO = engine.RE_REPO
 
@@ -98,8 +111,22 @@ def _words(*texts):
     return out
 
 
+def is_deploy(run):
+    """Whether RUN is a deploy workflow's, whatever its trust."""
+    run = run if isinstance(run, dict) else {}
+    if str(run.get("event") or "") in ("deployment", "deployment_status"):
+        return True
+    words = _words(os.path.basename(str(run.get("path") or "")).rsplit(".", 1)[0], str(run.get("name") or ""))
+    return any(w.startswith("deploy") for w in words)
+
+
+def ran(run):
+    """Whether RUN finished having done its work (not skipped, cancelled…)."""
+    return str(run.get("status") or "") == "completed" and run.get("conclusion") not in NOT_RAN + (None,)
+
+
 def lane(run):
-    """(lane, why) for one workflow run as GitHub lists it."""
+    """(lane, why) for one workflow run as GitHub lists it: its trust."""
     run = run if isinstance(run, dict) else {}
     path = str(run.get("path") or "")
     name = str(run.get("name") or "")
@@ -107,6 +134,7 @@ def lane(run):
     head_repo = ((run.get("head_repository") or {}).get("full_name") or "").lower()
     repo = ((run.get("repository") or {}).get("full_name") or "").lower()
     words = _words(os.path.basename(path).rsplit(".", 1)[0], name)
+    deploy = is_deploy(run)
     # A fork's code, or a pull request's, is untrusted before anything else,
     # a GitHub-run dynamic workflow on a fork's pull request too.
     if head_repo and repo and head_repo != repo:
@@ -119,8 +147,11 @@ def lane(run):
     if event in FORK_ON_BASE_EVENTS:
         return "untrusted", "started by %s, which a fork's pull request starts too" % event
     if event in DEPLOY_BY_EVENTS:
-        if any(w.startswith("deploy") for w in words):
-            return "deploy", "a deploy workflow started by %s on the repository's own head" % event
+        if deploy and ran(run):
+            return "deploy", "a deploy workflow started by %s on the repository's own head that ran" % event
+        if deploy:
+            return "untrusted", "a deploy workflow started by %s that has not run (%s)" % (
+                event, run.get("conclusion") or run.get("status") or "not finished")
         if event in COMMENT_EVENTS:
             return "untrusted", "started by %s: a comment can run it on a pull request's code" % event
         return "untrusted", "started by %s" % event
@@ -128,7 +159,7 @@ def lane(run):
         return "hosted", "a GitHub-run dynamic workflow (%s)" % path
     if event in ("deployment", "deployment_status"):
         return "deploy", "started by %s" % event
-    if any(w.startswith("deploy") for w in words):
+    if deploy:
         return "deploy", "its workflow is named for a deploy"
     if event == "release":
         return "release", "started by release"
@@ -137,6 +168,14 @@ def lane(run):
     if RE_TAG.match(str(run.get("head_branch") or "")):
         return "release", "its head is a version tag"
     return "trusted", "%s on the repository's own refs" % (event or "a run")
+
+
+def in_deploys(rec):
+    """Whether a run record belongs in `deploys`: a deploy workflow's, not
+    untrusted, and running, queued, or finished having run."""
+    if not rec.get("deploy") or rec.get("lane") == "untrusted":
+        return False
+    return rec.get("status") != "completed" or rec.get("conclusion") not in NOT_RAN + (None,)
 
 
 def _fork_pr(run):
@@ -178,7 +217,7 @@ def run_record(run, fleet, repo, pr_by_head=None):
         pr = pr_by_head.get(str(run.get("head_sha") or ""))
     return {"id": run.get("id"), "fleet": fleet, "repo": repo,
             "workflow": str(run.get("name") or ""), "path": str(run.get("path") or ""),
-            "event": str(run.get("event") or ""), "lane": ln, "lane_why": why, "pr": pr,
+            "event": str(run.get("event") or ""), "lane": ln, "lane_why": why, "deploy": is_deploy(run), "pr": pr,
             "head_sha": str(run.get("head_sha") or ""), "head_branch": str(run.get("head_branch") or ""),
             "attempt": run.get("run_attempt") or 1,
             "state": _state(status), "status": status, "conclusion": conclusion,
@@ -328,7 +367,7 @@ class Traffic:
         ats = [v["at"] for v in reads.values() if v["at"]]
         return {"fleet": self.fleet, "repo": repo, "source": source, "error": error,
                 "at": max(ats) if ats else "", "runs": runs, "prs": prs, "releases": releases,
-                "deploys": [r for r in runs if r["lane"] == "deploy"],
+                "deploys": [r for r in runs if in_deploys(r)],
                 "reads": reads, "budget": budget, "interval": TRAFFIC_S}
 
     def loop(self, interval=None, stop=None):

@@ -31,8 +31,11 @@ replace.
   app) passes.
 - **The stream is asked for.** `GET /api/v1/events` is `406` unless its
   `Accept` names `text/event-stream`, which `EventSource` always sends and
-  an `<img>`, a `<script>`, a frame or a form never does (`curl -H 'Accept:
-  text/event-stream'`; a `fetch` sets it). The other routes do not ask.
+  an `<img>`, a `<script>`, a frame or a form never does. Any other client
+  must send `Accept: text/event-stream` itself: `curl -H 'Accept:
+  text/event-stream'`, and a `fetch`-based reader must set that header too,
+  since `fetch`'s default `Accept: */*` (and `application/json`) gets `406`.
+  The other routes do not ask.
 - **What is still open.** These hurdles hold off another site's page; they
   are not a same-site boundary. A page of the same site (another port of the
   floor's host, a sibling subdomain: `Sec-Fetch-Site: same-site`) can open
@@ -84,7 +87,7 @@ same change again.
 | `alert` | the sentinel's log (`<state>/sentinel/log.jsonl`) | `finding`, its id (`<kind>:<subject>`) | `event` (`opened`, `cleared`, `dismissed`), `id`, `what`, `by`, `finding_kind`, `finding_subject`, `severity`, `needs_human`; a `cleared` carries the fleet, severity and subject the finding had while open. A log that was replaced is read again from its start, but only its lines stamped after the newest already read, or in that same second and not read then, are sent. Replaced means a new inode (a restore), a log that shrank, or one whose first 4 KiB are not what they were (a copy over it in place, a new file handed the old inode) | `opened`: the finding's `critical` or `warning`; else `info` |
 | `job` | the host's one job slot (`floor-job.json`) | `job`, its id | `op` (`started`, `step`, `ended`), `id`, `fleet`, `verb`, `box`, `plan`, `argv`, `state`, `rc`, `started`, `ended`, `actor`, `step` | `warning` when it failed |
 | `activity` | `GET /api/world/activity` (not its `session` lines: those are `unit` events) | its `source`, `""` | `source`, `text`, `level` | `warning` for a `bad` line |
-| `reset` | the collector, when a source gave it more than it can read in one pass, so older lines may be missed: 200 activity lines or more (`GET /api/world/activity`'s most) of which the oldest is past the last pass's, or a line of its second not read yet (so a storm of 200 in one second is one reset, not one each pass); or a journal that grew more than the 64 KiB of its end that activity reads (long lines: a config journal's `before=` and `after=`) | `null` | `reason` (which, and which journal), `source` (what lost track, e.g. `activity`) | `warning` |
+| `reset` | the collector, when a source gave it more than it can read in one pass, so older lines may be missed: 200 activity lines or more (`GET /api/world/activity`'s most) of which the oldest is past the last pass's, or a line of its second not read yet (so a storm of 200 in one second is one reset, not one each pass), or a line written in that second after the last pass that the full answer leaves out (the second's line count grew); or a journal that grew more than the 64 KiB of its end that activity reads since the last pass (long lines: a config journal's `before=` and `after=`), whatever its lines' times, or one replaced by a file past 64 KiB whose kept lines start at or after the last pass's newest second | `null` | `reason` (which, and which journal), `source` (what lost track, e.g. `activity`) | `warning` |
 | `ask` | a fleet store's event log (#984): an ask's message or its answer | `message`, `<box>:<msg id>` | `store_kind`, `type`, `verdict`, `reason`, `msg_id`, `seq` | `warning` when rejected |
 | `bus` | the same log's every other row | as `ask` | as `ask` | as `ask` |
 | `ci` | each fleet's traffic (below) | `run` (its id), `pr` (its number) or `release` (its id) | a run: the run record and `op: "run"`; a PR: the PR record and `op` (`opened`, `head`, `state`), or `op: "gone"` with `number`, `repo`, `head`, `state: "closed"` when it left the open list (closed or merged: the list does not say which); a release: the release record and `op: "release"` | `warning` for a run that ended not ok |
@@ -153,6 +156,8 @@ heartbeat says `persisted: false`, and a resume across a restart is then a
 `reset`. A log another writer holds at start (the last front still
 draining) is busy, not unwritable: it stays on disk, and each write waits
 for it (`CREW_EVENTS_BUSY_S`, 10 s) and is tried again on the next pass.
+Reads (the heartbeat, a new stream's last id, a replay) take a connection
+of their own and never wait behind such a write.
 
 The collector runs every `CREW_EVENTS_COLLECT_S` (5 s) while a stream is open
 and every `CREW_EVENTS_IDLE_S` (30 s) otherwise; while no stream is open it
@@ -195,14 +200,14 @@ cache (`GET /api/traffic` on that floor), never a GitHub read per request.
 ```json
 {"fleet": "site", "repo": "acme/site", "source": "app", "error": "", "at": "<iso of the newest read>",
  "runs": [{"id": 101, "fleet": "site", "repo": "acme/site", "workflow": "ci", "path": ".github/workflows/ci.yml",
-           "event": "pull_request", "lane": "untrusted", "lane_why": "started by pull_request", "pr": 7,
+           "event": "pull_request", "lane": "untrusted", "lane_why": "started by pull_request", "deploy": false, "pr": 7,
            "head_sha": "…", "head_branch": "feat", "attempt": 1, "state": "done", "status": "completed",
            "conclusion": "failure", "ok": false, "queued": "<iso>", "started": "<iso>", "ended": "<iso>", "url": "…"}],
  "prs": [{"number": 7, "fleet": "site", "repo": "acme/site", "head": "<sha>", "head_ref": "feat", "base": "main",
           "state": "open", "release": true, "opened": "<iso>", "updated": "<iso>", "url": "…"}],
  "releases": [{"id": 9, "fleet": "site", "repo": "acme/site", "tag": "v1.0.0", "draft": false, "prerelease": false,
                "created": "<iso>", "published": "<iso>", "url": "…"}],
- "deploys": [<the runs whose lane is deploy>],
+ "deploys": [<the runs of a deploy workflow that are not untrusted and ran or are on their way>],
  "reads": {"runs": {"at", "status", "error"}, "pulls": {…}, "releases": {…}},
  "budget": {"per_hour": 150, "used": 12, "held": 0}, "interval": 60}
 ```
@@ -218,22 +223,33 @@ cache (`GET /api/traffic` on that floor), never a GitHub read per request.
   own pull request, else the open pull request at its head, else `null`.
 - A pull request in flight: an open one; `state` `open` or `draft`; `release`
   when it carries the `release` label.
-- Deploys are the runs in the `deploy` lane (a deploy on merge and a ChatOps
-  `/deploy` among them); releases are GitHub releases.
+- A run's `deploy` is `true` when it is a deploy workflow's (started by
+  `deployment` / `deployment_status`, or a word of its workflow file's name or
+  its name starts with `deploy`), whatever its lane: the lane is its trust,
+  `deploy` its workflow. Always present; `false` for every other run.
+- `deploys` are the runs whose `deploy` is `true`, whose lane is not
+  `untrusted`, and that are queued, running, or done having run: never one
+  that ended `skipped`, `cancelled`, `neutral`, `action_required` or `stale`.
+  So the deploy on merge (a push to the default branch) and a maintainer's
+  ChatOps `/deploy` that ran are there; an outsider's `/deploy` comment the
+  workflow skipped, a fork's run, a `pull_request_target` run and a pull
+  request's run that did not run never are. Releases are GitHub releases.
 
 ### The lane
 
-crew's classification of a run, from the run's own facts, first match wins.
-`untrusted` means a fork's code or a pull request's; a deploy a maintainer
-started on the repository's own head is not that.
+crew's classification of a run's trust, from the run's own facts, first
+match wins. `untrusted` means a fork's code or a pull request's, or a run
+nobody vouched for; a deploy workflow a comment or a pull request started on
+the repository's own head is vouched for once it ran (its own gate let it
+through).
 
 | lane | when |
 | --- | --- |
 | `untrusted` | a fork's: its head lives in a fork, or a pull request the run lists has a fork's head; or its head repository is not known and it was started by a pull request event, `issue_comment` or `workflow_run` (a deleted fork); or it was started by `pull_request_target`, `pull_request_review` or `pull_request_review_comment`, which a fork's pull request starts on the base's own head. First, so a dynamic workflow on a fork's pull request is `untrusted` too |
-| `deploy` | a deploy workflow (a word of its file name or name starts with `deploy`) started by `pull_request` or `issue_comment` on the repository's own head: the deploy on merge (`pull_request` closed) and a maintainer's ChatOps `/deploy` (GitHub runs an `issue_comment` workflow on the default branch; who may comment is the workflow's own check). The run's facts do not say which `pull_request` action started it, so a deploy workflow on an open pull request from the repository's own branch is here too |
-| `untrusted` | any other run started by `pull_request` (a pull request's code) or `issue_comment` (a comment can run a pull request's code: the ok-to-test pattern) |
+| `deploy` | a deploy workflow's run (`deploy: true`) started by `pull_request` or `issue_comment` on the repository's own head that is done having run (a conclusion other than `skipped`, `cancelled`, `neutral`, `action_required`, `stale`): a maintainer's ChatOps `/deploy` (GitHub runs an `issue_comment` workflow on the default branch; who may deploy is the workflow's own gate) or a deploy on a merged pull request. The run's facts do not tell a comment on a fork's pull request from one on the repository's own, so a deploy-preview workflow a comment ran is here too once it ran; its gate decides both |
+| `untrusted` | any other run started by `pull_request` (a pull request's code) or `issue_comment` (a comment can run a pull request's code: the ok-to-test pattern), a deploy workflow's among them until it is done having run: an outsider's `/deploy` comment the workflow skipped, a pull request closed unmerged that `if: merged` skipped, a run still queued or running |
 | `hosted` | a GitHub-run dynamic workflow: its path is `dynamic/…` (Pages, CodeQL default setup, Dependabot), not a file of the repository |
-| `deploy` | started by `deployment` / `deployment_status`, or a word of its workflow file's name or its name starts with `deploy` |
+| `deploy` | a deploy workflow's run (`deploy: true`): a push to the default branch (the deploy on merge), a dispatch, a schedule |
 | `release` | started by `release`, or a word of its file name or name starts with `release`, or its head branch is a version tag (`v1.2.3`, `1.2.3`) |
 | `trusted` | anything else: a push, a schedule, a dispatch, a merge group, a `workflow_run` from the repository's own head, on the repository's own refs |
 
