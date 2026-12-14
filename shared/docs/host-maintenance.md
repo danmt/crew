@@ -1210,12 +1210,15 @@ these verbs starts a box: `park` and `cancel` of a sleeping member refuse,
 changing nothing, and `unpark` is recorded on the host and taken up by the
 tick, which the gate holds, once the fleet is settled: an unpark whose board
 half is owed is a reason to start its member (`unpark#<ref>`), as an order
-is, and admission lands the board half before the session; one that does
-not land wakes no session for the claim (its `set-aside` is still on), and
-after `TASK_ORDER_MAX_FAILS` such starts the member is left until it next
+is, and admission runs the board half before it wakes a session for the
+claim. One that does not land is not followed by that immediate `unpark#`
+wake — but admission has already armed the crontab, and the claim is staged
+as its `next`, so the member's own cron may still take it up, even while
+`set-aside` is still on (the label comes off at a later try). After `TASK_ORDER_MAX_FAILS` such starts the member is left until it next
 starts (`crew start <box>`), then retried on each tick while it runs. An
 order's end or withdrawal never makes live a crontab a re-stage is owed for
-(#1014): the re-stage does. The floor's own starts (a Wake that is not a
+(#1014): the re-stage does; an unpark of such a member is recorded, and it is
+woken for the claim once re-staged. The floor's own starts (a Wake that is not a
 Resume, a Restart of a stopped box) of a member with task orders pause its
 crontab and mark it unstaged, so the tick stages them before it is live. A parked claim
 that is closed or handed on leaves the parked list at the tick's hourly check.

@@ -1233,6 +1233,17 @@ echo 3 >"$STATE/alpha.order-rc"; echo stopped >"$STATE/alpha.state"; : >"$STATE/
 capture tick
 t r6-gone-is-withdrawn-and-wakes-nothing "1 no 0" "$(calls 'start alpha') $([ -s "$CONF/store/tasks/alpha.unboard" ] && echo yes || echo no) $(calls 'wake alpha')"
 rm -f "$STATE/alpha.order-rc"; rm -rf "$CONF/store/tasks"; echo running >"$STATE/beta.state"
+# --- review round 7 (#1013) -------------------------------------------------
+# L-a: a running member that owes a re-stage (#1014) is not woken by an
+# unpark: recorded, it is taken up once re-staged.
+mkdir -p "$CONF/store/tasks" "$CONF/store/restage-owed"; echo owed >"$CONF/store/restage-owed/alpha"
+echo running >"$STATE/alpha.state"; printf 'o/r#50\n' >"$STATE/alpha.claims"
+printf 'o/r#50 2026-10-23T12:00:00Z op\n' >"$CONF/store/tasks/alpha.parked"; : >"$STATE/calls"
+capture unpark alpha o/r#50
+t r7-owed-restage-unpark-recorded "0 1" "$RC $(grep -c '^o/r#50 ' "$CONF/store/tasks/alpha.next")"
+t r7-owed-restage-unpark-wakes-nothing 0 "$(calls 'wake alpha')"
+t r7-and-says-when 1 "$(grep -c "alpha: unparked o/r#50 — its next work, recorded; it is woken for it once re-staged" <<<"$OUT")"
+rm -rf "$CONF/store/restage-owed" "$CONF/store/tasks"
 rm -rf "$CONF/store/tasks" "$CONF/store/hold" "$CONF/store/intent"/* "$STATE/alpha.claims" "$STATE/alpha.lock" "$STATE/alpha.unparked-done"
 echo stopped >"$STATE/alpha.state"
 ht_board 'I 13 2026-10-23T13:00:00Z ready -' '' ''

@@ -8548,6 +8548,12 @@ cmd_unpark() {
   local urc=0
   task_unboard_run "$b" "$ref" || urc=$?
   [ "$urc" -ne 3 ] || die "$ref is no longer $b's claim — dropped, nothing to unpark"
+  # A re-stage it owes (#1014) comes first (#1013 r7): woken now, it would
+  # take the claim up on the old repository's staging.
+  if restage_owed "$b"; then
+    echo "  $b: unparked $ref — its next work, recorded; it is woken for it once re-staged with its fleet's repository"
+    return 0
+  fi
   task_order_get "$b" || tick_wake "$b" "unpark#$ref"
   echo "  $b: unparked $ref — its next work; woken for it now"
 }
