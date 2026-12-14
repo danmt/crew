@@ -678,8 +678,9 @@ printf 'last\n\tk=%s' "$PG_TOKEN" >"$TMP/tagged-last"
 t scan-reads-a-last-line-without-newline last "$(_wt_scan_tagged "$TMP/tagged-last")"
 # A tag is written once a block (#1024 PR 2 r4, H1): each line under it is
 # its, and a line that is only a tag is never read as content.
-printf 'a.txt\n\tclean\n\tk=%s\nb.txt\n\tclean\nk=%s\n\tclean\n' "$PG_TOKEN" "$PG_TOKEN" >"$TMP/tagged-blocks"
-t scan-tags-a-block-once a.txt "$(_wt_scan_tagged "$TMP/tagged-blocks")"
+printf 'a.txt\n\tclean\n\tk=%s\n\tj=%s\nb.txt\n\tclean\nk=%s\n\tclean\nc.txt\n\tv=%s\n' \
+  "$PG_TOKEN" "$PG_TOKEN" "$PG_TOKEN" "$PG_TOKEN" >"$TMP/tagged-blocks"
+t scan-tags-a-block-once "a.txt c.txt" "$(_wt_scan_tagged "$TMP/tagged-blocks" | paste -sd' ')"
 # The shortest shape (14 bytes) is still read: WT_SCAN_MIN_LINE drops only
 # lines too short to hold one, and the tag is never written for them.
 R="$(pg_repo shortline)"
