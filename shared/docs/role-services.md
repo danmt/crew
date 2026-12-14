@@ -915,11 +915,16 @@ as for the mechanic. What differs:
   its issue still holds it (one the operator moved back by hand is a card
   again, under `direct` too, however long ago it was applied); a comment
   or a block for 7 days. A change the operator rejected stays rejected:
-  the same again is a `duplicate` until its issue changes (for a route,
-  until the escalation's key moves). A route re-proposed after a person's
-  follow-up while its card still waits is that card, with the newest why;
-  rejecting it puts the escalation before the planner again, so the
-  follow-up is never lost.
+  the same again is a `duplicate` until a person changes its issue after
+  the rejection (a comment, a label, its title or state, by a GitHub user
+  who is neither the App nor a fleet's own login: the planner's other acts
+  and the fleets' labels never count), and even then it is a card again,
+  never applied directly (for a route, until the escalation's key moves).
+  A route re-proposed after a person's follow-up while its card still
+  waits is that card, with the newest why; rejecting it puts the
+  escalation before the planner again, so the follow-up is never lost. A
+  route already approved keeps the words the operator approved: a
+  follow-up then is put before the planner again once its apply ends.
 - **Exactly once, through a restart.** The App's comment ends with a
   marker naming the store and `P-<n>`, looked for among the App's own
   comments since the proposal was made before anything is posted. One
@@ -941,7 +946,9 @@ as for the mechanic. What differs:
   clears its failures and ledger as `retry` does. When that wake ended
   within `SVC_SETTLE_GRACE_S` (60s), or could not be settled, its answers
   may still be on their way to the floor: the ledger is kept, and the next
-  tick settles the wake first and stages only what it left unanswered. It takes the host
+  tick settles the wake first and stages only what it left unanswered. A
+  wake it could not settle is never counted a failed wake: no backoff
+  follows a restart. It takes the host
   maintenance lock, and does nothing with the switch off.
 
 Deferred to the next PRs of #1042: the floor's `/api/planner/*` read routes

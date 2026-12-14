@@ -144,6 +144,10 @@
 #                          to run, for Needs you (written by each such pass)
 #   wake.failures, gave-up, timed-out, oom-killed, interrupted, .failures.lock
 #                          the backoff and its reasons (below)
+#   restarted              a restart could not settle the run in flight (its
+#                          box did not answer) and kept its ledger: when that
+#                          run is settled, it is not counted a failed wake
+#                          (svc_settle, svc_ledger) — the operator stopped it
 #
 # A ROLE plugs in with (see mechsvc.sh):
 #   svc_role_<role>                 sets the descriptor: SVC_IN (what it
@@ -604,7 +608,8 @@ svc_settle() {
       else why="it left no record of how it ended in $wbox (its systemd or the box restarted, or it never ran)"; fi
     fi
   fi
-  local raw="${status:-}"
+  local raw="${status:-}" rst=""
+  [ ! -f "$sd/restarted" ] || rst=1
   [[ "${status:-}" =~ ^[0-9]+$ ]] || status="$(kill -l "${status:-}" 2>/dev/null)" || status=""  # Decision-path empty fallback: neither a number nor a signal name, so read as 0 just below (the record is said whole in last-wake.log)
   [[ "$status" =~ ^[0-9]+$ ]] || status=0
   case "$result" in
@@ -632,12 +637,17 @@ svc_settle() {
       || echo "crew-service-settle: $sd/.failures.lock not had in ${CREW_SVC_SETTLE_LOCK_S:-30}s — how the wake ended is recorded without it" >>"$sd/last-wake.log"
     printf '%s\n' "$rc" >"$sd/last-wake.rc"
     printf '%s\n' "$result" >"$sd/last-wake.result"
-    case "$result" in
+    [ -n "$rst" ] || case "$result" in
       timeout|unreachable) printf '%s %s %s\n' "$(date +%s)" "$max" "$wbox" >"$sd/timed-out" ;;
       oom-kill) printf '%s %s %s\n' "$(date +%s)" "${memmax:-?}" "$wbox" >"$sd/oom-killed" ;;
       interrupted) printf '%s %s %s\n' "$(date +%s)" "$wbox" "$why" >"$sd/interrupted" ;;
     esac
-    if [ "$rc" -eq 0 ] && [ "$SVC_LEDGER" = 1 ]; then
+    if [ -n "$rst" ]; then
+      # A run a restart stopped (or could not reach): the operator's act,
+      # never a failed wake. With a ledger, svc_ledger settles what it left
+      # (and drops the mark); without one, it is dropped here.
+      [ "$SVC_LEDGER" = 1 ] || rm -f "$sd/restarted"
+    elif [ "$rc" -eq 0 ] && [ "$SVC_LEDGER" = 1 ]; then
       :
     elif [ "$rc" -eq 0 ]; then
       printf '%s\n' "$digest" >"$sd/woken.digest"; rm -f "$sd/wake.failures" "$sd/gave-up" "$sd/timed-out" "$sd/oom-killed" "$sd/interrupted"
@@ -648,7 +658,11 @@ svc_settle() {
     fi
     rm -f "$sd/wake.run"
   } 9>>"$sd/.failures.lock"
-  [ -z "$why" ] || echo "  $role service: its last wake failed — $why (its output: $sd/last-wake.log)"
+  if [ -n "$rst" ]; then
+    [ -z "$why" ] || echo "  $role service: its last wake, stopped by a restart, ended — $why; not counted as a failed wake (its output: $sd/last-wake.log)"
+  else
+    [ -z "$why" ] || echo "  $role service: its last wake failed — $why (its output: $sd/last-wake.log)"
+  fi
   return 0
 }
 
@@ -719,7 +733,7 @@ svc_failures() {
 svc_clear_failures() {
   # The ledger too: a person asked for a fresh start, so every open item is
   # staged again.
-  local -a ledger=("$2/handed" "$2/handing")
+  local -a ledger=("$2/handed" "$2/handing" "$2/restarted")
   [ "${3:-}" != keep-ledger ] || ledger=()
   if ! { flock -w 30 9 && rm -f "$2/wake.failures" "$2/gave-up" "$2/timed-out" "$2/oom-killed" "$2/interrupted" "$2/blocked" "$2/no-unit" "$2/woken.digest" ${ledger[@]+"${ledger[@]}"}; } 9>>"$2/.failures.lock" 2>/dev/null; then
     echo "$1 service: could not take $2/.failures.lock (not writable, or held over 30s) — the failed wakes are NOT cleared; run it again" >&2
@@ -829,16 +843,20 @@ svc_ledger() {
         elif [ "$age" -lt "$SVC_SETTLE_GRACE_S" ]; then
           echo "  $role service: its last wake ended ${age}s ago with $n of what it was handed not yet answered — the floor may still be taking its answers; settled ${SVC_SETTLE_GRACE_S}s after it ended, nothing staged meanwhile"
           echo settling; exit 0
+        elif [ -f "$sd/restarted" ]; then
+          # A run a restart stopped, or could not reach: the operator's act,
+          # never a failed wake (svc_restart). What it left waits no backoff.
+          echo "  $role service: its last wake, stopped by a restart, left $n of what it was handed unanswered — not counted as a failed wake; they stay open and are staged again"
         elif [ "$rc" = 0 ]; then
           printf '%s %s\n' "$((c + 1))" "$(date +%s)" >"$sd/wake.failures"
           echo "  $role service: its last wake ended 0 but left $n of what it was handed unanswered — counted as a failed wake; they stay open and are staged again"
         fi
         # An rc not 0 with items unanswered: svc_settle counted it already.
-      else
+      elif [ ! -f "$sd/restarted" ]; then
         # No run settled since it was handed (one never started): a failed wake.
         printf '%s %s\n' "$((c + 1))" "$(date +%s)" >"$sd/wake.failures"
       fi
-      rm -f "$sd/handing"
+      rm -f "$sd/handing" "$sd/restarted"
     fi
     echo "handed $pruned"
   ) 9>>"$sd/.failures.lock" 2>/dev/null
@@ -1386,9 +1404,14 @@ svc_restart() {
     fi
   fi
   svc_clear_failures "$role" "$sd" $keep || { exec {lk}>&-; return 1; }
+  # A run it could not settle is the operator's to have stopped: when a tick
+  # settles it, it is not counted a failed wake (no backoff after a restart).
+  if [ -n "$keep" ] && [ -z "$age" ]; then
+    { read -r wbox unit _r <"$sd/wake.run" && printf '%s %s %s\n' "$(date +%s)" "$wbox" "$unit" >"$sd/restarted"; } 2>/dev/null || true
+  fi
   exec {lk}>&-
   if [ -n "$keep" ] && [ -z "$age" ]; then
-    echo "$role service: restarted — its failed wakes are cleared; its last wake could not be settled (its box did not answer), so its ledger is kept: the next tick settles it first and stages only what it left unanswered"
+    echo "$role service: restarted — its failed wakes are cleared; its last wake could not be settled (its box did not answer), so its ledger is kept: the next tick settles it first (never counted as a failed wake) and stages only what it left unanswered"
   elif [ -n "$keep" ]; then
     echo "$role service: restarted — its failed wakes are cleared; its last wake ended ${age}s ago, so its ledger is kept until the floor has taken its answers (${SVC_SETTLE_GRACE_S}s): the next tick after that stages what it left unanswered and wakes it"
   else

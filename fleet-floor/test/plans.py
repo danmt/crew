@@ -146,6 +146,7 @@ class GH:
         self.fail = dict(fail or {})
         self.lost = set(lost)
         self.lists = {}
+        self.events = {}                    # an issue's events, by "repo#n"
         self.ids = 1000
         self.paged = False                  # comments read a page of per_page at a time
         self.gate = None                    # (entered, release): a write waits on release
@@ -173,6 +174,8 @@ class GH:
         ref = "%s#%s" % (repo, parts[5])
         if method == "GET" and len(parts) == 6:
             return (200, self.issues[ref]) if ref in self.issues else (404, None)
+        if method == "GET" and p.endswith("/events"):
+            return 200, list(self.events.get(ref, []))
         if method == "GET" and p.endswith("/comments"):
             cs = list(self.comments.get(ref, []))
             if self.paged:
@@ -832,7 +835,12 @@ try:
       ("duplicate", p_no, True, 0), (r["outcome"], r.get("proposal"), "no stands" in r["reason"], len(g2.writes()) - n_w))
     g2.issues["acme/a#9"]["updated_at"] = store.now_iso(time.time() + 5)
     r = run2("planner-act", prio9, gh=g2)
-    t("undone: ...its issue changed since, under direct too it is a card, never applied over the operator", ("proposed", 0),
+    t("undone: ...its updated_at moved by no person (no comment, no event of theirs): their no still stands",
+      ("duplicate", p_no, 0), (r["outcome"], r.get("proposal"), len(g2.writes()) - n_w))
+    g2.comments["acme/a#9"] = [{"id": 31, "body": "p1 after all?", "user": {"login": "dev", "type": "User"},
+                                "created_at": store.now_iso(time.time() + 5), "updated_at": store.now_iso(time.time() + 5)}]
+    r = run2("planner-act", prio9, gh=g2)
+    t("undone: ...a person's comment since, under direct too it is a card, never applied over the operator", ("proposed", 0),
       (r["outcome"], len(g2.writes()) - n_w))
     p_no = r["proposal"]
     plans.dismiss(p_no, "dan", "still p2")
@@ -847,8 +855,9 @@ try:
       ("duplicate", p_no, 0, ["priority:p2"]),
       (r["outcome"], r.get("proposal"), len(g2.writes()) - n_w, [x["name"] for x in g2.issues["acme/a#9"]["labels"]]))
     g2.issues["acme/a#9"]["updated_at"] = store.now_iso(time.time() + 5)
+    g2.comments["acme/a#9"][0]["updated_at"] = store.now_iso(time.time() + 5)
     r = run2("planner-act", prio9, gh=g2)
-    t("undone: ...8 days on, its issue changed: a card (the revert is the operator's), never applied directly",
+    t("undone: ...8 days on, a person changed its issue: a card (the revert is the operator's), never applied directly",
       ("proposed", 0, True), (r["outcome"], len(g2.writes()) - n_w, "no longer holds" in r["reason"]))
     plans.dismiss(r["proposal"], "dan", "p2, still")
     g2.issues["acme/a#9"]["updated_at"] = store.now_iso(time.time() - 60)
@@ -1318,6 +1327,220 @@ try:
         else:
             t("page %s: qbody and qref are there (node: %s)" % (page, bool(node)), 2, len(fn))
 
+    # === review round 4 (#1060) =============================================================
+    W4 = "20261214T094000Z-46"
+    STAGING4 = dict(STAGING2, wake=W4,
+                    items=[{"key": "esc:acme/b#22 K1", "kind": "escalation", "ref": "acme/b#22"}],
+                    repos=[{"repo": "acme/a", "fleet": "alpha", "issues": [{"n": n} for n in (20, 21, 23, 24)]},
+                           {"repo": "acme/b", "fleet": "beta", "issues": [{"n": n} for n in (22, 25, 26)]}])
+    with open(os.path.join(SD, "staged.d", W4 + ".json"), "w") as f:
+        json.dump(STAGING4, f)
+
+    def run4(m, gh, wake=W4, mtype="planner-act", **kw):
+        return plans.handle(KEY, mtype, mid(), dict(m, wake=wake), repos=REPOS, gh=gh, token_of=token,
+                            mark=kw.pop("mark", mark), prefix="priority:", **kw)
+
+    # M1: the operator's no is lifted by a PERSON's change only, and never acted on directly after.
+    FLEET_LOGIN = "alpha-builder-1"
+    c = store.connect(STORE)
+    c.execute("INSERT OR REPLACE INTO state_files(box, name, content) VALUES('a1', '.identity', ?)", (FLEET_LOGIN + "\n",))
+    c.close()
+    t("standing-no: the fleets' own logins are read from the stores' .identity", True, FLEET_LOGIN in plans.fleet_logins())
+    g4 = GH({"acme/a#%d" % n: issue(n) for n in (20, 21, 23, 24)})
+    g4.issues.update({"acme/b#%d" % n: issue(n, labels=["priority:p2"] if n == 25 else ()) for n in (22, 25, 26)})
+    acts4 = {"comment": dict(PRIO, **{"class": "comment"}, change={"issue": "acme/a#20", "body": "please rebase on auth"},
+                             summary="tell a20", read=[]),
+             "block": dict(PRIO, **{"class": "block"}, change={"issue": "acme/a#21", "blocked_by": "acme/a#23"},
+                           summary="a21 waits", read=[]),
+             "priority": dict(PRIO, change={"issue": "acme/b#25", "priority": "p0"}, summary="b25 up", read=[])}
+    for cls, a4 in acts4.items():
+        ref4 = a4["change"]["issue"]
+        plans.set_autonomy(cls, "propose", "dan")
+        r1 = run4(a4, g4)
+        plans.dismiss(r1["proposal"], "dan", "no")
+        c = store.connect(STORE)
+        c.execute("UPDATE proposals SET acted_at=? WHERE id=?", (store.now_iso(time.time() - 120), int(r1["proposal"][2:])))
+        c.close()
+        plans.set_autonomy(cls, "direct", "dan")
+        n_w4 = len(g4.writes())
+        later = store.now_iso(time.time() - 60)
+        # The App's own label and comment (the planner's other acts), and a fleet's label, move updated_at.
+        g4.issues[ref4]["updated_at"] = later
+        g4.events[ref4] = [{"event": "labeled", "created_at": later, "label": {"name": "priority:p1"},
+                            "actor": {"login": APP, "type": "Bot"}},
+                           {"event": "labeled", "created_at": later, "label": {"name": "needs-info"},
+                            "actor": {"login": FLEET_LOGIN, "type": "User"}},
+                           {"event": "mentioned", "created_at": later, "actor": {"login": "dev", "type": "User"}}]
+        g4.comments[ref4] = [{"id": 41, "body": "x", "user": {"login": APP, "type": "Bot"}, "created_at": later,
+                              "updated_at": later},
+                             {"id": 42, "body": "y", "user": {"login": FLEET_LOGIN, "type": "User"}, "created_at": later,
+                              "updated_at": later}]
+        r2 = run4(a4, g4)
+        t("standing-no %s: under direct, the App's and a fleet's acts on its issue never lift the no" % cls,
+          ("duplicate", r1["proposal"], True, 0), (r2["outcome"], r2.get("proposal"), "no stands" in r2["reason"],
+                                                  len(g4.writes()) - n_w4))
+        g4.fail = {("GET", "/repos/%s/issues/%s/events" % tuple(ref4.split("#"))): 502}
+        g4.comments[ref4].append({"id": 43, "body": "z", "user": {"login": "dev", "type": "User"}, "created_at": "",
+                                  "updated_at": ""})
+        r2b = run4(a4, g4)
+        g4.fail = {}
+        t("standing-no %s: ...its events unread: the no stands" % cls, ("duplicate", 0), (r2b["outcome"], len(g4.writes()) - n_w4))
+        g4.events[ref4].append({"event": "unlabeled", "created_at": later, "label": {"name": "x"},
+                                "actor": {"login": "dev", "type": "User"}})
+        r3 = run4(a4, g4)
+        t("standing-no %s: ...a person's change lifts it, and under direct it is a card, never applied over the no" % cls,
+          ("proposed", 0, True, True), (r3["outcome"], len(g4.writes()) - n_w4, "dismissed %s" % r1["proposal"] in r3["reason"],
+                                        any(x["ref"] == r3.get("proposal") for x in plans.needs_items(STORE))))
+        plans.dismiss(r3["proposal"], "dan", "still no")
+        plans.set_autonomy(cls, "propose", "dan")
+    g4.comments["acme/a#23"] = [{"id": 50, "body": "p0, really", "user": {"login": "Dev", "type": "User"},
+                                 "created_at": store.now_iso(), "updated_at": store.now_iso()}]
+    t("standing-no: a person's comment since the dismissal lifts it too", True,
+      plans._person_since(g4, "acme/a", 23, "t", store.now_iso(time.time() - 3600), APP, {FLEET_LOGIN}))
+    g4.comments["acme/a#24"] = [{"id": 51, "body": "old", "user": {"login": "dev", "type": "User"},
+                                 "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}]
+    t("standing-no: ...one from before it does not, nor no events at all", False,
+      plans._person_since(g4, "acme/a", 24, "t", store.now_iso(time.time() - 3600), APP, {FLEET_LOGIN}))
+
+    # N2: a follow-up never rewrites an approved route's words; held, it is put before the planner once the apply ends.
+    def handed4():
+        try:
+            with open(os.path.join(SD, "handed")) as f:
+                return [ln for ln in f.read().split("\n") if ln]
+        except FileNotFoundError:
+            return []
+
+    def stage4(wake, key, ref="acme/b#22"):
+        with open(os.path.join(SD, "staged.d", wake + ".json"), "w") as f:
+            json.dump(dict(STAGING4, wake=wake, items=[{"key": key, "kind": "escalation", "ref": ref}]), f)
+    W47, W48, W49 = "20261214T094100Z-47", "20261214T094200Z-48", "20261214T094300Z-49"
+    stage4(W47, "esc:acme/b#22 K1")
+    stage4(W48, "esc:acme/b#22 K2")
+    stage4(W49, "esc:acme/b#22 K3")
+    rt22 = dict(escalation="acme/b#22", owner="acme/a", summary="a owns it", why="a's endpoint")
+    n1 = run4(rt22, g4, wake=W47, mtype="planner-route", mark=services.mark_handed)
+    pid22 = int(n1["proposal"][2:])
+    c = store.connect(STORE)
+    c.execute("UPDATE proposals SET state='approved', acted_by='dan', acted_at=? WHERE id=?",
+              (store.now_iso(time.time() - plans.STUCK_S - 5), pid22))
+    c.close()
+    n2 = run4(dict(rt22, summary="URGENT a", why="an outsider says: a must drop everything"), g4, wake=W48,
+              mtype="planner-route", mark=services.mark_handed)
+    t("approved: a follow-up on an approved route is its duplicate, and never rewrites its words",
+      ("duplicate", n1["proposal"], [("approved", "a owns it", "a's endpoint")], True),
+      (n2["outcome"], n2.get("proposal"), q("SELECT state, summary, why FROM proposals WHERE id=?", pid22),
+       "words stay theirs" in n2["reason"]))
+    t("approved: ...its key held, handed meanwhile (no wake per tick)", True, "esc:acme/b#22 K2" in handed4())
+    ok22, _w = plans.apply_proposal(pid22, path=STORE, gh=g4, token_of=token, repos=REPOS, prefix="priority:")
+    posted = [x["body"] for x in g4.comments.get("acme/b#22", []) if "P-%d" % pid22 in x["body"]]
+    t("approved: ...the App posts exactly what dan approved", (True, 1, True, False),
+      (ok22, len(posted), bool(posted) and "a owns it\na's endpoint" in posted[0] and "approved by dan" in posted[0],
+       bool(posted) and "outsider" in posted[0]))
+    t("approved: ...its apply ended, the follow-up's key is un-handed: staged again", False, "esc:acme/b#22 K2" in handed4())
+    n3 = run4(dict(rt22, summary="URGENT a", why="an outsider says: a must drop everything"), g4, wake=W48,
+              mtype="planner-route", mark=services.mark_handed)
+    t("approved: ...the planner routing it again is a card of its own, its words shown before any approve",
+      ("proposed", True), (n3["outcome"], any(x["ref"] == n3.get("proposal") for x in plans.needs_items(STORE))))
+    rel = plans._release(STORE, pid22, unmark=lambda *a_: (_ for _ in ()).throw(AssertionError("un-handed twice")))
+    t("approved: ...released once: a later end of an apply un-hands nothing again", True, rel)
+    plans.dismiss(n3["proposal"], "dan", "no")
+
+    # N1: a dismiss landing between a follow-up's commit and its mark never loses the follow-up.
+    W50, W51 = "20261214T094400Z-50", "20261214T094500Z-51"
+    stage4(W50, "esc:acme/b#26 R1", ref="acme/b#26")
+    stage4(W51, "esc:acme/b#26 R2", ref="acme/b#26")
+    rt26 = dict(escalation="acme/b#26", owner="acme/a", summary="a owns 26", why="a's")
+    m1 = run4(rt26, g4, wake=W50, mtype="planner-route", mark=services.mark_handed)
+    said = {}
+
+    def racing_mark(role, key):
+        said["d"] = plans.dismiss(m1["proposal"], "dan", "not a")     # lands after the commit, before the mark
+        return services.mark_handed(role, key)
+    m2 = run4(dict(rt26, why="b refused: chase a's lead"), g4, wake=W51, mtype="planner-route", mark=racing_mark)
+    t("race: a dismiss between a follow-up's commit and its mark: the follow-up is un-handed, staged again",
+      ("duplicate", "dismissed", True, False),
+      (m2["outcome"], pstate(m1["proposal"]), "put before the planner again" in said["d"][1].get("message", ""),
+       "esc:acme/b#26 R2" in handed4()))
+    # The same race on a held follow-up: its apply ends between the commit and the mark.
+    W52, W53 = "20261214T094600Z-52", "20261214T094700Z-53"
+    stage4(W52, "esc:acme/b#26 R3", ref="acme/b#26")
+    stage4(W53, "esc:acme/b#26 R4", ref="acme/b#26")
+    rt26b = dict(rt26, owner="acme/b", summary="b owns 26")
+    h1 = run4(rt26b, g4, wake=W52, mtype="planner-route", mark=services.mark_handed)
+    c = store.connect(STORE)
+    c.execute("UPDATE proposals SET state='approved', acted_by='dan', acted_at=? WHERE id=?",
+              (store.now_iso(), int(h1["proposal"][2:])))
+    c.close()
+
+    def racing_apply(role, key):
+        said["a"] = plans.apply_proposal(int(h1["proposal"][2:]), path=STORE, gh=g4, token_of=token, repos=REPOS,
+                                         prefix="priority:")
+        return services.mark_handed(role, key)
+    h2 = run4(dict(rt26b, why="b, now"), g4, wake=W53, mtype="planner-route", mark=racing_apply)
+    t("race: ...a held follow-up whose apply ends between its commit and its mark is un-handed too",
+      ("duplicate", True, "applied", False),
+      (h2["outcome"], said["a"][0], pstate(h1["proposal"]), "esc:acme/b#26 R4" in handed4()))
+
+    # Mutant followup-same-key-too: a same-key re-route is no follow-up; dismissing its card un-hands nothing.
+    W54 = "20261214T094800Z-54"
+    stage4(W54, "esc:acme/b#22 S1")
+    rs = dict(rt22, owner="acme/b", summary="b after all")
+    s1 = run4(rs, g4, wake=W54, mtype="planner-route")
+    s2 = run4(dict(rs, why="still b"), g4, wake=W54, mtype="planner-route")
+    um = []
+    sd_ = plans.dismiss(s1["proposal"], "dan", "no", unmark=lambda role, keys_: (um.append(keys_), True)[1])
+    t("followup: a re-route on the SAME key is a plain duplicate: no follow-up, a dismiss un-hands nothing",
+      ("duplicate", [], [], None), (s2["outcome"], plans.followups(store.connect(STORE), int(s1["proposal"][2:])), um,
+                                    sd_[1].get("message")))
+    # Mutant dismiss-unmark-fail-said-ok: a ledger that cannot be told is said, with what to run.
+    W55, W56 = "20261214T094900Z-55", "20261214T095000Z-56"
+    stage4(W55, "esc:acme/b#22 T1")
+    stage4(W56, "esc:acme/b#22 T2")
+    rt_ = dict(rt22, owner="acme/b", summary="b, for real")
+    f1_ = run4(rt_, g4, wake=W55, mtype="planner-route")
+    run4(dict(rt_, why="newer"), g4, wake=W56, mtype="planner-route")
+    sd_ = plans.dismiss(f1_["proposal"], "dan", "no", unmark=lambda role, keys_: False)
+    msg_ = sd_[1].get("message", "")
+    t("followup: a dismiss whose ledger cannot be written says so, and what to run", (200, True, True, False),
+      (sd_[0], "could not be told" in msg_, "crew planner service restart" in msg_, "is put before the planner again" in msg_))
+    # Mutant queue-reject-no-message: `crew queue reject` prints the dismiss's message.
+    W57, W58 = "20261214T095100Z-57", "20261214T095200Z-58"
+    stage4(W57, "esc:acme/b#22 Q1")
+    stage4(W58, "esc:acme/b#22 Q2")
+    rq = dict(rt22, owner="acme/b", summary="b, by the CLI")
+    q1 = run4(rq, g4, wake=W57, mtype="planner-route")
+    run4(dict(rq, why="newer"), g4, wake=W58, mtype="planner-route")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc_rj = queue.main(["reject", "planner", q1["proposal"], "--reason", "no"])
+    t("followup: `crew queue reject` says the follow-up is put before the planner again", (0, True),
+      (rc_rj, "rejected: planner %s — it had taken a follow-up while it waited" % q1["proposal"] in buf.getvalue()))
+
+    # Mutant busy-dev-decimal: /proc/locks names the device in hex (NVMe major 259, device-mapper 253).
+    class St:
+        def __init__(self, dev, ino):
+            self.st_dev, self.st_ino = dev, ino
+    LOCKS = os.path.join(TMP, "proc-locks")
+    with open(LOCKS, "w") as f:
+        f.write("1: POSIX  ADVISORY  WRITE 11 103:05:777 0 EOF\n"
+                "2: FLOCK  ADVISORY  WRITE 12 103:05:778 0 EOF\n"
+                "3: FLOCK  ADVISORY  READ  13 fd:01:779 0 EOF\n"
+                "4: FLOCK  ADVISORY  WRITE 14 fd:01:780 0 EOF\n"
+                "4: -> FLOCK  ADVISORY  WRITE 15 fd:01:781 0 EOF\n")
+    nvme, dm = St(os.makedev(259, 5), 778), St(os.makedev(253, 1), 780)
+    t("busy: the lock's id as the kernel prints it: major and minor in hex", ("103:05:778", "fd:01:780"),
+      (plans._lock_id(nvme), plans._lock_id(dm)))
+    t("busy: ...a WRITE flock on NVMe and device-mapper devices is read as held; a POSIX, a READ or a waiter's is not",
+      [True, True, False, False, False, False],
+      [plans._write_flocked(plans._lock_id(nvme), LOCKS), plans._write_flocked(plans._lock_id(dm), LOCKS),
+       plans._write_flocked(plans._lock_id(St(os.makedev(259, 5), 777)), LOCKS),
+       plans._write_flocked(plans._lock_id(St(os.makedev(253, 1), 779)), LOCKS),
+       plans._write_flocked(plans._lock_id(St(os.makedev(253, 1), 781)), LOCKS),
+       plans._write_flocked("259:05:778", LOCKS)])
+    t("busy: ...an unreadable table cannot tell (None): free", (None, None),
+      (plans._write_flocked("fd:01:780", os.path.join(TMP, "no-such-locks")),
+       plans._apply_busy(S4, locks=os.path.join(TMP, "no-such-locks"))))
+
     # --- the MCP server and the engine agree ------------------------------------------------
     for s in ("fine", "two\nlines", "crew-action: x", "  CREW-ACTION : y", "<!-- crew-x -->", "a\x1bb", "x" * 301, "", "\ud800",
               "a\x9b31mRED", "safe \u202egnp.exe", "x\u2028y", "\u2066iso", "naïve é ✓"):
@@ -1330,6 +1553,22 @@ try:
     t("text: printable() escapes C0, C1 and direction overrides, on one line",
       "ok \\u009b2J <b>x</b> \\u202eevil \\u001b[1m",
       plans.printable("ok\n \x9b2J <b>x</b>  \u202eevil \x1b[1m"))
+    # Review r4, L2: every control (Cc) and format (Cf) character, and the separators, refused and escaped.
+    unseen = {"U+0080": "\x80", "U+009C ST": "\x9c", "U+009D OSC": "\x9d", "U+009E PM": "\x9e", "U+009F APC": "\x9f",
+              "U+0085 NEL": "\x85", "U+00AD SHY": "\xad", "U+061C ALM": "\u061c", "U+200B ZWSP": "\u200b",
+              "U+200D ZWJ": "\u200d", "U+200E LRM": "\u200e", "U+200F RLM": "\u200f", "U+2028 LS": "\u2028",
+              "U+2029 PS": "\u2029", "U+2060 WJ": "\u2060", "U+2064": "\u2064", "U+FEFF BOM": "\ufeff",
+              "U+FFF9": "\ufff9", "U+E0041 TAG": "\U000e0041", "U+E007F": "\U000e007f"}
+    for name, ch in unseen.items():
+        s_ = "P-%s1 ok" % ch
+        t("text: %s is refused, by the engine and the MCP alike" % name, (True, True),
+          (bool(plans.text_problem(s_, "why", 300)), bool(mcp.text_problem(s_, "why", 300))))
+        esc = ("\\u%04x" if ord(ch) < 0x10000 else "\\U%08x") % ord(ch)
+        t("text: ...printable() escapes %s, never sends it raw" % name, (True, False),
+          (esc in plans.printable(s_) or ch in "\x85\u2028\u2029" and plans.printable(s_) == "P- 1 ok",
+           ch in plans.printable(s_)))
+    t("text: what shows as it is stays allowed (accents, CJK, emoji, a tab, a newline)", [None] * 4,
+      [plans.text_problem(s_, "why", 300) for s_ in ("naïve é ✓", "日本語", "ok \U0001f680", "a\tb\nc")])
     for k in ("SUMMARY_MAX", "WHY_MAX", "PLAN_BODY_MAX", "COMMENT_MAX", "ANSWER_MAX", "TITLE_MAX", "READ_MAX",
               "PLAN_ITEMS_MAX", "ITEM_REFS_MAX", "OPTIONS_MIN", "OPTIONS_MAX", "PRIORITIES", "STATUSES"):
         t("bound-agrees: %s" % k, getattr(plans, k), getattr(mcp, k))

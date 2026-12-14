@@ -503,6 +503,14 @@ reset
 SU_SHOW_FAIL=1 CREW_SVC_SETTLE_GRACE_S=60 capture planner service restart
 t "host: restart of a wake its box does not answer keeps its ledger" "0 1 present request:8" \
   "$RC $(grep -c 'its last wake could not be settled (its box did not answer), so its ledger is kept' <<<"$OUT") $([ -f "$SVC/wake.run" ] && echo present || echo absent) $(paste -sd' ' "$SVC/handing" 2>/dev/null)"
+t "host: ...and marks that run the restart's" present "$([ -f "$SVC/restarted" ] && echo present || echo absent)"
+# The box answering again (review r4, L1): the next tick settles that run,
+# which left request:8 unanswered, and never counts it a failed wake — no
+# backoff after a restart: request:8 is staged again at once.
+reset
+capture tick
+t "host: ...the next tick settles the stopped run, not counted as a failed wake, and wakes it again" "1 0 none absent 1" \
+  "$(grep -c 'its last wake, stopped by a restart, left 1 of what it was handed unanswered — not counted as a failed wake' <<<"$OUT") $(grep -c 'backing off' <<<"$OUT") $(cat "$SVC/wake.failures" 2>/dev/null || echo none) $([ -f "$SVC/restarted" ] && echo present || echo absent) $(grep -c '^  planner service: staged R-8 and woke it' <<<"$OUT")"
 # The box answering again, a restart settles it and (its grace 0) clears.
 capture planner service restart
 t "host: ...the box answering again, a restart settles it" "0 absent" \

@@ -105,6 +105,7 @@ import secrets
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.parse
 
 if __name__ == "__main__":
@@ -115,10 +116,19 @@ from floor import store as fleet_store                      # noqa: E402
 # The action classes, each `propose` or `direct` (planner_autonomy), every one
 # `propose` until an operator says otherwise (#1042, ruling 4).
 CLASSES = ("priority", "comment", "block")
-# What text_problem refuses besides C0 and C1, and printable() escapes: the
-# line separators, the bidi embeddings, overrides and isolates.
-UNSHOWN = "\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
-UNSHOWN_RE = re.compile("[\x00-\x1f\x7f-\x9f%s]" % UNSHOWN)
+# What text_problem refuses and printable() escapes, what a terminal or a page does not show as it is: every control character
+# (Unicode category Cc: C0, DEL, C1) and every format character (Cf: the bidi
+# marks, embeddings, overrides and isolates, the zero-width characters, U+FEFF,
+# the soft hyphen, the tags), and the line and paragraph separators.
+UNSHOWN_CATEGORIES = ("Cc", "Cf")
+UNSHOWN = "\u2028\u2029"
+
+
+def unshown(c):
+    """C is a character the text rule refuses and printable() escapes."""
+    return c in UNSHOWN or unicodedata.category(c) in UNSHOWN_CATEGORIES
+
+
 LEVELS = ("propose", "direct")
 # A route is always a Needs-you card: the cross-repo filing waits for the
 # maintainer (#986). It is a proposal of this class, never a level.
@@ -323,10 +333,11 @@ def text_problem(s, what, limit, one_line=False):
         return "%s may not carry a `<!-- crew-` marker: those are the engine's" % what
     if any(ord(c) < 32 and c not in "\n\t" for c in s) or "\x7f" in s:
         return "%s may not carry control characters" % what
-    # C1 (a terminal may read U+009B as CSI), the line separators, and the
-    # bidi overrides and isolates (a line that reads other than it is).
-    if any(0x80 <= ord(c) <= 0x9F or c in UNSHOWN for c in s):
-        return "%s may not carry control characters or direction overrides" % what
+    # C1 (a terminal may read U+009B as CSI), the line separators, and every
+    # format character: the bidi marks, overrides and isolates (a line that
+    # reads other than it is), the zero-width ones (P-\u200b1 shown as P-1).
+    if any(c not in "\n\t" and unshown(c) for c in s):
+        return "%s may not carry control characters or invisible format characters" % what
     if any(0xD800 <= ord(c) <= 0xDFFF for c in s):
         return "%s may not carry a lone surrogate" % what
     return None
@@ -334,11 +345,12 @@ def text_problem(s, what, limit, one_line=False):
 
 def printable(s, limit=None):
     """S as one line a terminal shows as it is: whitespace runs as one space,
-    and every control character (C0, DEL, C1) or direction override written
-    as an escape (\\u009b), never sent raw. For what the planner wrote and
-    the CLI prints, rows stored before text_problem refused them included."""
+    and every character the text rule refuses (unshown: control and format
+    characters) written as an escape (\\u009b), never sent raw. For what
+    the planner wrote and the CLI prints, rows stored before text_problem
+    refused them included."""
     s = " ".join(str(s or "").split())
-    s = UNSHOWN_RE.sub(lambda m: "\\u%04x" % ord(m.group()), s)
+    s = "".join(("\\u%04x" if ord(c) < 0x10000 else "\\U%08x") % ord(c) if unshown(c) else c for c in s)
     return s[:limit] if limit else s
 
 
@@ -758,7 +770,7 @@ def store_plan(conn, box, msg_id, wake, ask, spend=None):
     return pid, version
 
 
-def store_proposal(conn, box, msg_id, wake, ask, level, undone=False, dup_of=None):
+def store_proposal(conn, box, msg_id, wake, ask, level, undone=False, dup_of=None, follow=None):
     """A proposal row: `proposed`. Returns (id, duplicate id or None). DUP_OF
     (_undone: the operator's standing no, or what was applied) is a
     duplicate as it is. Else the same change is a duplicate while one waits
@@ -771,11 +783,15 @@ def store_proposal(conn, box, msg_id, wake, ask, level, undone=False, dup_of=Non
     holds what was applied: _undone).
 
     A route that duplicates a waiting one on ANOTHER item key is a person's
-    follow-up: never absorbed unseen. The waiting card takes its summary
-    and why (the newest), and the key is recorded on it (a
-    planner-followup event); dismissing that card un-hands it (dismiss), so
-    the escalation is staged again and the planner says what it makes of
-    the follow-up: a route again is a card of its own."""
+    follow-up: never absorbed unseen (_followup; FOLLOW, a list, gets
+    (that row's id, held)). A card (proposed, failed) takes its summary and
+    why (the newest), and the key is recorded on it (a planner-followup
+    event); dismissing that card un-hands it (dismiss), so the escalation is
+    staged again and the planner says what it makes of the follow-up: a
+    route again is a card of its own. An APPROVED row is never rewritten:
+    the App posts its words as the operator's, so they are what the
+    operator approved; the key is held on it, and un-handed once its apply
+    ends (_release)."""
     if dup_of:
         return None, dup_of
     change = json.dumps(ask["change"], sort_keys=True)
@@ -784,7 +800,9 @@ def store_proposal(conn, box, msg_id, wake, ask, level, undone=False, dup_of=Non
                            " ('proposed','approved','failed') ORDER BY id DESC LIMIT 1",
                            (ask["class"], change)).fetchone()
         if dup and dup["item_key"] != ask.get("key"):
-            _followup(conn, box, msg_id, dup, ask)
+            held = _followup(conn, box, msg_id, dup, ask)
+            if follow is not None:
+                follow.append((dup["id"], held))
         if not dup:
             dup = conn.execute("SELECT id FROM proposals WHERE class=? AND change_json=? AND state IN ('applied',"
                                "'dismissed') AND item_key IS ? ORDER BY id DESC LIMIT 1",
@@ -808,28 +826,152 @@ def store_proposal(conn, box, msg_id, wake, ask, level, undone=False, dup_of=Non
 
 def _followup(conn, box, msg_id, row, ask):
     """ROW, a waiting route, takes ASK's (the same route, on the escalation's
-    newer item key): its summary and why are the newest, and the key is on
-    record (planner-followup), for dismiss to un-hand. Inside a txn."""
-    _event(conn, "planner-followup", box, "P-%d:%s" % (row["id"], msg_id), "absorbed",
+    newer item key), the key on record (planner-followup), for dismiss (or
+    the end of its apply) to un-hand. A card (proposed, failed: the operator
+    reads it before acting) takes its summary and why, the newest:
+    `absorbed`. An approved row keeps its words, exactly what the operator
+    approved: the key is `held`, and True returned. Inside a txn."""
+    held = row["state"] == "approved"
+    _event(conn, "planner-followup", box, "P-%d:%s" % (row["id"], msg_id), "held" if held else "absorbed",
            payload={"key": ask.get("key"), "from": row["item_key"]})
-    conn.execute("UPDATE proposals SET summary=?, why=? WHERE id=?", (ask["summary"], ask["why"], row["id"]))
+    if not held:
+        conn.execute("UPDATE proposals SET summary=?, why=? WHERE id=? AND state IN ('proposed','failed')",
+                     (ask["summary"], ask["why"], row["id"]))
+    return held
 
 
-def followups(conn, pid):
-    """The item keys of the follow-ups P-PID took while it waited (_followup)."""
-    out = []
-    for (pl,) in conn.execute("SELECT payload FROM events WHERE kind='planner-followup' AND msg_id LIKE ? ORDER BY rowid",
-                              ("P-%d:%%" % pid,)):
+def followups(conn, pid, held=False):
+    """The item keys of the follow-ups P-PID took while it waited (_followup);
+    HELD: only those held on it while approved, and not released since
+    (_release)."""
+    out, gone = [], set()
+    if held:
+        for (pl,) in conn.execute("SELECT payload FROM events WHERE kind='planner-followup-released' AND msg_id LIKE ?",
+                                  ("P-%d:%%" % pid,)):
+            try:
+                ks = json.loads(pl or "{}").get("keys")
+            except ValueError:
+                continue
+            gone.update(k for k in ks or [] if isinstance(k, str))
+    for v, pl in conn.execute("SELECT verdict, payload FROM events WHERE kind='planner-followup' AND msg_id LIKE ?"
+                              " ORDER BY rowid", ("P-%d:%%" % pid,)):
+        if held and v != "held":
+            continue
         try:
             k = json.loads(pl or "{}").get("key")
         except ValueError:
             continue
-        if isinstance(k, str) and k not in out:
+        if isinstance(k, str) and k not in out and k not in gone:
             out.append(k)
     return out
 
 
-def _undone(ask, path=None, gh=None, token_of=None, prefix=None):
+def _release(path, pid, unmark=None):
+    """The follow-ups held on P-PID while it was approved (_followup), once its
+    apply has ended (applied, or failed back to a card): un-handed, so the
+    escalation is staged again and the planner says what it makes of them
+    (a route card of its own, or the failed card's newest words). Recorded
+    released once the ledger has it, so a later apply never un-hands them
+    again. Best effort: never raises."""
+    try:
+        conn = _connect(path)
+        try:
+            keys = followups(conn, pid, held=True)
+        finally:
+            conn.close()
+        if not keys:
+            return True
+        from floor import services
+        if not (unmark or services.unmark_handed)(ROLE, keys):
+            sys.stderr.write("planner: P-%d's held follow-ups could not be un-handed (%s): run `crew planner service"
+                             " restart` to put them before the planner again\n" % (pid, " ".join(keys)))
+            return False
+        conn = _connect(path)
+        try:
+            _txn(conn, lambda c: _event(c, "planner-followup-released", "engine", "P-%d:%s" % (pid, secrets.token_hex(6)),
+                                        "released", payload={"keys": keys}))
+        finally:
+            conn.close()
+        return True
+    except Exception as e:                                  # noqa: BLE001
+        sys.stderr.write("planner: P-%d's held follow-ups were not un-handed (%s)\n" % (pid, type(e).__name__))
+        return False
+
+
+# The issue events that are a change to the issue by their actor (a person
+# mentioned or subscribed is no change of theirs).
+CHANGE_EVENTS = ("labeled", "unlabeled", "renamed", "reopened", "closed", "assigned", "unassigned", "milestoned",
+                 "demilestoned")
+
+
+def fleet_logins():
+    """The fleets' own GitHub logins: every box's .identity in every fleet
+    store on this host (as diagnosis.box_logins reads the sentinel's). A
+    store that cannot be read adds none."""
+    from floor import ask
+    out = set()
+    for _fid, p in ask.stores():
+        try:
+            conn = fleet_store.connect(p, readonly=True)
+        except (Exception, SystemExit):                     # noqa: BLE001 — unread: none from it
+            continue
+        try:
+            for (v,) in conn.execute("SELECT content FROM state_files WHERE name='.identity'"):
+                v = (v or "").strip().splitlines()
+                if v and re.match(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z", v[0].strip()):
+                    out.add(v[0].strip().lower())
+        except Exception:                                   # noqa: BLE001
+            pass
+        finally:
+            conn.close()
+    return out
+
+
+def _person(user, app, fleet):
+    """USER (a comment's or an event's) is a person: a GitHub User, not the
+    App (a Bot, or its login) and not one of the fleets' own logins."""
+    if not isinstance(user, dict) or user.get("type") != "User":
+        return False
+    login = (user.get("login") or "").lower()
+    return bool(login) and login != (app or "").lower() and login not in fleet
+
+
+def _person_since(gh, repo, n, token, since, app, fleet):
+    """True when a person (_person) changed REPO#N after SINCE (an ISO time):
+    a comment written or edited, or an issue event of theirs (CHANGE_EVENTS:
+    a label, a title, its state, its assignees). False when none did; None
+    when that cannot be told (unread, or past MAX_PAGES): the App's own
+    acts and the fleets' never count."""
+    t0 = _epoch(since)
+    if not t0:
+        return None
+    q = "per_page=100&since=%s" % urllib.parse.quote(since, safe="")
+    for page in range(1, MAX_PAGES + 1):
+        st, js = gh("GET", "/repos/%s/issues/%s/comments?%s&page=%d" % (repo, n, q, page), token)
+        if st != 200 or not isinstance(js, list):
+            return None
+        for c in js:
+            if isinstance(c, dict) and _person(c.get("user"), app, fleet) and \
+                    _epoch(c.get("updated_at") or c.get("created_at")) > t0:
+                return True
+        if len(js) < 100:
+            break
+    else:
+        return None
+    for page in range(1, MAX_PAGES + 1):
+        st, js = gh("GET", "/repos/%s/issues/%s/events?per_page=100&page=%d" % (repo, n, page), token)
+        if st != 200 or not isinstance(js, list):
+            return None
+        for e in js:
+            if isinstance(e, dict) and e.get("event") in CHANGE_EVENTS and _person(e.get("actor"), app, fleet) and \
+                    _epoch(e.get("created_at")) > t0:
+                return True
+        if len(js) < 100:
+            return False
+    return None
+
+
+def _undone(ask, path=None, gh=None, token_of=None, prefix=None, fleet=None):
     """(undone, duplicate of) for ASK, an act on an issue, read now as the App.
 
     UNDONE: it sets a priority that was applied once (whenever: no window),
@@ -837,11 +979,14 @@ def _undone(ask, path=None, gh=None, token_of=None, prefix=None):
     a card, never applied over them, whatever its class's level.
 
     DUPLICATE OF (a proposal id, or None): the operator's standing no, the
-    same change they dismissed, while its issue has not changed since that
-    dismissal (its updated_at no later): their word stands, at any age,
-    until the issue moves; or a priority applied once that its issue still
-    holds. Unread, or no token: a duplicate of the last such row, never a
-    card per wake nor an apply over the operator."""
+    same change they dismissed, until a PERSON changes its issue after that
+    dismissal (_person_since: a comment, a label, its title or state, by a
+    User who is neither the App nor a fleet's own login, FLEET; never its
+    updated_at alone, which the App and the fleets move all day): their word
+    stands, at any age, until someone has said more. Or a priority applied
+    once that its issue still holds. Unread, or no token: a duplicate of the
+    last such row, never a card per wake nor an apply over the operator.
+    Lifted, it is at most a card again (accept: never direct over a no)."""
     if ask.get("class") not in CLASSES or not REF_RE.match(str((ask.get("change") or {}).get("issue") or "")):
         return False, None
     change = json.dumps(ask["change"], sort_keys=True)
@@ -858,11 +1003,12 @@ def _undone(ask, path=None, gh=None, token_of=None, prefix=None):
     unread = (False, (no or app)["id"])
     from floor import engine
     repo, n = REF_RE.match(ask["change"]["issue"]).groups()
+    gh = gh or _gh
     try:
         tok = (token_of or engine.repo_token)(repo)
         if not tok:
             return unread
-        st, js = (gh or _gh)("GET", "/repos/%s/issues/%s" % (repo, n), tok["token"])
+        st, js = gh("GET", "/repos/%s/issues/%s" % (repo, n), tok["token"])
     except Exception:                                       # noqa: BLE001 — unread: a duplicate
         return unread
     if st != 200 or not isinstance(js, dict):
@@ -877,22 +1023,38 @@ def _undone(ask, path=None, gh=None, token_of=None, prefix=None):
         changed = js.get("updated_at")
         if not changed or _epoch(changed) <= _epoch(no["acted_at"]):
             return undone, no["id"]
+        try:
+            said = _person_since(gh, repo, n, tok["token"], no["acted_at"], tok.get("actor") or "",
+                                 fleet_logins() if fleet is None else fleet)
+        except Exception:                                   # noqa: BLE001 — unread: their no stands
+            said = None
+        if said is not True:
+            return undone, no["id"]
     return undone, None
 
 
-def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None, undone=False, dup_of=None):
+def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None, undone=False, dup_of=None, unmark=None):
     """The message's effect in the store, with its outcome, in ONE
     transaction. Returns (res, proposal id to apply now or None). Marks the
     staged item it answered handed once committed (the host's ledger).
-    UNDONE, DUP_OF: _undone's word on the act (store_proposal)."""
+    UNDONE, DUP_OF: _undone's word on the act (store_proposal).
+
+    A follow-up (_followup) is marked handed after its commit, and a dismiss
+    of its row (or the end of the apply it is held on) may land between the
+    two: that one's un-hand then finds nothing, and the mark would lose the
+    follow-up. So the row is read again after the mark, and a row dismissed
+    (or, for a held one, no longer approved) meanwhile un-hands it here
+    (UNMARK, services.unmark_handed): either that un-hand ran after the
+    mark, or this one does."""
     # A weekly plan's spend reads every fleet's store: read before the write
     # lock is taken, never under it.
     spend = _spend() if mtype == T_PLAN and ask["kind"] == "weekly" else None
     conn = _connect(path)
-    to_apply, key = None, None
+    to_apply, key, follow = None, None, []
     try:
         def put(c):
             nonlocal to_apply, key
+            del follow[:]
             if c.execute("SELECT 1 FROM events WHERE kind=? AND box=? AND msg_id=?", (OUTCOME, box, msg_id)).fetchone():
                 return None
             rec = {"type": mtype}
@@ -903,16 +1065,26 @@ def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None, undo
                            plan=pid, version=version)
                 rec.update(plan=pid, version=version)
             elif mtype in (T_ACT, T_ROUTE):
-                # An act the operator undid by hand comes back as a card,
-                # whatever its class's level: theirs is the last word.
-                lv = "propose" if ask["class"] == ESCALATION or undone else (level or autonomy(c)[ask["class"]])
-                pid, dup = store_proposal(c, box, msg_id, wake, ask, lv, undone, dup_of)
+                # An act the operator undid by hand, or one they dismissed
+                # before (their no lifted by a person since: _undone), comes
+                # back as a card, whatever its class's level: theirs is the
+                # last word, never acted on over it.
+                refused = ask["class"] != ESCALATION and c.execute(
+                    "SELECT id FROM proposals WHERE class=? AND change_json=? AND state='dismissed' ORDER BY id DESC"
+                    " LIMIT 1", (ask["class"], json.dumps(ask["change"], sort_keys=True))).fetchone()
+                lv = "propose" if ask["class"] == ESCALATION or undone or refused else \
+                    (level or autonomy(c)[ask["class"]])
+                pid, dup = store_proposal(c, box, msg_id, wake, ask, lv, undone, dup_of, follow)
                 if mtype == T_ROUTE:
                     key = ask["key"]
                 st = c.execute("SELECT state FROM proposals WHERE id=?", (dup,)).fetchone() if dup else None
                 if dup and st and st[0] == "dismissed":
                     res = _res("duplicate", "the operator dismissed P-%d, exactly this, and it has not changed since:"
                                " their no stands" % dup, proposal="P-%d" % dup)
+                elif dup and follow and follow[0][1]:
+                    res = _res("duplicate", "P-%d already proposes exactly this, and the operator approved it as it"
+                               " was: its words stay theirs; this follow-up is put before the planner again once its"
+                               " apply ends" % dup, proposal="P-%d" % dup)
                 elif dup:
                     res = _res("duplicate", "P-%d already proposes exactly this" % dup, proposal="P-%d" % dup)
                 else:
@@ -923,7 +1095,9 @@ def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None, undo
                         res = _res("accepted", "P-%d (%s) is applied directly: its class is direct"
                                    % (pid, ask["class"]), proposal="P-%d" % pid)
                     else:
-                        res = _res("proposed", "P-%d (%s) waits for the operator in Needs you" % (pid, ask["class"]),
+                        res = _res("proposed", "P-%d (%s) waits for the operator in Needs you%s"
+                                   % (pid, ask["class"], " (a card: the operator dismissed P-%d, exactly this, before;"
+                                      " a person has changed its issue since)" % refused[0] if refused else ""),
                                    proposal="P-%d" % pid)
                 rec.update({"class": ask["class"], "target": ask["target"], "level": lv,
                             "proposal": "P-%d" % (pid or dup)})
@@ -966,9 +1140,29 @@ def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None, undo
             from floor import services
             if not (mark or services.mark_handed)(ROLE, key):
                 res["reason"] += "; its item could not be marked handed (the host stages it again)"
+            elif follow:
+                _recheck(path, follow[0], key, unmark)
         except Exception as e:                              # noqa: BLE001
             res["reason"] += "; its item could not be marked handed (%s; the host stages it again)" % type(e).__name__
     return res, to_apply
+
+
+def _recheck(path, follow, key, unmark=None):
+    """After a follow-up's mark (accept): its row (FOLLOW: (id, held)) read
+    again; dismissed meanwhile, or (held) its apply ended meanwhile, KEY is
+    un-handed, so the follow-up is staged again, never lost to the race."""
+    pid, held = follow
+    conn = _connect(path)
+    try:
+        row = conn.execute("SELECT state FROM proposals WHERE id=?", (pid,)).fetchone()
+    finally:
+        conn.close()
+    st = row["state"] if row else "dismissed"
+    if st == "dismissed" or (held and st != "approved"):
+        from floor import services
+        if not (unmark or services.unmark_handed)(ROLE, [key]):
+            sys.stderr.write("planner: P-%d was %s while its follow-up %s was marked handed, and the ledger could not"
+                             " be told: run `crew planner service restart`\n" % (pid, st, key))
 
 
 def refuse(box, msg_id, mtype, res, path=None):
@@ -1147,7 +1341,8 @@ def apply_change(row, gh=None, token_of=None, repos=None, prefix="priority:", id
 
 def _finish(path, pid, ok, why, attempt):
     """applied | failed, as an event and the row, in one transaction. Only an
-    `approved` row moves: one dismissed meanwhile stays dismissed."""
+    `approved` row moves: one dismissed meanwhile stays dismissed. Then the
+    follow-ups held on it while it was approved are un-handed (_release)."""
     conn = _connect(path)
     try:
         def put(c):
@@ -1162,6 +1357,7 @@ def _finish(path, pid, ok, why, attempt):
         _txn(conn, put)
     finally:
         conn.close()
+    _release(path, pid)
 
 
 def _apply_lock(path):
@@ -1189,13 +1385,46 @@ def _hold(path):
         return None, "an apply runs now"
 
 
-def _apply_busy(path):
+def _lock_id(st):
+    """A file's id as /proc/locks names it, from its stat ST: the kernel
+    prints the superblock's device as "%02x:%02x" (major, minor, HEX: an
+    NVMe disk's major 259 is "103", device-mapper's 253 is "fd") and the
+    inode in decimal."""
+    return "%02x:%02x:%d" % (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+
+
+def _write_flocked(me, locks="/proc/locks"):
+    """True when LOCKS (the kernel's table) lists a WRITE flock on the file
+    whose _lock_id is ME; None when it cannot be read."""
+    try:
+        with open(locks, encoding="ascii", errors="replace") as f:
+            for line in f:
+                w = line.split()
+                # "1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF"; a waiter's line has "->".
+                if len(w) >= 6 and w[1] == "FLOCK" and w[3] == "WRITE" and w[5] == me:
+                    return True
+    except OSError:
+        return None
+    return False
+
+
+def _apply_busy(path, locks="/proc/locks"):
     """Without taking it: "an apply runs now" when a process holds the apply
-    lock (the kernel's table of locks, /proc/locks, names its inode); "this
+    lock (the kernel's table of locks, LOCKS, names its inode); "this
     user cannot open the apply lock" when it cannot be opened here (no act
     on a stuck row can be taken from here: approve and dismiss need it);
     None when it is free or that cannot be told. A reader never holds it, so
-    Needs you polling never makes an approve or a dismiss refuse."""
+    Needs you polling never makes an approve or a dismiss refuse.
+
+    The fallback is "free" wherever stat() and the kernel disagree: on ext4
+    and xfs (the host's store) they agree; on btrfs a subvolume's stat()
+    gives an anonymous device, not the superblock's; on overlayfs with
+    layers on other filesystems and no xino, st_ino is not the kernel's
+    i_ino; a holder in another pid namespace is not listed; off Linux there
+    is no /proc/locks. Each reads as free: the stuck card shows, and approve
+    or dismiss then takes the lock itself (_hold), refusing while an apply
+    holds it ("may be being applied now"). Never a double apply, and never a
+    card hidden for good."""
     try:
         p = path or store_path()
         lp = os.path.join(os.path.dirname(p) or ".", "planner-apply.lock")
@@ -1208,17 +1437,7 @@ def _apply_busy(path):
         st = os.stat(lp)
     except OSError:
         return None                                         # never made: no apply ran, none runs
-    me = "%02x:%02x:%d" % (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
-    try:
-        with open("/proc/locks", encoding="ascii", errors="replace") as f:
-            for line in f:
-                w = line.split()
-                # "1: FLOCK  ADVISORY  WRITE 1234 fd:01:5678 0 EOF"; a waiter's line has "->".
-                if len(w) >= 6 and w[1] == "FLOCK" and w[3] == "WRITE" and w[5] == me:
-                    return "an apply runs now"
-    except OSError:
-        return None
-    return None
+    return "an apply runs now" if _write_flocked(_lock_id(st), locks) else None
 
 
 def _attempt(conn, pid):
@@ -1515,7 +1734,7 @@ def order_of(msg_id):
 
 
 def handle(box, mtype, msg_id, msg, path=None, sdir=None, repos=None, gh=None, token_of=None, mark=None,
-           prefix=None):
+           prefix=None, unmark=None):
     """One message, end to end. Returns the outcome dict, or None when it was
     already answered. Never raises for what the message or GitHub did."""
     if answered(box, msg_id, path):
@@ -1535,7 +1754,8 @@ def handle(box, mtype, msg_id, msg, path=None, sdir=None, repos=None, gh=None, t
                 raise Refused("the host has moved past %s: a later staging owes the %s plan for %s"
                               % (ask["period"], ask["kind"], newer), "invalid")
         undone, dup_of = _undone(ask, path, gh, token_of, prefix) if mtype == T_ACT else (False, None)
-        res, to_apply = accept(box, msg_id, mtype, m["wake"], ask, path=path, mark=mark, undone=undone, dup_of=dup_of)
+        res, to_apply = accept(box, msg_id, mtype, m["wake"], ask, path=path, mark=mark, undone=undone, dup_of=dup_of,
+                               unmark=unmark)
         if res is None:
             return None
         if undone and res["outcome"] != "duplicate":
