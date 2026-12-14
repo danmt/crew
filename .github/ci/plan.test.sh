@@ -59,6 +59,18 @@ for f in "$HERE"/../../shared/test/*.sh; do
   t "plan-the-cli-runs-the-suites-that-read-its-text[$s]" routed "$r"
 done
 t plan-the-cli-text-readers-are-found "$([ "$cli_readers" -ge 3 ] && echo yes)" yes
+# Every suite that names a module's path runs on a change to the CLI: artifact
+# and install-lifecycle pin cli/lib/core.sh in the shipped tree, and were
+# missing until #1058's review.
+cli_namers=0
+for f in "$HERE"/../../shared/test/*.sh; do
+  s="$(basename "$f" .sh)"
+  if [ "$s" = lib ] || ! grep -q 'cli/lib/' "$f"; then continue; fi
+  cli_namers=$((cli_namers + 1))
+  case ",$cli_entry," in *",$s,"*) r=routed ;; *) r=missing ;; esac
+  t "plan-the-cli-runs-the-suites-that-name-a-module[$s]" routed "$r"
+done
+t plan-the-cli-module-namers-are-found "$([ "$cli_namers" -ge 2 ] && echo yes)" yes
 for p in cli/lib/core.sh cli/lib/tick-run.sh cli/lib/help.sh; do
   t "plan-a-cli-module-runs-the-entry-points-suites[$p]" "$cli_entry" "$(suites_of "$(plan "$p")")"
   t "plan-a-cli-module-is-not-full[$p]" 0 "$(full_of "$(plan "$p")")"
