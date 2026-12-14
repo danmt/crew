@@ -916,6 +916,36 @@ try:
     t("writers: a permission read the budget holds is not known: untrusted, and held is said",
       (True, [210, 215, 217, 234]), (hs_["budget"]["held"] > 0, [r["id"] for r in hs_["deploys"]]))
     m_perms["maint"] = (200, {"permission": "write", "role_name": "maintain"}, None)
+    stale_t = traffic.Traffic("alpha", repos=lambda: ["acme/site"], token=lambda repo: "tok", get=m_get,
+                              clock=Clock(), per_hour=50)
+    stale_t.round()
+    t("writers: (a maintainer's /deploy is a deploy while the read is fresh)", True,
+      209 in [r["id"] for r in stale_t.snapshot()["deploys"]])
+    stale_t._clock.t += traffic.WRITER_TTL_S + 1
+    t("writers: an answer past WRITER_TTL_S not read again yet is not known: untrusted", (False, "untrusted"),
+      (209 in [r["id"] for r in stale_t.snapshot()["deploys"]],
+       [r["lane"] for r in stale_t.snapshot()["runs"] if r["id"] == 209][0]))
+
+    def no_pulls(path, tok, etag, timeout):
+        if "/pulls" in path:
+            raise engine.EngineError("GitHub could not be reached (pulls)")
+        return m_get(path, tok, etag, timeout)
+    np_t = traffic.Traffic("alpha", repos=lambda: ["acme/site"], token=lambda repo: "tok", get=no_pulls,
+                           clock=Clock(), per_hour=50)
+    np_t.round()
+    np_s = np_t.snapshot()
+    cr_run = dr(240, "issue_comment", "success", triggering_actor={"login": "deployer"})
+    cr_t = traffic.Traffic("alpha", repos=lambda: ["acme/site"], token=lambda repo: "tok",
+                           get=lambda path, tok, etag, timeout: (
+                               (200, {"workflow_runs": [cr_run]}, "e") if "/actions/runs" in path
+                               else (200, {"permission": "write", "role_name": "deployer"}, None) if "/permission" in path
+                               else (200, [], "e")), clock=Clock(), per_hour=50)
+    cr_t.round()
+    t("writers: a custom role whose base permission is write is a writer", [240],
+      [r["id"] for r in cr_t.snapshot()["deploys"]])
+    t("deploys: with the open pull requests not read, a merged PR's deploy run is untrusted, a push's is not",
+      ("untrusted", True, False), ([r["lane"] for r in np_s["runs"] if r["id"] == 234][0],
+                                   210 in [r["id"] for r in np_s["deploys"]], 234 in [r["id"] for r in np_s["deploys"]]))
     t("deploys: an untrusted deploy workflow's run is never there", [],
       [r["id"] for r in msnap["deploys"] if r["lane"] == "untrusted"])
     t("traffic: releases with their times", [("v1.0.0", "c", "p")], [(r["tag"], r["created"], r["published"]) for r in snap["releases"]])
