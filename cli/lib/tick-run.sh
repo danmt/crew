@@ -321,7 +321,9 @@ tick_run() { # DRY_RUN
   fi
   # The review sleep's clock and authors (#1061): a sleeper slept as of the
   # board read below, and the fleet's own logins are read once a tick.
+  # shellcheck disable=SC2034  # read by wake.sh's review sleep, under tick_run's scope
   local TICK_BOARD_AT WAKE_FLEET_LOGINS WAKE_HUMAN WAKE_IGNORE
+  # shellcheck disable=SC2034  # read by wake.sh's review sleep, under tick_run's scope
   TICK_BOARD_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; wake_fleet_logins_load
   # 1. One read per repository, for the whole fleet.
   while IFS= read -r repo; do
