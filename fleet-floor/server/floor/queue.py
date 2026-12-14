@@ -337,7 +337,8 @@ def order_items(fleets=None):
                                 "repo": repo, "fleet": fid, "box": box, "claim": w[0],
                                 "title": "the unpark of %s on %s has not reached the board after %s tries (its "
                                          "comment, then the set-aside label off) — the unpark stands; its tick "
-                                         "log says why, and the tick keeps trying" % (w[0], box, w[3]),
+                                         "log says why. It is tried again on each tick while %s runs, and when it next starts "
+                                         "(crew start %s)" % (w[0], box, w[3], box, box),
                                 "url": "https://github.com/%s/issues/%s" % (repo, num), "at": w[1], "actions": []})
                 continue
             if not fn.endswith(".order"):

@@ -971,15 +971,52 @@ r4_raw_resume_mentions() { # ROOT
 # Every crontab written from what ships, by file: the install's arm, and
 # pause.sh's pause and resume. Any other — a raw
 # un-comment of the paused line, piped into `crontab -` — reds.
+# The guard itself, in Python (#1013 r6): a line is read as code once the
+# arguments of a message verb (echo, printf, die, warn, usage_error, say) are
+# taken out — a single-quoted one whole, a double-quoted one down to its
+# $(…) and `…` — and `crontab <arg>` in command position (after a separator,
+# a quote, `$(`, a backtick, `!`, or a word such as if/then/else/do/exec/
+# command/sudo), `-u <user>` allowed, with an arg that is not an option
+# (`-` itself, stdin, is a write) is a write. Python docstrings are prose.
+cat >"$TMP/r4-crontab-writes.py" <<'PY'
+import os, re, sys
+root = sys.argv[1]
+paths = sys.argv[2:]
+MSG = re.compile(r'''\b(echo|printf|die|warn|usage_error|say)\b((?:[ \t]+(?:-\w+|"(?:[^"\\]|\\.)*"|'[^']*'|[^\s;|&"'()]+))*)''')
+DQ = re.compile(r'"(?:[^"\\]|\\.)*"')
+SQ = re.compile(r"'[^']*'")
+SUB = re.compile(r'\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`')
+def prose_out(args):
+    args = SQ.sub(" ", args)
+    return DQ.sub(lambda m: " " + " ".join(SUB.findall(m.group(0))) + " ", args)
+WRITE = re.compile(r'''(?:^|[;|&({`!'"]|\$\(|\b(?:then|do|if|elif|else|exec|command|sudo|time|while|until)\b)\s*crontab\s+(?:-u\s+\S+\s+)?(?:-(?![A-Za-z])|[^-\s])''')
+counts = {}
+for top in paths:
+    files = [top] if os.path.isfile(top) else [os.path.join(d, f) for d, _, fs in os.walk(top) for f in fs]
+    for path in files:
+        if "__pycache__" in path or path.endswith((".pyc", ".pyo")):
+            continue
+        try:
+            lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+        except OSError:
+            continue
+        doc = False
+        for line in lines:
+            # A Python docstring is prose: its lines are skipped whole.
+            if path.endswith(".py") and line.count('"""') % 2 == 1:
+                doc = not doc
+                continue
+            if doc or "crontab" not in line or line.lstrip().startswith("#"):
+                continue
+            code = MSG.sub(lambda m: m.group(1) + prose_out(m.group(2)), line)
+            if WRITE.search(code):
+                rel = os.path.relpath(path, root)
+                counts[rel] = counts.get(rel, 0) + 1
+print("".join("%s:%d " % (k, counts[k]) for k in sorted(counts)), end="")
+PY
 r4_crontab_writes() { # ROOT
-  # Any `crontab <arg>` in command position — stdin (`-`), a quoted or
-  # variable path, or a relative one (#1013 r5) — once echo/printf strings,
-  # where the word is prose, are taken out.
-  # shellcheck disable=SC2046
-  grep -rn 'crontab' $(r4_shipped "$1") 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' \
-    | sed -E 's/(echo|printf)[[:space:]]+"([^"\\]|\\.)*"//g' \
-    | grep -E '(^[^:]+:[0-9]+:|[;|&({'"'"'"]|then|do)[[:space:]]*crontab[[:space:]]+([^-[:space:]]|-([^[:alpha:]]|$))' \
-    | sed -E "s|^$1/||; s|:.*||" | sort | uniq -c | awk '{ printf "%s:%s ", $2, $1 }'
+  # shellcheck disable=SC2046  # the list is paths without spaces
+  python3 "$TMP/r4-crontab-writes.py" "$1" $(r4_shipped "$1")
 }
 # --arm-cron outside the installer: hire_box's install (which arms through
 # task_cron_arm after it) and the upgrade's (which keeps the armed state it read).
@@ -1003,6 +1040,35 @@ printf '%s\n' 'bxn "$b" '"'"'crontab -l | sed "s|^#CREW-FLOOR-PAUSED ||" | cront
 t r4-a-raw-uncomment-reds 0 "$([ "$(r4_crontab_writes "$r4ev")" = "shared/lib/host/pause.sh:2 " ] && echo 1 || echo 0)"
 printf 'x=1; crontab saved-cron.txt\n' >"$r4ev/cli/crew"
 t r5-a-crontab-from-a-relative-path-reds 0 "$([ "$(r4_crontab_writes "$r4ev")" = "shared/lib/host/pause.sh:2 " ] && echo 1 || echo 0)"
+# Round 6: every other shape of a write reds it, one at a time; prose in a
+# message does not.
+r6_n=0
+while IFS= read -r r6_ev; do
+  r6_n=$((r6_n + 1)); printf '%s\n' "$r6_ev" >"$r4ev/cli/crew"
+  t "r6-a-write-reds-$r6_n" "cli/crew:1 shared/lib/host/pause.sh:2 " "$(r4_crontab_writes "$r4ev")"
+done <<'EVASIONS'
+if crontab f; then :; fi
+! crontab f
+x=`crontab f`
+exec crontab f
+command crontab f
+else crontab f
+sudo crontab f
+crontab -u user f
+crontab -u user -
+echo "$(crontab f)"
+EVASIONS
+r6_n=0
+while IFS= read -r r6_ev; do
+  r6_n=$((r6_n + 1)); printf '%s\n' "$r6_ev" >"$r4ev/cli/crew"
+  t "r6-prose-is-not-a-write-$r6_n" "shared/lib/host/pause.sh:2 " "$(r4_crontab_writes "$r4ev")"
+done <<'PROSE'
+die "crontab paused, no wake"
+warn "crontab is off"
+echo 'crontab stays'
+echo "  $b: held (crontab paused, no wake) $(task_order_max_fails)"
+crontab -u user -l
+PROSE
 # shellcheck disable=SC2016  # the evasion's own text
 printf 'install_staged_engine "$b" "--arm-cron"\n' >"$r4ev/cli/crew"
 t r4-a-new-arm-cron-reds "cli/crew:1 " "$(r4_arm_cron_sites "$r4ev")"
@@ -1124,6 +1190,49 @@ t r5-the-record-goes no "$([ -e "$CONF/store/tasks/alpha.unboard" ] && echo yes 
 t r5-woken-for-the-claim 1 "$(grep -c '^wake alpha .*unpark#o/r#50' "$STATE/calls")"
 t r5-staged-as-its-next 1 "$(grep -c '^next o/r#50' "$STATE/alpha.task-orders" 2>/dev/null)"
 echo running >"$STATE/beta.state"
+# --- review round 6 (#1013) -------------------------------------------------
+# M1: an order that ends — finished by the tick, or withdrawn — on a member
+# that owes a re-stage (#1014) leaves its crontab paused: live, its cron would
+# run on the old repository's staging.
+rm -rf "$CONF/store/tasks"; mkdir -p "$CONF/store/tasks" "$CONF/store/restage-owed"
+echo running >"$STATE/alpha.state"; printf 'o/r#50\n' >"$STATE/alpha.claims"
+echo owed >"$CONF/store/restage-owed/alpha"
+printf 'park o/r#50 2026-10-23T12:00:00Z op 1\n' >"$CONF/store/tasks/alpha.order"
+printf 'held 40\n' >"$STATE/alpha.lock"; : >"$STATE/calls"
+capture tick
+t r6-the-order-finishes "1 no" "$(grep -c '^order alpha park o/r 50' "$STATE/calls") $([ -e "$CONF/store/tasks/alpha.order" ] && echo yes || echo no)"
+t r6-finished-under-an-owed-restage-not-resumed 0 "$(calls 'cron-resume alpha')"
+t r6-the-restage-is-still-owed yes "$([ -e "$CONF/store/restage-owed/alpha" ] && echo yes || echo no)"
+t r6-and-says-why 1 "$(grep -c "alpha: its crontab stays paused — it owes a re-stage with its fleet's repository" <<<"$OUT")"
+: >"$STATE/alpha.lock"
+printf 'park o/r#50 2026-10-23T12:00:00Z op 0\n' >"$CONF/store/tasks/alpha.order"; : >"$STATE/calls"
+capture park alpha --abort
+t r6-withdrawn-under-an-owed-restage-not-resumed "0 0" "$RC $(calls 'cron-resume alpha')"
+rm -rf "$CONF/store/restage-owed" "$CONF/store/tasks"; mkdir -p "$CONF/store/tasks"
+# L2: a RUNNING member's owed unpark is retried in its box, and wakes nothing.
+printf 'o/r#50 2026-10-23T12:00:00Z op 0\n' >"$CONF/store/tasks/alpha.unboard"
+echo 1 >"$STATE/alpha.order-rc"; ht_board '' '' ''; : >"$STATE/calls"
+capture tick
+t r6-running-owed-unpark-is-retried 1 "$(grep -c '^order alpha unpark o/r 50' "$STATE/calls")"
+t r6-running-owed-unpark-wakes-nothing 0 "$(calls 'wake alpha')"
+# L3: stopped and at the cap, it is not started for it; from 0, with the board
+# half failing each time, it is started exactly TASK_ORDER_MAX_FAILS times —
+# woken for nothing while `set-aside` is still on (L4) — and then left.
+printf 'o/r#50 2026-10-23T12:00:00Z op 3\n' >"$CONF/store/tasks/alpha.unboard"
+echo stopped >"$STATE/alpha.state"; echo stopped >"$STATE/beta.state"; : >"$STATE/calls"
+capture tick
+t r6-at-the-cap-not-started 0 "$(calls 'start alpha')"
+printf 'o/r#50 2026-10-23T12:00:00Z op 0\n' >"$CONF/store/tasks/alpha.unboard"; : >"$STATE/calls"
+for _ in 1 2 3 4 5; do echo stopped >"$STATE/alpha.state"; capture tick; done
+t r6-started-three-times-then-left "3 3" "$(calls 'start alpha') $(awk '$1 == "o/r#50" { print $4 }' "$CONF/store/tasks/alpha.unboard")"
+t r6-a-failed-board-half-wakes-no-session 0 "$(calls 'wake alpha')"
+# L4: gone (rc 3), the unpark is withdrawn and nothing is woken for it.
+printf 'o/r#50 2026-10-23T12:00:00Z op 0\n' >"$CONF/store/tasks/alpha.unboard"
+printf 'o/r#50 2026-10-23T12:00:00Z op\n' >"$CONF/store/tasks/alpha.next"
+echo 3 >"$STATE/alpha.order-rc"; echo stopped >"$STATE/alpha.state"; : >"$STATE/calls"
+capture tick
+t r6-gone-is-withdrawn-and-wakes-nothing "1 no 0" "$(calls 'start alpha') $([ -s "$CONF/store/tasks/alpha.unboard" ] && echo yes || echo no) $(calls 'wake alpha')"
+rm -f "$STATE/alpha.order-rc"; rm -rf "$CONF/store/tasks"; echo running >"$STATE/beta.state"
 rm -rf "$CONF/store/tasks" "$CONF/store/hold" "$CONF/store/intent"/* "$STATE/alpha.claims" "$STATE/alpha.lock" "$STATE/alpha.unparked-done"
 echo stopped >"$STATE/alpha.state"
 ht_board 'I 13 2026-10-23T13:00:00Z ready -' '' ''

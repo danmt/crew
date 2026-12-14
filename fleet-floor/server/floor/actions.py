@@ -510,6 +510,31 @@ def _do_command(fleet, body, actor=""):
         log("%s %s (re-stage owed) -> refused" % (action, name))
         return {"box": name, "ok": False, "step": step, "refused": True, "out": RESTAGE_REFUSAL}
 
+    def start_held(name):
+        """After a `box start` the floor fired itself (#1013 r6): a member the
+        host holds task orders for comes up with its crontab live on a disk
+        that may hold old ones — a hold not staged, a parked claim taken up.
+        Marked unstaged, and its crontab paused once its guest answers: the
+        host tick stages the orders and makes it live (task_cron_arm). The
+        start's own row stands; a pause that did not take is said."""
+        if not member_intent.task_records(name):
+            return None
+        member_intent.mark_unstaged(name)
+        INFLIGHT.step(name, "ready", action)
+        deadline = time.time() + WAKE_READY_S
+        while time.time() < deadline:
+            rc, out, _err = run(box_exec(name, "bash", "-lc", READY_SH), 15)
+            if rc == 0 and "floor-ready" in (out or ""):
+                break
+            time.sleep(3)
+        paused = in_box(name, PAUSE_SH, step="hold")
+        if not paused["ok"]:
+            return {"box": name, "ok": False, "step": "hold",
+                    "out": "started, but its crontab could not be paused for its task orders "
+                           "— the host tick stages them: " + paused["out"]}
+        return {"box": name, "ok": True, "step": "start",
+                "out": "started; its crontab paused until the host tick stages its task orders"}
+
     def wake_start(name, unpause=False):
         if _restage_owed(name):
             return restage_refused(name, "start")
@@ -520,7 +545,7 @@ def _do_command(fleet, body, actor=""):
             _paused_marker(name, False)
         row = one(name, ["box", "start", name], step="start")
         if not unpause:
-            return row
+            return (start_held(name) or row) if row["ok"] else row
         if not row["ok"]:
             _paused_marker(name, True)
             return row
@@ -711,7 +736,10 @@ def _do_command(fleet, body, actor=""):
             # guard is asked first (#993); a running box's is a cycle, its
             # disk already the pool's — the CLI's restart draws the same line.
             refused = disk_gate(box) if was_stopped else None
-            results.append(refused or one(box, ["box", "start", box], step="start"))
+            row = refused or one(box, ["box", "start", box], step="start")
+            if was_stopped and not refused and row["ok"]:
+                row = start_held(box) or row
+            results.append(row)
         else:
             # `ok: None`, the value #77 gave a row that is named in the detail
             # and excluded from the verdict. The action is ALREADY failed by the

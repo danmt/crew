@@ -177,6 +177,40 @@ def task_hold(box, config_dir=None):
     return ""
 
 
+def task_records(box, config_dir=None):
+    """True when the host holds task orders BOX's box must read before its
+    crontab is live (#1013 r6) — the CLI's task_has_orders, or orders it
+    could not stage. A box started with any is staged first; the floor, which
+    starts one with a raw `box start`, pauses it and leaves that to the tick."""
+    d = config_dir or _config_dir()
+    tdir = os.path.join(d, "store", "tasks")
+    if os.path.exists(os.path.join(d, "store", "hold", box)) or os.path.exists(os.path.join(tdir, box + ".unstaged")):
+        return True
+    for kind in ("parked", "next", "order", "cancelled", "unboard"):
+        try:
+            if os.path.getsize(os.path.join(tdir, "%s.%s" % (box, kind))) > 0:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def mark_unstaged(box, config_dir=None):
+    """BOX's box may not hold the host's task orders (#1013 r6): marked as the
+    CLI marks it (task_unstaged_mark), so the host tick stages them and makes
+    its crontab live (task_cron_arm). A count already there is kept."""
+    tdir = os.path.join(config_dir or _config_dir(), "store", "tasks")
+    path = os.path.join(tdir, box + ".unstaged")
+    if os.path.exists(path):
+        return
+    try:
+        os.makedirs(tdir, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("0\n")
+    except OSError:
+        pass
+
+
 def tasks(box, config_dir=None):
     """The operator's orders on BOX's tasks (#1013), as the CLI keeps them
     (shared/lib/host/tasks.sh): {"hold": the no-new-claims hold stands,

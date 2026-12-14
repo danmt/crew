@@ -273,6 +273,44 @@ try:
         t("unheld, both are resumed (the guard is the hold alone)", 2, sum("s|^#CREW-FLOOR-PAUSED ||" in c for c in sent))
     finally:
         intent.task_hold, actions.run, actions.box_states, actions.log = real_hold, real_run, real_states, real_log
+    # Round 6: the floor's own `box start` (a wake that is not a resume, a
+    # restart of a stopped box) of a member the host holds task orders for
+    # pauses its crontab and marks it unstaged — the tick stages, then arms.
+    class StartFleet(WakeFleet):
+        def get(self):
+            return {"units": [{"box": "mm-b", "state": "offline", "paused": False, "disarmed": False}]}
+
+        def box_unreachable(self, _box):
+            return False
+
+    pause_mark = "#CREW-FLOOR-PAUSED \\1"
+    hold_file = os.path.join(CONF, "store", "hold", "mm-b")
+    unstaged_file = os.path.join(CONF, "store", "tasks", "mm-b.unstaged")
+    actions.run, actions.log = fake_run, (lambda _m: None)
+    actions.box_states = lambda: {"mm-b": "stopped"}
+    try:
+        del sent[:]
+        actions.do_command(StartFleet(), {"action": "wake-silent"})
+        t("a start with no orders pauses nothing", 0, sum(pause_mark in c for c in sent))
+        os.makedirs(os.path.dirname(hold_file), exist_ok=True)
+        with open(hold_file, "w") as f:
+            f.write("no-new-claims x op\n")
+        del sent[:]
+        status, payload = actions.do_command(StartFleet(), {"action": "wake-silent"})
+        t("a wake's start of a held member pauses its crontab", 1, sum(pause_mark in c for c in sent))
+        t("...after the start", True, [i for i, c in enumerate(sent) if "start mm-b" in c][0] < [i for i, c in enumerate(sent) if pause_mark in c][0])
+        t("...marks it unstaged for the tick", True, os.path.exists(unstaged_file))
+        t("...and says so", True, "paused until the host tick stages its task orders" in payload["results"][0]["out"])
+        os.remove(unstaged_file)
+        del sent[:]
+        status, payload = actions.do_command(StartFleet(), {"action": "restart", "box": "mm-b", "mode": "graceful"})
+        t("a restart of a stopped held member pauses it too", (200, 1, True),
+          (status, sum(pause_mark in c for c in sent), os.path.exists(unstaged_file)))
+    finally:
+        actions.run, actions.box_states, actions.log = real_run, real_states, real_log
+        for path in (hold_file, unstaged_file):
+            if os.path.exists(path):
+                os.remove(path)
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

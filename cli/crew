@@ -7212,10 +7212,15 @@ tick_admit() {
   rest="$(printf '%s\n' "${why//,/$'\n'}" | awk 'NF && !/^order#/' | paste -sd, -)"
   ! task_order_get "$name" || task_order_progress "$name" 0 || true
   # An unpark's board half still owed (#1013 r5): landed before the session
-  # that takes the claim up, as `crew unpark` does on a running box.
-  local uref
+  # that takes the claim up, as `crew unpark` does on a running box. One that
+  # did not land wakes nothing for its claim (r6): gone (rc 3), there is
+  # nothing to take up; failed, `set-aside` is still on it — the next start
+  # tries again, up to the cap.
+  local uref urc
   while read -r uref _; do
-    [ -n "$uref" ] && { task_unboard_run "$name" "$uref" || true; }
+    [ -n "$uref" ] || continue
+    urc=0; task_unboard_run "$name" "$uref" || urc=$?
+    [ "$urc" -eq 0 ] || rest="$(printf '%s\n' "${rest//,/$'\n'}" | awk -v r="unpark#$uref" 'NF && $0 != r' | paste -sd, -)"
   done < <(task_list_refs "$name" unboard)
   if [ -n "$rest" ]; then
     if task_order_holds "$name"; then
@@ -8118,6 +8123,15 @@ task_cron_arm() {
     echo "  $b: its crontab stays paused — the $ORDER_VERB of $ORDER_REF is under way; the host tick finishes it ('crew $ORDER_VERB $b --abort' withdraws it)"
     return 0
   fi
+  # A re-stage it owes (#1014) keeps it paused too (#1013 r6): an order's end
+  # or withdrawal must not make live a crontab the fleet's repository move
+  # commented — its cron would run on the old staging. The re-stage (the
+  # tick's lift, or the gate at its next start) makes it live once made.
+  if restage_owed "$b"; then
+    bxn "$b" "$(host_pause_sh)" >/dev/null 2>&1 || true
+    echo "  $b: its crontab stays paused — it owes a re-stage with its fleet's repository; made live once that is done"
+    return 0
+  fi
   # TASK_CRON_SAY=1 (crew resume): the box's own answer is said, as it was
   # before the resume went through here ("resumed N", "nothing to resume", or
   # why it failed).
@@ -8468,7 +8482,7 @@ task_unboard_run() {
   n="$(task_unboard_failed "$b" "$ref")"; max="$(task_order_max_fails)"
   printf '%s\n' "$out" | sed '/^[[:space:]]*$/d; s/^[[:space:]]*//' | sed "s/^/  $b: /" || true
   if [ "$n" -ge "$max" ]; then
-    echo "  $b: the board half of the unpark of $ref (its comment, then \`set-aside\` off) failed $n times — it is in Needs you; the unpark stands, the tick keeps trying"
+    echo "  $b: the board half of the unpark of $ref (its comment, then \`set-aside\` off) failed $n times — it is in Needs you; the unpark stands, tried again on each tick while $b runs and when it next starts (crew start $b)"
   else
     echo "  $b: the board half of the unpark of $ref did not land ($n of $max) — the host tick tries again"
   fi

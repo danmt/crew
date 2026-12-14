@@ -1196,7 +1196,9 @@ admission. Every order first checks that the issue is open, `claimed` and
 the member's; one that is not is withdrawn, said. An order that fails
 `TASK_ORDER_MAX_FAILS` (3) times is in Needs you (the count goes with the
 order: a hard stop that worked, or a wait, does not undo a failure after
-it), and the member works on
+it — so a cancel with no deadline that waits hours for a long run can reach
+Needs you on three probe failures spread across them; it heals itself, tried
+again once the member is idle), and the member works on
 meanwhile: every failed attempt counts — its board half, a hard stop that did
 not end the run, a probe that could not tell — and then its crontab stays
 live, it is never hard-stopped for the order,
@@ -1208,7 +1210,14 @@ these verbs starts a box: `park` and `cancel` of a sleeping member refuse,
 changing nothing, and `unpark` is recorded on the host and taken up by the
 tick, which the gate holds, once the fleet is settled: an unpark whose board
 half is owed is a reason to start its member (`unpark#<ref>`), as an order
-is, and admission lands the board half before the session. A parked claim
+is, and admission lands the board half before the session; one that does
+not land wakes no session for the claim (its `set-aside` is still on), and
+after `TASK_ORDER_MAX_FAILS` such starts the member is left until it next
+starts (`crew start <box>`), then retried on each tick while it runs. An
+order's end or withdrawal never makes live a crontab a re-stage is owed for
+(#1014): the re-stage does. The floor's own starts (a Wake that is not a
+Resume, a Restart of a stopped box) of a member with task orders pause its
+crontab and mark it unstaged, so the tick stages them before it is live. A parked claim
 that is closed or handed on leaves the parked list at the tick's hourly check.
 `crew status` and the floor's member view say the hold, the parked claims and
 an order under way; an unhire or `crew box rm` forgets them. A parked PR is out of the build slot, rounds, red checks,
