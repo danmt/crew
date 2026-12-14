@@ -727,7 +727,12 @@ class Reads:
     caller — never a thread per ask."""
 
     def __init__(self, run=None, deliver_fn=None, refuse=None, workers=WORKERS, deliverers=DELIVERERS,
-                 clock=time.time, start=True):
+                 clock=time.time, start=True, max_queued=None, rate_max=None, name="ghread", what="reads"):
+        # Another bus type's pool (#1024 PR 2: pushes, writes) gives its own
+        # per-box limits; a read's are the module's.
+        self._max_queued = MAX_QUEUED if max_queued is None else max_queued
+        self._rate_max = RATE_MAX if rate_max is None else rate_max
+        self._name, self._what = name, what
         self._run = run or (lambda box, mid, msg: answer(box, msg))
         self._deliver = deliver_fn or (lambda box, mid, rc, out, err: deliver(box, mid, rc, out, err))
         self._refuse = refuse or reply_refusal
@@ -741,9 +746,9 @@ class Reads:
         self._clock = clock
         if start:
             for i in range(workers):
-                threading.Thread(target=self._worker, daemon=True, name="ghread-run-%d" % i).start()
+                threading.Thread(target=self._worker, daemon=True, name="%s-run-%d" % (name, i)).start()
             for i in range(deliverers):
-                threading.Thread(target=self._deliverer, daemon=True, name="ghread-deliver-%d" % i).start()
+                threading.Thread(target=self._deliverer, daemon=True, name="%s-deliver-%d" % (name, i)).start()
 
     def submit(self, box, msg_id, msg):
         """True when queued; False when refused (and the refusal is sent)."""
@@ -754,10 +759,10 @@ class Reads:
             while seen and now - seen[0] > RATE_WINDOW_S:
                 seen.popleft()
             q = self._queues.get(box)
-            if q is not None and len(q) >= MAX_QUEUED:
-                why = "this box has %d reads waiting already; read less at once" % MAX_QUEUED
-            elif len(seen) >= RATE_MAX:
-                why = "this box asked %d reads in %ds, the most it may" % (RATE_MAX, RATE_WINDOW_S)
+            if q is not None and len(q) >= self._max_queued:
+                why = "this box has %d %s waiting already; ask less at once" % (self._max_queued, self._what)
+            elif len(seen) >= self._rate_max:
+                why = "this box asked %d %s in %ds, the most it may" % (self._rate_max, self._what, RATE_WINDOW_S)
             else:
                 seen.append(now)
                 self._queues.setdefault(box, collections.deque()).append((msg_id, msg))
@@ -771,7 +776,7 @@ class Reads:
         try:
             self._refuse(box, msg_id, why)
         except Exception as e:                              # noqa: BLE001
-            bus._log("%s: gh-read %s refusal failed: %s" % (box, msg_id, e))
+            bus._log("%s: %s %s refusal failed: %s" % (box, self._name, msg_id, e))
 
     def _backlog(self, box):
         return len(self._answers.get(box, ())) + self._delivering[box]
@@ -807,7 +812,7 @@ class Reads:
             ids = [mid for mid, _ in self._queues.pop(box, ())] + [mid for mid, _ in self._answers.pop(box, ())]
             self._cv.notify_all()
         if ids:
-            bus._log("%s: stopped; %d gh-read(s) dropped" % (box, len(ids)))
+            bus._log("%s: stopped; %d %s dropped" % (box, len(ids), self._what))
         # Each is refused (a bus reply, owed until the box reads its stream):
         # a box that was only missed for a round stops waiting at once.
         for mid in ids:
@@ -893,7 +898,7 @@ class Reads:
             try:
                 ok = self._deliver(box, mid, rc, out, err) is not False
             except Exception as e:                          # noqa: BLE001
-                bus._log("%s: gh-read %s delivery failed: %s: %s" % (box, mid, type(e).__name__, e))
+                bus._log("%s: %s %s delivery failed: %s: %s" % (box, self._name, mid, type(e).__name__, e))
             finally:
                 self.charge(box, self._clock() - t0)
                 self.delivered(box)

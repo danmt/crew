@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# shared/lib/host/push-recv.sh — the host's half of a member's push (#1024 PR 2).
+#
+# Run by the floor (fleet-floor/server/floor/hostpush.py), never by a box,
+# with arguments the host resolved or validated itself:
+#
+#   push-recv.sh MIRROR WORK BUNDLE BOX ID UPSTREAM FORK DEFAULT BRANCH HEAD BASE FORCE SIZE
+#
+#   MIRROR   this fleet's copy of UPSTREAM ($HOST_STATE_DIR/mirrors/<fleet>/…)
+#   WORK     a scratch directory of this push's own (the floor removes it)
+#   BUNDLE   the box's bundle, in WORK; SIZE its bytes (0: nothing was sent)
+#   BOX ID   the sender (the stream it came up) and its message id
+#   FORK     the member's fork, resolved on the host with its credential;
+#            DEFAULT the fork's default branch
+#   BRANCH   the branch to update; HEAD the commit the box says it is at
+#   BASE     the fork's tip the box last saw, or `-`; FORCE 1 to allow a
+#            non-fast-forward
+#
+# The environment carries the member's pool token (CREW_PUSH_TOKEN, GH_TOKEN),
+# the fleet's PUSH_GATE_ALLOW_NAMES and CREW_PUSH_GITHUB (https://github.com;
+# a suite points it at a directory of bare repositories).
+#
+# IN ORDER, every step under a deadline, nothing written to the copy:
+#   1. a scratch bare clone of MIRROR (local: its packs hardlinked), taken
+#      under the copy's lock held shared, so a fetch or a repack waits for it;
+#   2. the fork's branches fetched into refs/crew-push/fork/*, as the member;
+#   3. the bundle's header read — v2 or v3, sha1, no filter, exactly one
+#      head `<HEAD> refs/crew-push/<hex>` — then `git bundle verify` (every
+#      prerequisite present) and a fetch of that one head, every object
+#      fsck'd, into the quarantine ref refs/crew-push/q/<BOX>/<ID>;
+#   4. the force rule: a push that is not a fast-forward of the fork's
+#      branch only with FORCE, and then only if BASE (when given) is what the
+#      fork holds; never to the fork's default branch;
+#   5. the secrets gate, #1006's _wt_push_gate_hits, on everything the fork
+#      and the upstream (this copy, through url.insteadOf) do not hold;
+#   6. the ready-PR rule, #981's ready-push-check.sh, reading GitHub as the
+#      member;
+#   7. the push, with a lease on the fork's branch as step 2 read it.
+#
+# Its last line on stdout is the verdict: `pushed <HEAD>` or
+# `refused <gate>: <reason>` (exit 0 either way); a reason never carries a
+# secret, only what the gate names. Anything else is a host failure.
+set -uo pipefail
+export LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+LIB="$(dirname "$(dirname "$SELF")")"
+BIN="$(dirname "$LIB")/bin"
+ZERO=0000000000000000000000000000000000000000
+STEP_S="${CREW_PUSH_STEP_S:-300}"
+[[ "$STEP_S" =~ ^[1-9][0-9]{0,4}$ ]] || STEP_S=300
+
+refuse() { printf 'refused %s: %s\n' "$1" "$2"; exit 0; }
+[ "$#" -eq 13 ] || refuse host "push-recv.sh takes 13 arguments"
+MIRROR="$1" WORK="$2" BUNDLE="$3" BOX="$4" ID="$5" UPSTREAM="$6" FORK="$7" DEFAULT="$8"
+BRANCH="$9" HEAD="${10}" BASE="${11}" FORCE="${12}" SIZE="${13}"
+GITHUB="${CREW_PUSH_GITHUB:-https://github.com}"
+
+# Every argument again, as the floor checked it: nothing reaches git that
+# could be read as a flag, a ref expression or a path of the box's choosing.
+re_repo='^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$'
+branch_ok() {
+  [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$ ]] && [ "$1" != HEAD ] \
+    && git check-ref-format "refs/heads/$1" 2>/dev/null
+}
+[[ "$UPSTREAM" =~ $re_repo && "$FORK" =~ $re_repo ]] || refuse host "a repository name is not OWNER/NAME"
+[[ "$BOX" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && "$ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$ ]] \
+  || refuse host "the box or the message id is not a name"
+[[ "$HEAD" =~ ^[0-9a-f]{40}$ ]] || refuse host "head is not a full commit id"
+[[ "$BASE" = - || "$BASE" =~ ^[0-9a-f]{40}$ ]] || refuse host "base is not a full commit id"
+[[ "$FORCE" = 0 || "$FORCE" = 1 ]] || refuse host "force is 0 or 1"
+[[ "$SIZE" =~ ^[0-9]{1,12}$ ]] || refuse host "size is not a number"
+branch_ok "$BRANCH" || refuse branch "'$BRANCH' is not a branch name this host pushes"
+branch_ok "$DEFAULT" || refuse host "the fork's default branch is not a branch name"
+[ "$BRANCH" != "$DEFAULT" ] || refuse branch "$DEFAULT is the fork's default branch; push a branch of your own"
+if [ ! -f "$MIRROR/HEAD" ] || [ ! -d "$WORK" ] || [ ! -f "$BUNDLE" ]; then refuse host "the host's copy, scratch or bundle is missing"; fi
+case "$MIRROR$WORK$BUNDLE" in *$'\n'*) refuse host "a host path holds a newline" ;; esac
+
+# The member's credential reaches git through a helper reading it from the
+# environment: never argv, never a file. No hook runs, every object fetched
+# is checked, no ext:: transport.
+# shellcheck disable=SC2016 # the helper expands it, in git's child
+git_env=(credential.helper ''
+  credential.helper '!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$CREW_PUSH_TOKEN"; }; f'
+  core.hooksPath /dev/null transfer.fsckObjects true fetch.fsckObjects true
+  protocol.ext.allow never gc.auto 0 maintenance.auto false core.logAllRefUpdates false)
+export GIT_CONFIG_COUNT=$(( ${#git_env[@]} / 2 ))
+for ((i = 0; i < ${#git_env[@]}; i += 2)); do
+  export "GIT_CONFIG_KEY_$((i / 2))=${git_env[i]}" "GIT_CONFIG_VALUE_$((i / 2))=${git_env[i + 1]}"
+done
+step() { timeout -k 5 "$STEP_S" "$@" </dev/null; }
+
+R="$WORK/r.git"
+Q="refs/crew-push/q/$BOX/$ID"
+FORK_URL="$GITHUB/$FORK.git"
+
+# 1. The scratch clone, never the copy.
+( flock -s -w 300 9 || exit 1
+  step git clone -q --bare --local "$MIRROR" "$R" >/dev/null 2>&1
+) 9>"$MIRROR.lock" || refuse host "the host could not take a scratch clone of its copy of $UPSTREAM"
+git -C "$R" config --remove-section remote.origin 2>/dev/null
+if ! git -C "$R" config crew.fork-upstream "$UPSTREAM" \
+  || ! git -C "$R" config "url.$MIRROR.insteadOf" "https://github.com/$UPSTREAM.git"; then
+  refuse host "the scratch clone could not be configured"
+fi
+
+# 2. What the fork holds, read as the member.
+step git -C "$R" fetch -q --no-tags --no-write-fetch-head --prune "$FORK_URL" '+refs/heads/*:refs/crew-push/fork/*' >/dev/null 2>&1 \
+  || refuse fork "the host could not read $FORK as its owner"
+
+# 3. The bundle: its header, every prerequisite, every object.
+if [ "$SIZE" -eq 0 ]; then
+  [ "$(git -C "$R" cat-file -t "$HEAD" 2>/dev/null)" = commit ] \
+    || refuse bundle "nothing was sent, and neither the host's copy nor the fork holds commit $HEAD"
+  git -C "$R" update-ref "$Q" "$HEAD" || refuse host "the quarantine ref could not be set"
+else
+  hdr="$(head -c 1048576 -- "$BUNDLE" | awk 'NR == 1 { print; next } /^$/ { ok = 1; exit } { print } END { if (!ok) print "#no-end" }')"
+  case "$(head -1 <<<"$hdr")" in "# v2 git bundle"|"# v3 git bundle") ;; *) refuse bundle "not a git bundle (v2 or v3)" ;; esac
+  heads=0 hdref="" prereq=0
+  while IFS= read -r line; do
+    case "$line" in
+      "@object-format=sha1") ;;
+      @*) refuse bundle "the bundle declares ${line%%=*}, which this host does not take" ;;
+      -*) [[ "$line" =~ ^-[0-9a-f]{40}( |$) ]] || refuse bundle "a malformed prerequisite"; prereq=$((prereq + 1)) ;;
+      *) [[ "$line" =~ ^([0-9a-f]{40})\ (refs/crew-push/[0-9a-f]{32})$ ]] || refuse bundle "the bundle holds a ref other than its one push"
+         [ "${BASH_REMATCH[1]}" = "$HEAD" ] || refuse bundle "the bundle's head is not $HEAD"
+         hdref="${BASH_REMATCH[2]}"; heads=$((heads + 1)) ;;
+    esac
+  done < <(tail -n +2 <<<"$hdr")
+  [ "$heads" -eq 1 ] || refuse bundle "the bundle holds $heads heads, not one"
+  [ "$prereq" -le 20000 ] || refuse bundle "the bundle names $prereq prerequisites"
+  step git -C "$R" bundle verify -q "$BUNDLE" >/dev/null 2>&1 \
+    || refuse bundle "the bundle needs commits neither the host's copy nor $FORK holds (push again; crew-push resends against the copy alone)"
+  step git -C "$R" fetch -q --no-tags --no-write-fetch-head "$BUNDLE" "+$hdref:$Q" >/dev/null 2>&1 \
+    || refuse bundle "the bundle's objects did not verify"
+fi
+[ "$(git -C "$R" rev-parse -q --verify "$Q^{commit}" 2>/dev/null)" = "$HEAD" ] \
+  || refuse bundle "the quarantined head is not commit $HEAD"
+
+# 4. The force rule, against the fork as step 2 read it.
+old="$(git -C "$R" rev-parse -q --verify "refs/crew-push/fork/$BRANCH" 2>/dev/null)" || old="" # Decision-path empty fallback: a branch the fork lacks is a new one, pushed with a lease that it stays absent.
+[ "$old" != "$HEAD" ] || { printf 'pushed %s\n' "$HEAD"; exit 0; }
+if [ -n "$old" ] && ! git -C "$R" merge-base --is-ancestor "$old" "$HEAD" 2>/dev/null; then
+  [ "$FORCE" = 1 ] || refuse non-fast-forward "$FORK's $BRANCH is at ${old:0:12}, which $HEAD does not contain: fetch and rebase, or push with --force"
+fi
+# A forced push's lease (BASE; the zero id: the branch must not exist) holds
+# against the fork as read here, fast-forward or not.
+if [ "$FORCE" = 1 ] && [ "$BASE" != - ] && [ "$BASE" != "${old:-$ZERO}" ]; then
+  at="${old:0:12}"
+  refuse stale "$FORK's $BRANCH is at ${at:-nothing}, not ${BASE:0:12} as you last saw it: fetch, look, then push again"
+fi
+
+# 5. The secrets gate, on what the fork and the upstream do not hold.
+hits="$(
+  export DUTY_DIR="$WORK/duty"
+  mkdir -p "$DUTY_DIR"
+  # shellcheck source=shared/lib/common.sh
+  source "$LIB/common.sh" >/dev/null 2>&1 || exit 2
+  # shellcheck source=shared/lib/duty-builder.sh
+  source "$LIB/duty-builder.sh" >/dev/null 2>&1 || exit 2
+  declare -F _wt_push_gate_hits >/dev/null || exit 2
+  if declare -F _wt_gate_allow_globs >/dev/null && ! _wt_gate_allow_globs >/dev/null; then PUSH_GATE_ALLOW_NAMES=""; fi
+  printf '%s %s %s %s\n' "$Q" "$HEAD" "refs/heads/$BRANCH" "${old:-$ZERO}" | _wt_push_gate_hits "$R" "$FORK_URL"
+)"
+case $? in
+  0) ;;
+  1) hits="" ;;
+  *) refuse host "the host's secrets gate could not run" ;;
+esac
+if [ -n "$hits" ]; then
+  said="$(paste -sd';' - <<<"$hits" | sed 's/;/; /g')"
+  secret="$(grep -vE '^(unknown|unscanned|lfs|blocked|encoding):' <<<"$hits")"
+  [ -z "$secret" ] || refuse secrets "$said — take the secret out of every commit the push sends (rewrite the unpushed history), then push again"
+  kind="$(head -1 <<<"$hits")"; kind="${kind%%:*}"
+  case "$kind" in unknown|unscanned|lfs|blocked|encoding) ;; *) kind=gate ;; esac
+  refuse "$kind" "$said"
+fi
+
+# 6. Never a push to a READY pull request (#981).
+# shellcheck disable=SC2031 # the gate's subshell above sets nothing of ours
+err="$(READY_PUSH_REPO="$UPSTREAM" bash "$BIN/ready-push-check.sh" fork "https://github.com/$FORK.git" \
+  <<<"refs/heads/$BRANCH $HEAD refs/heads/$BRANCH ${old:-$ZERO}" 2>&1 >/dev/null)" \
+  || refuse ready "$(sed -n 's/^ready-push-check: REFUSED: //p' <<<"$err" | head -1) Return it to draft first (gh pr ready <n> --undo), then push."
+
+# 7. The push, leased on what step 2 read.
+# shellcheck disable=SC2031 # the gate's subshell above sets nothing of ours
+out="$(step git -C "$R" push --porcelain --no-verify "--force-with-lease=refs/heads/$BRANCH:$old" \
+  "$FORK_URL" "$Q:refs/heads/$BRANCH" 2>&1)" \
+  || refuse push "GitHub refused the push to $FORK's $BRANCH: $(grep -m1 '^!' <<<"$out" | cut -c1-300)"
+printf 'pushed %s\n' "$HEAD"
