@@ -379,6 +379,25 @@ t recv-need-fetch-capped-said yes "$(grep -q 'more than 1 MiB on the host' <<<"$
 t recv-branch-fetch-capped "refused size" "$(CREW_PUSH_MAX_FETCH=1048576 recv fat "$thin" | cut -d: -f1)"
 t recv-fetch-within-cap "pushed $thin" "$(recv thin "$thin")"
 git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD fat
+# ...and the cap is on both fetches TOGETHER (round 4): the branch (600 KB)
+# and a prerequisite on another fork branch (600 KB), each within 1 MiB,
+# are not; the prerequisite alone is.
+git -C "$BOX" checkout -qb cum-a "$c1"
+head -c 600000 /dev/urandom >"$BOX/cum-a.bin"
+commit cum.txt a >/dev/null
+git -C "$BOX" push -q "$GH/bot-one/app.git" cum-a
+git -C "$BOX" checkout -qb cum-b "$c1"
+head -c 600000 /dev/urandom >"$BOX/cum-b.bin"
+cb="$(commit cum.txt b)"
+git -C "$BOX" push -q "$GH/bot-one/app.git" cum-b
+git -C "$BOX" rm -q cum-b.bin
+cn="$(commit cum.txt small)"
+bundle "$cn" "^$cb"
+out="$(CREW_PUSH_MAX_FETCH=1048576 recv cum-a "$cn" - 1)"
+t recv-fetches-capped-together "refused size" "$(cut -d: -f1 <<<"$out")"
+t recv-fetches-capped-together-said yes "$(grep -q 'more than 1 MiB on the host' <<<"$out" && echo yes || echo "no: $out")"
+t recv-one-fetch-within-cap "pushed $cn" "$(CREW_PUSH_MAX_FETCH=1048576 recv cum-new "$cn")"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD cum-a cum-b
 # At most 64 prerequisites are fetched by id; past that, `needs commits`
 # (crew-push.sh's cue to send again against the copy alone).
 mt="$(git -C "$BOX" rev-parse "$c1^{tree}")"
@@ -407,6 +426,35 @@ t recv-gate-budget-said yes "$(grep -q 'would read more than 100 MiB' <<<"$out" 
 t recv-gate-budget-quick yes "$([ "$SECONDS" -lt 60 ] && echo yes || echo "no: ${SECONDS}s")"
 t recv-gate-budget-within "pushed $fc" "$(CREW_PUSH_GATE_BYTES=1073741824 recv fan "$fc")"
 git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD fan
+# H1 (round 4): the gate never writes a line's file name once a line, and its
+# scratch is capped. A file of 1 MiB of newlines at a path near 1000 bytes
+# long (once ~1 GiB written out) passes a gate whose files may hold 64 KiB;
+# 300 KB of lines the gate must read, under that cap, is `refused size`, in
+# a file and in a commit's message alike; under a 1 MiB cap it pushes (the
+# path is written once, not once a line).
+comp="$(printf 'd%.0s' {1..120})"
+deep() { # BLOB — a commit on fix-1 adding BLOB at a path 8 x 121 bytes deep
+  local tr i
+  tr="$(printf '100644 blob %s\tf\n' "$1" | git -C "$BOX" mktree)"
+  for i in 8 7 6 5 4 3 2 1; do tr="$(printf '040000 tree %s\t%s\n' "$tr" "$comp$i" | git -C "$BOX" mktree)"; done
+  tr="$({ git -C "$BOX" ls-tree HEAD; printf '040000 tree %s\tdeep\n' "$tr"; } | git -C "$BOX" mktree)"
+  git -C "$BOX" commit-tree "$tr" -p HEAD -m "${2:-deep}"
+}
+nl="$(deep "$(head -c 1048576 /dev/zero | tr '\0' '\n' | git -C "$BOX" hash-object -w --stdin)")"
+bundle "$nl"
+t recv-gate-empty-lines-bundle-small yes "$([ "$(stat -c %s "$TMP/in.bundle")" -lt 65536 ] && echo yes || echo no)"
+t recv-gate-empty-lines-never-written "pushed $nl" "$(CREW_PUSH_GATE_DISK=65536 recv gate-nl "$nl")"
+yes 'abcdefghijklmnopqrst' | head -c 300000 >"$TMP/lines"
+ln="$(deep "$(git -C "$BOX" hash-object -w "$TMP/lines")")"
+bundle "$ln"
+out="$(CREW_PUSH_GATE_DISK=65536 recv gate-ln "$ln")"
+t recv-gate-scratch-capped "refused size" "$(cut -d: -f1 <<<"$out")"
+t recv-gate-scratch-capped-said yes "$(grep -q 'secrets gate would write more than 64 KiB a file' <<<"$out" && echo yes || echo "no: $out")"
+t recv-gate-scratch-capped-not-on-fork none "$(fork_sha gate-ln)"
+t recv-gate-scratch-within "pushed $ln" "$(CREW_PUSH_GATE_DISK=1048576 recv gate-ln2 "$ln")"
+lm="$(git -C "$BOX" commit-tree "$(git -C "$BOX" rev-parse "HEAD^{tree}")" -p HEAD -F "$TMP/lines")"
+bundle "$lm"
+t recv-gate-message-capped "refused size" "$(CREW_PUSH_GATE_DISK=65536 recv gate-lm "$lm" | cut -d: -f1)"
 # The budget counts what the gate reads: both sides of a change (a big file
 # taken out), and nothing the fork already holds (round 3).
 git -C "$BOX" checkout -qb bigbase "$c1"
@@ -416,6 +464,9 @@ git -C "$BOX" push -q "$GH/bot-one/app.git" bigbase
 git -C "$BOX" fetch -q fork bigbase:refs/remotes/fork/bigbase
 b1="$(commit base.txt small)"
 bundle "$b1"
+# Stacked on another branch of the fork (a new branch on bigbase's tip, which
+# the copy lacks): that branch's history is the fork's, never counted.
+t recv-budget-stacked-on-fork-branch "pushed $b1" "$(CREW_PUSH_GATE_BYTES=1048576 recv stacked "$b1")"
 t recv-budget-fork-history-not-counted "pushed $b1" "$(CREW_PUSH_GATE_BYTES=1048576 recv bigbase "$b1")"
 git -C "$BOX" fetch -q fork bigbase:refs/remotes/fork/bigbase
 git -C "$BOX" rm -q base.bin
@@ -480,6 +531,26 @@ out="$(PATH="$TMP/ghbin:$PATH" CREW_PUSH_GITHUB="$G2" CREW_PUSH_TOKEN=tok GH_TOK
   "$(stat -c %s "$w/in.bundle")" 2>/dev/null | tail -1)"
 rm -rf "$w"
 t recv-budget-copy-history-not-counted "pushed $u2" "$out"
+# The bundle's fetch is capped too (round 4, L2): a few bytes of delta
+# against the copy's 2 MB blob is a thin pack, and index-pack appends the
+# base, whole. Past CREW_PUSH_MAX_BYTES, `refused size`.
+printf 'one more line\n' >>"$TMP/up2/up.bin"
+git -C "$TMP/up2" commit -qam thin
+u3="$(git -C "$TMP/up2" rev-parse HEAD)"
+git -C "$TMP/up2" update-ref "refs/crew-push/$NONCE" "$u3"
+git -C "$TMP/up2" bundle create -q "$TMP/up3.bundle" "refs/crew-push/$NONCE" ^origin/main 2>/dev/null
+recv2() { # BRANCH HEAD [BUNDLE CAP] — push-recv.sh against the second "GitHub" and copy
+  local w; w="$(mktemp -d "$TMP/work.XXXXXX")"; cp "$TMP/up3.bundle" "$w/in.bundle"
+  PATH="$TMP/ghbin:$PATH" CREW_PUSH_GITHUB="$G2" CREW_PUSH_TOKEN=tok GH_TOKEN=tok READY_PUSH_RECHECK_SECONDS=0 \
+    CREW_PUSH_MAX_BYTES="${3:-536870912}" bash "$RECV" "$M2" "$w" "$w/in.bundle" b1 m-thin acme/app bot-one/app main \
+    "$1" "$2" - 0 "$(stat -c %s "$w/in.bundle")" 2>/dev/null | tail -1
+  rm -rf "$w"
+}
+t recv-thin-bundle-is-small yes "$([ "$(stat -c %s "$TMP/up3.bundle")" -lt 65536 ] && echo yes || echo no)"
+out="$(recv2 thin-capped "$u3" 1048576)"
+t recv-bundle-fetch-capped "refused size" "$(cut -d: -f1 <<<"$out")"
+t recv-bundle-fetch-capped-said yes "$(grep -q 'delta bases appended, would write more than 1 MiB' <<<"$out" && echo yes || echo "no: $out")"
+t recv-bundle-fetch-within-cap "pushed $u3" "$(recv2 thin-ok "$u3")"
 # The scanner's every exit but 0 refuses: 2 (malformed), anything else
 # (killed, timed out) as size.
 bundle "$c8"

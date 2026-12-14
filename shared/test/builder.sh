@@ -4677,12 +4677,13 @@ t redraft-panel-fallback-contract fallback-owned "$r1"
 
 # The engine owns only the ready -> draft edge. Ready-for-review remains the
 # builder's judgement, and draft exclusion is shared by request and handoff.
-# One exemption, by file and by form: ready-push-check.sh NAMES the ready ->
-# draft edge (`gh pr ready … --undo`) in its refusal, for the builder to run
-# (#981). Any other mention anywhere, an --undo elsewhere included, fails.
+# One exemption, by file and by form: ready-push-check.sh, and the host's
+# push-recv.sh that relays its refusal (#1024), NAME the ready -> draft edge
+# (`gh pr ready … --undo`) for the builder to run (#981). Any other mention
+# anywhere, an --undo elsewhere included, fails.
 ready_marks="$(grep -Rn 'markPullRequestReadyForReview\|gh pr ready' \
   "$SHARED/lib" "$SHARED/bin" "$ROOT/cli" \
-  | grep -Ev '^[^:]*/shared/bin/ready-push-check\.sh:[0-9]+:.*gh pr ready[^|;&]*--undo')"
+  | grep -Ev '^[^:]*/shared/(bin/ready-push-check|lib/host/push-recv)\.sh:[0-9]+:.*gh pr ready[^|;&]*--undo')"
 if ! grep -q 'convertPullRequestToDraft' "$SHARED/lib/duty-review.sh" \
   && grep -q 'convertPullRequestToDraft' "$SHARED/lib/duty-builder.sh" \
   && [ -z "$ready_marks" ]; then

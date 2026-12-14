@@ -21,10 +21,13 @@
 # a suite points it at a directory of bare repositories), and the caps:
 # CREW_PUSH_MAX_OBJECT (one object, expanded; 100 MiB, GitHub's own file
 # limit), CREW_PUSH_MAX_EXPANDED (every object, expanded; 512 MiB),
-# CREW_PUSH_MAX_OBJECTS (1000000) and CREW_PUSH_MEM_MB (2048: the address
+# CREW_PUSH_MAX_OBJECTS (1000000), CREW_PUSH_MEM_MB (2048: the address
 # space every git step and the gate get, `ulimit -v`; the floor also runs
-# this whole script in a memory-capped scope where it can). Running out of
-# memory is `refused size`, whichever step it was.
+# this whole script in a memory-capped scope where it can), and on the disk
+# CREW_PUSH_MAX_BYTES (the bundle's pack once fetched, 512 MiB) and
+# CREW_PUSH_GATE_DISK (each file of the secrets gate's scratch, 512 MiB),
+# both `ulimit -f`. Running out of memory, or past a disk cap, is `refused
+# size`, whichever step it was.
 #
 # IN ORDER, every step under a deadline, nothing written to the copy:
 #   1. a scratch bare clone of MIRROR (local: its packs hardlinked), taken
@@ -82,7 +85,9 @@ MAX_EXPANDED="$(cap CREW_PUSH_MAX_EXPANDED 536870912)"
 MAX_OBJECTS="$(cap CREW_PUSH_MAX_OBJECTS 1000000)"
 MEM_MB="$(cap CREW_PUSH_MEM_MB 2048)"
 GATE_BYTES="$(cap CREW_PUSH_GATE_BYTES 1073741824)"
+GATE_DISK="$(cap CREW_PUSH_GATE_DISK 536870912)"
 FETCH_BYTES="$(cap CREW_PUSH_MAX_FETCH 536870912)"
+BUNDLE_BYTES="$(cap CREW_PUSH_MAX_BYTES 536870912)"
 SCAN="$LIB/host/bundle-scan.py"
 # A suite's stand-in scanner (the host's environment only; never the box's).
 [ -z "${CREW_PUSH_SCAN:-}" ] || SCAN="$CREW_PUSH_SCAN"
@@ -239,8 +244,20 @@ else
   need "${prereqs[@]}"
   step git -C "$R" bundle verify -q "$BUNDLE" >/dev/null \
     || refuse bundle "the bundle needs commits neither the host's copy nor $FORK holds (push again; crew-push resends against the copy alone)"
-  step git -C "$R" fetch -q --no-tags --no-write-fetch-head "$BUNDLE" "+$hdref:$Q" >/dev/null \
-    || refuse bundle "the bundle's objects did not verify"
+  # Its one pack, at most CREW_PUSH_MAX_BYTES (`ulimit -f`): index-pack
+  # --fix-thin appends every delta base the bundle names, whole, so a few
+  # bytes of deltas against big blobs of the copy would write as much again
+  # (round 4, L2). Past it, `refused size`.
+  kib=$(( (BUNDLE_BYTES + 1023) / 1024 ))
+  if ! ( memcap || exit 125
+         ulimit -f "$kib" 2>/dev/null || [ "$(ulimit -f)" != unlimited ] || exit 125
+         exec timeout -k 5 "$STEP_S" git -C "$R" fetch -q --no-tags --no-write-fetch-head "$BUNDLE" "+$hdref:$Q"
+       ) </dev/null >/dev/null; then
+    if [ -n "$(find "$R/objects/pack" -maxdepth 1 -name 'tmp_pack_*' -size "+$((kib - 1))k" 2>/dev/null)" ]; then
+      refuse size "the bundle's objects, their delta bases appended, would write more than $((BUNDLE_BYTES >> 20)) MiB on the host, the most a push may send"
+    fi
+    refuse bundle "the bundle's objects did not verify"
+  fi
 fi
 [ "$(git -C "$R" rev-parse -q --verify "$Q^{commit}" 2>/dev/null)" = "$HEAD" ] \
   || refuse bundle "the quarantined head is not commit $HEAD"
@@ -290,9 +307,18 @@ if [[ "$read_bytes" =~ ^[0-9]+$ ]] && [ "$read_bytes" -gt "$GATE_BYTES" ]; then
 fi
 [ "$budget_rc" -eq 0 ] || refuse unscanned "the host could not count what its secrets gate would read"
 [[ "$read_bytes" =~ ^[0-9]+$ ]] || refuse unscanned "the host could not count what its secrets gate would read"
+# The gate's own scratch (its TMPDIR, its stderr, a fetch of the upstream)
+# is at most CREW_PUSH_GATE_DISK a file (`ulimit -f`), and a write past it
+# fails (EFBIG; SIGXFSZ ignored) rather than killing the writer unseen: it is
+# `refused size` (round 4, H1). The floor holds three such files of the disk
+# for every push (hostpush.PUSH_DISK).
+mkdir "$WORK/gate.tmp" || refuse host "the host could not make its gate's scratch"
 hits="$(
   memcap || exit 2
-  export DUTY_DIR="$WORK/duty"
+  ulimit -f $(( (GATE_DISK + 1023) / 1024 )) 2>/dev/null || [ "$(ulimit -f)" != unlimited ] || exit 2
+  trap '' XFSZ
+  exec 2>"$WORK/gate.err"
+  export TMPDIR="$WORK/gate.tmp" DUTY_DIR="$WORK/duty"
   mkdir -p "$DUTY_DIR"
   # shellcheck source=shared/lib/common.sh
   source "$LIB/common.sh" >/dev/null 2>&1 || exit 2
@@ -302,7 +328,15 @@ hits="$(
   if declare -F _wt_gate_allow_globs >/dev/null && ! _wt_gate_allow_globs >/dev/null; then PUSH_GATE_ALLOW_NAMES=""; fi
   printf '%s %s %s %s\n' "$Q" "$HEAD" "refs/heads/$BRANCH" "${old:-$ZERO}" | _wt_push_gate_hits "$R" "$V"
 )"
-case $? in
+gate_rc=$?
+head -c 65536 "$WORK/gate.err" >&2 2>/dev/null
+# Past its scratch's cap, whatever the gate said (a write that failed there
+# fails the read it was part of, and then the push, closed: never clean).
+if grep -qi 'file too large' "$WORK/gate.err" 2>/dev/null; then
+  if [ "$GATE_DISK" -ge 1048576 ]; then cap_said="$((GATE_DISK >> 20)) MiB"; else cap_said="$((GATE_DISK >> 10)) KiB"; fi
+  refuse size "the secrets gate would write more than $cap_said a file on the host for this push: push fewer or smaller changes at once"
+fi
+case $gate_rc in
   0) ;;
   1) hits="" ;;
   *) refuse host "the host's secrets gate could not run" ;;

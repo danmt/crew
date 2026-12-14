@@ -669,13 +669,26 @@ t evil-merge-not-pushed no "$(pg_has "$R.git" evil)"
 # line ending in an incomplete multibyte sequence, about every other one.
 pg_miss=0
 for pg_i in $(seq 1 20); do
-  { printf 'bin%d\t' "$pg_i"; head -c 300 /dev/urandom | tr -d '\n\t\0'; printf ' %s ' "$PG_TOKEN"
+  { printf 'bin%d\n\t' "$pg_i"; head -c 300 /dev/urandom | tr -d '\n\t\0'; printf ' %s ' "$PG_TOKEN"
     head -c 300 /dev/urandom | tr -d '\n\t\0'; printf '\n'; } >"$TMP/tagged-bin"
   [ "$(unset LC_ALL; export LANG=C.UTF-8; _wt_scan_tagged "$TMP/tagged-bin")" = "bin$pg_i" ] || pg_miss=$((pg_miss + 1))
 done
 t binary-token-utf8-no-misses 0 "$pg_miss"
-printf 'last\tk=%s' "$PG_TOKEN" >"$TMP/tagged-last"
+printf 'last\n\tk=%s' "$PG_TOKEN" >"$TMP/tagged-last"
 t scan-reads-a-last-line-without-newline last "$(_wt_scan_tagged "$TMP/tagged-last")"
+# A tag is written once a block (#1024 PR 2 r4, H1): each line under it is
+# its, and a line that is only a tag is never read as content.
+printf 'a.txt\n\tclean\n\tk=%s\nb.txt\n\tclean\nk=%s\n\tclean\n' "$PG_TOKEN" "$PG_TOKEN" >"$TMP/tagged-blocks"
+t scan-tags-a-block-once a.txt "$(_wt_scan_tagged "$TMP/tagged-blocks")"
+# The shortest shape (14 bytes) is still read: WT_SCAN_MIN_LINE drops only
+# lines too short to hold one, and the tag is never written for them.
+R="$(pg_repo shortline)"
+git -C "$R" checkout -qb build/7-short
+printf '_auth=Ab3dEf7h\n' >"$R/s.cfg"; head -c 200000 /dev/zero | tr '\0' '\n' >"$R/empty.txt"
+git -C "$R" add s.cfg empty.txt; git -C "$R" commit -qm short
+pg_hits="$(git -C "$R" rev-parse HEAD >"$TMP/short.revs"; _wt_secret_hits "$R" "revs:$TMP/short.revs")"
+t shortest-shape-still-read 1 "$(grep -c 'token-shaped content in: s.cfg' <<<"$pg_hits")"
+t scan-min-line-under-shortest-shape yes "$([ "$WT_SCAN_MIN_LINE" -lt 14 ] && echo yes || echo no)"
 R="$(pg_repo binary)"
 git -C "$R" checkout -qb build/6-bin
 { head -c 2000 /dev/urandom; printf '\n%s' "$PG_TOKEN"; head -c 2000 /dev/urandom; } >"$R/blob.bin"
