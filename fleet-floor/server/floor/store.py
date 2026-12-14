@@ -362,7 +362,7 @@ def _migrate(conn, have):
             conn.execute("ALTER TABLE ledger ADD COLUMN rest TEXT")
     # v3 (#1042): the planner's tables. They are new, so the schema script
     # (CREATE TABLE IF NOT EXISTS, run before this) has made them already:
-    # the step is the version stamp alone. A crew that reads up to v2 then
+    # the step is the version stamp alone. An older release (up to v2)
     # refuses the store rather than guess at it.
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                  (str(SCHEMA_VERSION),))
