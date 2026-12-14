@@ -255,6 +255,8 @@ task_forget() {
   rm -f "$(task_dir)/$1".parked "$(task_dir)/$1".next "$(task_dir)/$1".order "$(task_dir)/$1".fails \
     "$(task_dir)/$1".cancelled "$(task_dir)/$1".unstaged "$(task_dir)/$1".checked "$(task_dir)/$1".unboard
   claims_hold_clear "$1"
+  # Its review sleep's record (#1061, wake.sh) goes with it.
+  ! declare -F wake_review_forget >/dev/null || wake_review_forget "$1"
 }
 
 # task_has_orders BOX — rc 0 when the host holds anything the box must read.

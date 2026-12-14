@@ -319,6 +319,10 @@ tick_run() { # DRY_RUN
     echo "  the engine has no GitHub App and gh is not logged in on this host — no board can be read, so this tick wakes nothing and stops nothing (the floor: Credentials → Engine)"
     blind=1
   fi
+  # The review sleep's clock and authors (#1061): a sleeper slept as of the
+  # board read below, and the fleet's own logins are read once a tick.
+  local TICK_BOARD_AT WAKE_FLEET_LOGINS WAKE_HUMAN WAKE_IGNORE
+  TICK_BOARD_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; wake_fleet_logins_load
   # 1. One read per repository, for the whole fleet.
   while IFS= read -r repo; do
     [ -n "$repo" ] || continue

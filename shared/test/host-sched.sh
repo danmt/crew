@@ -79,6 +79,9 @@ mkdir -p "$XDG_CONFIG_HOME"
   t class-new-work 2 "$(sched_why_class 'ready#o/r#2')"
   t class-board-sweep 3 "$(sched_why_class 'board#o/r')"
   t class-planner-reasons-finish 1 "$(sched_why_class 'escalation#o/r#4')"
+  # A review sleeper's wakes (#1061) finish work: its PR merged or closed, a
+  # person's comment on it.
+  t class-review-sleep-wakes-finish "1 1" "$(sched_why_class 'closed#o/r#5') $(sched_why_class 'comment#o/r#6')"
   t prio-of-labels 0 "$(sched_prio_of_labels 'ready,priority:p1,priority:p0')"
   t prio-of-no-label "" "$(sched_prio_of_labels 'ready')"
   rows=$'I 12 t ready,priority:p0 -\nI 13 t ready -\nP 20 t me 0 - ok ok - 12\nP 21 t me 0 - ok ok priority:p3 12\nP 22 t me 0 - ok ok - -\nP 23 t me 0 - ok ok'
@@ -86,6 +89,7 @@ mkdir -p "$XDG_CONFIG_HOME"
   t prio-issue-unlabelled-is-p2 2 "$(sched_item_prio "$rows" ready 13)"
   t prio-pr-takes-its-closing-issues 0 "$(sched_item_prio "$rows" review 20)"
   t prio-pr-own-label-wins 3 "$(sched_item_prio "$rows" pr 21)"
+  t prio-a-comment-is-its-prs "3 0" "$(sched_item_prio "$rows" comment 21) $(sched_item_prio "$rows" comment 20)"
   t prio-pr-nothing-known-is-p2 2 "$(sched_item_prio "$rows" review 22)"
   t prio-pr-old-row-shape-is-p2 2 "$(sched_item_prio "$rows" review 23)"
   t prio-board-is-p2 2 "$(sched_item_prio "$rows" board "")"
