@@ -4809,6 +4809,26 @@ t fleet-verdict-fold-prefers-skip-over-ok skip \
 skip b' | awk '{print $1}')"
 t fleet-verdict-fold-of-nothing-is-empty '' "$(fleet_worst_verdict '')"
 
+# #1013 — the park / cancel / unpark leg's two readings: the verb's own words,
+# and the board. Fed the CLI's real line shapes.
+T1013_PARKED='  crew-drill-builder: parked o/r#5
+  crew-drill-builder: parked o/r#5 — set aside, still its own; it takes other work on its next tick ('"'"'crew unpark crew-drill-builder o/r#5'"'"' makes it its next work)'
+t fl1013-a-finished-park-reads-parked parked "$(fleet_task_order_outcome park crew-drill-builder <<<"$T1013_PARKED")"
+t fl1013-another-box-is-not-read unknown "$(fleet_task_order_outcome park crew-drill-triage <<<"$T1013_PARKED")"
+t fl1013-a-park-left-to-the-tick-is-under-way under-way "$(fleet_task_order_outcome park crew-drill-builder <<<'  crew-drill-builder: parking o/r#5 — the run it is in ends first (busy 40)')"
+t fl1013-a-refusal-is-failed failed "$(fleet_task_order_outcome cancel crew-drill-builder <<<'crew: crew-drill-builder holds no current claim to cancel')"
+t fl1013-a-failed-step-is-failed-worst-first failed "$(fleet_task_order_outcome cancel crew-drill-builder <<<'  crew-drill-builder: cancelling o/r#6 — the run it is in ends first (busy 3)
+  crew-drill-builder: o/r#6: could NOT be handed back — still claimed by @bot; the order is retried')"
+t fl1013-a-cancel-reads-cancelled cancelled "$(fleet_task_order_outcome cancel crew-drill-builder <<<'  crew-drill-builder: cancelled o/r#6 — handed back to the board; it stays on duty and claims something else on its next tick')"
+t fl1013-an-unpark-reads-unparked unparked "$(fleet_task_order_outcome unpark crew-drill-builder <<<'  crew-drill-builder: unparked o/r#5 — its next work; woken for it now')"
+# shellcheck disable=SC2016  # the engine's source text, $ included
+t fl1013-the-verbs-words-are-the-clis 3 "$(grep -oE 'parked \$ref — set aside, still its own;|cancelled \$ref — handed back to the board;|unparked \$ref — its next work' "$ROOT/cli/crew" | sort -u | wc -l)"
+t fl1013-board-claimed claimed "$(fleet_claim_reading '{"state":"OPEN","labels":[{"name":"claimed"},{"name":"set-aside"}],"assignees":[{"login":"bot"}]}' bot)"
+t fl1013-board-ready ready "$(fleet_claim_reading '{"state":"OPEN","labels":[{"name":"ready"}],"assignees":[]}' bot)"
+t fl1013-board-someone-elses claimed-by-other "$(fleet_claim_reading '{"state":"OPEN","labels":[{"name":"claimed"}],"assignees":[{"login":"other"}]}' bot)"
+t fl1013-board-closed closed "$(fleet_claim_reading '{"state":"CLOSED","labels":[],"assignees":[]}' bot)"
+t fl1013-board-unreadable unreadable "$(fleet_claim_reading '' bot)"
+
 # --- #770 / #771: the leg itself, against a stub `box` and a stub `crew` ------
 # The classifiers above are pure; these rows drive drill/rehearsal-fleet.sh end
 # to end, so the hold's grading, the cleanup's kill, the `--all` pin and the
@@ -4960,6 +4980,7 @@ FL_MUT="$FL_DIR/rehearsal-fleet-mutant.sh"
 sed 's/^  if \[ "\$hold_reading" = held \]; then$/  if [ "$hold_rc" -eq 0 ] \&\& [ "$hold_reading" = held ]; then/' \
   "$ROOT/drill/rehearsal-fleet.sh" >"$FL_MUT"
 # shellcheck disable=SC2016  # the leg's source text, $ included
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t fl770-the-mutation-applies 1 "$(grep -c 'hold_rc" -eq 0 \] && \[ "\$hold_reading" = held' "$FL_MUT")"
 cp "$ROOT/drill/fleet-lifecycle.sh" "$FL_DIR/"
 mkdir -p "$FL_DIR/drill"
@@ -4988,6 +5009,7 @@ t fl771-the-all-meaning-is-pinned 1 \
   "$(grep -cx 'ok   restart --all after down leaves every stopped member to the host tick and starts none (3/3)' <<<"$fl_out")"
 t fl771-every-box-came-back 1 "$(grep -cx 'ok   every box the round downed came back (3/3)' <<<"$fl_out")"
 t w784-the-round-caps-its-fleet-at-the-roster-size "cap 3" "$(grep '^cap ' "$FL_STATE/calls" | tail -1)"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t fl771-the-return-is-one-named-restart-per-box 3 "$(grep -cE '^crew restart crew-drill-(triage|builder|reviewer)$' "$FL_STATE/calls")"
 t fl771-the-cut-reads-standing-boxes 1 \
   "$(grep -cx 'ok   reset --cut --all names an outcome for every roster member' <<<"$fl_out")"
@@ -5041,9 +5063,12 @@ t fl771-no-box-is-left-stopped "" "$(find "$FL_STATE" -name 'stopped-*')"
 # shellcheck disable=SC2016  # the source text, $ included
 fl771_reuse="$(sed -n '/^  echo "== REUSE: \$REUSE_NOTE"$/,/^BOX_TOUCHED=1$/p' "$ROOT/drill/rehearsal.sh")"
 # shellcheck disable=SC2016  # the source text, $ included
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t fl771-reuse-starts-a-stopped-box 1 "$(grep -c 'box start "\$BOX_NAME"' <<<"$fl771_reuse")"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t fl771-reuse-waits-for-the-agent-bounded 1 "$(grep -c 'REHEARSAL_BOX_ANSWER_S:-180' <<<"$fl771_reuse" | awk '{print ($1 > 0)}')"
 # shellcheck disable=SC2016  # the source text, $ included
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t fl771-reuse-reads-the-state-first 1 "$(grep -c '"\$reuse_state" = stopped' <<<"$fl771_reuse")"
 
 # --- #656: the leg's row in the round's record ------------------------------
@@ -5344,6 +5369,7 @@ RL_STATUS="$TMP/release-leg-verdicts"
 : >"$RL_STATUS"
 if RL_GREEN="$(REHEARSAL_RELEASE_STATUS="$RL_STATUS" rl_run 2>&1)"; then rl_rc=0; else rl_rc=$?; fi
 t release-leg-green-run-returns-0 0 "$rl_rc"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t release-leg-green-run-has-no-red-row 0 "$(grep -c '^FAIL' <<<"$RL_GREEN" | tr -d ' ')"
 t release-leg-green-run-records-ok "triage ok " "$(cat "$RL_STATUS")"
 # Every graded row ran, in order, and was green: a row deleted from the leg,
@@ -5425,6 +5451,7 @@ t release-leg-cleanup-unwinds-a-dead-round "close=1 files=0 fork=1 tag=1 memory=
 if RL_RED="$(REHEARSAL_RELEASE_STATUS="$RL_STATUS" RL_OUT2="$RL_OUT1" rl_run 2>&1)"; then rl_rc=0; else rl_rc=$?; fi
 t release-leg-second-cut-reds-the-hold-row 1 \
   "$(grep -c "^FAIL release: a second tick opens nothing" <<<"$RL_RED" | tr -d ' ')"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t release-leg-second-cut-records-fail 1 "$(grep -c '^triage fail ' "$RL_STATUS" | tr -d ' ')"
 t release-leg-second-cut-returns-1 1 "$rl_rc"
 # Each red case below must reach the leg's verdict, not only print its row:
@@ -5497,6 +5524,7 @@ rl_verdict release-leg-unlabelled-cut-records-fail "$rl_rc"
 : >"$RL_STATUS"
 if REHEARSAL_RELEASE_STATUS="$RL_STATUS" RL_OUT1="" rl_run >/dev/null 2>&1; then rl_rc=0; else rl_rc=$?; fi
 t release-leg-no-cut-returns-1 1 "$rl_rc"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t release-leg-no-cut-records-fail 1 "$(grep -c '^triage fail the first tick opened no release PR' "$RL_STATUS" | tr -d ' ')"
 # The opt-out and the owner-identity case are skips with a reason.
 : >"$RL_STATUS"
@@ -5529,6 +5557,7 @@ t release-leg-follows-the-audit after \
   "$([ -n "$RL_AUDIT_LINE" ] && [ -n "$RL_LEG_LINE" ] && [ "$RL_AUDIT_LINE" -lt "$RL_LEG_LINE" ] && echo after || echo WRONG)"
 t release-leg-cleanup-armed-in-the-exit-trap 1 \
   "$(grep -cF 'rehearsal_release_cleanup || true' "$ROOT/drill/rehearsal.sh" | tr -d ' ')"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t release-leg-all-opt-out-wired 1 "$(grep -cF -- '--no-release-drill) RELEASE_DRILL=0' "$ROOT/drill/rehearsal-all.sh" | tr -d ' ')"
 t release-leg-aggregate-row-gates-on-the-triage-role 1 \
   "$(grep -cF 'INCOMPLETE release  (triage role omitted)' "$ROOT/drill/rehearsal-all.sh" | tr -d ' ')"
@@ -5564,6 +5593,7 @@ t w814-each-row-once 2 "$(grep -cE '^##   .*  (workspaces|floor-provision)  ' <<
 t w814-the-wall-time-names-the-section 1 "$(grep -cE '^## wall time: .*· workspaces [0-9]+m[0-9]{2}s · (service [0-9]+m[0-9]{2}s · )?(planner [0-9]+m[0-9]{2}s · )?(chairs [0-9]+m[0-9]{2}s · )?(backup [0-9]+m[0-9]{2}s · )?total' <<<"$ws_out")"
 ws_out="$(DRILL_WS_VERDICT='FAIL a pause reached crew-drill-reviewer' DRILL_WS_RC=0 ws_round)"
 t w814-a-fail-verdict-reds-the-round 1 "$(grep -cx 'rc=1' <<<"$ws_out")"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w814-the-fail-names-why 1 "$(grep -c '^## leg executed workspaces  (FAIL; a pause reached crew-drill-reviewer)$' <<<"$ws_out")"
 t w815-the-other-row-keeps-its-own-verdict 1 "$(grep -c '^## leg executed floor-provision  (ok; ' <<<"$ws_out")"
 ws_out="$(DRILL_PV_VERDICT='skip floor-provision: Credentials sets the gh token from the floor — no --creds gh:<name> pool entry handed to this round' ws_round)"
@@ -5571,27 +5601,35 @@ t w815-a-skipped-reading-is-incomplete 1 "$(grep -cx 'rc=2' <<<"$ws_out")"
 t w815-the-incomplete-names-the-reading 1 \
   "$(grep -c '^## leg not-executed floor-provision  (INCOMPLETE; leg skipped a reading: floor-provision: Credentials sets the gh token' <<<"$ws_out")"
 ws_out="$(DRILL_WS_VERDICT=- DRILL_PV_VERDICT=- ws_round)"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w814-no-verdict-is-incomplete 1 "$(grep -c '^## leg not-executed workspaces  (INCOMPLETE; the leg reached no case)$' <<<"$ws_out")"
 ws_out="$(DRILL_WS_VERDICT=- DRILL_PV_VERDICT=- DRILL_WS_RC=1 ws_round)"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w814-a-crash-is-a-fail 1 "$(grep -c '^## leg executed workspaces  (FAIL; the leg exited 1)$' <<<"$ws_out")"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w815-a-crash-fails-both-rows 1 "$(grep -c '^## leg executed floor-provision  (FAIL; the leg exited 1)$' <<<"$ws_out")"
 : >"$SECTION_LOG"
 ws_out="$(ws_round --no-workspaces-drill --no-floor-provision-drill)"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w814-opt-out-is-a-skip-row 1 "$(grep -c '^## leg not-executed workspaces  (skip; --no-workspaces-drill)$' <<<"$ws_out")"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w815-opt-out-is-a-skip-row 1 "$(grep -c '^## leg not-executed floor-provision  (skip; --no-floor-provision-drill)$' <<<"$ws_out")"
 t w814-opt-out-does-not-invoke-the-leg 0 "$(grep -cx workspaces "$SECTION_LOG" || true)"
 : >"$WS_LOG_F"
 ws_out="$(DRILL_WS_LOG="$WS_LOG_F" ws_round --no-floor-provision-drill)"
 t w814-one-leg-alone-runs-only-it 1 "$(grep -c -- '--legs workspaces|' "$WS_LOG_F")"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w815-its-row-says-skip 1 "$(grep -c '^## leg not-executed floor-provision  (skip; --no-floor-provision-drill)$' <<<"$ws_out")"
 : >"$WS_LOG_F"
 ws_out="$(DRILL_WS_LOG="$WS_LOG_F" ws_round --fast)"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w815-fast-leaves-out-the-mint 1 "$(grep -c '^## leg not-executed floor-provision  (skip; --fast: mints a box of its own)$' <<<"$ws_out")"
 t w814-fast-keeps-workspaces 1 "$(grep -c -- '--legs workspaces|' "$WS_LOG_F")"
 : >"$WS_LOG_F"; : >"$ROLE_LOG"
 ws_out="$(DRILL_ROLE_LOG="$ROLE_LOG" DRILL_INSTALL_LOG="$INSTALL_LOG" DRILL_SECTION_LOG="$SECTION_LOG" DRILL_REMOTE="$REMOTE" \
   DRILL_WS_LOG="$WS_LOG_F" bash "$HARNESS/rehearsal-all.sh" --tree "$SOURCE" --roles reviewer --legs floor-provision 2>&1; echo "rc=$?")"
 t w815-legs-selects-the-leg 1 "$(grep -c -- '--legs floor-provision|' "$WS_LOG_F")"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w814-legs-leaves-the-other-unselected 1 "$(grep -c '^## leg not-executed workspaces  (skip; not selected by --legs)$' <<<"$ws_out")"
 # shellcheck disable=SC2016  # the source text, $ included
 t w815-the-round-hands-the-leg-its-creds-and-keep 1 \
@@ -5600,10 +5638,13 @@ t w815-the-round-hands-the-leg-its-creds-and-keep 1 \
 # the teardown that clears it; --no-floor-provision-drill does not need it gone.
 : >"$ROLE_LOG"
 ws_out="$(DRILL_EXISTING_BOXES='crew-drill-floor' w776_round --roles reviewer --keep)"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w815-a-standing-floor-box-is-refused-up-front 1 "$(grep -c 'still exist: crew-drill-floor$' <<<"$ws_out")"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w815-the-refusal-names-its-teardown 1 "$(grep -c 'drill/teardown.sh --box crew-drill-floor --yes$' <<<"$ws_out")"
 t w815-the-refused-round-runs-no-role 0 "$(grep -c . "$ROLE_LOG")"
 ws_out="$(DRILL_EXISTING_BOXES='crew-drill-floor crew-drill-reviewer' w776_round --roles reviewer --keep)"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w815-with-a-role-box-both-are-named 1 "$(grep -c 'drill/teardown.sh --roles "reviewer" --box crew-drill-floor --yes$' <<<"$ws_out")"
 ws_out="$(DRILL_EXISTING_BOXES='crew-drill-floor' w776_round --roles reviewer --keep --no-floor-provision-drill \
   --no-resume-drill --no-attention-drill --no-attention-audit-drill --no-release-drill \
@@ -5647,9 +5688,11 @@ svc_out="$(DRILL_SVC_VERDICT='FAIL service: a caller outside the group is refuse
 t w822-a-fail-reds-the-round 1 "$(grep -c '^## leg executed service  (FAIL; service: a caller outside the group is refused' <<<"$svc_out")"
 : >"$SECTION_LOG"
 svc_out="$(ws_round --no-service-drill)"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w822-opt-out-is-a-skip 1 "$(grep -c '^## leg not-executed service  (skip; --no-service-drill)$' <<<"$svc_out")"
 t w822-opt-out-runs-nothing 0 "$(grep -cx service "$SECTION_LOG" || true)"
 svc_out="$(ws_round --fast)"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w822-fast-leaves-it-out 1 "$(grep -c '^## leg not-executed service  (skip; --fast: mints a box of its own)$' <<<"$svc_out")"
 t w822-the-leg-uses-scratch-names-only 0 \
   "$(grep -nE '(^|[^-])/etc/crew([^-]|$)|/var/lib/crew([^-]|$)|--user crew([^-]|$)|crew-floor\.service' "$ROOT/drill/rehearsal-service.sh" | grep -vE ':[0-9]+:\s*#' | grep -c . || true)"
@@ -5670,13 +5713,16 @@ bk_out="$(DRILL_BACKUP_VERDICT='FAIL backup: ...with the tables and rows it was 
 t w991-a-fail-reds-the-round 1 "$(grep -c '^## leg executed backup  (FAIL; backup: ...with the tables and rows it was backed up with' <<<"$bk_out")"
 t w991-...exit-1 1 "$(grep -cx 'rc=1' <<<"$bk_out")"
 bk_out="$(DRILL_BACKUP_VERDICT=- ws_round)"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w991-a-leg-with-no-verdict-is-incomplete 1 "$(grep -c '^## leg not-executed backup  (INCOMPLETE; the leg reached no case)$' <<<"$bk_out")"
 : >"$SECTION_LOG"
 bk_out="$(ws_round --no-backup-drill)"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w991-opt-out-is-a-skip 1 "$(grep -c '^## leg not-executed backup  (skip; --no-backup-drill)$' <<<"$bk_out")"
 t w991-opt-out-runs-nothing 0 "$(grep -cx backup "$SECTION_LOG" || true)"
 : >"$ROLE_LOG"; : >"$SECTION_LOG"
 bk_out="$(w776_round --legs backup)"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w991-legs-backup-stands-alone 1 "$(grep -c '^== --legs backup: every selected leg stands on its own — the role sections do not run$' <<<"$bk_out")"
 t w991-...no-role-section-ran 0 "$(grep -c . "$ROLE_LOG" || true)"
 t w991-...the-leg-reads-ok 1 "$(grep -c '^##   ok         backup' <<<"$bk_out")"
@@ -5749,6 +5795,7 @@ t w917-...and-says-nothing-about-github 0 "$(grep -c '#917' <<<"$out" || true)"
 out="$(w917_resume SKIP "$W917_REPO#12: near-miss resume dispatch 1 of 3 at x")"
 t w917-a-skipped-tick-gets-the-next "ticks=2 skip=" "$(grep '^ticks=' <<<"$out")"
 t w917-...which-is-the-one-graded "log=$W917_REPO#12: near-miss resume dispatch 1 of 3 at x|" "$(grep '^log=' <<<"$out")"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w917-...and-the-console-says-why 1 "$(grep -c '^  resume: the tick skipped its resume lane on a failed GitHub read .* the next tick, 1 of 2 (#917)$' <<<"$out")"
 out="$(w917_resume SKIP SKIP SKIP "never reached")"
 t w917-reticks-are-bounded-and-the-skip-is-kept "ticks=3 skip=yes" "$(grep '^ticks=' <<<"$out")"
@@ -5807,6 +5854,7 @@ w917_window() ( # SECONDS TICKS... — prints rows and the return code
 out="$(w917_window 20 SKIP "$W917_REPO: resume duty (drafts: 12)")"
 t w917-window-gives-the-skipped-tick-its-next "ok   builder: round answer is signalled while head check is pending|rc=0|ticks=2" \
   "$(grep -E '^(ok|FAIL|INCOMPLETE) |^rc=|^ticks=' <<<"$out" | tr '\n' '|' | sed 's/|$//')"
+# shellcheck disable=SC2016  # the engine's source text, $ included
 t w917-...and-the-console-says-why 1 "$(grep -c '^  builder: the tick skipped its resume lane on a failed GitHub read .* the next tick, 1 of 2 (#917)$' <<<"$out")"
 out="$(w917_window 3 SKIP SKIP SKIP SKIP)"
 t w917-window-whose-every-tick-skips-is-incomplete "rc=3|ticks=3" \

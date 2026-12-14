@@ -2001,7 +2001,7 @@ function liveData(u){
   d.authfail=u.authfail||[];
   d.limited=u.limited||null;d.floorEvents=u.floor_events||[];
   d.limitDropped=u.limit_dropped===undefined?null:u.limit_dropped;
-  d.note=u.note||"";d.paused=!!u.paused;d.logs=u.logs||[];d.repos=u.repos||[];
+  d.note=u.note||"";d.paused=!!u.paused;d.taskHold=u.task_hold||"";d.logs=u.logs||[];d.repos=u.repos||[];
   /* #758 — WHERE the record came from. "stored" is a box that did not answer,
      served from the host's store with the time of its last ok pull; the panel
      marks it so an old reading is never taken for a fresh one. A collector
@@ -2415,6 +2415,7 @@ function actFire(el,extra){
   var scope=el.dataset.scope||"fleet",action=el.dataset.act,box=scope.indexOf("box:")===0?scope.slice(4):"";
   var u=box?unitOf(box):null;
   if(action==="pause"&&u&&(u.intent==="paused"||u.paused))action="resume";
+  if(action==="resume"&&u&&u.paused&&u.task_hold){actVerdict(actSlot(el),{ok:false,error:"held by the host: "+u.task_hold+" — the host tick resumes it once its task orders are done"});return Promise.resolve(null);}
   var held=inflightOf(scope);
   if(held){actVerdict(actSlot(el),{ok:false,error:"busy: "+busyWhat(held)+" — wait for it to finish"});return Promise.resolve(null);}
   var ask=ACT_ASK[action]?ACT_ASK[action](box,extra||{}):null;
@@ -2671,7 +2672,11 @@ function populateDash(){
   /* Follows d.paused, not the working state: an idle but unpaused box was
      offering "Resume" while its click correctly sent `pause`. */
   var ap=document.getElementById("a-pause"),resumeIt=(LIVE&&d.paused)||(!LIVE&&!work);
-  ap.querySelector(".lb").textContent=resumeIt?"Resume":"Pause";ap.querySelector(".ic").textContent=resumeIt?"▶":"❚❚";
+  /* A crontab the host holds paused for the member's task orders (#1013) is
+     the host tick's to lift: no Resume is offered for it, and why is said. */
+  var held=LIVE&&d.paused&&!!d.taskHold;
+  ap.querySelector(".lb").textContent=held?"Held":resumeIt?"Resume":"Pause";ap.querySelector(".ic").textContent=held?"⏸":resumeIt?"▶":"❚❚";
+  if(LIVE){ap.classList.toggle("woff",held);ap.title=held?"Held by the host: "+d.taskHold:"Pause or resume (P)";}
   paintCellHUD();
   /* The rail was just repainted: its controls take the in-flight state again. */
   applyBusy();
@@ -3618,7 +3623,7 @@ function paintPhone(){
     }
     var pp=document.getElementById("ppill");pp.textContent=document.getElementById("modelabel").textContent;pp.style.color=stateDot(fleetState(ROSTER[cellIndex(BOX)]||{state:STATE}));
     document.getElementById("ptop").innerHTML='<div class="pcard">'+document.getElementById("w-bars").outerHTML.replace('id="w-bars"','')+document.getElementById("w-fx").outerHTML.replace('id="w-fx"','')+'</div>'
-      +'<div class="pacts2"><button data-ph="pause"'+(LIVE?'':' disabled')+'>'+(d.paused?'▶ Resume':'❚❚ Pause')+'</button><button data-ph="stop"'+(LIVE?'':' disabled')+'>■ Stop</button><button data-ph="restart"'+(LIVE?'':' disabled')+'>↻ Restart</button><button data-ph="logs"'+(LIVE?'':' disabled')+'>▤ Logs</button></div>';
+      +'<div class="pacts2"><button data-ph="pause"'+(LIVE?'':' disabled')+'>'+(d.paused&&d.taskHold?'Held':d.paused?'▶ Resume':'❚❚ Pause')+'</button><button data-ph="stop"'+(LIVE?'':' disabled')+'>■ Stop</button><button data-ph="restart"'+(LIVE?'':' disabled')+'>↻ Restart</button><button data-ph="logs"'+(LIVE?'':' disabled')+'>▤ Logs</button></div>';
     document.getElementById("pquest").innerHTML=document.getElementById("cellquest").innerHTML;
     paintThread();
     return;
@@ -4361,7 +4366,10 @@ function liveHTML(what,box,agent){
   if(what==="state")return liveState(u);
   if(what==="creds")return liveCreds(u,agent,box);
   if(what==="next")return rosterJobButtons({box:box},u,true);
-  if(what==="pause")return (u&&(u.intent==="paused"||u.paused))?"▶ Resume":"⏸ Pause";
+  /* Held by the host for its task orders (#1013): no Resume to offer — the
+     host tick lifts it once they are done — and the reason, as the rail says. */
+  if(what==="pause")return (u&&u.paused&&u.task_hold)?'<span title="Held by the host: '+esc(u.task_hold)+'">Held — '+esc(u.task_hold)+'</span>'
+    :(u&&(u.intent==="paused"||u.paused))?"▶ Resume":"⏸ Pause";
   if(what==="health")return "";
   return "";
 }
@@ -5167,7 +5175,7 @@ function onPoolChange(e){
    woken, the box stays up and reachable. That is the reversible control an
    operator actually wants mid-incident. */
 document.getElementById("a-pause").addEventListener("click",function(){
-  if(!LIVE)return;var d=dataOf(BOX,ROOM);act("box:"+BOX,d.paused?"resume":"pause",{box:BOX});
+  if(!LIVE)return;var d=dataOf(BOX,ROOM);if(d.paused&&d.taskHold)return;act("box:"+BOX,d.paused?"resume":"pause",{box:BOX});
 });
 document.getElementById("a-restart").addEventListener("click",function(){
   if(!LIVE)return;var box=BOX;

@@ -5,6 +5,7 @@ Read the open epics and plans in {{HOME}}, and what moved in each repository sin
 - When a change in one repository breaks or unblocks another, say so where it matters: file the follow-up in the repository that must move.
 - Order the work across repositories with `{{PRIORITY_PREFIX}}p0`–`p3`: what unblocks the most comes first. Release order follows dependencies (a library before what consumes it); say what a release unblocks downstream. The fleets still cut their own releases.
 - Find dependency cycles across repositories and break them with a proposal.
+- A claimed issue labelled `set-aside`, or whose latest comment from its assignee says the operator parked it, was set aside by the operator on purpose (#1013): it is not stalled or abandoned, however long it has been quiet. Never report, re-plan or escalate it as stuck; the operator's own queue names one parked for days.
 {{DIGEST}}
 Autonomy: {{AUTONOMY}}.
 {{AUTONOMY_RULES}}

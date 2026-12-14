@@ -23,11 +23,15 @@ sentinel finding is acknowledged as Dismiss does. A fourth source, `world`,
 is a stopped training queue (floor/world.py): Retry or Remove. A fifth, `ask`
 (#1016, floor/ask.py), is a judgment role's open question with its options:
 Answer, with an option or the operator's own words (`answer`). Asks sit
-beside the approve/reject items; none of those becomes one.
+beside the approve/reject items; none of those becomes one. A sixth,
+`parked` (#1013), is a claim a member has kept parked for more than
+PARKED_DAYS: a park has no expiry, so the operator is asked instead — Unpark
+or Cancel, the CLI's own verbs through /api/command.
 Every read and write goes through the CLI or the engine's App, as the rest of
 the floor does; nothing here decides anything.
 """
 
+import calendar
 import json
 import os
 import subprocess
@@ -230,6 +234,136 @@ def retry_service(actor, role="mechanic"):
     return 200, {"ok": True, "message": out, "by": actor}
 
 
+PARKED_DAYS = 3
+
+
+def order_max_fails(config_dir):
+    """TASK_ORDER_MAX_FAILS as the CLI's tick reads it (fleet.defaults.conf,
+    the fleet's fleet.conf over it; intent.order_max_fails)."""
+    from floor import intent as member_intent
+    return member_intent.order_max_fails(config_dir)
+
+
+def parked_items(now=None, fleets=None):
+    """Needs you's parked claims (#1013): each claim a member has kept parked
+    longer than PARKED_DAYS, read from every fleet's
+    `store/tasks/<box>.parked` (`<repo>#<n> <ts> <actor>`, written by the CLI,
+    shared/lib/host/tasks.sh). Nothing expires a park: it stays reserved to
+    its member, and is named here until the operator unparks or cancels it."""
+    now = time.time() if now is None else now
+    out = []
+    for fid, d in (list_fleets() if fleets is None else fleets):
+        tdir = os.path.join(d, "store", "tasks")
+        try:
+            names = sorted(os.listdir(tdir))
+        except OSError:
+            continue
+        for fn in names:
+            if not fn.endswith(".parked"):
+                continue
+            box = fn[:-len(".parked")]
+            try:
+                with open(os.path.join(tdir, fn), encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                w = line.split()
+                if len(w) < 2 or "#" not in w[0]:
+                    continue
+                ref, ts = w[0], w[1]
+                try:
+                    at = calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
+                except ValueError:
+                    continue
+                days = int((now - at) // 86400)
+                if now - at <= PARKED_DAYS * 86400:
+                    continue
+                repo, num = ref.rsplit("#", 1)
+                out.append({"source": "parked", "kind": "parked", "ref": "%s:%s" % (box, ref), "repo": repo,
+                            "fleet": fid, "box": box, "claim": ref,
+                            "title": "%s has kept %s parked for %d days — unpark it (crew unpark %s %s) "
+                                     "or hand it back (crew cancel %s %s)" % (box, ref, days, box, ref, box, ref),
+                            "url": "https://github.com/%s/issues/%s" % (repo, num), "at": ts,
+                            "actions": ["unpark", "cancel"]})
+    return out
+
+
+def order_items(fleets=None):
+    """Needs you's stuck task orders (#1013): a park or cancel whose finish has
+    failed TASK_ORDER_MAX_FAILS (3) times — `store/tasks/<box>.order` with its
+    `<box>.fails` count, written by the CLI. The member works on meanwhile;
+    the operator decides: look at it, or withdraw it with --abort. And a
+    member whose orders could not be staged for as many ticks
+    (`<box>.unstaged`): held, stopped once idle, until they are."""
+    out = []
+    for fid, d in (list_fleets() if fleets is None else fleets):
+        tdir = os.path.join(d, "store", "tasks")
+        cap = order_max_fails(d)
+        try:
+            names = sorted(os.listdir(tdir))
+        except OSError:
+            continue
+        for fn in names:
+            if fn.endswith(".unstaged"):
+                box = fn[:-len(".unstaged")]
+                try:
+                    with open(os.path.join(tdir, fn), encoding="utf-8") as f:
+                        ticks = int((f.readline() or "0").strip() or 0)
+                    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(os.path.getmtime(os.path.join(tdir, fn))))
+                except (OSError, ValueError):
+                    continue
+                if ticks >= cap:
+                    out.append({"source": "order", "kind": "unstaged", "ref": "%s:unstaged" % box, "repo": "",
+                                "fleet": fid, "box": box, "claim": "",
+                                "title": "%s's task orders could not be staged for %d ticks — it is held (stopped once "
+                                         "idle); its tick log says why; crew start %s tries again" % (box, ticks, box),
+                                "url": "", "at": at, "actions": []})
+                continue
+            if fn.endswith(".unboard"):
+                # An unpark whose board half (its comment, then `set-aside`
+                # off) has failed as often: the unpark stands, the label not.
+                box = fn[:-len(".unboard")]
+                try:
+                    with open(os.path.join(tdir, fn), encoding="utf-8") as f:
+                        lines = [ln.split() for ln in f.read().splitlines()]
+                except OSError:
+                    continue
+                for w in lines:
+                    if len(w) < 4 or "#" not in w[0] or not w[3].isdigit() or int(w[3]) < cap:
+                        continue
+                    repo, num = w[0].rsplit("#", 1)
+                    out.append({"source": "order", "kind": "unpark-board", "ref": "%s:unpark:%s" % (box, w[0]),
+                                "repo": repo, "fleet": fid, "box": box, "claim": w[0],
+                                "title": "the unpark of %s on %s has not reached the board after %s tries (its "
+                                         "comment, then the set-aside label off) — the unpark stands; its tick "
+                                         "log says why. It is tried again on each tick while %s runs, and when it next starts "
+                                         "(crew start %s)" % (w[0], box, w[3], box, box),
+                                "url": "https://github.com/%s/issues/%s" % (repo, num), "at": w[1], "actions": []})
+                continue
+            if not fn.endswith(".order"):
+                continue
+            box = fn[:-len(".order")]
+            try:
+                with open(os.path.join(tdir, fn), encoding="utf-8") as f:
+                    w = (f.readline() or "").split()
+                with open(os.path.join(tdir, box + ".fails"), encoding="utf-8") as f:
+                    fails = int((f.readline() or "0").strip() or 0)
+            except (OSError, ValueError):
+                continue
+            if len(w) < 3 or w[0] not in ("park", "cancel") or "#" not in w[1] or fails < cap:
+                continue
+            verb, ref, ts = w[0], w[1], w[2]
+            repo, num = ref.rsplit("#", 1)
+            out.append({"source": "order", "kind": "order", "ref": "%s:%s" % (box, ref), "repo": repo,
+                        "fleet": fid, "box": box, "claim": ref,
+                        "title": "the %s of %s on %s has failed %d times — its log says why; it is retried "
+                                 "each tick, or withdraw it (crew %s %s --abort)" % (verb, ref, box, fails, verb, box),
+                        "url": "https://github.com/%s/issues/%s" % (repo, num), "at": ts,
+                        "actions": []})
+    return out
+
+
 def snapshot():
     items, errors = [], []
     pl = host_planner.snapshot()
@@ -268,6 +402,11 @@ def snapshot():
     except (Exception, SystemExit) as e:                    # noqa: BLE001
         # SystemExit: a fleet's store newer than this crew (store.connect).
         errors.append("ask: %s: %s" % (type(e).__name__, e))
+    try:
+        items.extend(parked_items())
+        items.extend(order_items())
+    except Exception as e:                                  # noqa: BLE001
+        errors.append("parked: %s" % e)
     try:
         from floor import world
         items.extend(world.needs_items())

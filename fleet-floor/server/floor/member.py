@@ -9,8 +9,16 @@ an unhire hands back — and it lives in cli/crew, on top of shared/lib/host/. A
 copy here would be a second answer to "is this member held", and the two
 would drift.
 
+So are the orders on one task (#1013) — `crew park`, `crew unpark`,
+`crew cancel` and `crew finish`:
+the world's droid Pause (task) and Cancel, and its "off the job". A request
+may name the claim as `ref` (`owner/repo#N`); without one the CLI takes the
+member's current claim, and asks for one when that is ambiguous.
+
 The reply is the CLI's own lines, one row for the member.
 """
+
+import re
 
 import os
 
@@ -29,7 +37,9 @@ MEMBER_TIMEOUT_S = int(os.environ.get("CREW_FLOOR_MEMBER_TIMEOUT_S", "420"))
 
 def _deadline(verb):
     from floor.actions import ACTION_TIMEOUT_S
-    return MEMBER_TIMEOUT_S if verb == "unhire" else ACTION_TIMEOUT_S
+    # A park or cancel reads the member's claims in its box, and may start a
+    # sleeping one first: an unhire's deadline, not a button's.
+    return MEMBER_TIMEOUT_S if verb in ("unhire", "park", "unpark", "cancel") else ACTION_TIMEOUT_S
 
 
 # floor action -> the CLI verb it is. `power-off` and `power-on` are the
@@ -37,7 +47,10 @@ def _deadline(verb):
 VERBS = {
     "power-off": "stop", "force-stop": "stop", "power-on": "start",
     "pause": "pause", "resume": "resume", "unhire": "unhire", "logout": "logout",
+    "park": "park", "unpark": "unpark", "cancel": "cancel", "finish": "finish",
 }
+# Matched whole (fullmatch): `$` would also take a trailing newline.
+TASK_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+#[0-9]+")
 SERVICES = ("gh", "agent", "tg")
 
 
@@ -51,6 +64,16 @@ def argv_for(action, box, body):
         args.append("--force")
     if action == "unhire" and body.get("logout") is True:
         args.append("--logout")
+    if action in ("park", "unpark", "cancel"):
+        ref = str(body.get("ref") or "")
+        if ref:
+            if not TASK_REF.fullmatch(ref):
+                return None, "the claim is owner/repo#N"
+            args.append(ref)
+        if action != "unpark" and body.get("abort") is True:
+            args.append("--abort")
+        elif action != "unpark" and body.get("force") is True:
+            args.append("--force")
     if action == "logout":
         svc = str(body.get("service", ""))
         if svc not in SERVICES:

@@ -80,6 +80,38 @@ intent_stopping() {
   [ "$w" = stopped ] && [ "$flag" = stopping ]
 }
 
+# --- the light hold: no new claims (#1013) ---------------------------------------
+# `<config>/store/hold/<box>`: `no-new-claims <ts> <actor>`. Not an intent:
+# the member stays ON DUTY — awake, woken for the work it already holds
+# (rounds, red checks, its parked waits), finishing its current task — and
+# only claims nothing new. Kept apart from the intent file on purpose: every
+# reader of intent_of reads "not on duty" as "held off, not woken", and this
+# member must be woken. `crew finish` sets it; `crew start` lifts it, as it
+# lifts a stop. The box reads it as `hold no-new-claims` in its staged
+# task-orders.txt (shared/lib/host/tasks.sh).
+claims_hold_file() { printf '%s/store/hold/%s' "$CONFIG_DIR" "$1"; }
+# claims_hold_of BOX — `no-new-claims`, or nothing. The file's presence is the
+# hold: one someone wrote means "hold", as an unreadable intent file does.
+claims_hold_of() {
+  [ ! -e "$(claims_hold_file "$1")" ] || printf 'no-new-claims\n'
+}
+claims_hold_set() {
+  local dir actor tmp
+  dir="$CONFIG_DIR/store/hold"; mkdir -p "$dir" || return 1
+  actor="${CREW_ACTOR:-${SUDO_USER:-${USER:-$(id -un 2>/dev/null || echo '?')}}}"
+  tmp="$(mktemp "$dir/.hold.XXXXXX")" || return 1
+  if ! printf 'no-new-claims %s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${actor// /_}" >"$tmp" \
+     || ! mv -f "$tmp" "$(claims_hold_file "$1")"; then
+    rm -f "$tmp"; return 1
+  fi
+}
+claims_hold_clear() { rm -f "$(claims_hold_file "$1")"; }
+# claims_hold_note BOX — the hold in one sentence, or nothing.
+claims_hold_note() {
+  [ -n "$(claims_hold_of "$1")" ] || return 0
+  echo "no new claims since $(awk '{print $2}' "$(claims_hold_file "$1")" 2>/dev/null) — it finishes what it holds; Start lifts it"
+}
+
 # --- credentials the operator removed (#898) ------------------------------------
 # `<config>/store/logout/<box>.<svc>`: a service whose login the operator
 # removed. While it stands the tick does not wake the member (it would spend a

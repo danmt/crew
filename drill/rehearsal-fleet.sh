@@ -694,6 +694,69 @@ else
     "$integrity_modified MODIFIED, $integrity_unreadable unreadable"
 fi
 
+# --- 6. park, a new claim, unpark; cancel back to ready (#1013) --------------
+# One claim set aside and brought back, and one handed back, on a builder of
+# the roster, against two fixture issues the round names (both `ready`,
+# nobody assigned): FLEET_DRILL_TASK_ISSUES="<owner/repo>#<a> <owner/repo>#<b>".
+# The board is the evidence, read with fleet_claim_reading; the verbs' own
+# words with fleet_task_order_outcome. Without the fixture the leg is not run
+# and says so on a line of its own: never a pass, and never a skip either —
+# the fleet leg's verdict carries no skip a round can supply (#795).
+echo
+echo "-- crew park / unpark / cancel (one task, the member on duty)"
+TASK_BOX=""
+for i in "${!TARGETS[@]}"; do
+  [ "${TARGET_ROLES[$i]:-}" = builder ] && { TASK_BOX="${TARGETS[$i]}"; break; }
+done
+read -r TASK_A TASK_B _ <<<"${FLEET_DRILL_TASK_ISSUES:-}"
+if [ -z "$TASK_BOX" ] || [ -z "${TASK_A:-}" ] || [ -z "${TASK_B:-}" ]; then
+  echo "  (not run: park → a new claim → unpark, and cancel → ready — needs a builder in --roles and FLEET_DRILL_TASK_ISSUES naming two ready fixture issues)"
+else
+  task_login="$(bx "$TASK_BOX" 'gh api user --jq .login' 2>/dev/null | tr -d '\r' | tail -1)"
+  task_claim() { # REF — the member claims it as its own session would
+    bx "$TASK_BOX" "\"\$HOME\"/duty/bin/claim-issue.sh ${1%#*} ${1##*#} $task_login" >/dev/null 2>&1
+  }
+  task_read() { # REF
+    fleet_claim_reading "$(gh issue view "${1##*#}" -R "${1%#*}" --json state,labels,assignees 2>/dev/null)" "$task_login"
+  }
+  task_say() { # VERB ARGS… — the verb, its transcript, and its outcome word
+    "$CREW" "$@" >"$TMP/task.out" 2>&1 || true
+    cat "$TMP/task.out"
+    fleet_task_order_outcome "$1" "$TASK_BOX" <"$TMP/task.out"
+  }
+  if [ -z "$task_login" ] || ! task_claim "$TASK_A"; then
+    fail "park → a new claim → unpark" "$TASK_BOX could not claim $TASK_A (login '${task_login:-?}')"
+  else
+    o="$(task_say park "$TASK_BOX" "$TASK_A" --force | tail -1)"
+    if [ "$o" = parked ] && [ "$(task_read "$TASK_A")" = claimed ]; then
+      ok "a park sets the claim aside and keeps it the member's ($TASK_A)"
+    else
+      fail "a park sets the claim aside and keeps it the member's" "outcome $o, board $(task_read "$TASK_A")"
+    fi
+    if task_claim "$TASK_B" && [ "$(task_read "$TASK_B")" = claimed ]; then
+      ok "a member with a parked claim claims new work ($TASK_B)"
+    else
+      fail "a member with a parked claim claims new work" "board $(task_read "$TASK_B")"
+    fi
+    o="$(task_say cancel "$TASK_BOX" --force | tail -1)"
+    if [ "$o" = cancelled ] && [ "$(task_read "$TASK_B")" = ready ]; then
+      ok "a cancel hands the current claim back to ready, the parked one untouched ($TASK_B)"
+    else
+      fail "a cancel hands the current claim back to ready" "outcome $o, board $(task_read "$TASK_B")"
+    fi
+    o="$(task_say unpark "$TASK_BOX" "$TASK_A" | tail -1)"
+    if [ "$o" = unparked ] && [ "$(task_read "$TASK_A")" = claimed ]; then
+      ok "an unpark makes the parked claim the member's next work ($TASK_A)"
+    else
+      fail "an unpark makes the parked claim the member's next work" "outcome $o, board $(task_read "$TASK_A")"
+    fi
+    # The fixture goes back as it came: both issues ready, nobody assigned.
+    o="$(task_say cancel "$TASK_BOX" "$TASK_A" --force | tail -1)"
+    [ "$(task_read "$TASK_A")" = ready ] \
+      || fail "the task fixture is handed back to ready" "outcome $o, board $(task_read "$TASK_A")"
+  fi
+fi
+
 echo
 echo "== fleet-lifecycle rehearsal summary: $PASS ok, ${#FAILS[@]} failed"
 # The leg's OWN verdict, for the round's summary row. It cannot travel on this
