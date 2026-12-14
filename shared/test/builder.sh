@@ -7132,6 +7132,19 @@ t engine-renders-the-park-free-wait-rules-for-the-reviewer 1 "$(grep -c 'fragmen
 t the-reviewer-wait-rules-carry-no-park 0 "$(grep -c 'park-until.sh checks' "$SHARED/prompts/fragment-wait-rules-review.txt")"
 # shellcheck disable=SC2016  # the pin quotes the engine's source line verbatim
 t engine-passes-the-wait-reason-into-the-resume-session 1 "$(grep -c 'WAKE_REASON="${WAKE_REASON:-cron}${wait_why:+,$wait_why}"' "$SHARED/lib/duty-builder.sh")"
+# A person's comment on a PR of mine asleep in review (#1061): the host's
+# `comment#<repo>#<pr>` wake buys a resume session for that PR — only for an
+# open PR of mine on that repository (the listing resume reads, parked PRs
+# already out of it), once each.
+T1061_LISTING='[{"number":61,"isDraft":false},{"number":62,"isDraft":true}]'
+t p1061-a-comment-wake-names-its-pr "61" "$(WAKE_REASON='cron,comment#o/r#61' _builder_commented_prs o/r "$T1061_LISTING")"
+t p1061-each-pr-once "61 62" "$(WAKE_REASON='comment#o/r#61,comment#o/r#62,comment#o/r#61' _builder_commented_prs o/r "$T1061_LISTING")"
+t p1061-not-another-repos "" "$(WAKE_REASON='comment#x/y#61,comment#o/r2#61' _builder_commented_prs o/r "$T1061_LISTING")"
+t p1061-not-a-pr-no-longer-mine "" "$(WAKE_REASON='comment#o/r#70,comment#o/r#x' _builder_commented_prs o/r "$T1061_LISTING")"
+t p1061-no-comment-wake-nothing "" "$(WAKE_REASON='pr#o/r#61,wait#o/r#61' _builder_commented_prs o/r "$T1061_LISTING")"
+# shellcheck disable=SC2016  # a literal line of duty-builder.sh
+t p1061-it-buys-the-resume-session 1 "$(grep -c '\[ -n "${stranded_nums// /}" \] || \[ -n "$commented_nums" \]; then' "$SHARED/lib/duty-builder.sh")"
+t p1061-the-session-is-told 1 "$(PROMPTS_DIR="$SHARED/prompts" render_prompt resume.txt COMMENTED="61" | grep -c 'A PERSON SPOKE, if any: 61\. ')"
 # shellcheck disable=SC2016  # the pin quotes the engine's source line verbatim
 t engine-checkpoints-the-note-after-a-complete-session 1 "$(grep -c -- '-ne 0 \] || _handoff_block "$R"' "$SHARED/lib/duty-builder.sh")"
 rm -rf "$H760" "$h760_gh"; unset -f h760_run

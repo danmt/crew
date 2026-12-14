@@ -3336,6 +3336,22 @@ _builder_forget_drafts() {
   done
 }
 
+# _builder_commented_prs REPO LISTING — the PRs of mine (LISTING: my open,
+# unparked PRs, resume's) on which a person spoke while I slept awaiting
+# review (#1061), space-separated: the host woke this box for each with a
+# `comment#<repo>#<pr>` in WAKE_REASON, which duty.sh consumes, so a comment
+# buys one resume session — no other lane buys one for a comment on a ready PR.
+_builder_commented_prs() {
+  local n out=""
+  for n in ${WAKE_REASON//,/ }; do
+    case "$n" in "comment#$1#"*) n="${n##*#}" ;; *) continue ;; esac
+    case "$n" in ''|*[!0-9]*) continue ;; esac
+    printf '%s' "$2" | jq -e --argjson n "$n" 'any(.[]; .number == $n)' >/dev/null 2>&1 || continue
+    case " $out " in *" $n "*) ;; *) out="${out:+$out }$n" ;; esac
+  done
+  printf '%s' "$out"
+}
+
 _builder_repo() {
   local R="$1"
   local slug="${R//\//__}" owner="${R%%/*}" name="${R##*/}"
@@ -3385,6 +3401,7 @@ _builder_repo() {
   local stranded_due_nums="" stranded_due_keys="" _stranded_key _stranded_num
   local near_miss_rows="" near_miss_nums="" near_miss_keys="" near_miss_desc="" _nm_num
   local green_head_rows="" green_head_nums="" flip_owed_nums=""
+  local commented_nums=""
   local open_heads merged_heads
   # `comments` and `reviews` are deliberately NOT requested: those nested
   # connections are generated as `first: 100` and never paginate, so reading the
@@ -3545,6 +3562,10 @@ _builder_repo() {
     done
     [ -z "$next_nums" ] || log "$R: unparked by the operator — its next work: issue(s) ${next_nums// /, }${next_prs:+ (PR ${next_prs// /, })} (#1013)"
     # <<< 1013:next
+    # A person spoke on a PR of mine asleep awaiting review (#1061): resume
+    # answers it (_builder_commented_prs).
+    commented_nums="$(_builder_commented_prs "$R" "$resume_json")"
+    [ -z "$commented_nums" ] || log "$R: a person commented on PR(s) ${commented_nums// /, } asleep in review — resume answers (#1061)"
   fi
 
   # --- The round cap, counted before any session is dispatched (#502). Placed
@@ -3561,20 +3582,21 @@ _builder_repo() {
   if [ -n "$wait_nums" ]; then
     draft_nums="$(printf '%s %s' "${draft_nums:-}" "$wait_nums" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd' ' -)"
   fi
-  if [ -n "${draft_nums// /}" ] || [ -n "${orphan_nums// /}" ] || [ -n "${stranded_nums// /}" ]; then
+  if [ -n "${draft_nums// /}" ] || [ -n "${orphan_nums// /}" ] || [ -n "${stranded_nums// /}" ] || [ -n "$commented_nums" ]; then
     log "$R: resume duty (drafts: ${draft_nums:-none}; orphaned claims:${orphan_nums:-" none"}; unsignalled ready PRs: ${stranded_nums:-none}; of those, signals that missed the wire: ${near_miss_desc:-none}, green heads owed a signal: ${green_head_nums:-none}; drafts owed a flip: ${flip_owed_nums:-none})"
     ensure_main_clone "$R" "$dir" || return 0
     RUN_SESSION_RC=1
     local handoff_block
     handoff_block="$(render_prompt fragment-handoff.txt \
       HANDOFF="$(_handoff_block "$R" "${draft_nums:-} ${stranded_nums:-}")")"
-    SESSION_TASK="$(printf '%s\n' "${draft_nums:-}" "${stranded_nums:-}" | tr ' ' '\n' | awk 'NF' | sort -un | paste -sd, -)" \
+    SESSION_TASK="$(printf '%s\n' "${draft_nums:-}" "${stranded_nums:-}" "$commented_nums" | tr ' ' '\n' | awk 'NF' | sort -un | paste -sd, -)" \
     WAKE_REASON="${WAKE_REASON:-cron}${wait_why:+,$wait_why}" \
     run_session resume "$R" "$dir" "$TIMEOUT_RESUME" \
       "$(render_prompt resume.txt ME="$ME" REPO="$R" NAME="$name" \
         DRAFTS="${draft_nums:-none}" ORPHANS="${orphan_nums:-none}" \
         STRANDED="${stranded_nums:-none}" NEAR_MISS="${near_miss_desc:-none}" \
         GREEN_HEAD="${green_head_nums:-none}" FLIP_OWED="${flip_owed_nums:-none}" \
+        COMMENTED="${commented_nums:-none}" \
         MARK_RESUME="$MARK_RESUME" \
         SET_ASIDE="$task_clause" \
         WT_RULES="$wt_rules" ROUND_RULES="$round_rules" \
