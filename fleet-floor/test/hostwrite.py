@@ -383,8 +383,160 @@ gh = GH({"api --method=GET -- repos/acme/app/issues/5": (0, dict(ISSUE, labels=[
 t("restore-lost-claim", "done", ans("b1", "issue-claim", gh, number=5, action="restore")["outcome"])
 t("restore-argv", ["issue", "edit", "--repo=acme/app", "--remove-label=claimed", "--add-label=ready", "--", "5"],
   gh.calls[-1][0])
-gh = GH({"api --method=GET -- repos/acme/app/issues/5": (0, dict(ISSUE, labels=[]))})
+EVENTS = "api --method=GET --paginate -- repos/acme/app/issues/5/events?per_page=100"
+
+
+def unlabeled(by, also=()):
+    return [{"event": "labeled", "label": {"name": "ready"}, "actor": {"login": "triager"}},
+            {"event": "unlabeled", "label": {"name": "ready"}, "actor": {"login": by}}] + list(also)
+
+
+gh = GH({"api --method=GET -- repos/acme/app/issues/5": (0, dict(ISSUE, labels=[])),
+         EVENTS: (0, unlabeled("someone-else"))})
 t("restore-never-mints-ready", "refused", ans("b1", "issue-claim", gh, number=5, action="restore")["outcome"])
+t("restore-never-mints-ready-no-edit", [], [c for c, _ in gh.calls if c[:2] == ["issue", "edit"]])
+gh = GH({"api --method=GET -- repos/acme/app/issues/5": (0, dict(ISSUE, labels=[])),
+         EVENTS: (0, unlabeled("someone-else", [{"event": "unlabeled", "label": {"name": "x"},
+                                                 "actor": {"login": "bot-one"}}]))})
+t("restore-another-label-not-provenance", "refused",
+  ans("b1", "issue-claim", gh, number=5, action="restore")["outcome"])
+# claim-issue.sh's restore_ready_if_unowned: `--add-label ready` alone, when
+# the member's own claim took it off and nobody owns the issue.
+gh = GH({"api --method=GET -- repos/acme/app/issues/5": (0, dict(ISSUE, labels=[])),
+         EVENTS: (0, unlabeled("bot-one")), "issue edit": (0, "")})
+t("restore-ready-alone-own-unready", "done", ans("b1", "issue-claim", gh, number=5, action="restore")["outcome"])
+t("restore-ready-alone-argv", ["issue", "edit", "--repo=acme/app", "--add-label=ready", "--", "5"], gh.calls[-1][0])
+gh = GH({"api --method=GET -- repos/acme/app/issues/5": (0, dict(ISSUE, labels=[],
+                                                                  assignees=[{"login": "eve"}])),
+         EVENTS: (0, unlabeled("bot-one"))})
+t("restore-ready-alone-owned-refused", "refused",
+  ans("b1", "issue-claim", gh, number=5, action="restore")["outcome"])
+gh = GH({"api --method=GET -- repos/acme/app/issues/5": (0, dict(ISSUE, labels=[], state="closed")),
+         EVENTS: (0, unlabeled("bot-one"))})
+t("restore-ready-alone-closed-refused", "refused",
+  ans("b1", "issue-claim", gh, number=5, action="restore")["outcome"])
+# A withdraw of a member not assigned changes nothing.
+gh = GH({"api --method=GET -- repos/acme/app/issues/5": (0, dict(ISSUE, assignees=[{"login": "eve"}])),
+         "issue edit": (0, "")})
+t("withdraw-not-assigned-done", "done", ans("b1", "issue-claim", gh, number=5, action="withdraw")["outcome"])
+t("withdraw-not-assigned-no-edit", [], [c for c, _ in gh.calls if c[:2] == ["issue", "edit"]])
+# The assignee the shim names: only the member itself.
+gh = GH({"api --method=GET -- repos/acme/app/issues/5": (0, ISSUE), "issue edit": (0, "")})
+t("claim-for-another-refused", "refused",
+  ans("b1", "issue-claim", gh, number=5, action="claim", assignee="eve")["outcome"])
+t("claim-for-another-no-edit", [], [c for c, _ in gh.calls if c[:2] == ["issue", "edit"]])
+t("claim-for-me", "done", ans("b1", "issue-claim", gh, number=5, action="claim", assignee="@me")["outcome"])
+t("claim-for-own-login", "done", ans("b1", "issue-claim", gh, number=5, action="claim", assignee="Bot-One")["outcome"])
+gh = GH({"api --method=GET -- repos/acme/app/issues/5": (0, dict(ISSUE, assignees=[{"login": "bob"}])),
+         "issue edit": (0, "")})
+t("withdraw-another-refused", "refused",
+  ans("b1", "issue-claim", gh, number=5, action="withdraw", assignee="bob")["outcome"])
+t("assignee-form", True, is_refused(ghwrite.parse, "issue-claim", tool("issue-claim", number=5, action="claim",
+                                                                         assignee="--x")))
+
+# --- push-recv.sh's verdict, read by the host -------------------------------------
+def recv_of(script, **k):
+    w = tempfile.mkdtemp(dir=TMP)
+    try:
+        return hostpush.run_recv(["bash", "-c", script], {"HOME": w, "PATH": "/usr/bin:/bin"}, **k)
+    finally:
+        shutil.rmtree(w, ignore_errors=True)
+
+
+t("verdict-pushed", ("pushed", SHA, ""), recv_of("printf 'pushed %s\\n' " + SHA))
+# Split on newlines alone: a carriage return, a form feed, U+2028 in a
+# refusal's reason never make a `pushed` line of it.
+for name, sep in (("cr", "\\r"), ("vt", "\\v"), ("ff", "\\f"), ("fs", "\\x1c"), ("nel", "\\xc2\\x85"),
+                  ("u2028", "\\xe2\\x80\\xa8")):
+    got = recv_of("printf 'refused secrets: .env%spushed %s\\n'" % (sep, SHA))
+    t("verdict-forged-%s-refused" % name, ("refused", "secrets"), got[:2])
+got = recv_of("printf 'refused secrets: a\\rpushed %s\\n'" % SHA)
+t("verdict-reason-printable", True, all(" " <= c <= "~" for c in got[2]))
+t("verdict-nonzero-exit-refused", ("refused", "host"), recv_of("printf 'pushed %s\\n'; exit 3" % SHA)[:2])
+t("verdict-killed-is-size", ("refused", "size"), recv_of("printf 'pushed %s\\n'; kill -9 $$" % SHA)[:2])
+t("verdict-oom-is-size", ("refused", "size"),
+  recv_of("echo 'fatal: Out of memory, malloc failed' >>\"$HOME/recv.err\"; exit 1")[:2])
+t("verdict-time", ("refused", "time"), recv_of("sleep 30", timeout=1)[:2])
+t("reply-reason-printable", "a?b?c", json.loads(hostpush.reply_body("m1", "refused", gate="x",
+                                                                    reason="a\rb\u2028c"))["reason"])
+t("run-deadline-small-bundle", hostpush.RUN_BASE_S, hostpush.run_deadline(16 * 1024))
+t("run-deadline-capped", hostpush.RUN_TIMEOUT_S, hostpush.run_deadline(10 ** 12))
+t("box-waits-past-the-host", True, hostpush.HOST_DEADLINE_S < 1500)
+os.environ["CREW_PUSH_MEM_SCOPE"] = "0"
+hostpush._scope = None
+t("mem-scope-off", [], hostpush.scope_prefix())
+hostpush._scope = True
+t("mem-scope-cap", True, "MemoryMax=%dM" % hostpush.MEM_MB in hostpush.scope_prefix())
+hostpush._scope = None
+
+# A secrets refusal, recorded by the host as the sentinel reads it.
+from floor import sentinel, store  # noqa: E402
+line = hostpush.record_refusal("b1", "secrets: .env\rpushed x", store_path=os.path.join(TMP, "rec.sqlite"))
+t("recorded-line-is-the-gate-s", True, bool(sentinel.PUSH_REFUSED_RE.match(line)))
+t("recorded-line-printable", True, all(" " <= c <= "~" for c in line))
+conn = store.connect(path=os.path.join(TMP, "rec.sqlite"), readonly=True)
+t("recorded-in-duty-log", [line], [r[0] for r in conn.execute("SELECT line FROM duty_log WHERE box='b1'")])
+conn.close()
+
+# The queue: an ask that waited past QUEUE_MAX_S is dropped before any exec;
+# the stamp is the host's, over anything the box put under its key.
+old = dict(push_msg(), **{hostpush.ACCEPTED: 1.0})
+r = reply_of(hostpush.answer("b1", "m1", old, gh=GH(), command=no_exec, mirror_base=STATE, fleet="f1"))
+t("push-queued-too-long-refused", ("refused", True), (r["outcome"], "nothing was pushed" in r["reason"]))
+
+
+class Box:
+    def __init__(self):
+        self.got = []
+
+    def submit(self, box, mid, msg):
+        self.got.append(msg)
+
+
+q = Box()
+hostpush.on_message("b1", "push", dict(push_msg(), **{hostpush.ACCEPTED: 1.0}), "m1", pushes=q)
+t("push-stamped-by-the-host", True, q.got[0][hostpush.ACCEPTED] > 1e9)
+
+# The bundle over the door: a box that trickles is cut off.
+t("bundle-trickle-refused", True, "slower" in refused(hostpush.take_bundle, "b1", NONCE, dest,
+                                                       cmd("while :; do printf x; sleep 0.2; done"),
+                                                       timeout=30, min_rate=1024, grace=1))
+
+# Turns: two boxes whose pushes hang never hold every worker.
+import threading  # noqa: E402
+import time  # noqa: E402
+
+release, ran = threading.Event(), []
+
+
+def slow_or_fast(box, mid, msg):
+    if box in ("hog1", "hog2"):
+        release.wait(20)
+    ran.append(box)
+    return ("answer", 0, b"", b"")
+
+
+pool = ghread.Reads(run=slow_or_fast, deliver_fn=lambda *a: True, refuse=lambda *a: None, workers=3,
+                    deliverers=1, max_queued=4, rate_max=30, name="t", what="pushes", reserve=1, heavy_s=60.0)
+pool.charge("hog1", 500)
+pool.charge("hog2", 500)
+for b in ("hog1", "hog2", "light"):
+    pool.submit(b, "m-" + b, {})
+deadline = time.time() + 10
+while "light" not in ran and time.time() < deadline:
+    time.sleep(0.05)
+t("light-box-runs-while-two-hang", ["light"], ran)
+pool.submit("hog3", "m-hog3", {})
+pool.charge("hog3", 500)
+time.sleep(0.5)
+t("heavy-box-never-takes-the-reserve", ["light"], ran)
+with pool._cv:
+    t("reserve-rule", (False, True), (pool._may_take("hog3"), pool._may_take("new")))
+release.set()
+deadline = time.time() + 10
+while len(ran) < 4 and time.time() < deadline:
+    time.sleep(0.05)
+t("all-ran-in-the-end", ["hog1", "hog2", "hog3", "light"], sorted(ran))
 
 t("tool-reply-fits", True, bus.reply_fits(ghwrite.reply_body("m" * 120, "comment",
                                                              {"outcome": "failed", "reason": "é" * 4000})))

@@ -33,14 +33,20 @@
 # those, the host refuses it as `bundle` and this sends again against
 # origin alone, once.
 #
-# A refusal for a secret is written to duty.log as a `PUSH REFUSED` line,
-# like the box's own gate (#1006), so the sentinel raises it; any other as
-# `PUSH BLOCKED`. Waits CREW_PUSH_WAIT_S (900) for the host.
+# A refusal is written to duty.log as a `PUSH BLOCKED check=host-<gate>`
+# line. A secret's `PUSH REFUSED` line, the one the sentinel raises, is the
+# HOST's to record (floor/hostpush.py record_refusal): a box can neither hide
+# it nor count it twice.
+#
+# Waits CREW_PUSH_WAIT_S (1500) for the host: longer than the host's whole
+# deadline for an ask (hostpush.HOST_DEADLINE_S: its queue, the bundle, the
+# checks and the push), so a push the host makes is never reported here as
+# one that did not happen. Past it, the outcome is UNKNOWN, and said so.
 set -uo pipefail
 export LC_ALL=C
 DUTY_DIR="${DUTY_DIR:-$HOME/duty}"
 SPOOL="$DUTY_DIR/push"
-WAIT_S="${CREW_PUSH_WAIT_S:-900}"
+WAIT_S="${CREW_PUSH_WAIT_S:-1500}"
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 BIN="$(dirname "$SELF")"
 
@@ -109,7 +115,7 @@ push_one() {
     while [ ! -f "$reply" ]; do
       if [ "$(date +%s)" -ge "$deadline" ]; then
         rm -f "$SPOOL/$nonce.bundle"
-        GATE=box REASON="the host did not answer within ${WAIT_S}s (is the floor running?); your commits are as they were"
+        GATE=unknown REASON="the host did not answer within ${WAIT_S}s (is the floor running?): whether the push landed is unknown. Check the fork (git fetch fork; git log fork/$branch) before pushing again"
         return 1
       fi
       sleep 0.5
@@ -121,6 +127,11 @@ push_one() {
     PUSHED="$(jq -r '.sha // ""' "$reply" 2>/dev/null)"
     mkdir -p "$DUTY_DIR/inbox/cur" && mv -f -- "$reply" "$DUTY_DIR/inbox/cur/" 2>/dev/null
     if [ "$OUTCOME" = pushed ] && [ "$PUSHED" = "$sha" ]; then return 0; fi
+    if [ "$OUTCOME" = pushed ]; then
+      OUTCOME=refused GATE=unknown
+      REASON="the host says it pushed $(tr -cd '0-9a-f' <<<"$PUSHED" | cut -c1-40), not $sha: check the fork (git fetch fork; git log fork/$branch)"
+      return 1
+    fi
     [ "$OUTCOME" != rejected ] || GATE=bus
     OUTCOME=refused
     # The host's copy lacks something the fork's tracking refs hold: once more, against origin alone.
@@ -134,10 +145,10 @@ push_one() {
 # report BRANCH — the outcome said, and recorded when refused.
 report() {
   if [ "$OUTCOME" = pushed ]; then say "pushed $PUSHED to the fork's $1 (through the host)"; return 0; fi
+  if [ "$GATE" = unknown ]; then say "$REASON"; return 1; fi
   say "refused $GATE: $REASON"
   say "Nothing was pushed; your commits are as they were."
   case "$GATE" in
-    secrets) record "PUSH REFUSED" "$GATE" "$1" "$REASON" ;;
     box|bus) ;;
     *) record "PUSH BLOCKED" "$GATE" "$1" "$REASON" ;;
   esac

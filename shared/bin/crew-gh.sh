@@ -33,9 +33,15 @@
 #   api [-X POST] repos/R/pulls/N/requested_reviewers -f reviewers[]=…  review-request
 #   api -X PATCH repos/R/pulls/N --input - (title, body)          pr-edit
 #
+# `issue edit --add-assignee|--remove-assignee NAME` names NAME to the host,
+# which assigns or unassigns only the member itself (`@me`, or its login).
+# Bodies keep their trailing newlines.
+#
 # ANYTHING ELSE — another write, auth, --web, --watch, --template, a search, an
 # unknown flag, any other graphql — runs the box's own gh, unchanged, until
-# #1024's PR 3 takes the box's token away and refuses it.
+# #1024's PR 3 takes the box's token away and refuses it. What was piped in
+# (`-F -`, `--input -`) is kept in a file before anything is parsed, so the
+# box's gh gets it whole.
 #
 # What gh would have read from the working directory, the shim reads: the
 # checkout's repository, and for `pr view|checks|diff` with no pull request
@@ -218,7 +224,26 @@ conf_label() {
 }
 
 _w() { WT+=("$1"); WB+=("$2"); }
-_body_file() { if [ "$1" = - ]; then cat; else cat -- "$1"; fi; }
+# STDIN: what was piped to this gh, kept whole in a file before anything is
+# parsed (stdin_keep), so a command the shim does not map gets it back,
+# byte for byte, when the box's own gh runs it (#1024 PR 2, round 1).
+STDIN_BUF=""
+stdin_keep() {
+  local a
+  for a in "$@"; do
+    case "$a" in
+      -|-F-|--body-file=-|--input=-)
+        STDIN_BUF="$(mktemp "${TMPDIR:-/tmp}/crew-gh-stdin.XXXXXX")" || return 1
+        trap 'rm -f -- "$STDIN_BUF"' EXIT
+        cat >"$STDIN_BUF" || return 1
+        return 0 ;;
+    esac
+  done
+}
+_stdin() { if [ -n "$STDIN_BUF" ]; then cat -- "$STDIN_BUF"; else cat; fi; }
+_body_file() { if [ "$1" = - ]; then _stdin; else cat -- "$1"; fi; }
+# _text VAR CMD… — CMD's output into VAR, trailing newlines and all.
+_text() { local _t; _t="$("${@:2}" && printf x)" || return 1; printf -v "$1" '%s' "${_t%x}"; }
 
 ghwrite_parse() {
   local cmd="${1:-}" sub="${2:-}" a v repo="" num="" title="" body="" has_title=0 has_body=0 base="" head="" undo=0
@@ -236,7 +261,7 @@ ghwrite_parse() {
       -R|--repo) [ $# -gt 0 ] || return 1; repo="$1"; shift ;;
       -t|--title) [ $# -gt 0 ] || return 1; title="$1"; has_title=1; shift ;;
       -b|--body) [ $# -gt 0 ] || return 1; body="$1"; has_body=1; shift ;;
-      -F|--body-file) [ $# -gt 0 ] || return 1; body="$(_body_file "$1")" || return 1; has_body=1; shift ;;
+      -F|--body-file) [ $# -gt 0 ] || return 1; _text body _body_file "$1" || return 1; has_body=1; shift ;;
       -B|--base) [ "$cmd $sub" = "pr create" ] && [ $# -gt 0 ] || return 1; base="$1"; shift ;;
       -H|--head) [ "$cmd $sub" = "pr create" ] && [ $# -gt 0 ] || return 1; head="${1##*:}"; shift ;;
       -d|--draft) [ "$cmd $sub" = "pr create" ] || return 1 ;;
@@ -302,11 +327,16 @@ ghwrite_issue_edit() {
   for x in "${addl[@]}" "${rml[@]}"; do
     if [ "$x" = "$ready" ] || [ "$x" = "$claimed" ]; then sig="$sig:claimlabels"; break; fi
   done
-  _claim() { _w issue-claim "$(jq -nc "${r[@]}" "${n[@]}" --arg a "$1" "$rj + {number: \$n, action: \$a}")"; }
+  # The assignee named goes to the host, which assigns or unassigns only the
+  # member itself (`@me`, or its own login): never another name.
+  _claim() {
+    _w issue-claim "$(jq -nc "${r[@]}" "${n[@]}" --arg a "$1" --arg who "${2:-}" \
+      "$rj + {number: \$n, action: \$a} + (if \$who == \"\" then {} else {assignee: \$who} end)")"
+  }
   case "$sig" in
     a1r0:claimlabels)
-      [ "${addl[*]}" = "$claimed" ] && [ "${rml[*]}" = "$ready" ] || return 1; _claim claim ;;
-    a0r1) [ ${#addl[@]} -eq 0 ] && [ ${#rml[@]} -eq 0 ] || return 1; _claim withdraw ;;
+      [ "${addl[*]}" = "$claimed" ] && [ "${rml[*]}" = "$ready" ] || return 1; _claim claim "${adda[0]}" ;;
+    a0r1) [ ${#addl[@]} -eq 0 ] && [ ${#rml[@]} -eq 0 ] || return 1; _claim withdraw "${rma[0]}" ;;
     a0r0:claimlabels)
       [ "${addl[*]}" = "$ready" ] && { [ ${#rml[@]} -eq 0 ] || [ "${rml[*]}" = "$claimed" ]; } || return 1
       _claim restore ;;
@@ -356,10 +386,10 @@ ghwrite_parse_api() {
   if [ -n "$input" ]; then
     [ "$input" = - ] || return 1
     [ ${#fields[@]} -eq 0 ] || return 1
-    v="$(cat)"
+    _text v _stdin || return 1
     jq -e 'type == "object" and (keys - ["title", "body"] | length == 0) and ([.[] | strings] | length) == length' >/dev/null 2>&1 <<<"$v" || return 1
-    if jq -e 'has("title")' >/dev/null <<<"$v"; then title="$(jq -r .title <<<"$v")"; has_title=1; fi
-    if jq -e 'has("body")' >/dev/null <<<"$v"; then body="$(jq -r .body <<<"$v")"; has_body=1; fi
+    if jq -e 'has("title")' >/dev/null <<<"$v"; then _text title jq -j .title <<<"$v" || return 1; has_title=1; fi
+    if jq -e 'has("body")' >/dev/null <<<"$v"; then _text body jq -j .body <<<"$v" || return 1; has_body=1; fi
   fi
   [[ "$endpoint" =~ ^repos/([A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*)/(issues|pulls)/([0-9]{1,9})(/[a-z_]+)?$ ]] || return 1
   local repo="${BASH_REMATCH[1]}" kind="${BASH_REMATCH[2]}" num="${BASH_REMATCH[3]}" tail="${BASH_REMATCH[4]}"
@@ -448,6 +478,7 @@ case "${1:-}" in
   --deliver) deliver "${2:-}" ;;
   --parse)
     shift; command -v jq >/dev/null || exit 1
+    stdin_keep "$@" || exit 1
     ghread_cwd
     if ghread_parse "$@"; then
       printf '%s\n' "$REQ"; [ -z "$JQ" ] || printf 'jq: %s\n' "$JQ"
@@ -461,10 +492,13 @@ esac
 passthrough() {
   local g
   g="$(real_gh)" || { echo "crew-gh: no gh on PATH for '$*'" >&2; exit 127; }
+  # What was piped in and kept goes to the box's gh whole.
+  if [ -n "$STDIN_BUF" ]; then exec 0<"$STDIN_BUF"; rm -f -- "$STDIN_BUF"; fi
   exec "$g" "$@"
 }
 
 command -v jq >/dev/null || passthrough "$@"
+stdin_keep "$@" || { echo "crew-gh: what was piped in could not be kept" >&2; exit 1; }
 ghread_cwd
 if ! ghread_parse "$@"; then
   # A write this shim knows goes to the host's tools; any other to the box's gh.

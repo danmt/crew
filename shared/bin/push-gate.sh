@@ -238,9 +238,13 @@ stop() {
 # push straight to GitHub is REDIRECTED: to the member's own fork, each
 # branch goes through crew-push.sh and git's own send is stopped; anywhere
 # else is refused. The switch is read from the box's conf, as the allow list is.
-HOST_PUSH="$(bash -c 'HOST_MIRROR=""
+# A BUILDER's pushes only (the host takes pushes from builders alone until
+# #1024's PR 3): a member of another role pushes from the box, through the
+# checks below, as before. Its roles are the box's instance.conf's.
+HOST_PUSH="$(bash -c 'HOST_MIRROR="" roles="${BOT_ROLES:-}"
   for f in "$1/fleet.defaults.conf" "$1/fleet.conf"; do [ ! -r "$f" ] || source "$f"; done >/dev/null 2>&1
-  printf "%s" "${HOST_MIRROR:-}"' _ "${CONF_DIR:-$DUTY_DIR/conf}" 2>/dev/null </dev/null)" || HOST_PUSH="" # Decision-path empty fallback: an unreadable conf is the switch off, and the checks below still run.
+  if [ -r "$1/instance.conf" ]; then BOT_ROLES=""; source "$1/instance.conf" >/dev/null 2>&1; roles="${BOT_ROLES:-}"; fi
+  case " $roles " in *" builder "*) printf "%s" "${HOST_MIRROR:-}" ;; esac' _ "${CONF_DIR:-$DUTY_DIR/conf}" 2>/dev/null </dev/null)" || HOST_PUSH="" # Decision-path empty fallback: an unreadable conf is the switch off, and the checks below still run.
 if [ "$HOST_PUSH" = 1 ]; then
   case "$URL" in
     crew::*) restore_locale; chain "$@" <"$IN"; exit $? ;;
@@ -264,7 +268,18 @@ if [ "$HOST_PUSH" = 1 ]; then
       failed="$(tail -1 <<<"$out")"; break
     fi
   done <"$IN"
-  [ -z "$failed" ] || stop "PUSH BLOCKED" host "$failed" "Push with: git push fork <branch> (the fork's push URL is the host's)."
+  [ -z "$failed" ] || [ "${#pushed[@]}" -gt 0 ] || stop "PUSH BLOCKED" host "$failed" "Push with: git push fork <branch> (the fork's push URL is the host's)."
+  if [ -n "$failed" ]; then
+    # Some branches landed before one was refused: say exactly that.
+    printf '%s PUSH BLOCKED check=host remote=%s url=%s refs=%s: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+      "$(shown "${REMOTE:-?}")" "$(shown "${URL:-?}")" "$(shown_refs)" "$failed" >>"$DUTY_DIR/duty.log" 2>/dev/null || true
+    {
+      echo "crew push gate: pushed through the host: ${pushed[*]}. Then refused: $failed"
+      echo "  The branches named first landed; the refused one and any after it were not pushed. git's own send to GitHub is stopped, so git reports a failure."
+      echo "  Push with: git push fork <branch> (the fork's push URL is the host's)."
+    } >&2
+    exit 1
+  fi
   {
     echo "crew push gate: pushed through the host: ${pushed[*]:-nothing}. git's own send to GitHub is stopped, so git reports a failure: the push itself landed."
     echo "  Next time push with: git push fork <branch> (the fork's push URL is the host's)."

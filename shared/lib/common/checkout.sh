@@ -90,15 +90,30 @@ _checkout_mirror_wire() { # DIR REPO REPLICA
 # `crew::<fork>`, which git hands to git-remote-crew (shared/bin/crew-push.sh,
 # on PATH in the shim directory), so `git push [-u] fork <branch>`, the wip
 # preservation and the deep sleep's all reach the host's gate. Its fetch
-# URL stays GitHub until #1024's PR 3.
+# URL stays GitHub until #1024's PR 3. A BUILDER's checkout only: the host
+# takes pushes from builders alone until PR 3, so a member of another role
+# (triage's release cut, attention) keeps pushing from the box, and a
+# checkout whose member is no longer a builder has the push URL taken back.
 _checkout_mirror_fork() {
   local fork
   checkout_mirror_on || return 0
   git -C "$1" remote get-url fork >/dev/null 2>&1 || return 0
   git -C "$1" config --local remote.fork.skipFetchAll true || return 1
+  case " ${BOT_ROLES:-} " in
+    *" builder "*) ;;
+    *) _checkout_unwire_push "$1"; return 0 ;;
+  esac
   fork="$(git -C "$1" config --local --get crew.fork-repository 2>/dev/null)" || return 0
   [[ "$fork" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || return 0
   git -C "$1" config --local remote.fork.pushurl "crew::$fork"
+}
+
+# _checkout_unwire_push DIR — the fork's `crew::` push URL taken back, so
+# pushes go to the fork's own URL from the box again.
+_checkout_unwire_push() {
+  case "$(git -C "$1" config --local --get remote.fork.pushurl 2>/dev/null)" in
+    crew::*) git -C "$1" config --local --unset remote.fork.pushurl 2>/dev/null || true ;;
+  esac
 }
 
 _checkout_mirror_unwire() { # DIR
@@ -108,9 +123,7 @@ _checkout_mirror_unwire() { # DIR
   git -C "$dir" config --local --unset remote.origin.pushurl 2>/dev/null || true
   git -C "$dir" config --local --unset-all remote.origin.fetch '^\+refs/pull/' 2>/dev/null || true
   git -C "$dir" config --local --unset remote.fork.skipFetchAll 2>/dev/null || true
-  case "$(git -C "$dir" config --local --get remote.fork.pushurl 2>/dev/null)" in
-    crew::*) git -C "$dir" config --local --unset remote.fork.pushurl 2>/dev/null || true ;;
-  esac
+  _checkout_unwire_push "$dir"
   git -C "$dir" for-each-ref --format='delete %(refname)' refs/remotes/origin/pr | git -C "$dir" update-ref --stdin 2>/dev/null || true
   git -C "$dir" remote set-url origin "https://github.com/$repo.git" || return 1
   git -C "$dir" config --local --unset crew.mirror-repo

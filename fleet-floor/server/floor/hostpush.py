@@ -27,21 +27,38 @@ WHAT THE ENGINE DOES, nothing taken on the box's word:
      resolved here with that credential — `<login>/<name>` when it is a fork
      of the repository, else the one fork of it the login owns — never the
      box's crew.fork-repository.
+     An ask that waited in the pool's queue past QUEUE_MAX_S is dropped,
+     refused with "nothing was pushed": the box waits CREW_PUSH_WAIT_S, longer
+     than the host's whole deadline (HOST_DEADLINE_S), so it is never told
+     "nothing happened" about a push the host then makes.
   2. Takes the bundle over the one door into the box (`crew-push.sh --emit
      <nonce>`, as the agent, no login shell), into a file of the host's, at
-     most MAX_BUNDLE bytes and EMIT_TIMEOUT_S seconds; the box's stderr is
-     never read.
-  3. Runs shared/lib/host/push-recv.sh under RUN_TIMEOUT_S, its stdout cut at
-     64 KiB: a scratch clone of the host's copy (never the copy itself), the
-     bundle verified and fetched into a quarantine ref of this member and this
-     ask, the secrets gate (#1006's _wt_push_gate_hits) on exactly the commits
+     most MAX_BUNDLE bytes and EMIT_TIMEOUT_S seconds, and at EMIT_MIN_RATE
+     bytes a second after EMIT_GRACE_S (a box that trickles is cut off); the
+     box's stderr is never read.
+  3. Runs shared/lib/host/push-recv.sh under a deadline that grows with the
+     bundle (RUN_BASE_S, plus a second a MiB, at most RUN_TIMEOUT_S) and a
+     memory cap (MEM_MB: a systemd scope's MemoryMax where the host has one,
+     and `ulimit -v` on every git step in any case; killed for it is
+     `refused size`), its stdout cut at 64 KiB: a scratch clone of the
+     host's copy (never the copy itself), every object's expanded size read
+     before git reads the pack (bundle-scan.py: one past MAX_OBJECT, or all
+     past MAX_EXPANDED, is `refused size`), the bundle verified and fetched
+     into a quarantine ref of this member and this ask, the secrets gate
+     (#1006's _wt_push_gate_hits) on exactly the commits
      the fork and the host's copy lack, the ready-PR rule (#981's
      ready-push-check.sh, reading GitHub as the member), the force rule (a
      non-fast-forward only when asked, never to the fork's default branch,
      with a lease on what the host read), then the push to the fork.
   4. Replies on the bus: {"outcome": "pushed", "sha": …} or {"outcome":
      "refused", "gate": …, "reason": …}. A refusal leaves the box's commits
-     where they are.
+     where they are. A `secrets` refusal is recorded by the HOST too, as the
+     box's `PUSH REFUSED check=host-secrets` duty_log line in the floor's
+     store (the sentinel's push-refused), so a box cannot hide one.
+
+Turns: WORKERS run pushes, one per box at once; the last RESERVE of them only
+for a box that has not used the pool for HEAVY_S lately, so two boxes that
+keep their pushes slow never hold every worker and a third box's push runs.
 
 The bus keeps no payload for this type: the event log says a member pushed.
 Disabled with the switch: a fleet without HOST_MIRROR=1 refuses every push.
@@ -74,11 +91,24 @@ def _env_int(name, default):
 
 
 MAX_BUNDLE = _env_int("CREW_PUSH_MAX_BYTES", 512 * 1024 * 1024)
-EMIT_TIMEOUT_S = _env_int("CREW_PUSH_EMIT_S", 300)
+# One object, expanded (GitHub's own file limit), and all of them.
+MAX_OBJECT = _env_int("CREW_PUSH_MAX_OBJECT", 100 * 1024 * 1024)
+MAX_EXPANDED = _env_int("CREW_PUSH_MAX_EXPANDED", MAX_BUNDLE)
+MEM_MB = _env_int("CREW_PUSH_MEM_MB", 2048)
+EMIT_TIMEOUT_S = _env_int("CREW_PUSH_EMIT_S", 120)
+EMIT_GRACE_S = 5
+EMIT_MIN_RATE = _env_int("CREW_PUSH_EMIT_MIN_RATE", 1024 * 1024)
+RUN_BASE_S = 120
 RUN_TIMEOUT_S = _env_int("CREW_PUSH_RUN_S", 600)
+QUEUE_MAX_S = _env_int("CREW_PUSH_QUEUE_S", 300)
+# The longest the host takes over an ask, from the bus's accepting it to its
+# reply: the box's crew-push.sh waits longer (CREW_PUSH_WAIT_S, 1500).
+HOST_DEADLINE_S = QUEUE_MAX_S + EMIT_TIMEOUT_S + RUN_TIMEOUT_S + 60
 MAX_OUT = 64 * 1024
 MAX_ERR = 16 * 1024
-WORKERS = 2
+WORKERS = 3
+RESERVE = 1
+HEAVY_S = 60.0
 DELIVERERS = 2
 MAX_QUEUED = 4
 RATE_MAX = _env_int("CREW_PUSH_RATE_MAX", 30)
@@ -90,6 +120,7 @@ RE_NONCE = re.compile(r"\A[0-9a-f]{32}\Z")
 RE_BOX = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 RE_FLEET = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 RE_GATE = re.compile(r"\A[a-z][a-z-]{0,31}\Z")
+RE_NOT_PRINTABLE = re.compile(r"[^ -~]")
 KEYS = ("branch", "head", "base", "force", "nonce", "repo")
 
 Refused = ghread.Refused
@@ -297,27 +328,36 @@ def _killpg(p):
         pass
 
 
-def take_bundle(box, nonce, dest, command=None, cap=None, timeout=None):
+def take_bundle(box, nonce, dest, command=None, cap=None, timeout=None, min_rate=None, grace=None):
     """The box's bundle into DEST (a host path): its size, or Refused. At most
-    CAP bytes and TIMEOUT seconds; past either the exec is killed. Only its
-    stdout is read, into the file; its stderr is never read."""
+    CAP bytes and TIMEOUT seconds, and MIN_RATE bytes a second on average
+    after GRACE seconds; past any, the exec is killed. Only its stdout is
+    read, into the file; its stderr is never read."""
     cap = MAX_BUNDLE if cap is None else cap
     timeout = EMIT_TIMEOUT_S if timeout is None else timeout
+    min_rate = EMIT_MIN_RATE if min_rate is None else min_rate
+    grace = EMIT_GRACE_S if grace is None else grace
     argv = (command or emit_command)(box, nonce)
     try:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as e:
         raise Refused("the host could not reach the box for the bundle: %s" % type(e).__name__)
-    end, size = time.time() + timeout, 0
+    start = time.time()
+    end, size = start + timeout, 0
     try:
         with open(dest, "wb") as f, selectors.DefaultSelector() as sel:
             sel.register(p.stdout, selectors.EVENT_READ)
             while True:
-                left = end - time.time()
+                now = time.time()
+                left = end - now
                 if left <= 0:
                     raise Refused("the box did not hand over its bundle within %ds" % timeout)
-                if not sel.select(min(left, 5)):
+                # A box that trickles holds a worker: past the grace, at least
+                # MIN_RATE a second on average, or it is cut off.
+                if now - start > grace and size < (now - start - grace) * min_rate:
+                    raise Refused("the box handed over its bundle slower than %d KiB/s" % max(1, min_rate >> 10))
+                if not sel.select(min(left, 1)):
                     continue
                 chunk = p.stdout.read1(1 << 20)
                 if not chunk:
@@ -360,15 +400,77 @@ def recv_env(token, work, config_dir=None):
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
             "CREW_PUSH_GITHUB": os.environ.get("CREW_PUSH_GITHUB") or "https://github.com",
             "PUSH_GATE_ALLOW_NAMES": ghread._conf_value("PUSH_GATE_ALLOW_NAMES", config_dir),
-            "READY_PUSH_RECHECK_SECONDS": os.environ.get("CREW_PUSH_READY_RECHECK_S", "3")}
+            "READY_PUSH_RECHECK_SECONDS": os.environ.get("CREW_PUSH_READY_RECHECK_S", "3"),
+            "CREW_PUSH_MAX_OBJECT": str(MAX_OBJECT), "CREW_PUSH_MAX_EXPANDED": str(MAX_EXPANDED),
+            "CREW_PUSH_MEM_MB": str(MEM_MB)}
+
+
+# The memory cap over the whole of push-recv.sh, where the host can give one:
+# a transient systemd scope with MemoryMax (gh, a Go program, does not run
+# under `ulimit -v`; push-recv.sh caps every git step that way itself).
+_scope = None
+_scope_lock = threading.Lock()
+
+
+def scope_prefix(mem_mb=None):
+    """systemd-run's argv for a memory-capped scope, or [] where there is none
+    (probed once; CREW_PUSH_MEM_SCOPE=0 turns it off)."""
+    global _scope
+    with _scope_lock:
+        if _scope is None:
+            _scope = False
+            if os.environ.get("CREW_PUSH_MEM_SCOPE", "1") != "0" and shutil.which("systemd-run"):
+                probe = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=64M",
+                         "-p", "MemorySwapMax=0", "--", "true"]
+                try:
+                    _scope = subprocess.run(probe, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    _scope = False
+        if not _scope:
+            return []
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+            "-p", "MemoryMax=%dM" % (mem_mb or MEM_MB), "-p", "MemorySwapMax=0", "--"]
+
+
+def scope_env():
+    """What systemd-run needs to reach the user manager."""
+    return {k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if os.environ.get(k)}
+
+
+def run_deadline(size):
+    """push-recv.sh's deadline for a bundle of SIZE bytes: the work grows with
+    it, and a small bundle (a bomb is one) gets no more than RUN_BASE_S."""
+    return min(RUN_TIMEOUT_S, RUN_BASE_S + size // (1024 * 1024))
 
 
 RE_PUSHED = re.compile(r"\Apushed ([0-9a-f]{40})\Z")
-RE_REFUSED = re.compile(r"\Arefused ([a-z][a-z-]{0,31}): (.{1,4000})\Z")
+RE_REFUSED = re.compile(r"\Arefused ([a-z][a-z-]{0,31}): ([ -~]{1,4000})\Z")
+RE_OOM = re.compile(rb"out of memory|cannot allocate memory|malloc failed|xmalloc|memoryerror", re.I)
+
+
+def printable(text):
+    """TEXT as one line of printable ASCII: nothing in a reason can make a
+    line of its own, here or in the box."""
+    return RE_NOT_PRINTABLE.sub("?", text)
+
+
+def _err_log(work):
+    """push-recv.sh's own stderr log (WORK/recv.err): its last 64 KiB."""
+    try:
+        with open(os.path.join(work, "recv.err"), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            return f.read()
+    except OSError:
+        return b""
 
 
 def run_recv(argv, env, timeout=None):
-    """(outcome, sha-or-gate, reason) of push-recv.sh ARGV: its last line."""
+    """(outcome, sha-or-gate, reason) of push-recv.sh ARGV: its last line,
+    split on newlines alone (never str.splitlines, which splits on \\r,
+    \\x0b, \\x1c-\\x1e, \\x85 and U+2028 too), and only with exit 0. Killed
+    (a memory cap's kill) or out of memory is `refused size`."""
     timeout = RUN_TIMEOUT_S if timeout is None else timeout
     try:
         p = subprocess.Popen(argv, cwd=env["HOME"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -387,16 +489,20 @@ def run_recv(argv, env, timeout=None):
         return "refused", "time", "the host's push did not finish within %ds" % timeout
     for r in readers:
         r.join(5)
-    lines = [ln for ln in b"".join(out).decode("utf-8", "replace").splitlines() if ln.strip()]
-    last = lines[-1] if lines else ""
-    m = RE_PUSHED.match(last)
-    if m and p.returncode == 0:
-        return "pushed", m.group(1), ""
-    m = RE_REFUSED.match(last)
-    if m:
-        return "refused", m.group(1), m.group(2)
-    tail = b"".join(err).decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
-    bus._log("push: push-recv.sh ended rc %s without a verdict: %s" % (p.returncode, tail[0][:200]))
+    lines = [ln for ln in b"".join(out).split(b"\n") if ln.strip()]
+    last = printable(lines[-1].decode("utf-8", "replace")) if lines else ""
+    if p.returncode == 0:
+        m = RE_PUSHED.match(last)
+        if m:
+            return "pushed", m.group(1), ""
+        m = RE_REFUSED.match(last)
+        if m:
+            return "refused", m.group(1), m.group(2)
+    errs = b"".join(err) + _err_log(env.get("HOME", ""))
+    if p.returncode in (-9, 137) or RE_OOM.search(errs):
+        return "refused", "size", "the push ran out of the memory the host gives it (%d MiB)" % MEM_MB
+    tail = errs.decode("utf-8", "replace").strip().split("\n")[-1:] or [""]
+    bus._log("push: push-recv.sh ended rc %s without a verdict: %s" % (p.returncode, printable(tail[0][:200])))
     return "refused", "host", "the host's push failed without a verdict (rc %s)" % p.returncode
 
 
@@ -407,7 +513,7 @@ def reply_body(msg_id, outcome, sha="", gate="", reason=""):
     if gate:
         body["gate"] = gate
     if reason:
-        body["reason"] = reason[:REASON_MAX]
+        body["reason"] = printable(reason)[:REASON_MAX]
     text = json.dumps(body, sort_keys=True)
     while not bus.reply_fits(text) and body.get("reason"):
         body["reason"] = body["reason"][:len(body["reason"]) // 2]
@@ -426,6 +532,10 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
         if not RE_BOX.match(box or "") or not bus.MSG_ID_RE.match(msg_id or ""):
             raise Refused("the host will not name a scratch for this box or id")
         req = parse(msg)
+        waited = time.time() - (msg.get(ACCEPTED) or time.time())
+        if waited > QUEUE_MAX_S:
+            raise Refused("the push waited %ds in the host's queue, past the %ds it may; nothing was pushed: "
+                          "push again" % (waited, QUEUE_MAX_S))
         token, login = ghread.credential_of(box, config_dir, roster)
         login = login_of(token, login, gh)
         upstream = upstream_of(box, req, config_dir)
@@ -442,9 +552,15 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
         argv = ["bash", script or recv_script(), mirror, work, bundle, box, msg_id, upstream, fork, default,
                 req["branch"], req["head"], req["base"] or "-", "1" if req["force"] else "0", str(size)]
         t0 = time.time()
-        outcome, what, reason = run_recv(argv, recv_env(token, work, config_dir))
+        env = recv_env(token, work, config_dir)
+        prefix = scope_prefix()
+        if prefix:
+            env.update(scope_env())
+        outcome, what, reason = run_recv(prefix + argv, env, run_deadline(size))
         bus._log("%s: push %s %s:%s %s %s (%d bytes, %.1fs)" % (
             box, msg_id, fork, req["branch"], outcome, what, size, time.time() - t0))
+        if outcome == "refused" and what == "secrets":
+            record_refusal(box, reason)
         if outcome == "pushed":
             return ("answer", 0, reply_body(msg_id, "pushed", sha=what).encode(), b"")
         return ("answer", 0, reply_body(msg_id, "refused", gate=what, reason=reason).encode(), b"")
@@ -456,6 +572,30 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
     finally:
         if work and not keep:
             shutil.rmtree(work, ignore_errors=True)
+
+
+def record_refusal(box, reason, store_path=None, now=None):
+    """A secrets refusal, recorded by the host: the `PUSH REFUSED
+    check=host-secrets` line the box's own gate writes (#1006), into the
+    floor's duty_log for BOX, which the sentinel's push-refused reads. The
+    box no longer writes this line itself (it writes PUSH BLOCKED), so a box
+    can neither hide a refusal nor count it twice. The reason names files,
+    never a secret; printable ASCII only."""
+    from floor import store
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    line = "%s PUSH REFUSED check=host-secrets remote=fork url=crew source=host: %s" % (
+        ts, printable(reason)[:600])
+    bus._log("%s: %s" % (box, line))
+    try:
+        conn = store.connect(path=store_path)
+        try:
+            with conn:
+                store._ingest_lines(conn, box, [line])
+        finally:
+            conn.close()
+    except Exception as e:                                  # noqa: BLE001
+        bus._log("%s: the push refusal could not be recorded: %s" % (box, type(e).__name__))
+    return line
 
 
 def deliver(box, msg_id, rc, out, err):
@@ -482,7 +622,8 @@ def pool():
         if _pool is None:
             _pool = ghread.Reads(run=lambda box, mid, msg: answer(box, mid, msg), deliver_fn=deliver,
                                  refuse=refuse, workers=WORKERS, deliverers=DELIVERERS,
-                                 max_queued=MAX_QUEUED, rate_max=RATE_MAX, name="push", what="pushes")
+                                 max_queued=MAX_QUEUED, rate_max=RATE_MAX, name="push", what="pushes",
+                                 reserve=RESERVE, heavy_s=HEAVY_S)
     return _pool
 
 
@@ -491,7 +632,14 @@ def on_box_down(box):
         _pool.forget(box)
 
 
+# When the bus accepted the ask, stamped by the HOST over anything the box
+# put in its message under that key.
+ACCEPTED = "_crew_accepted"
+
+
 def on_message(box, mtype, msg, msg_id=None, pushes=None):
     if mtype != TYPE or not msg_id:
         return
+    msg = dict(msg) if isinstance(msg, dict) else {}
+    msg[ACCEPTED] = time.time()
     (pushes or pool()).submit(box, msg_id, msg)

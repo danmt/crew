@@ -19,8 +19,10 @@ ghread.run_gh's empty, minimal environment:
     label-add       repo number labels                the labels the doctrine lets
     label-rm        repo number labels                the member touch (LABEL_POLICY)
     review-request  repo pr reviewers                 the member's own open PR
-    issue-claim     repo number action                claim-issue.sh's edits: claim,
-                                                      withdraw, restore (CLAIM_RULES)
+    issue-claim     repo number action [assignee]     claim-issue.sh's edits: claim,
+                                                      withdraw, restore (CLAIM_RULES);
+                                                      the assignee, when named, only
+                                                      `@me` or the member's own login
 
 Posted by the box's shim (shared/bin/crew-gh.sh), which maps `gh pr create`,
 `gh pr edit`, `gh pr ready [--undo]`, `gh pr|issue comment`, `gh issue edit
@@ -58,7 +60,7 @@ TOOLS = {
     "label-add": ("repo", "number", "labels"),
     "label-rm": ("repo", "number", "labels"),
     "review-request": ("repo", "pr", "reviewers"),
-    "issue-claim": ("repo", "number", "action"),
+    "issue-claim": ("repo", "number", "action", "assignee"),
 }
 TITLE_MAX = 256
 BODY_MAX = 48 * 1024
@@ -167,6 +169,10 @@ def parse(mtype, msg):
         if req.get("action") not in ("claim", "withdraw", "restore"):
             raise Refused("action must be claim, withdraw or restore")
         out["action"] = req["action"]
+        who = req.get("assignee")
+        if who is not None and not (isinstance(who, str) and (who == "@me" or ghread.RE_LOGIN.match(who))):
+            raise Refused("assignee must be @me or a login")
+        out["assignee"] = who
     return out
 
 
@@ -311,10 +317,18 @@ def claim(req, repo, login, token, roles, gh, config_dir=None):
       claim     an open issue with `ready`, without `claimed`, unassigned:
                 the member assigned, `ready` off, `claimed` on;
       withdraw  the member unassigned (only itself);
-      restore   an open issue with `claimed`, without `ready`, unassigned
-                (a claim that lost its race): `claimed` off, `ready` on."""
+      restore   an open issue without `ready`, unassigned (a claim that lost
+                its race): `claimed` off when it is on, `ready` on — and,
+                when `claimed` is not on (claim-issue.sh's
+                restore_ready_if_unowned sends `--add-label ready` alone),
+                only if the last hand to take `ready` off was the member's
+                own (the issue's events), so a restore never mints `ready`.
+    An assignee named is only ever the member itself (`@me`, its login)."""
     if "builder" not in roles:
         raise Refused("only a builder claims issues")
+    who = req.get("assignee")
+    if who is not None and who != "@me" and who.lower() != login.lower():
+        raise Refused("issue-claim assigns and unassigns only %s itself, not %s" % (login, who))
     names = label_names(config_dir)
     issue = _issue(gh, token, repo, req["number"])
     if "pull_request" in issue:
@@ -335,12 +349,36 @@ def claim(req, repo, login, token, roles, gh, config_dir=None):
             return {"outcome": "done", "number": req["number"]}
         argv = base + ["--remove-assignee=" + login] + tail
     else:
-        if not (is_open and names["claimed"] in labels and names["ready"] not in labels and not assignees):
-            raise Refused("%s#%d is not a lost claim to restore (open, claimed, not ready, unassigned)" % (
+        if not (is_open and names["ready"] not in labels and not assignees):
+            raise Refused("%s#%d is not a lost claim to restore (open, not ready, unassigned)" % (
                 repo, req["number"]))
-        argv = base + ["--remove-label=" + names["claimed"], "--add-label=" + names["ready"]] + tail
+        if names["claimed"] in labels:
+            argv = base + ["--remove-label=" + names["claimed"], "--add-label=" + names["ready"]] + tail
+        else:
+            if _last_unready_by(gh, token, repo, req["number"], names["ready"]) != login.lower():
+                raise Refused("%s#%d: the last to take `%s` off was not %s; a restore never adds it otherwise"
+                              % (repo, req["number"], names["ready"], login))
+            argv = base + ["--add-label=" + names["ready"]] + tail
     _gh(gh, argv, token)
     return {"outcome": "done", "url": str(issue.get("html_url", ""))[:300], "number": req["number"]}
+
+
+def _last_unready_by(gh, token, repo, n, ready):
+    """The login (lower case) that last took the READY label off issue N, from
+    its events as the member reads them; "" when none did."""
+    out = _gh(gh, ["api", "--method=GET", "--paginate", "--",
+                   "repos/%s/issues/%d/events?per_page=100" % (repo, n)], token)
+    try:
+        pages = hostpush._json_values(out)
+    except ValueError:
+        raise Failed("GitHub's events for %s#%d did not read as JSON" % (repo, n))
+    who = ""
+    for e in (e for p in pages if isinstance(p, list) for e in p if isinstance(e, dict)):
+        if e.get("event") == "unlabeled" and (e.get("label") or {}).get("name") == ready:
+            who = str((e.get("actor") or {}).get("login", "")).lower()
+        elif e.get("event") == "labeled" and (e.get("label") or {}).get("name") == ready:
+            who = ""
+    return who
 
 
 def reply_body(msg_id, mtype, res):

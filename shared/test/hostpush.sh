@@ -48,7 +48,13 @@ cat >"$TMP/ghbin/gh" <<STUB
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"$TMP/gh.log"
 case "\$*" in
-  *"pr list"*) cat "$TMP/prs.json" 2>/dev/null || echo '[]' ;;
+  *"pr list"*)
+    # The lease's test: the fork moves between the host's gate and its push.
+    if [ -f "$TMP/race" ]; then
+      git --git-dir="$GH/bot-one/app.git" update-ref "refs/heads/\$(cut -d' ' -f1 "$TMP/race")" "\$(cut -d' ' -f2 "$TMP/race")"
+      rm -f "$TMP/race"
+    fi
+    cat "$TMP/prs.json" 2>/dev/null || echo '[]' ;;
   *"repos/bot-one/app") echo '{"fork":true,"full_name":"bot-one/app","default_branch":"main","owner":{"login":"bot-one"},"parent":{"full_name":"acme/app"}}' ;;
   *) echo '{}' ;;
 esac
@@ -131,6 +137,30 @@ git -C "$BOX" branch -qD leak
 c4="$(commit b.txt four)"
 bundle "$c4"
 t recv-head-mismatch-refused "refused bundle" "$(recv fix-1 "$c2" | cut -d: -f1)"
+t recv-head-mismatch-said-at-the-header yes "$(recv fix-1 "$c2" | grep -q "the bundle's head is not $c2" && echo yes || echo no)"
+# A head that names a tag, not a commit: the header agrees, the quarantine does not.
+git -C "$BOX" tag -a -m t qtag "$c4"
+tagsha="$(git -C "$BOX" rev-parse qtag)"
+git -C "$BOX" update-ref "refs/crew-push/$NONCE" "$tagsha"
+git -C "$BOX" bundle create -q "$TMP/in.bundle" "refs/crew-push/$NONCE" "^$c3" 2>/dev/null
+git -C "$BOX" update-ref -d "refs/crew-push/$NONCE"; git -C "$BOX" tag -d qtag >/dev/null
+out="$(recv fix-1 "$tagsha")"
+t recv-head-a-tag-refused "refused bundle" "$(cut -d: -f1 <<<"$out")"
+t recv-head-a-tag-said-at-the-quarantine yes "$(grep -q 'quarantined head is not commit' <<<"$out" && echo yes || echo "no: $out")"
+# Two heads, both of the push's own name: still one push, one head.
+N2=fedcba9876543210fedcba9876543210
+git -C "$BOX" update-ref "refs/crew-push/$NONCE" "$c4"; git -C "$BOX" update-ref "refs/crew-push/$N2" "$c4"
+git -C "$BOX" bundle create -q "$TMP/in.bundle" "refs/crew-push/$NONCE" "refs/crew-push/$N2" "^$c3" 2>/dev/null
+git -C "$BOX" update-ref -d "refs/crew-push/$NONCE"; git -C "$BOX" update-ref -d "refs/crew-push/$N2"
+out="$(recv fix-1 "$c4")"
+t recv-two-own-heads-refused "refused bundle" "$(cut -d: -f1 <<<"$out")"
+t recv-two-own-heads-said yes "$(grep -q '2 heads, not one' <<<"$out" && echo yes || echo "no: $out")"
+# A capability this host does not take: a filtered bundle.
+bundle "$c4"
+{ printf '# v3 git bundle\n@filter=blob:none\n'; tail -c +17 "$TMP/in.bundle"; } >"$TMP/cut" && mv "$TMP/cut" "$TMP/in.bundle"
+out="$(recv fix-1 "$c4")"
+t recv-filter-refused "refused bundle" "$(cut -d: -f1 <<<"$out")"
+t recv-filter-said yes "$(grep -q 'declares @filter' <<<"$out" && echo yes || echo "no: $out")"
 git -C "$BOX" update-ref refs/heads/extra "$c4"
 git -C "$BOX" update-ref "refs/crew-push/$NONCE" "$c4"
 git -C "$BOX" bundle create -q "$TMP/in.bundle" "refs/crew-push/$NONCE" refs/heads/extra "^$c3" 2>/dev/null
@@ -167,6 +197,110 @@ t recv-ready-pr-names-it yes "$(grep -q 'acme/app#12 is READY' <<<"$out" && echo
 t recv-ready-asked-as-member yes "$(grep -q 'pr list -R acme/app --state open --head fix-1' "$TMP/gh.log" && echo yes || echo no)"
 rm -f "$TMP/prs.json"
 t recv-draft-pr-pushed "pushed $c6" "$(recv fix-1 "$c6")"
+# The lease: the fork moves after the gate read it, before the push.
+git -C "$BOX" fetch -q fork
+c7="$(commit b.txt seven)"
+bundle "$c7"
+printf 'fix-1 %s\n' "$c1" >"$TMP/race"
+out="$(recv fix-1 "$c7")"
+t recv-lease-race-refused "refused push" "$(cut -d: -f1 <<<"$out")"
+t recv-lease-race-fork-kept "$c1" "$(fork_sha fix-1)"
+git --git-dir="$GH/bot-one/app.git" update-ref refs/heads/fix-1 "$c6"
+# Every object fsck'd: a .gitmodules whose url git would read as a flag.
+git -C "$BOX" checkout -qb modules
+printf '[submodule "x"]\n\tpath = x\n\turl = --upload-pack=touch\n' >"$BOX/.gitmodules"
+m1="$(commit m.txt x)"
+bundle "$m1"
+out="$(recv modules "$m1")"
+t recv-fsck-gitmodules-refused "refused bundle" "$(cut -d: -f1 <<<"$out")"
+t recv-fsck-not-on-fork none "$(fork_sha modules)"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD modules
+# A reason is one line of printable ASCII: a file named with a carriage
+# return and a `pushed` line never makes a verdict of its own.
+git -C "$BOX" checkout -qb forge
+printf 'token=ghp_%s\n' "$(printf 'Zq9%.0s' {1..12})" >"$BOX/.env"$'\r'"pushed $c7"
+f1="$(commit x.txt forge)"
+bundle "$f1"
+out="$(recv forge "$f1" 2>&1)"
+t recv-forged-name-refused "refused secrets" "$(cut -d: -f1 <<<"$out")"
+t recv-forged-name-one-printable-line yes "$([[ "$out" =~ ^refused\ secrets:\ [\ -~]*$ ]] && echo yes || echo "no: $(od -c <<<"$out" | head -3)")"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD forge
+# The delta bomb (review round 1, C1): a 16 KiB bundle whose delta builds a
+# 4 GiB blob is refused before git reads it; with the caps lifted, the
+# memory cap refuses it as `size`, in seconds.
+cat >"$TMP/mkbomb.py" <<'PY'
+import hashlib, struct, sys, zlib
+out, parent, nonce, copies = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+A, CHUNK = 1 << 24, 0xFFFFFF
+B = CHUNK * copies
+def oid(typ, size, chunks):
+    h = hashlib.sha1(b"%s %d\0" % (typ, size))
+    for c in chunks:
+        h.update(c)
+    return h.digest()
+def zeros(n, step=1 << 22):
+    while n > 0:
+        k = min(n, step); yield bytes(k); n -= k
+def hdr(typ, size):
+    b, size, o = (typ << 4) | (size & 15), size >> 4, bytearray()
+    while size:
+        o.append(b | 0x80); b = size & 0x7F; size >>= 7
+    o.append(b)
+    return bytes(o)
+def varint(n):
+    o = bytearray()
+    while True:
+        b, n = n & 0x7F, n >> 7
+        if n:
+            o.append(b | 0x80)
+        else:
+            o.append(b); return bytes(o)
+a_id, b_id = oid(b"blob", A, zeros(A)), oid(b"blob", B, zeros(B))
+tree = b"100644 big\0" + b_id
+tree_id = oid(b"tree", len(tree), [tree])
+commit = (b"tree %s\nparent %s\nauthor a <a@b> 1700000000 +0000\ncommitter a <a@b> 1700000000 +0000\n\nbomb\n"
+          % (tree_id.hex().encode(), parent.encode()))
+delta = varint(A) + varint(B) + bytes([0xF0, 0xFF, 0xFF, 0xFF]) * copies
+z = zlib.compressobj(9)
+pack = bytearray(b"PACK" + struct.pack(">II", 2, 4))
+pack += hdr(3, A) + b"".join(z.compress(c) for c in zeros(A)) + z.flush()
+pack += hdr(7, len(delta)) + a_id + zlib.compress(delta, 9)
+pack += hdr(2, len(tree)) + zlib.compress(tree, 9) + hdr(1, len(commit)) + zlib.compress(commit, 9)
+pack += hashlib.sha1(pack).digest()
+cid = oid(b"commit", len(commit), [commit]).hex()
+with open(out, "wb") as f:
+    f.write(b"# v2 git bundle\n%s refs/crew-push/%s\n\n" % (cid.encode(), nonce.encode()))
+    f.write(pack)
+print(cid)
+PY
+seed="$(git -C "$TMP/seed" rev-parse HEAD)"
+bh="$(python3 "$TMP/mkbomb.py" "$TMP/in.bundle" "$seed" "$NONCE" 256)"
+t recv-bomb-is-small yes "$([ "$(stat -c %s "$TMP/in.bundle")" -lt 65536 ] && echo yes || echo no)"
+SECONDS=0
+out="$(recv fix-bomb "$bh")"
+t recv-delta-bomb-refused "refused size" "$(cut -d: -f1 <<<"$out")"
+t recv-delta-bomb-said yes "$(grep -q 'once its delta is applied, past the 100 MiB' <<<"$out" && echo yes || echo "no: $out")"
+t recv-delta-bomb-quick yes "$([ "$SECONDS" -lt 30 ] && echo yes || echo "no: ${SECONDS}s")"
+t recv-delta-bomb-not-on-fork none "$(fork_sha fix-bomb)"
+bh="$(python3 "$TMP/mkbomb.py" "$TMP/in.bundle" "$seed" "$NONCE" 32)"
+SECONDS=0
+out="$(CREW_PUSH_MAX_OBJECT=999999999999 CREW_PUSH_MAX_EXPANDED=999999999999 CREW_PUSH_MEM_MB=300 recv fix-bomb "$bh")"
+t recv-memory-cap-is-size "refused size" "$(cut -d: -f1 <<<"$out")"
+t recv-memory-cap-said yes "$(grep -q 'memory the host gives it (300 MiB)' <<<"$out" && echo yes || echo "no: $out")"
+t recv-memory-cap-quick yes "$([ "$SECONDS" -lt 60 ] && echo yes || echo "no: ${SECONDS}s")"
+t recv-memory-cap-not-on-fork none "$(fork_sha fix-bomb)"
+# A whole object past the cap, and all of them past theirs.
+git -C "$BOX" checkout -qb big
+head -c 2000000 /dev/urandom >"$BOX/big.bin"
+g1="$(commit x.txt big)"
+bundle "$g1"
+out="$(CREW_PUSH_MAX_OBJECT=1048576 recv big "$g1")"
+t recv-object-cap "refused size" "$(cut -d: -f1 <<<"$out")"
+out="$(CREW_PUSH_MAX_EXPANDED=1048576 recv big "$g1")"
+t recv-expanded-cap "refused size" "$(cut -d: -f1 <<<"$out")"
+t recv-within-caps "pushed $g1" "$(recv big "$g1")"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD big
+
 # The host's copy is never written.
 t recv-copy-untouched "$before" "$(mirror_state)"
 t recv-quarantine-never-in-copy 0 "$(git -C "$M" for-each-ref refs/crew-push | grep -c .)"
@@ -183,7 +317,7 @@ t parse-pr-create 'write pr-create {"repo":"acme/app","branch":"feat/9","title":
 t parse-pr-create-base-head 'write pr-create {"repo":"acme/app","branch":"x","title":"T","body":"","base":"dev"}' \
   "$(parse pr create -t T -B dev -H bot-one:x)"
 printf 'from file\n' >"$TMP/body.md"
-t parse-pr-create-body-file 'write pr-create {"repo":"acme/app","branch":"feat/9","title":"T","body":"from file"}' \
+t parse-pr-create-body-file 'write pr-create {"repo":"acme/app","branch":"feat/9","title":"T","body":"from file\n"}' \
   "$(parse pr create -t T -F "$TMP/body.md")"
 t parse-pr-ready 'write pr-ready {"repo":"acme/app","pr":12}' "$(parse pr ready 12)"
 t parse-pr-ready-undo 'write pr-draft {"repo":"acme/app","pr":12}' "$(parse pr ready 12 -R acme/app --undo)"
@@ -195,10 +329,23 @@ write review-request {"repo":"acme/app","pr":4,"reviewers":["a","b"]}' \
   "$(parse pr edit 4 --title New --add-label rerun-owed --add-reviewer a,b)"
 t parse-issue-edit-label 'write label-add {"repo":"acme/app","number":7,"labels":["state:needs-human"]}' \
   "$(parse issue edit 7 -R acme/app --add-label state:needs-human)"
-t parse-claim 'write issue-claim {"repo":"acme/app","number":5,"action":"claim"}' \
+t parse-claim 'write issue-claim {"repo":"acme/app","number":5,"action":"claim","assignee":"bot-one"}' \
   "$(parse issue edit 5 -R acme/app --add-assignee bot-one --remove-label ready --add-label claimed)"
-t parse-withdraw 'write issue-claim {"repo":"acme/app","number":5,"action":"withdraw"}' \
+t parse-withdraw 'write issue-claim {"repo":"acme/app","number":5,"action":"withdraw","assignee":"bot-one"}' \
   "$(parse issue edit 5 -R acme/app --remove-assignee bot-one)"
+# Another name goes to the host as named, which assigns only the member itself.
+t parse-withdraw-another 'write issue-claim {"repo":"acme/app","number":5,"action":"withdraw","assignee":"bob"}' \
+  "$(parse issue edit 5 -R acme/app --remove-assignee bob)"
+t parse-restore-ready-alone 'write issue-claim {"repo":"acme/app","number":5,"action":"restore"}' \
+  "$(parse issue edit 5 -R acme/app --add-label ready)"
+# Bodies keep their trailing newlines.
+printf 'para\n\n' >"$TMP/body2.md"
+t parse-body-trailing-newlines 'write pr-create {"repo":"acme/app","branch":"feat/9","title":"T","body":"para\n\n"}' \
+  "$(parse pr create -t T -F "$TMP/body2.md")"
+t parse-body-stdin-trailing-newlines 'write comment {"repo":"acme/app","number":3,"body":"x\n\n"}' \
+  "$(cd "$TMP/cwd" && printf 'x\n\n' | DUTY_DIR="$TMP/nowhere" bash "$SHIM" --parse pr comment 3 -F -)"
+t parse-api-input-trailing-newlines 'write pr-edit {"repo":"acme/app","pr":3,"body":"log\n"}' \
+  "$(cd "$TMP/cwd" && printf '{"body":"log\\n"}' | DUTY_DIR="$TMP/nowhere" bash "$SHIM" --parse api -X PATCH repos/acme/app/pulls/3 --input -)"
 t parse-restore 'write issue-claim {"repo":"acme/app","number":5,"action":"restore"}' \
   "$(parse issue edit 5 -R acme/app --remove-label claimed --add-label ready)"
 t parse-api-comment 'write comment {"repo":"acme/app","number":3,"body":"b=c"}' \
@@ -221,6 +368,23 @@ t parse-api-input-file pass "$(parse api -X PATCH repos/acme/app/pulls/3 --input
 t parse-api-input-other-key pass "$(cd "$TMP/cwd" && printf '{"base":"x"}' | DUTY_DIR="$TMP/nowhere" bash "$SHIM" --parse api -X PATCH repos/acme/app/pulls/3 --input - 2>&1 || echo pass)"
 t parse-review-verdict pass "$(parse api repos/acme/app/pulls/3/reviews -X POST -f event=APPROVE)"
 t parse-notifications pass "$(parse api -X PATCH notifications/threads/9)"
+# What was piped in reaches the box's own gh whole when the shim does not
+# map the command (review round 1, M2).
+cat >"$TMP/realgh" <<'STUB'
+#!/usr/bin/env bash
+printf 'args:'; printf ' %s' "$@"; printf '\n'; od -An -c
+STUB
+chmod +x "$TMP/realgh"
+through() { local in="$1"; shift; (cd "$TMP/cwd" && printf %b "$in" | CREW_GH_REAL="$TMP/realgh" DUTY_DIR="$TMP/nowhere" bash "$SHIM" "$@") 2>&1; }
+want() { printf 'args: %s\n' "$1"; printf %b "$2" | od -An -c; }
+t stdin-pr-create-label-whole "$(want 'pr create -t T -F - --label release' 'B\n\n')" "$(through 'B\n\n' pr create -t T -F - --label release)"
+t stdin-comment-edit-last-whole "$(want 'pr comment 3 -F - --edit-last' 'c\n')" "$(through 'c\n' pr comment 3 -F - --edit-last)"
+t stdin-graphql-whole "$(want 'api graphql --input -' '{"query":"q"}')" "$(through '{"query":"q"}' api graphql --input -)"
+t stdin-review-post-whole "$(want 'api -X POST repos/acme/app/pulls/3/reviews --input -' '{"event":"COMMENT"}')" \
+  "$(through '{"event":"COMMENT"}' api -X POST repos/acme/app/pulls/3/reviews --input -)"
+t stdin-patch-other-keys-whole "$(want 'api -X PATCH repos/acme/app/pulls/3 --input -' '{"base":"x"}')" \
+  "$(through '{"base":"x"}' api -X PATCH repos/acme/app/pulls/3 --input -)"
+t stdin-buffer-gone 0 "$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'crew-gh-stdin.*' -newer "$TMP/realgh" 2>/dev/null | grep -c .)"
 
 # --- the whole way round ---------------------------------------------------------
 CONF="$TMP/conf"
@@ -237,6 +401,7 @@ mkdir -p "$DUTY/bin" "$DUTY/conf" "$DUTY/.gh-shim"
 for f in crew-push.sh crew-post.sh crew-outbox-watch.sh; do ln -s "$SHARED/bin/$f" "$DUTY/bin/$f"; done
 ln -s "$SHARED/bin/crew-push.sh" "$DUTY/.gh-shim/git-remote-crew"
 cp "$CONF/fleet.conf" "$DUTY/conf/fleet.conf"
+printf 'BOT_AGENT=claude\nBOT_ROLES="builder"\n' >"$DUTY/conf/instance.conf"
 cat >"$TMP/harness.py" <<'PY'
 import os, sys, time
 from floor import bus, hostpush
@@ -282,7 +447,14 @@ e4="$(commit secret.env "AWS=AKIA2E0A8F3B244C9986")"
 out="$(inbox git -C "$BOX" push --no-verify fork feat-e2e 2>&1)"; rc=$?
 t e2e-secret-refused-even-no-verify "1 $e3" "$rc $(fork_sha feat-e2e)"
 t e2e-secret-said-by-gate yes "$(grep -q 'refused secrets' <<<"$out" && echo yes || echo "no: $out")"
-t e2e-secret-recorded 1 "$(grep -c ' PUSH REFUSED check=host-secrets ' "$DUTY/duty.log" 2>/dev/null)"
+# The refusal the sentinel raises is the HOST's record; the box's own line
+# says it, but is not the one counted.
+t e2e-secret-recorded-by-host 1 "$(python3 -c '
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+print(c.execute("SELECT COUNT(*) FROM duty_log WHERE box=? AND line LIKE ?",
+                ("b1", "% PUSH REFUSED check=host-secrets %")).fetchone()[0])' "$TMP/fleet.sqlite" 2>&1)"
+t e2e-secret-box-line-not-counted "0 1" "$(grep -c ' PUSH REFUSED ' "$DUTY/duty.log" 2>/dev/null) $(grep -c ' PUSH BLOCKED check=host-secrets ' "$DUTY/duty.log" 2>/dev/null)"
 t e2e-secret-never-recorded 0 "$(grep -c 'AKIA' "$DUTY/duty.log" 2>/dev/null)"
 t e2e-commits-kept "$e4" "$(git -C "$BOX" rev-parse HEAD)"
 git -C "$BOX" reset -q --hard "$e3"
@@ -293,6 +465,32 @@ out="$(inbox bash "$SHARED/bin/crew-push.sh" -C "$BOX" main 2>/dev/null)"; rc=$?
 t e2e-default-branch-refused "1 refused host" "$rc $(cut -d: -f1 <<<"$out")"
 t e2e-emit-bad-nonce 2 "$(DUTY_DIR="$DUTY" bash "$SHARED/bin/crew-push.sh" --emit ../x 2>/dev/null; echo $?)"
 t e2e-emit-none 3 "$(DUTY_DIR="$DUTY" bash "$SHARED/bin/crew-push.sh" --emit "$NONCE" 2>/dev/null; echo $?)"
+# A tag is never pushed through the host, nor as a branch named after it.
+git -C "$BOX" tag v1
+out="$(inbox git -C "$BOX" push fork v1 2>&1)"; rc=$?
+t e2e-tag-refused "1 none none" "$rc $(fork_sha refs/tags/v1) $(git --git-dir="$GH/bot-one/app.git" rev-parse -q --verify refs/tags/v1 || echo none)"
+t e2e-tag-says-why yes "$(grep -q 'the host pushes branches only' <<<"$out" && echo yes || echo "no: $out")"
+git -C "$BOX" tag -d v1 >/dev/null
+# The box believes only a `pushed` of its own head, and past its wait says
+# the outcome is unknown, never "nothing was pushed".
+FB="$TMP/fakebin" FD2="$TMP/duty-fake"
+mkdir -p "$FB" "$FD2"
+cp "$SHARED/bin/crew-push.sh" "$FB/"
+cat >"$FB/crew-post.sh" <<'STUB'
+#!/usr/bin/env bash
+id="fake$RANDOM$RANDOM"; mkdir -p "$DUTY_DIR/inbox/new"
+[ ! -f "$DUTY_DIR/fake.reply" ] || cp "$DUTY_DIR/fake.reply" "$DUTY_DIR/inbox/new/$id.reply"
+echo "$id"
+STUB
+chmod +x "$FB/crew-post.sh"
+printf '{"outcome":"pushed","sha":"%s"}\n' "$ZERO" >"$FD2/fake.reply"
+out="$(DUTY_DIR="$FD2" bash "$FB/crew-push.sh" -C "$BOX" feat-fake 2>&1)"; rc=$?
+t helper-pushed-another-sha-not-believed 1 "$rc"
+t helper-pushed-another-sha-said yes "$(grep -q "not $(git -C "$BOX" rev-parse HEAD)" <<<"$out" && echo yes || echo "no: $out")"
+t helper-pushed-another-sha-no-tracking none "$(git -C "$BOX" rev-parse -q --verify refs/remotes/fork/feat-fake || echo none)"
+rm -f "$FD2/fake.reply"
+out="$(DUTY_DIR="$FD2" CREW_PUSH_WAIT_S=1 bash "$FB/crew-push.sh" -C "$BOX" feat-fake 2>&1)"; rc=$?
+t helper-no-answer-unknown "1 yes no" "$rc $(grep -q 'whether the push landed is unknown' <<<"$out" && echo yes || echo no) $(grep -q 'Nothing was pushed' <<<"$out" && echo yes || echo no)"
 # The pre-push hook: a crew:: push is the host's to gate; a push straight
 # to the member's fork goes through the host; anywhere else is refused.
 HOOK=(bash "$SHARED/bin/push-gate.sh" --hook pre-push "$TMP/nohooks")
@@ -303,9 +501,31 @@ t hook-crew-url-sends-nothing "$e3" "$(fork_sha feat-e2e)"
 out="$(hook https://github.com/bot-one/app.git https://github.com/bot-one/app.git <<<"refs/heads/feat-e2e $e5 refs/heads/feat-e2e $e3" 2>&1)"; rc=$?
 t hook-direct-redirected "1 $e5" "$rc $(fork_sha feat-e2e)"
 t hook-direct-says-landed yes "$(grep -q 'pushed through the host: feat-e2e' <<<"$out" && echo yes || echo "no: $out")"
+# Several branches, one refused after another landed: said exactly.
+e6="$(commit e.txt e2e-six)"
+out="$(hook https://github.com/bot-one/app.git https://github.com/bot-one/app.git \
+  <<<"refs/heads/feat-e2e $e6 refs/heads/feat-e2e $e5
+refs/tags/v2 $e6 refs/tags/v2 $ZERO" 2>&1)"; rc=$?
+t hook-partial-first-landed "1 $e6" "$rc $(fork_sha feat-e2e)"
+t hook-partial-said yes "$(grep -q 'pushed through the host: feat-e2e. Then refused: the host pushes branches only' <<<"$out" && echo yes || echo "no: $out")"
+t hook-partial-never-nothing-sent 0 "$(grep -c 'Nothing was sent' <<<"$out")"
 out="$(hook https://github.com/acme/app.git https://github.com/acme/app.git <<<"refs/heads/x $e5 refs/heads/x $ZERO" 2>&1)"; rc=$?
 t hook-elsewhere-refused "1 none" "$rc $(git --git-dir="$GH/acme/app.git" rev-parse -q --verify refs/heads/x || echo none)"
 t hook-elsewhere-says-why yes "$(grep -q 'only to your fork' <<<"$out" && echo yes || echo "no: $out")"
+# The repository's own pre-push hook still runs on a crew:: push.
+mkdir -p "$TMP/ownhooks"
+printf '#!/bin/sh\ntouch "%s/chained"\nexit 3\n' "$TMP" >"$TMP/ownhooks/pre-push"
+chmod +x "$TMP/ownhooks/pre-push"
+git -C "$BOX" config core.hooksPath "$TMP/ownhooks"
+rc="$(hook fork crew::bot-one/app <<<"refs/heads/feat-e2e $e6 refs/heads/feat-e2e $e5" >/dev/null 2>&1; echo $?)"
+t hook-crew-url-chains-own-hook "3 yes" "$rc $([ -f "$TMP/chained" ] && echo yes || echo no)"
+git -C "$BOX" config --unset core.hooksPath
+# A member of another role pushes from the box, through the box's checks (H1).
+printf 'BOT_AGENT=claude\nBOT_ROLES="triage"\n' >"$DUTY/conf/instance.conf"
+out="$(hook https://github.com/bot-one/app.git https://github.com/bot-one/app.git <<<"refs/heads/feat-e2e $e6 refs/heads/feat-e2e $e5" 2>&1)"
+t hook-not-a-builder-not-redirected 0 "$(grep -c 'through the host' <<<"$out")"
+t hook-not-a-builder-checks-run yes "$(grep -q 'crew push gate' <<<"$out" && echo yes || echo "no: $out")"
+printf 'BOT_AGENT=claude\nBOT_ROLES="builder"\n' >"$DUTY/conf/instance.conf"
 printf 'HOST_MIRROR=\n' >"$DUTY/conf/fleet.conf"
 out="$(hook fork crew::bot-one/app <<<"refs/heads/feat-e2e $e5 refs/heads/feat-e2e $e3" 2>&1)"
 t hook-switch-off-checks-run yes "$(grep -q 'crew push gate' <<<"$out" && echo yes || echo "no: $out")"

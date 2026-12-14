@@ -727,12 +727,19 @@ class Reads:
     caller — never a thread per ask."""
 
     def __init__(self, run=None, deliver_fn=None, refuse=None, workers=WORKERS, deliverers=DELIVERERS,
-                 clock=time.time, start=True, max_queued=None, rate_max=None, name="ghread", what="reads"):
+                 clock=time.time, start=True, max_queued=None, rate_max=None, name="ghread", what="reads",
+                 reserve=0, heavy_s=None):
         # Another bus type's pool (#1024 PR 2: pushes, writes) gives its own
         # per-box limits; a read's are the module's.
         self._max_queued = MAX_QUEUED if max_queued is None else max_queued
         self._rate_max = RATE_MAX if rate_max is None else rate_max
         self._name, self._what = name, what
+        # The last RESERVE workers go only to a box whose use of the pool
+        # (its runs lately, and the one under way) is under HEAVY_S: boxes
+        # whose runs are slow never hold every worker (#1024 PR 2, round 1).
+        self._workers, self._reserve = workers, reserve
+        self._heavy_s = heavy_s
+        self._started = {}                   # box -> when its run under way began
         self._run = run or (lambda box, mid, msg: answer(box, msg))
         self._deliver = deliver_fn or (lambda box, mid, rc, out, err: deliver(box, mid, rc, out, err))
         self._refuse = refuse or reply_refusal
@@ -804,6 +811,21 @@ class Reads:
         now = self._clock()
         return sorted(boxes, key=lambda b: self.usage(b, now))
 
+    def load(self, box, now=None):
+        """BOX's use of the pool with its run under way counted in; the
+        caller holds _cv."""
+        now = self._clock() if now is None else now
+        at = self._started.get(box)
+        return self.usage(box, now) + (max(0.0, now - at) if at is not None else 0.0)
+
+    def _may_take(self, box):
+        """A worker for BOX: any while more than RESERVE are free; one of the
+        last RESERVE only while BOX is not heavy."""
+        if not self._reserve or self._heavy_s is None:
+            return True
+        busy = sum(self._running.values())
+        return busy < self._workers - self._reserve or self.load(box) < self._heavy_s
+
     def forget(self, box):
         """BOX stopped or was removed: its waiting reads and undelivered
         answers are dropped, each refused (a run or a delivery already under
@@ -824,13 +846,15 @@ class Reads:
         the caller holds _cv."""
         for box in self._least_used(list(self._queues)):
             q = self._queues[box]
-            if q and self._running[box] < MAX_RUNNING and self._backlog(box) < DELIVER_BACKLOG:
+            if (q and self._running[box] < MAX_RUNNING and self._backlog(box) < DELIVER_BACKLOG
+                    and self._may_take(box)):
                 mid, msg = q.popleft()
                 if not q:
                     del self._queues[box]
                 else:
                     self._queues.move_to_end(box)
                 self._running[box] += 1
+                self._started[box] = self._clock()
                 return box, mid, msg
         return None
 
@@ -854,6 +878,8 @@ class Reads:
         refuse = None
         with self._cv:
             self._running[box] -= 1
+            if self._running[box] <= 0:
+                self._started.pop(box, None)
             if result is not None and result[0] == "answer":
                 self._answers.setdefault(box, collections.deque()).append((mid, result[1:]))
             elif result is not None:
@@ -872,7 +898,8 @@ class Reads:
             with self._cv:
                 job = self.take()
                 while job is None:
-                    self._cv.wait()
+                    # A heavy box's use decays while it waits: look again.
+                    self._cv.wait(5 if self._reserve else None)
                     job = self.take()
             box, mid, msg = job
             result = None

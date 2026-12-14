@@ -275,4 +275,33 @@ mkdir -p "$TMP/tb"; head -c 1234 /dev/zero >"$TMP/tb/f"
 t tree-bytes-counts-the-tree 1 "$([ "$(tree_bytes "$TMP/tb")" -ge 1234 ] && echo 1 || echo 0)"
 t tree-bytes-of-nothing-is-0 0 "$(tree_bytes "$TMP/nothing-here")"
 
+# --- the fork's push URL through the host (#1024 PR 2) --------------------------
+# A builder's checkout pushes to its fork through the host (crew::<fork>);
+# a member of another role keeps pushing from the box, and a checkout whose
+# member stops being a builder, or whose fleet turns the switch off, has the
+# push URL taken back.
+FD="$TMP/forkwire"
+git init -q -b main "$FD"
+git -C "$FD" remote add origin "$TMP/replica.git"
+git -C "$FD" remote add fork https://github.com/bot/app.git
+git -C "$FD" config crew.fork-repository bot/app
+git -C "$FD" config crew.mirror-repo acme/app
+forkpush() { git -C "$FD" config --local --get remote.fork.pushurl || echo unset; }
+(HOST_MIRROR=1 BOT_ROLES="triage" _checkout_mirror_fork "$FD")
+t fork-push-not-a-builder unset "$(forkpush)"
+(HOST_MIRROR=1 BOT_ROLES="triage builder" _checkout_mirror_fork "$FD")
+t fork-push-builder crew::bot/app "$(forkpush)"
+(HOST_MIRROR="" BOT_ROLES=builder _checkout_mirror_fork "$FD")
+t fork-push-switch-off-leaves-it-to-unwire crew::bot/app "$(forkpush)"
+(HOST_MIRROR=1 BOT_ROLES=triage _checkout_mirror_fork "$FD")
+t fork-push-no-longer-a-builder unset "$(forkpush)"
+git -C "$FD" config --local remote.fork.pushurl https://github.com/bot/app.git
+(HOST_MIRROR=1 BOT_ROLES=triage _checkout_mirror_fork "$FD")
+t fork-push-own-url-kept https://github.com/bot/app.git "$(forkpush)"
+git -C "$FD" config --local remote.fork.pushurl crew::bot/app
+(log() { :; }; _checkout_mirror_unwire "$FD")
+t fork-push-unwired unset "$(forkpush)"
+t fork-push-unwired-repo-gone unset "$(git -C "$FD" config --local --get crew.mirror-repo || echo unset)"
+t fork-remote-repo-of-crew-url bot/app "$(_checkout_remote_repo crew::bot/app)"
+
 suite_finish

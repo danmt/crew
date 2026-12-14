@@ -18,14 +18,23 @@
 #
 # The environment carries the member's pool token (CREW_PUSH_TOKEN, GH_TOKEN),
 # the fleet's PUSH_GATE_ALLOW_NAMES and CREW_PUSH_GITHUB (https://github.com;
-# a suite points it at a directory of bare repositories).
+# a suite points it at a directory of bare repositories), and the caps:
+# CREW_PUSH_MAX_OBJECT (one object, expanded; 100 MiB, GitHub's own file
+# limit), CREW_PUSH_MAX_EXPANDED (every object, expanded; 512 MiB),
+# CREW_PUSH_MAX_OBJECTS (1000000) and CREW_PUSH_MEM_MB (2048: the address
+# space every git step and the gate get, `ulimit -v`; the floor also runs
+# this whole script in a memory-capped scope where it can). Running out of
+# memory is `refused size`, whichever step it was.
 #
 # IN ORDER, every step under a deadline, nothing written to the copy:
 #   1. a scratch bare clone of MIRROR (local: its packs hardlinked), taken
 #      under the copy's lock held shared, so a fetch or a repack waits for it;
 #   2. the fork's branches fetched into refs/crew-push/fork/*, as the member;
 #   3. the bundle's header read — v2 or v3, sha1, no filter, exactly one
-#      head `<HEAD> refs/crew-push/<hex>` — then `git bundle verify` (every
+#      head `<HEAD> refs/crew-push/<hex>` — then, before git reads the pack,
+#      every object's size as git would expand it (bundle-scan.py: one object
+#      past CREW_PUSH_MAX_OBJECT, or all of them past CREW_PUSH_MAX_EXPANDED,
+#      is `refused size`), then `git bundle verify` (every
 #      prerequisite present) and a fetch of that one head, every object
 #      fsck'd, into the quarantine ref refs/crew-push/q/<BOX>/<ID>;
 #   4. the force rule: a push that is not a fast-forward of the fork's
@@ -39,7 +48,9 @@
 #
 # Its last line on stdout is the verdict: `pushed <HEAD>` or
 # `refused <gate>: <reason>` (exit 0 either way); a reason never carries a
-# secret, only what the gate names. Anything else is a host failure.
+# secret, only what the gate names, and only printable ASCII (a file name
+# with a carriage return in it never makes a second line). Anything else is
+# a host failure.
 set -uo pipefail
 export LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
@@ -48,8 +59,26 @@ BIN="$(dirname "$LIB")/bin"
 ZERO=0000000000000000000000000000000000000000
 STEP_S="${CREW_PUSH_STEP_S:-300}"
 [[ "$STEP_S" =~ ^[1-9][0-9]{0,4}$ ]] || STEP_S=300
+cap() { if [[ "${!1:-}" =~ ^[1-9][0-9]{0,11}$ ]]; then printf '%s\n' "${!1}"; else printf '%s\n' "$2"; fi; }
+MAX_OBJECT="$(cap CREW_PUSH_MAX_OBJECT 104857600)"
+MAX_EXPANDED="$(cap CREW_PUSH_MAX_EXPANDED 536870912)"
+MAX_OBJECTS="$(cap CREW_PUSH_MAX_OBJECTS 1000000)"
+MEM_MB="$(cap CREW_PUSH_MEM_MB 2048)"
+ERRLOG=""
+# What a step that ran out of memory says: git's malloc and mmap, bash's, Python's.
+OOM_RE='out of memory|cannot allocate memory|malloc failed|xmalloc|memoryerror'
 
-refuse() { printf 'refused %s: %s\n' "$1" "$2"; exit 0; }
+# refuse GATE REASON — the verdict, its reason printable ASCII only; a step
+# that ran out of memory makes any refusal `size`.
+refuse() {
+  local gate="$1" why="$2"
+  if [ "$gate" != size ] && [ -n "$ERRLOG" ] && grep -qiE "$OOM_RE" "$ERRLOG" 2>/dev/null; then
+    gate=size why="the push ran out of the memory the host gives it (${MEM_MB} MiB): it holds objects too big to check"
+  fi
+  why="$(printf '%s' "$why" | tr -c ' -~' '?' | cut -c1-2000)"
+  printf 'refused %s: %s\n' "$gate" "$why"
+  exit 0
+}
 [ "$#" -eq 13 ] || refuse host "push-recv.sh takes 13 arguments"
 MIRROR="$1" WORK="$2" BUNDLE="$3" BOX="$4" ID="$5" UPSTREAM="$6" FORK="$7" DEFAULT="$8"
 BRANCH="$9" HEAD="${10}" BASE="${11}" FORCE="${12}" SIZE="${13}"
@@ -74,6 +103,10 @@ branch_ok "$DEFAULT" || refuse host "the fork's default branch is not a branch n
 [ "$BRANCH" != "$DEFAULT" ] || refuse branch "$DEFAULT is the fork's default branch; push a branch of your own"
 if [ ! -f "$MIRROR/HEAD" ] || [ ! -d "$WORK" ] || [ ! -f "$BUNDLE" ]; then refuse host "the host's copy, scratch or bundle is missing"; fi
 case "$MIRROR$WORK$BUNDLE" in *$'\n'*) refuse host "a host path holds a newline" ;; esac
+# Every step's stderr, for the host's log and the memory check; never the box's.
+ERRLOG="$WORK/recv.err"
+exec 2>>"$ERRLOG"
+export MALLOC_ARENA_MAX=2
 
 # The member's credential reaches git through a helper reading it from the
 # environment: never argv, never a file. No hook runs, every object fetched
@@ -82,12 +115,17 @@ case "$MIRROR$WORK$BUNDLE" in *$'\n'*) refuse host "a host path holds a newline"
 git_env=(credential.helper ''
   credential.helper '!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$CREW_PUSH_TOKEN"; }; f'
   core.hooksPath /dev/null transfer.fsckObjects true fetch.fsckObjects true
-  protocol.ext.allow never gc.auto 0 maintenance.auto false core.logAllRefUpdates false)
+  protocol.ext.allow never gc.auto 0 maintenance.auto false core.logAllRefUpdates false
+  core.bigFileThreshold 8m core.packedGitWindowSize 32m core.packedGitLimit 512m
+  core.deltaBaseCacheLimit 32m pack.threads 2)
 export GIT_CONFIG_COUNT=$(( ${#git_env[@]} / 2 ))
 for ((i = 0; i < ${#git_env[@]}; i += 2)); do
   export "GIT_CONFIG_KEY_$((i / 2))=${git_env[i]}" "GIT_CONFIG_VALUE_$((i / 2))=${git_env[i + 1]}"
 done
-step() { timeout -k 5 "$STEP_S" "$@" </dev/null; }
+# step CMD… — under the step's deadline and the memory cap.
+# A hard limit already lower than the cap is a cap too.
+memcap() { ulimit -v $((MEM_MB * 1024)) 2>/dev/null || [ "$(ulimit -v)" != unlimited ]; }
+step() { ( memcap || exit 125; exec timeout -k 5 "$STEP_S" "$@" ) </dev/null; }
 
 R="$WORK/r.git"
 Q="refs/crew-push/q/$BOX/$ID"
@@ -95,7 +133,7 @@ FORK_URL="$GITHUB/$FORK.git"
 
 # 1. The scratch clone, never the copy.
 ( flock -s -w 300 9 || exit 1
-  step git clone -q --bare --local "$MIRROR" "$R" >/dev/null 2>&1
+  step git clone -q --bare --local "$MIRROR" "$R" >/dev/null
 ) 9>"$MIRROR.lock" || refuse host "the host could not take a scratch clone of its copy of $UPSTREAM"
 git -C "$R" config --remove-section remote.origin 2>/dev/null
 if ! git -C "$R" config crew.fork-upstream "$UPSTREAM" \
@@ -104,7 +142,7 @@ if ! git -C "$R" config crew.fork-upstream "$UPSTREAM" \
 fi
 
 # 2. What the fork holds, read as the member.
-step git -C "$R" fetch -q --no-tags --no-write-fetch-head --prune "$FORK_URL" '+refs/heads/*:refs/crew-push/fork/*' >/dev/null 2>&1 \
+step git -C "$R" fetch -q --no-tags --no-write-fetch-head --prune "$FORK_URL" '+refs/heads/*:refs/crew-push/fork/*' >/dev/null \
   || refuse fork "the host could not read $FORK as its owner"
 
 # 3. The bundle: its header, every prerequisite, every object.
@@ -128,9 +166,17 @@ else
   done < <(tail -n +2 <<<"$hdr")
   [ "$heads" -eq 1 ] || refuse bundle "the bundle holds $heads heads, not one"
   [ "$prereq" -le 20000 ] || refuse bundle "the bundle names $prereq prerequisites"
-  step git -C "$R" bundle verify -q "$BUNDLE" >/dev/null 2>&1 \
+  # Before git reads a byte of the pack: how big each object is, expanded.
+  why="$(step python3 -I "$LIB/host/bundle-scan.py" "$BUNDLE" "$MAX_OBJECT" "$MAX_EXPANDED" "$MAX_OBJECTS")"
+  case $? in
+    0) ;;
+    1) refuse size "$why" ;;
+    2) refuse bundle "$why" ;;
+    *) refuse size "the host could not read the bundle's objects within its time and memory" ;;
+  esac
+  step git -C "$R" bundle verify -q "$BUNDLE" >/dev/null \
     || refuse bundle "the bundle needs commits neither the host's copy nor $FORK holds (push again; crew-push resends against the copy alone)"
-  step git -C "$R" fetch -q --no-tags --no-write-fetch-head "$BUNDLE" "+$hdref:$Q" >/dev/null 2>&1 \
+  step git -C "$R" fetch -q --no-tags --no-write-fetch-head "$BUNDLE" "+$hdref:$Q" >/dev/null \
     || refuse bundle "the bundle's objects did not verify"
 fi
 [ "$(git -C "$R" rev-parse -q --verify "$Q^{commit}" 2>/dev/null)" = "$HEAD" ] \
@@ -151,6 +197,7 @@ fi
 
 # 5. The secrets gate, on what the fork and the upstream do not hold.
 hits="$(
+  memcap || exit 2
   export DUTY_DIR="$WORK/duty"
   mkdir -p "$DUTY_DIR"
   # shellcheck source=shared/lib/common.sh
@@ -184,6 +231,6 @@ err="$(READY_PUSH_REPO="$UPSTREAM" bash "$BIN/ready-push-check.sh" fork "https:/
 # 7. The push, leased on what step 2 read.
 # shellcheck disable=SC2031 # the gate's subshell above sets nothing of ours
 out="$(step git -C "$R" push --porcelain --no-verify "--force-with-lease=refs/heads/$BRANCH:$old" \
-  "$FORK_URL" "$Q:refs/heads/$BRANCH" 2>&1)" \
+  "$FORK_URL" "$Q:refs/heads/$BRANCH")" \
   || refuse push "GitHub refused the push to $FORK's $BRANCH: $(grep -m1 '^!' <<<"$out" | cut -c1-300)"
 printf 'pushed %s\n' "$HEAD"
