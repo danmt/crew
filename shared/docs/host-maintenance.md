@@ -1194,8 +1194,9 @@ graceful stop pauses it, and the host tick wakes it for nothing else; the tick
 finishes the order. A sleeping box is started for it through the tick's own
 admission. Every order first checks that the issue is open, `claimed` and
 the member's; one that is not is withdrawn, said. An order that fails
-`TASK_ORDER_MAX_FAILS` (3) times in a row is in Needs you (a step that goes as
-it should starts the count again), and the member works on
+`TASK_ORDER_MAX_FAILS` (3) times is in Needs you (the count goes with the
+order: a hard stop that worked, or a wait, does not undo a failure after
+it), and the member works on
 meanwhile: every failed attempt counts — its board half, a hard stop that did
 not end the run, a probe that could not tell — and then its crontab stays
 live, it is never hard-stopped for the order,
@@ -1205,7 +1206,9 @@ finishes the order first, and its session starts only once no order holds it.
 On a fleet whose repository is not settled (#1014, `fleet_repo_gate`) none of
 these verbs starts a box: `park` and `cancel` of a sleeping member refuse,
 changing nothing, and `unpark` is recorded on the host and taken up by the
-tick, which the gate holds, once the fleet is settled. A parked claim
+tick, which the gate holds, once the fleet is settled: an unpark whose board
+half is owed is a reason to start its member (`unpark#<ref>`), as an order
+is, and admission lands the board half before the session. A parked claim
 that is closed or handed on leaves the parked list at the tick's hourly check.
 `crew status` and the floor's member view say the hold, the parked claims and
 an order under way; an unhire or `crew box rm` forgets them. A parked PR is out of the build slot, rounds, red checks,

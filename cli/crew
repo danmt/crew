@@ -6927,6 +6927,11 @@ tick_run() { # DRY_RUN
       reasons=""
     elif task_order_holds "$name" && [ "$state" != running ]; then
       reasons="${reasons:+$reasons$'\n'}order#$ORDER_REF -"
+    elif [ "$state" != running ] && ref="$(task_unboard_due "$name")" && [ -n "$ref" ]; then
+      # An unpark whose board half is owed (#1013 r5) — one recorded while
+      # the fleet's gate held its start among them — starts it, as an order
+      # does; admission lands the board half before the session.
+      reasons="${reasons:+$reasons$'\n'}unpark#$ref -"
     fi
     # A running box's ledgers, live: the store's copy is as old as its last
     # drain or floor poll, so a triage box on a busy board would keep an
@@ -7206,6 +7211,12 @@ tick_admit() {
   # reasons are not marked woken: the tick reads them again once it is done.
   rest="$(printf '%s\n' "${why//,/$'\n'}" | awk 'NF && !/^order#/' | paste -sd, -)"
   ! task_order_get "$name" || task_order_progress "$name" 0 || true
+  # An unpark's board half still owed (#1013 r5): landed before the session
+  # that takes the claim up, as `crew unpark` does on a running box.
+  local uref
+  while read -r uref _; do
+    [ -n "$uref" ] && { task_unboard_run "$name" "$uref" || true; }
+  done < <(task_list_refs "$name" unboard)
   if [ -n "$rest" ]; then
     if task_order_holds "$name"; then
       echo "  $name: the $ORDER_VERB of $ORDER_REF is not finished — no session beside it; the tick finishes it first"
@@ -8286,9 +8297,6 @@ task_order_progress() {
     if [ "$ORDER_DEADLINE" -eq 0 ] || [ "$now" -lt "$ORDER_DEADLINE" ]; then
       [ "$ORDER_DEADLINE" -eq 0 ] || by=", by $(date -u -d "@$ORDER_DEADLINE" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || echo "$ORDER_DEADLINE") at the latest — then the run is ended and its work saved"
       echo "  $name: $(task_verb_ing "$ORDER_VERB") $ORDER_REF — the run it is in ends first ($pstate)$by"
-      # Its box answered and the order waits as it should: a step done, so
-      # only failures in a row count toward Needs you.
-      [ "$dry" -eq 1 ] || task_order_fails_reset "$name"
       return 2
     fi
     if [ "$dry" -eq 1 ]; then
@@ -8301,7 +8309,6 @@ task_order_progress() {
       task_order_attempt_failed "$name" "the hard stop FAILED: $(printf '%s' "$out" | tr -d '\r' | tail -1)"
       return 1
     fi
-    task_order_fails_reset "$name"
   fi
   if [ "$dry" -eq 1 ]; then
     echo "  $name: would finish the $ORDER_VERB of $ORDER_REF"

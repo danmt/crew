@@ -166,9 +166,6 @@ task_order_failed() {
   printf '%s\n' "$n" >"$(task_dir)/$1.fails" 2>/dev/null || true
   printf '%s\n' "$n"
 }
-# task_order_fails_reset BOX — a step of the order went as it should (#1013
-# r4): only failures in a row reach the cap.
-task_order_fails_reset() { rm -f "$(task_dir)/$1.fails"; }
 # task_order_max_fails — the failures after which an order is the operator's.
 task_order_max_fails() {
   local m="${TASK_ORDER_MAX_FAILS:-3}"
@@ -242,6 +239,14 @@ task_unboard_failed() {
     rm -f "$tmp"
   fi
   printf '%s\n' "$n"
+}
+
+# task_unboard_due BOX — the first unpark whose board half is still owed and
+# has not failed TASK_ORDER_MAX_FAILS times (#1013 r5): a stopped member is
+# started for it (`unpark#<ref>`), as for an order — an unpark recorded while
+# the fleet's gate held every start is taken up once it lifts.
+task_unboard_due() {
+  _task_list "$1" unboard | awk -v m="$(task_order_max_fails)" 'NF && ($4 + 0) < m { print $1; exit }'
 }
 
 # task_forget BOX — every task record of BOX, and its hold: an unhire hands
