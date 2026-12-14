@@ -465,6 +465,10 @@ out="$(inbox bash "$SHARED/bin/crew-push.sh" -C "$BOX" main 2>/dev/null)"; rc=$?
 t e2e-default-branch-refused "1 refused host" "$rc $(cut -d: -f1 <<<"$out")"
 t e2e-emit-bad-nonce 2 "$(DUTY_DIR="$DUTY" bash "$SHARED/bin/crew-push.sh" --emit ../x 2>/dev/null; echo $?)"
 t e2e-emit-none 3 "$(DUTY_DIR="$DUTY" bash "$SHARED/bin/crew-push.sh" --emit "$NONCE" 2>/dev/null; echo $?)"
+# The box waits longer than the host's whole deadline (review round 1, M4).
+wait_default="$(grep -m1 "^WAIT_S=" "$SHARED/bin/crew-push.sh" | tr -cd "0-9")"
+host_deadline="$(python3 -c 'from floor import hostpush; print(hostpush.HOST_DEADLINE_S)')"
+t box-waits-past-the-host-deadline yes "$([ "${wait_default:-0}" -gt "${host_deadline:-99999}" ] && echo yes || echo "no: $wait_default <= $host_deadline")"
 # A tag is never pushed through the host, nor as a branch named after it.
 git -C "$BOX" tag v1
 out="$(inbox git -C "$BOX" push fork v1 2>&1)"; rc=$?
