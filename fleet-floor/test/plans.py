@@ -18,8 +18,16 @@ its request; Needs you's cards; the host's items and staging (plan and
 digest due, escalations, caps); a restart re-queuing what had no outcome.
 """
 
+import base64
+import hashlib
 import importlib.util
 import json
+import subprocess
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import ThreadingHTTPServer
 import os
 import shutil
 import sys
@@ -95,7 +103,7 @@ seq = [0]
 
 def mid():
     seq[0] += 1
-    return "20261214T0900%02d.000001.1.ab" % seq[0]
+    return "20261214T09%02d%02d.000001.1.ab" % (seq[0] // 60, seq[0] % 60)
 
 
 def msg(mtype, **kw):
@@ -135,12 +143,13 @@ class GH:
         self.fail = dict(fail or {})
         self.lost = set(lost)
         self.lists = {}
+        self.ids = 1000
 
     def __call__(self, method, path, token, body=None):
         self.calls.append((method, path, body))
         for (m, frag), st in list(self.fail.items()):
             if m == method and frag in path:
-                return st, None
+                return st if isinstance(st, tuple) else (st, None)
         p = path.split("?")[0]
         parts = p.split("/")
         repo = "/".join(parts[2:4])
@@ -159,14 +168,17 @@ class GH:
         if method == "GET" and p.endswith("/comments"):
             return 200, list(self.comments.get(ref, []))
         if method == "POST" and p.endswith("/comments"):
-            self.comments.setdefault(ref, []).append({"body": body["body"], "user": {"login": APP, "type": "Bot"}})
+            self.ids += 1
+            self.comments.setdefault(ref, []).append({"id": self.ids, "body": body["body"],
+                                                      "user": {"login": APP, "type": "Bot"}})
             return 201, {}
         if method == "POST" and p.endswith("/labels"):
             have = [x["name"] for x in self.issues[ref]["labels"]]
             self.issues[ref]["labels"] += [{"name": x} for x in body["labels"] if x not in have]
             return 200, []
         if method == "DELETE" and "/labels/" in p:
-            self.issues[ref]["labels"] = [x for x in self.issues[ref]["labels"] if x["name"] != parts[-1]]
+            gone = urllib.parse.unquote(parts[-1])
+            self.issues[ref]["labels"] = [x for x in self.issues[ref]["labels"] if x["name"] != gone]
             return 200, []
         return 404, None
 
@@ -203,6 +215,15 @@ def _apply_err(gh):
         return "applied"
     except plans.Refused as e:
         return str(e)
+
+
+def _apply_row(row, gh, repos, what="msg"):
+    """apply_change of ROW: "applied", or the refusal (its text, or its kind)."""
+    try:
+        plans.apply_change(row, gh=gh, token_of=token, repos=repos)
+        return "applied"
+    except plans.Refused as e:
+        return e.kind if what == "kind" else str(e)
 
 
 def run(mtype, m, gh=None, **kw):
@@ -359,7 +380,9 @@ try:
     t("a-comment-under-direct-is-applied-at-once", ("accepted", True, "P-2"), (r["outcome"], r.get("applied"), r.get("proposal")))
     posted = gh.comments.get("acme/a#6", [])
     t("...one comment, as the App", 1, len(posted))
-    t("...ending with the planner's marker", True, posted[0]["body"].endswith("<!-- crew-planner P-2 -->"))
+    IDENT = q("SELECT value FROM meta WHERE key='planner_ident'")[0][0]
+    t("...ending with the planner's marker, the store's identity in it", True,
+      posted[0]["body"].endswith("<!-- crew-planner %s P-2 -->" % IDENT) and len(IDENT) == 12)
     t("...the planner's words fenced past their backticks", True, "````text\nsee `auth` first ```\n````" in posted[0]["body"])
     t("...says it was applied directly", True, "applied directly: its class is direct" in posted[0]["body"])
     t("...its row applied, by autonomy", [("applied", "autonomy:comment")], q("SELECT state, acted_by FROM proposals WHERE id=2"))
@@ -458,7 +481,7 @@ try:
         queue._cli_json, queue._chair_home = real
     t("needs-you-lists-the-planner-card", True, any(i["ref"] == pid and i["source"] == "planner" for i in snap["items"]))
     t("needs-you-reject-dismisses-it", (200, "dismissed"), (st, js.get("state")))
-    t("needs-you-approve-of-a-number-is-refused", 400, queue.approve("planner", "12", "dan")[0])
+    t("needs-you-approve-of-a-proposal-not-held", 404, queue.approve("planner", "P-99", "dan")[0])
 
     # --- recover: what had no outcome is queued again -----------------------------------------
     c = store.connect(STORE)
@@ -497,11 +520,12 @@ try:
     plans.request("one", "dan", path=S2)
     keys = lambda its: [i["key"] for i in its]                          # noqa: E731
     its = plans.items(S2, REPOS, hour=6, now=mon_7, gh=hg, token_of=token)
-    t("items-monday-after-the-hour", ["digest:2026-W51", "plan:2026-12-14", "request:1", "esc:acme/a#3 2026-12-14T08:00:00Z"], keys(its))
+    EK = "esc:acme/a#3 %s.0" % hashlib.sha256(("needs b\n" + "x" * 5000).encode()).hexdigest()[:12]
+    t("items-monday-after-the-hour", ["digest:2026-W51", "plan:2026-12-14", "request:1", EK], keys(its))
     t("...an escalation's body is cut", 4000, len(its[-1]["body"]))
-    t("items-before-the-hour-owe-no-plan", ["request:1", "esc:acme/a#3 2026-12-14T08:00:00Z"],
+    t("items-before-the-hour-owe-no-plan", ["request:1", EK],
       keys(plans.items(S2, REPOS, hour=6, now=mon_5, gh=hg, token_of=token)))
-    t("items-a-digest-still-owed-on-tuesday", ["digest:2026-W51", "request:1", "esc:acme/a#3 2026-12-14T08:00:00Z"],
+    t("items-a-digest-still-owed-on-tuesday", ["digest:2026-W51", "request:1", EK],
       keys(plans.items(S2, REPOS, hour=6, now=tue_5, gh=hg, token_of=token)))
     c = store.connect(S2)
     c.execute("INSERT INTO plans(id, version, kind, period, created_at) VALUES('daily:2026-12-14', 1, 'daily', '2026-12-14', 'x')")
@@ -525,6 +549,381 @@ try:
     finally:
         plans.STAGE_MAX_BYTES = real_max
     t("stage-past-its-cap-is-cut-and-marked", (True, 40), (js["truncated"], len(js["repos"][0]["issues"])))
+
+    # === review round 1 (#1060) =============================================================
+    WAKE2 = "20261214T091000Z-43"
+    ESC_KEY = "esc:acme/a#3 k1"
+    STAGING2 = dict(STAGING, wake=WAKE2, mode="events",
+                    items=[{"key": ESC_KEY, "kind": "escalation", "ref": "acme/a#3"},
+                           {"key": "esc:acme/b#12 k2", "kind": "escalation", "ref": "acme/b#12"}],
+                    repos=[{"repo": "acme/a", "fleet": "alpha", "issues": [{"n": n} for n in (3, 8, 9, 10, 11)]},
+                           {"repo": "acme/b", "fleet": "beta", "issues": [{"n": 12}, {"n": 13}]}])
+    with open(os.path.join(SD, "staged.d", WAKE2 + ".json"), "w") as f:
+        json.dump(STAGING2, f)
+    S2T = plans.facts(STAGING2)
+
+    def run2(mtype, m, gh=None, **kw):
+        return plans.handle(KEY, mtype, kw.pop("msg_id", None) or mid(), dict(m, wake=WAKE2), repos=REPOS,
+                            gh=gh or GH(), token_of=kw.pop("token_of", token), mark=mark, prefix="priority:", **kw)
+
+    def pstate(ref):
+        return q("SELECT state FROM proposals WHERE id=?", int(ref[2:]))[0][0]
+
+    g2 = GH({"acme/a#%d" % n: issue(n) for n in (3, 8, 9, 10, 11)})
+    g2.issues.update({"acme/b#12": issue(12), "acme/b#13": issue(13)})
+    for k in ("priority", "comment", "block"):
+        plans.set_autonomy(k, "propose", "dan")
+
+    # H3: an approved route's own App comment never hands the escalation back.
+    marked.clear()
+    route = dict(escalation="acme/a#3", owner="acme/b", summary="b owns the API", why="the endpoint is b's")
+    c0 = len(g2.comments.get("acme/a#3", []))
+    g2.lists["/repos/acme/a/issues"] = [{"number": 3, "title": "needs b", "body": "the API", "comments": 0,
+                                         "updated_at": "2026-12-14T09:00:00Z", "labels": [{"name": "cross-repo"}]}]
+    g2.lists["/repos/acme/b/issues"] = []
+    k_before = [i["key"] for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token) if i["kind"] == "escalation"]
+    r = run2("planner-route", route, gh=g2)
+    t("loop: a re-route of an escalation already routed and applied is a duplicate", ("duplicate", "applied"),
+      (r["outcome"], pstate(r["proposal"])))
+    t("loop: ...its escalation still marked handed", [("planner", ESC_KEY)], marked)
+    t("loop: ...no new card", False, any(c["class"] == "escalation" for c in plans.needs_items(STORE)))
+    t("loop: ...nothing posted again", c0, len(g2.comments.get("acme/a#3", [])))
+    # GitHub: the App's routing comment bumped updated_at; the key does not move with it.
+    g2.comments["acme/a#3"] = [{"id": 1, "body": "x", "user": {"login": APP, "type": "Bot"}}]
+    g2.lists["/repos/acme/a/issues"][0].update(comments=1, updated_at="2026-12-14T09:05:00Z")
+    k_after = [i["key"] for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token) if i["kind"] == "escalation"]
+    t("loop: the App's own comment leaves the escalation's key as it was", k_before, k_after)
+    g2.comments["acme/a#3"].append({"id": 7, "body": "it is a's after all", "user": {"login": "dev", "type": "User"}})
+    g2.lists["/repos/acme/a/issues"][0].update(comments=2)
+    k_human = [i["key"] for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token) if i["kind"] == "escalation"]
+    t("loop: ...a person's comment moves it (staged again)", (True, True),
+      (k_human != k_before, k_human[0].endswith(".7")))
+    g2.lists["/repos/acme/a/issues"] = [{"number": 3, "title": "needs b", "body": "the API changed", "comments": 0}]
+    t("loop: ...and so does an edit of its body", True,
+      [i["key"] for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token) if i["kind"] == "escalation"]
+      not in (k_before, k_human))
+    g2.fail = {("GET", "/repos/acme/a/issues/3/comments"): 502}
+    g2.lists["/repos/acme/a/issues"][0]["comments"] = 1
+    t("loop: an escalation whose comments are unread is left out this pass", [],
+      [i for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token) if i["kind"] == "escalation"])
+    g2.fail = {}
+    # A decision naming a staged escalation answers it ("left as is").
+    marked.clear()
+    leave = dict(question="route acme/b#12?", options=["route it", "leave it"], choice="leave it", why="it moves",
+                 escalation="acme/b#12")
+    r = run2("planner-decision", leave)
+    t("loop: a decision naming an escalation answers it", ("stored", [("planner", "esc:acme/b#12 k2")]),
+      (r["outcome"], marked))
+    t("loop: ...its escalation among the decision's refs", '["acme/b#12"]',
+      q("SELECT refs_json FROM decisions WHERE question='route acme/b#12?'")[0][0])
+    r = run2("planner-decision", dict(leave, escalation="acme/a#8"))
+    t("loop: a decision naming no staged escalation is refused", ("refused", True),
+      (r["outcome"], "escalation" in r["reason"]))
+
+    # M2: the same change while one is approved, applied or failed is a duplicate.
+    plans.set_autonomy("comment", "direct", "dan")
+    com8 = dict(PRIO, **{"class": "comment"}, change={"issue": "acme/a#8", "body": "rebase on auth"}, summary="tell a8")
+    outs = [run2("planner-act", com8, gh=g2)["outcome"] for _ in range(3)]
+    t("dup: under direct the same comment three times is applied once", (["accepted", "duplicate", "duplicate"], 1),
+      (outs, len(g2.comments["acme/a#8"])))
+    plans.set_autonomy("comment", "propose", "dan")
+    t("dup: ...and under propose it is no fresh card once applied", "duplicate", run2("planner-act", com8, gh=g2)["outcome"])
+    c = store.connect(STORE)
+    c.execute("UPDATE proposals SET acted_at=? WHERE change_json LIKE '%acme/a#8%'", (store.now_iso(time.time() - 8 * 86400),))
+    c.close()
+    t("dup: ...applied past DUP_APPLIED_S, it is proposed again", "proposed", run2("planner-act", com8, gh=g2)["outcome"])
+    prio9 = dict(PRIO, change={"issue": "acme/a#9", "priority": "p1"}, summary="a9 up")
+    p9 = run2("planner-act", prio9, gh=g2)["proposal"]
+    g2.fail = {("GET", "/repos/acme/a/issues/9"): 500}
+    plans.approve(p9, "dan", gh=g2, token_of=token, repos=REPOS)
+    g2.fail = {}
+    r = run2("planner-act", prio9, gh=g2)
+    t("dup: the same change while one failed is a duplicate of it", ("failed", "duplicate", p9),
+      (pstate(p9), r["outcome"], r.get("proposal")))
+    c = store.connect(STORE)
+    c.execute("UPDATE proposals SET state='approved', acted_at=? WHERE id=?", (store.now_iso(), int(p9[2:])))
+    c.close()
+    t("dup: ...and while it is approved", "duplicate", run2("planner-act", prio9, gh=g2)["outcome"])
+
+    # M1: an approved proposal whose apply never finished.
+    t("stuck: a fresh approved row is no card", False, any(x["ref"] == p9 for x in plans.needs_items(STORE)))
+    t("stuck: ...approve refuses it, its apply may be running", (400, "%s is already approved" % p9),
+      (lambda r_: (r_[0], r_[1].get("error")))(plans.approve(p9, "dan", gh=g2, token_of=token, repos=REPOS)))
+    applied = []
+
+    class Asks2:
+        def __init__(self):
+            self.jobs = []
+
+        def submit(self, key, job, what):
+            self.jobs.append((key, job))
+            return True
+    a2 = Asks2()
+    n_q = plans.recover(asks=a2, applier=lambda pid, path=None: plans.apply_proposal(
+        pid, path=path, gh=g2, token_of=token, repos=REPOS, prefix="priority:"))
+    t("stuck: the floor's start applies it again", [("planner-apply", "engine", p9, 0)],
+      [k for k, _j in a2.jobs if k[0] == "planner-apply"])
+    t("stuck: ...counted", True, n_q >= 1)
+    for k, j in a2.jobs:
+        if k[0] == "planner-apply":
+            j()
+    t("stuck: ...and it is applied", ("applied", ["priority:p1"]),
+      (pstate(p9), [x["name"] for x in g2.issues["acme/a#9"]["labels"]]))
+    # Under direct, a comment the floor posted just before it stopped: found by its marker, never posted twice.
+    plans.set_autonomy("comment", "direct", "dan")
+    c10 = dict(com8, change={"issue": "acme/a#10", "body": "auth first"}, summary="tell a10")
+    g2.lost = {("POST", "/repos/acme/a/issues/10/comments")}
+    real_finish = plans._finish
+    plans._finish = lambda *a_, **k_: None                     # the floor stops before it records the outcome
+    try:
+        r = run2("planner-act", c10, gh=g2)
+    finally:
+        plans._finish = real_finish
+    p10 = r["proposal"]
+    t("stuck: a direct act cut off before its outcome stays approved", ("approved", 1),
+      (pstate(p10), len(g2.comments["acme/a#10"])))
+    a2 = Asks2()
+    plans.recover(asks=a2, applier=lambda pid, path=None: plans.apply_proposal(
+        pid, path=path, gh=g2, token_of=token, repos=REPOS, prefix="priority:"))
+    for k, j in a2.jobs:
+        if k[0] == "planner-apply":
+            j()
+    t("stuck: ...applied again at the floor's start, its comment found, not posted twice", ("applied", 1, True),
+      (pstate(p10), len(g2.comments["acme/a#10"]), (g2.comments["acme/a#10"][0]["body"]).endswith("P-%s -->" % p10[2:])))
+    plans.set_autonomy("comment", "propose", "dan")
+    # A CLI that stopped mid-apply: STUCK_S on, a card again, and approve retries.
+    p11 = run2("planner-act", dict(PRIO, change={"issue": "acme/a#11", "priority": "p2"}, summary="a11"), gh=g2)["proposal"]
+    c = store.connect(STORE)
+    c.execute("UPDATE proposals SET state='approved', acted_at=? WHERE id=?",
+              (store.now_iso(time.time() - plans.STUCK_S - 5), int(p11[2:])))
+    c.close()
+    card = [x for x in plans.needs_items(STORE) if x["ref"] == p11]
+    t("stuck: past STUCK_S it is a card again", (1, True), (len(card), card[0]["title"].startswith("stuck") if card else None))
+    st, js = plans.approve(p11, "dan", gh=g2, token_of=token, repos=REPOS, prefix="priority:")
+    t("stuck: ...approve retries it", (200, "applied"), (st, js.get("state")))
+    # An apply that finishes after its row was dismissed leaves it dismissed.
+    p13 = run2("planner-act", dict(PRIO, change={"issue": "acme/b#13", "priority": "p3"}, summary="b13"), gh=g2)["proposal"]
+    c = store.connect(STORE)
+    c.execute("UPDATE proposals SET state='approved', acted_at=? WHERE id=?",
+              (store.now_iso(time.time() - plans.STUCK_S - 5), int(p13[2:])))
+    c.close()
+    t("stuck: a stuck row may be rejected", 200, plans.dismiss(p13, "dan", "never mind")[0])
+    plans._finish(STORE, int(p13[2:]), True, "late", 9)
+    t("stuck: ...a late apply's outcome leaves it dismissed", "dismissed", pstate(p13))
+    t("apply: a row that is not approved is never applied", ((False, "%s is not approved" % p13), 0),
+      (plans.apply_proposal(int(p13[2:]), gh=g2, token_of=token, repos=REPOS, prefix="priority:"),
+       len([x for x in g2.writes() if "/13/" in x[1]])))
+
+    # L1-L3: the App's own comment, by its login or its id; never a person's; never another store's.
+    def row_(cls, change, pid=900, **kw):
+        r_ = {"id": pid, "class": cls, "change_json": json.dumps(change), "acted_by": "dan", "why": "w",
+              "summary": "s", "proposed_at": store.now_iso()}
+        r_.update(kw)
+        return r_
+    g3 = GH({"acme/a#8": issue(8)})
+    mk = plans.marker(900, IDENT)
+    g3.comments["acme/a#8"] = [{"id": 1, "body": "pwned\n\n" + mk, "user": {"login": "mallory", "type": "User"}}]
+    plans.apply_change(row_("comment", {"issue": "acme/a#8", "body": "hi"}), gh=g3, token_of=token, repos=REPOS, ident=IDENT)
+    t("app: a person's comment ending with the marker is not the App's", 2, len(g3.comments["acme/a#8"]))
+    g3.comments["acme/a#8"] = [{"id": 1, "body": "x\n\n" + mk, "user": {"login": "other-app[bot]", "type": "Bot"},
+                                "performed_via_github_app": {"id": 4242}}]
+    plans.apply_change(row_("comment", {"issue": "acme/a#8", "body": "hi"}), gh=g3, repos=REPOS, ident=IDENT,
+                       token_of=lambda r_: {"token": "x", "actor": "", "app_id": "4242"})
+    t("app: no bot login, the App's id still finds its comment", 1, len(g3.comments["acme/a#8"]))
+    try:
+        plans.apply_change(row_("comment", {"issue": "acme/a#8", "body": "hi"}), gh=g3, repos=REPOS, ident=IDENT,
+                           token_of=lambda r_: {"token": "x", "actor": ""})
+        why = "posted"
+    except plans.Refused as e:
+        why = str(e)
+    t("app: no login and no id: nothing posted", (True, 1), ("nothing posted" in why, len(g3.comments["acme/a#8"])))
+    g3.comments["acme/a#8"] = [{"id": 1, "body": "x\n\n" + plans.marker(900, "0123456789ab"),
+                                "user": {"login": APP, "type": "Bot"}}]
+    plans.apply_change(row_("comment", {"issue": "acme/a#8", "body": "hi"}), gh=g3, token_of=token, repos=REPOS, ident=IDENT)
+    t("app: another store's P-900 is not this one's", 2, len(g3.comments["acme/a#8"]))
+    g3.comments["acme/a#8"] = [{"id": i, "body": "c", "user": {"login": "u", "type": "User"}} for i in range(100)]
+    n_calls = len(g3.calls)
+    try:
+        plans.apply_change(row_("comment", {"issue": "acme/a#8", "body": "hi"}, pid=901), gh=g3, token_of=token,
+                           repos=REPOS, ident=IDENT)
+        why = "posted"
+    except plans.Refused as e:
+        why = str(e)
+    t("app: past its pages of comments it cannot tell, and posts nothing", (True, 0),
+      ("cannot tell" in why, len([x for x in g3.calls[n_calls:] if x[0] == "POST"])))
+    reads = [x[1] for x in g3.calls[n_calls:] if "/comments?" in x[1]]
+    t("app: ...it reads the comments since the proposal was made, at most MAX_PAGES", (plans.MAX_PAGES, True),
+      (len(reads), all("&since=" in x for x in reads)))
+    # The checks at apply: the owner and blocked_by must be a project fleet's now.
+    t("apply: a route to an owner no fleet owns now fails", True,
+      "acme/b is no project fleet" in _apply_row(row_(plans.ESCALATION, {"escalation": "acme/a#8", "owner": "acme/b"}),
+                                                  g3, {"acme/a": "alpha"}))
+    t("apply: a block by an issue no fleet owns now fails", True,
+      "acme/b#12 is no project fleet" in _apply_row(row_("block", {"issue": "acme/a#8", "blocked_by": "acme/b#12"}),
+                                                     g3, {"acme/a": "alpha"}))
+
+    # L4: a label is sent encoded, in the list and in a DELETE.
+    g4 = GH({"acme/a#8": issue(8, labels=("prio: p2",))})
+    g4.lists["/repos/acme/a/issues"] = []
+    g4.lists["/repos/acme/b/issues"] = []
+    plans.items(STORE, REPOS, cross="cross repo&x", hour=25, gh=g4, token_of=token)
+    t("url: the cross-repo label is encoded", True, any("labels=cross%20repo%26x&" in x[1] for x in g4.calls))
+    plans.apply_change(row_("priority", {"issue": "acme/a#8", "priority": "p0"}), gh=g4, token_of=token, repos=REPOS,
+                       prefix="prio: ")
+    t("url: ...and a label taken off", True, any(x[0] == "DELETE" and x[1].endswith("/labels/prio%3A%20p2") for x in g4.calls))
+    g4.lists["/repos/acme/a/issues"] = [{"number": n, "title": "t", "comments": 0} for n in range(1, 101)]
+    g4.calls.clear()
+    plans.items(STORE, REPOS, hour=25, gh=g4, token_of=token)
+    t("url: escalations are read past the first page, at most ESC_LIST_PAGES", plans.ESC_LIST_PAGES,
+      len([x for x in g4.calls if x[1].startswith("/repos/acme/a/issues?labels=")]))
+
+    # GitHub's rate limit is a retry; a plain 403 is not.
+    g5 = GH({"acme/a#8": issue(8)}, fail={("GET", "/repos/acme/a/issues/8"): (403, {"message": "API rate limit exceeded"})})
+    t("retry: a rate limit is GitHub not answering", True,
+      "retry" in _apply_row(row_("comment", {"issue": "acme/a#8", "body": "x"}), g5, REPOS, "kind"))
+    g5.fail = {("GET", "/repos/acme/a/issues/8"): (403, {"message": "Resource not accessible"})}
+    t("retry: ...a 403 that is not one is refused", "refused",
+      _apply_row(row_("comment", {"issue": "acme/a#8", "body": "x"}), g5, REPOS, "kind"))
+
+    # The engine's own checks the server also makes.
+    t("engine: a route of an escalation in a repo no fleet owns now", True,
+      "no project fleet" in refusal("planner-route", msg("planner-route", **route), S2T, {"acme/b": "beta"}))
+    t("engine: a decision's refs must be staged", True,
+      "not an issue the host staged" in refusal("planner-decision", msg("planner-decision", **dict(dec, refs=["acme/a#99"]))))
+    t("engine: a block by an issue not staged", True,
+      "blocked_by acme/a#99 is not an issue" in refusal(
+          "planner-act", msg("planner-act", **dict(PRIO, **{"class": "block"}, change={"issue": "acme/a#5", "blocked_by": "acme/a#99"}))))
+    r = plans.handle(KEY, "planner-decision", "20991214T090000.000001.1.ab", msg("planner-decision", **dec), repos=REPOS,
+                     mark=mark)
+    t("engine: a message id dated in the future is refused", ("refused", True), (r["outcome"], "future" in r["reason"]))
+    t("engine: a message answered once is never answered again, whatever it says now", None,
+      plans.handle(KEY, "planner-plan", again, {"wake": "20261214T000000Z-1"}, repos=REPOS, mark=mark))
+
+    # L5: a weekly plan's spend is read before the store's write lock is taken.
+    seen_lock = []
+
+    def spend_probe():
+        c_ = store.connect(STORE)
+        try:
+            c_.execute("PRAGMA busy_timeout=0")
+            c_.execute("BEGIN IMMEDIATE")
+            c_.execute("ROLLBACK")
+            seen_lock.append("free")
+        except Exception as e_:                             # noqa: BLE001
+            seen_lock.append(str(e_))
+        finally:
+            c_.close()
+        return {"7d": 1}
+    real_spend, plans._spend = plans._spend, spend_probe
+    try:
+        run("planner-plan", msg("planner-plan", **dict(PLAN_MSG, kind="weekly", period="2026-W51", summary="w2")))
+    finally:
+        plans._spend = real_spend
+    t("spend: read with the store's write lock free", ["free"], seen_lock)
+
+    # L6: a plan for a period the host has moved past is not stored over the one it owes.
+    W3 = "20261215T070000Z-44"
+    with open(os.path.join(SD, "staged.d", W3 + ".json"), "w") as f:
+        json.dump(dict(STAGING, wake=W3, items=[{"key": "plan:2026-12-15", "kind": "plan", "period": "2026-12-15"}]), f)
+    r = run("planner-plan", msg("planner-plan", **dict(PLAN_MSG, summary="late")))
+    t("stale: a plan for a day a later staging moved past is refused", ("refused", True, 0),
+      (r["outcome"], "2026-12-15" in r["reason"], len(q("SELECT 1 FROM plans WHERE summary='late'"))))
+    os.unlink(os.path.join(SD, "staged.d", W3 + ".json"))
+
+    # H2: the switch unset, the planner box's proposals are in Needs you, and approve and reject reach them.
+    real_q = (queue._cli_json, queue._chair_home, queue.host_planner.snapshot, queue.host_planner.approve,
+              queue.engine.token_for, queue.engine._request)
+    hp_calls = []
+    queue._cli_json = lambda args: None
+    queue._chair_home = lambda chair: "acme/log" if chair == "planner" else None
+    queue.host_planner.snapshot = lambda fresh=False: {"present": True, "home": "acme/log", "proposals": [
+        {"number": 12, "title": "p0 for acme/a#5", "url": "u", "updated": "t", "labels": ["proposal"]}]}
+    queue.host_planner.approve = lambda ref, actor, repo=None: (hp_calls.append(("approve", ref, repo)), (200, {"ok": True}))[1]
+    queue.engine.token_for = lambda owner: "t"
+    queue.engine._request = lambda m_, p_, bearer=None, body=None, timeout=None: (hp_calls.append((m_, p_)), (200, {}))[1]
+    conf = os.path.join(PLAN, "fleet.conf")
+    with open(conf) as f:
+        conf_text = f.read()
+    try:
+        on = [i["ref"] for i in queue.snapshot()["items"] if i["source"] == "planner"]
+        with open(conf, "w") as f:
+            f.write(conf_text.replace("PLANNER_SERVICE_BOX=hostbox\n", ""))
+        off = [i["ref"] for i in queue.snapshot()["items"] if i["source"] == "planner"]
+        st_a = queue.approve("planner", "12", "dan")[0]
+        st_r = queue.reject("planner", 12, "dan", "no")[0]
+        st_p = queue.approve("planner", "P-99", "dan")[0]
+    finally:
+        with open(conf, "w") as f:
+            f.write(conf_text)
+        (queue._cli_json, queue._chair_home, queue.host_planner.snapshot, queue.host_planner.approve,
+         queue.engine.token_for, queue.engine._request) = real_q
+    t("box: the switch set, Needs you lists the store's cards only", False, 12 in on)
+    t("box: the switch unset, the planner box's proposal is listed by its number", True, 12 in off)
+    t("box: ...approve of its number labels it approved, as before", (200, ("approve", "12", None)), (st_a, hp_calls[0]))
+    t("box: ...reject of its number labels it rejected and closes it", (200, True),
+      (st_r, ("POST", "/repos/acme/log/issues/12/labels") in hp_calls and ("PATCH", "/repos/acme/log/issues/12") in hp_calls))
+    t("box: ...a P-<n> still goes to the store", 404, st_p)
+
+    # H4: every write of Needs you is refused cross-site; with the floor's header it is taken.
+    pc = run2("planner-act", dict(PRIO, change={"issue": "acme/b#12", "priority": "p1"}, summary="b12"), gh=g2)["proposal"]
+    from floor import server as floor_server
+    Hn = floor_server.Handler
+    Hn.auth_token = base64.b64encode(b"operator:pw").decode()
+    Hn.auth_user = "operator"
+    Hn.home_fid = "planner"
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Hn)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    got = []
+    real_ap, plans.apply_proposal = plans.apply_proposal, lambda pid, **kw: (got.append(pid), (True, "applied (stub)"))[1]
+
+    def post(path, data, hdrs):
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (srv.server_address[1], path), data=data, method="POST")
+        req.add_header("Authorization", "Basic " + Hn.auth_token)
+        for k_, v_ in hdrs.items():
+            req.add_header(k_, v_)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status
+        except urllib.error.HTTPError as e_:
+            return e_.code
+    try:
+        body_ = json.dumps({"source": "planner", "ref": pc}).encode()
+        xs = {"Content-Type": "text/plain", "Sec-Fetch-Site": "cross-site"}
+        own = {"Content-Type": "application/json", "X-Crew-Floor": "1"}
+        csrf = {p_: post(p_, body_, xs) for p_ in ("/api/queue/approve", "/api/queue/dismiss", "/api/queue/reject",
+                                                    "/api/planner/request")}
+        nohdr = post("/api/queue/approve", body_, {"Content-Type": "application/json"})
+        state_x, got_x = pstate(pc), list(got)
+        ok_ = post("/api/queue/approve", body_, own)
+    finally:
+        plans.apply_proposal = real_ap
+        srv.shutdown()
+        srv.server_close()
+    t("csrf: a cross-site write of Needs you is refused, and the planner's request too", [403] * 4, list(csrf.values()))
+    t("csrf: ...approve without the floor's header too", 403, nohdr)
+    t("csrf: ...nothing was approved", ("proposed", []), (state_x, got_x))
+    t("csrf: with the floor's header, approve applies it", (200, [int(pc[2:])]), (ok_, got))
+
+    # H1: the pages send a planner ref as it is ("P-<n>"), with the floor's header.
+    for page in ("src/app.js", "index.html", "phone/index.html"):
+        with open(os.path.join(os.path.dirname(HERE), page), encoding="utf-8") as f:
+            src = f.read()
+        t("page %s: never a number made of a ref" % page, 0, src.count("ref:+ref"))
+        t("page %s: approve and reject send qbody" % page, 2, src.count("JSON.stringify(approve?qbody(src,ref)")
+          + src.count("JSON.stringify(qbody(src,ref,why?{reason:why}:null))"))
+        t("page %s: approve sends the floor's header" % page, 1,
+          src.count('fetch(apiURL(approve?"/api/queue/approve":"/api/queue/dismiss"),{method:"POST",headers:'
+                    '{"Content-Type":"application/json","X-Crew-Floor":"1"}'))
+        fn = [ln for ln in src.splitlines() if ln.startswith("function qbody(") or ln.startswith("function qref(")]
+        node = shutil.which("node")
+        if node and len(fn) == 2:
+            out = subprocess.run([node, "-e", "\n".join(fn) + '\nconsole.log(JSON.stringify([qbody("planner","P-1"),'
+                                  'qbody("mechanic","12",{reason:"no"}),qref("P-3"),qref(12)]))'],
+                                 capture_output=True, text=True, timeout=60).stdout.strip()
+            t("page %s: qbody and qref" % page,
+              '[{"source":"planner","ref":"P-1"},{"source":"mechanic","ref":"12","reason":"no"},"P-3","#12"]', out)
+        else:
+            t("page %s: qbody and qref are there (node: %s)" % (page, bool(node)), 2, len(fn))
 
     # --- the MCP server and the engine agree ------------------------------------------------
     for s in ("fine", "two\nlines", "crew-action: x", "  CREW-ACTION : y", "<!-- crew-x -->", "a\x1bb", "x" * 301, "", "\ud800"):

@@ -871,7 +871,11 @@ as for the mechanic. What differs:
   `digest:<week>` from Monday's hour on until it holds the week's,
   `request:<id>` for each open `crew planner request` (or
   `POST /api/planner/request`), and each open cross-repo escalation in a
-  project repository, keyed by its `updatedAt` and read as the engine's App.
+  project repository, read as the engine's App and keyed by its title and
+  body and its newest comment that is not the App's own (never its
+  `updatedAt`: the App's routing comment moves that, and would hand the
+  planner the same escalation again). A route, or a `record_decision`
+  naming the escalation ("left as is"), answers it.
   At most 8 a wake. The staging (`planner.json`) adds each project
   repository's open issues (and, on a plan or digest wake, what merged,
   closed and was released), the store's current plan, digest, recent
@@ -887,16 +891,36 @@ as for the mechanic. What differs:
   merges or touches a box, a credential or the policy.
 - **Autonomy per action class.** `priority`, `comment` and `block` are each
   `propose` (the default) or `direct`: `crew planner autonomy <class>
-  propose|direct`. Every act is a proposal row recording its class. Under
+  propose|direct`, kept in the host store. This is the service's only
+  autonomy: the host policy's `PLANNER_AUTONOMY` is the planner BOX's
+  (the switch unset) and the service ignores it. Every act is a proposal
+  row recording its class. Under
   `propose` it is a Needs-you card; Approve applies it at once as the App
   (a label moved, a comment posted once, found again by its marker), and a
   failure leaves the card `failed`, to approve again or reject. Under
-  `direct` the engine applies it as it accepts it.
+  `direct` the engine applies it as it accepts it. The same change is
+  proposed once: while one waits, is being applied or failed, and once
+  applied (a route to the same owner always, any other act for 7 days),
+  it is a `duplicate`, never a second card or a second comment.
+- **Exactly once, through a restart.** The App's comment ends with a
+  marker naming the store and `P-<n>`, looked for among the App's own
+  comments since the proposal was made before anything is posted. One
+  apply runs at a time. A proposal left `approved` by a floor that stopped
+  mid-apply is applied again when the floor starts; one a CLI left is a
+  card again after 15 minutes, for approve to retry or reject to dismiss.
+- **The switch unset** (the default) leaves the planner box as it was: its
+  `proposal` issues are listed in Needs you by number, and
+  `crew queue approve|reject planner <n>` labels them as before. A `P-<n>`
+  is always the store's.
 - **Escalations wait for the maintainer.** A routing is always a card: its
   approval comments the routing on the escalation; no child issue is filed
   in another repository.
-- **`service restart`** (every role): stops a wake in flight, then clears
-  its failures and ledger as `retry` does.
+- **`service restart`** (every role): stops a wake in flight and settles
+  it, then clears its failures and ledger as `retry` does. When that wake
+  ended within `SVC_SETTLE_GRACE_S` (60s), its answers may still be on
+  their way to the floor: the ledger is kept, and the next tick settles the
+  wake first and stages only what it left unanswered. It takes the host
+  maintenance lock, and does nothing with the switch off.
 
 Deferred to the next PRs of #1042: the floor's `/api/planner/*` read routes
 over the store, the digest's one-line alert, and removing the box planner's

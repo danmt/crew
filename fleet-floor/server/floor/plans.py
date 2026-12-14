@@ -47,7 +47,15 @@ and every repository a project fleet's, read now. Then:
     card: filing cross-repo children waits for the maintainer (#986), so
     approving one only comments the planner's routing on the escalation,
     as the App. Its escalation is marked handed;
-  - a decision is stored; an answer closes its request, marked handed.
+  - a decision is stored (one naming a staged escalation answers it, "left
+    as is", marked handed); an answer closes its request, marked handed.
+
+The same change is proposed once (store_proposal): while one waits, is
+being applied or failed, and once applied (a route of an escalation to the
+same owner always; any other act within DUP_APPLIED_S), it is `duplicate`,
+and a route's escalation is still marked handed. An escalation's item key
+moves only with what a person says (_esc_stamp), never with the App's own
+routing comment.
 
 APPROVE (Needs you: queue.approve, `crew queue approve planner P-<n>`) moves a
 proposed or failed proposal to approved, as one event, then applies what was
@@ -55,9 +63,14 @@ WRITTEN (change_json), never what the planner thinks later, as the App, and
 records applied or failed. The target is read again first: a closed issue,
 or a repository no project fleet owns now, fails, and goes back to the
 operator; it is never re-planned silently. Every App write is exactly once:
-a comment carries `<!-- crew-planner P-<n> -->` and is looked for before it
-is posted; a label move is a no-op once it holds. DISMISS (queue.reject)
-moves it to dismissed, with the operator's reason. The next wake is staged
+a comment carries `<!-- crew-planner <store> P-<n> -->` (the store's own
+identity, store_ident) and is looked for, among the App's own comments since
+the proposal was made, before it is posted; a label move is a no-op once it
+holds. One apply runs at a time (the store's apply lock). A proposal left
+`approved` by a floor that stopped mid-apply is applied again when the floor
+starts (recover); one left by a CLI that stopped is a card again after
+STUCK_S. DISMISS (queue.reject) moves it to dismissed, with the operator's
+reason. The next wake is staged
 the recent outcomes, so the planner sees what became of what it proposed.
 
 What the planner wrote is data: Needs you carries it with `untrusted: true`,
@@ -75,11 +88,16 @@ Stdlib only, like the rest of the floor. Run as a script for the host's half
   plans.py show     --store P
 """
 
+import calendar
+import fcntl
+import hashlib
 import json
 import os
 import re
+import secrets
 import sys
 import time
+import urllib.parse
 
 if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -121,10 +139,20 @@ PID_RE = re.compile(r"\AP-([1-9][0-9]{0,9})\Z")
 ORDER_RE = re.compile(r"\A([0-9]{8}T[0-9]{6}\.[0-9]{6})\.")
 ACTION_LINE_RE = re.compile(r"^\s*crew-action\s*:", re.I | re.M)
 MARKER_RE = re.compile(r"<!--\s*crew-", re.I)
-MARKER = "<!-- crew-planner P-%d -->"
 FUTURE_S = 600
 RECOVER_S = 86400
 MAX_PAGES = 10
+# An `approved` proposal whose apply has not finished this long after its
+# approve is stuck (the process applying it died): a card again, and approve
+# or reject act on it. No apply takes this long (each GitHub call is bounded).
+STUCK_S = 900
+# An act applied this recently is a duplicate when proposed again (a route of
+# an escalation to the same owner, once applied, always is).
+DUP_APPLIED_S = 7 * 86400
+# The App's own comments are looked for since the proposal was made, less this.
+SINCE_SLACK_S = 600
+# A cross-repo label's open issues, at most this many pages of 100.
+ESC_LIST_PAGES = 3
 
 # Bounds, the MCP server's too (a test holds them in agreement).
 SUMMARY_MAX = 300
@@ -228,6 +256,30 @@ def _event(conn, kind, box, msg_id, verdict, reason=None, payload=None, mtype=No
 def _operator(actor):
     a = " ".join(str(actor or "").split())[:64]
     return "operator:%s" % (a or "-")
+
+
+def _epoch(iso):
+    """An ISO time the store wrote, as an epoch; 0 when it does not read."""
+    try:
+        return calendar.timegm(time.strptime(str(iso or ""), "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return 0
+
+
+def store_ident(conn):
+    """This store's own identity (meta planner_ident, made once): part of the
+    App's marker, so a P-<n> of a store made again never finds the comment
+    an earlier store's P-<n> left."""
+    row = conn.execute("SELECT value FROM meta WHERE key='planner_ident'").fetchone()
+    if row and row[0]:
+        return row[0]
+    conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('planner_ident', ?)", (secrets.token_hex(6),))
+    return conn.execute("SELECT value FROM meta WHERE key='planner_ident'").fetchone()[0]
+
+
+def marker(pid, ident=""):
+    """The App's marker on its comment for P-<pid> of the store IDENT."""
+    return "<!-- crew-planner %sP-%d -->" % (ident + " " if ident else "", pid)
 
 
 # --------------------------------------------------------------------------
@@ -354,10 +406,7 @@ def staged(wake, sdir=None):
     {repo: fleet}, "issues": set of refs}. Refused when there is none."""
     if not isinstance(wake, str) or not WAKE_RE.match(wake):
         raise Refused("the message names no wake the host staged", "invalid")
-    if sdir is None:
-        from floor import services
-        sdir = os.path.dirname(services.staged_path(ROLE))
-    path = os.path.join(sdir, "staged.d", wake + ".json")
+    path = os.path.join(_sdir(sdir), "staged.d", wake + ".json")
     try:
         with open(path, encoding="utf-8") as f:
             js = json.load(f)
@@ -367,6 +416,38 @@ def staged(wake, sdir=None):
     if not isinstance(js, dict):
         raise Refused("the host's record of the staging is not an object", "invalid")
     return facts(js)
+
+
+def _sdir(sdir=None):
+    if sdir is None:
+        from floor import services
+        sdir = os.path.dirname(services.staged_path(ROLE))
+    return sdir
+
+
+def newer_period(kind, period, sdir=None):
+    """A period of KIND newer than PERIOD that a kept staging owes, or None: a
+    plan for a period the host has moved past is not stored over the one it
+    owes now."""
+    key = {"daily": "plan", "weekly": "digest"}[kind]
+    best = None
+    try:
+        names = os.listdir(os.path.join(_sdir(sdir), "staged.d"))
+    except OSError:
+        return None
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(_sdir(sdir), "staged.d", name), encoding="utf-8") as f:
+                js = json.load(f)
+        except (OSError, ValueError):
+            continue
+        for it in (js.get("items") or []) if isinstance(js, dict) else []:
+            p = it.get("period") if isinstance(it, dict) and it.get("kind") == key else None
+            if isinstance(p, str) and p > period and (best is None or p > best):
+                best = p
+    return best
 
 
 def facts(js):
@@ -554,7 +635,7 @@ def parse(mtype, msg, stage, repos):
                 "summary": _text(msg, "summary", "the summary", SUMMARY_MAX, True),
                 "why": _text(msg, "why", "why", WHY_MAX, True), "read": _read(msg)}
     if mtype == T_DECISION:
-        _fields(msg, ("question", "options", "choice", "why", "refs"))
+        _fields(msg, ("question", "options", "choice", "why", "refs", "escalation"))
         opts = msg.get("options")
         if not isinstance(opts, list) or not OPTIONS_MIN <= len(opts) <= OPTIONS_MAX:
             raise Refused("a decision weighs %d to %d options" % (OPTIONS_MIN, OPTIONS_MAX), "invalid")
@@ -568,10 +649,18 @@ def parse(mtype, msg, stage, repos):
         refs = msg.get("refs", [])
         if not isinstance(refs, list) or len(refs) > ITEM_REFS_MAX:
             raise Refused("refs is a list of at most %d issues" % ITEM_REFS_MAX, "invalid")
+        # An escalation left as it is: the decision answers it (its item
+        # marked handed), as a route would.
+        esc = msg.get("escalation")
+        if esc is not None and (not isinstance(esc, str) or esc not in stage["escalations"]):
+            raise Refused("the escalation is one the host staged for that wake (owner/repo#n)", "invalid")
+        refs = [_ref(r, stage, "a ref") for r in refs]
+        if esc and esc not in refs:
+            refs.append(esc)
         return {"question": _text(msg, "question", "the question", SUMMARY_MAX, True),
                 "options": [o.strip() for o in opts], "choice": choice.strip(),
-                "why": _text(msg, "why", "why", WHY_MAX, True),
-                "refs": [_ref(r, stage, "a ref") for r in refs]}
+                "why": _text(msg, "why", "why", WHY_MAX, True), "refs": refs,
+                "escalation": esc, "key": stage["escalations"][esc] if esc else None}
     if mtype == T_ANSWER:
         _fields(msg, ("request", "body"))
         rid = msg.get("request")
@@ -634,10 +723,16 @@ def store_plan(conn, box, msg_id, wake, ask, spend=None):
 
 
 def store_proposal(conn, box, msg_id, wake, ask, level):
-    """A proposal row: `proposed`. Returns (id, duplicate id or None)."""
+    """A proposal row: `proposed`. Returns (id, duplicate id or None). The
+    same change is a duplicate while one waits (proposed), is being applied
+    (approved) or failed, and once applied: a route of that escalation to
+    that owner always, any other within DUP_APPLIED_S (so `direct` never
+    posts one comment again and again, and an applied change never comes
+    back as a card)."""
     change = json.dumps(ask["change"], sort_keys=True)
-    dup = conn.execute("SELECT id FROM proposals WHERE class=? AND change_json=? AND state IN ('proposed','failed')",
-                       (ask["class"], change)).fetchone()
+    dup = conn.execute("SELECT id FROM proposals WHERE class=? AND change_json=? AND (state IN ('proposed','approved',"
+                       "'failed') OR (state='applied' AND (class=? OR acted_at >= ?))) ORDER BY id DESC LIMIT 1",
+                       (ask["class"], change, ESCALATION, now_iso(time.time() - DUP_APPLIED_S))).fetchone()
     if dup:
         return None, dup[0]
     cur = conn.execute("INSERT INTO proposals(class, change_json, target, summary, why, read_json, state, level,"
@@ -651,6 +746,9 @@ def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None):
     """The message's effect in the store, with its outcome, in ONE
     transaction. Returns (res, proposal id to apply now or None). Marks the
     staged item it answered handed once committed (the host's ledger)."""
+    # A weekly plan's spend reads every fleet's store: read before the write
+    # lock is taken, never under it.
+    spend = _spend() if mtype == T_PLAN and ask["kind"] == "weekly" else None
     conn = _connect(path)
     to_apply, key = None, None
     try:
@@ -660,7 +758,7 @@ def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None):
                 return None
             rec = {"type": mtype}
             if mtype == T_PLAN:
-                pid, version = store_plan(c, box, msg_id, wake, ask, _spend() if ask["kind"] == "weekly" else None)
+                pid, version = store_plan(c, box, msg_id, wake, ask, spend)
                 key = "%s:%s" % ("plan" if ask["kind"] == "daily" else "digest", ask["period"])
                 res = _res("stored", "the %s plan %s is version %d" % (ask["kind"], ask["period"], version),
                            plan=pid, version=version)
@@ -689,6 +787,7 @@ def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None):
                                 " wake, msg_id) VALUES(?,?,?,?,?,?,?,?,?)",
                                 (now_iso(), box, ask["question"], json.dumps(ask["options"]), ask["choice"],
                                  ask["why"], json.dumps(ask["refs"]), wake, msg_id))
+                key = ask.get("key")
                 res = _res("stored", "decision D-%d recorded" % cur.lastrowid, decision=cur.lastrowid)
             else:
                 row = c.execute("SELECT state FROM planner_requests WHERE id=?", (ask["request"],)).fetchone()
@@ -762,9 +861,27 @@ def _check(st, what, ok, js=None):
     raise Refused("%s (%s)" % (what, st))
 
 
-def _is_app(item, app):
-    user = (item or {}).get("user") or {}
-    return bool(app) and (user.get("login") or "").lower() == app.lower() and user.get("type") == "Bot"
+def _is_app(item, app, app_id=None):
+    """ITEM (a comment) is the engine's App's own: a Bot, by the App's login
+    or made through the App (performed_via_github_app). Never a person's: a
+    marker a human wrote does not count."""
+    item = item if isinstance(item, dict) else {}
+    user = item.get("user") or {}
+    if not isinstance(user, dict) or user.get("type") != "Bot":
+        return False
+    if app and (user.get("login") or "").lower() == app.lower():
+        return True
+    via = item.get("performed_via_github_app")
+    return bool(app_id) and isinstance(via, dict) and str(via.get("id") or "") == str(app_id)
+
+
+def _app_id():
+    """The configured App's id, or None."""
+    try:
+        from floor import engine
+        return (engine.load() or {}).get("id")
+    except Exception:                                       # noqa: BLE001
+        return None
 
 
 def _open_issue(gh, repo, n, token):
@@ -777,19 +894,25 @@ def _open_issue(gh, repo, n, token):
     return js
 
 
-def _comment_once(gh, repo, n, token, app, pid, body):
-    """Post BODY on REPO#N as the App unless its comment for P-<pid> is there."""
-    mark = MARKER % pid
+def _comment_once(gh, repo, n, token, app, app_id, mark, body, since=None):
+    """Post BODY on REPO#N as the App unless its comment ending MARK is there
+    (read since SINCE: the App never posted for a proposal before it was
+    made). Past MAX_PAGES of comments it cannot tell, and posts nothing."""
+    q = "per_page=100" + ("&since=%s" % urllib.parse.quote(since, safe="") if since else "")
     for page in range(1, MAX_PAGES + 1):
-        st, js = gh("GET", "/repos/%s/issues/%d/comments?per_page=100&page=%d" % (repo, n, page), token)
+        st, js = gh("GET", "/repos/%s/issues/%d/comments?%s&page=%d" % (repo, n, q, page), token)
         _check(st, "%s#%d's comments could not be read" % (repo, n), (200,), js)
         if not isinstance(js, list):
             raise Retry("%s#%d's comments did not read as a list" % (repo, n))
         for c in js:
-            if isinstance(c, dict) and _is_app(c, app) and (c.get("body") or "").rstrip().endswith(mark):
+            if isinstance(c, dict) and _is_app(c, app, app_id) and (c.get("body") or "").rstrip().endswith(mark):
                 return "already commented on %s#%d" % (repo, n)
         if len(js) < 100:
             break
+    else:
+        raise Refused("%s#%d has more than %d comments since this was proposed: the engine cannot tell it never "
+                      "posted it, so it posts nothing (post it by hand, then reject this)"
+                      % (repo, n, MAX_PAGES * 100))
     st, js = gh("POST", "/repos/%s/issues/%d/comments" % (repo, n), token, {"body": body + "\n\n" + mark})
     _check(st, "the comment could not be posted on %s#%d" % (repo, n), (201,), js)
     return "commented on %s#%d" % (repo, n)
@@ -809,9 +932,17 @@ def render(cls, change, row, by):
             % (head, change["owner"], fence("%s\n%s" % (row["summary"] or "", row["why"] or ""))))
 
 
-def apply_change(row, gh=None, token_of=None, repos=None, prefix="priority:"):
+def _row(row, key):
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return None
+
+
+def apply_change(row, gh=None, token_of=None, repos=None, prefix="priority:", ident=""):
     """Apply one proposal ROW's change_json as the App. Returns what it did;
-    raises Refused (the target moved, or GitHub refused) or Retry."""
+    raises Refused (the target moved, or GitHub refused) or Retry. IDENT is
+    the store's (store_ident), in the comment's marker."""
     from floor import engine
     gh = gh or _gh
     cls = row["class"]
@@ -833,6 +964,7 @@ def apply_change(row, gh=None, token_of=None, repos=None, prefix="priority:"):
     if not tok:
         raise Refused("the engine has no GitHub App to act as")
     token, app = tok["token"], tok.get("actor") or ""
+    app_id = tok.get("app_id") or _app_id()
     issue = _open_issue(gh, repo, n, token)
     by = "approved by %s" % row["acted_by"] if not str(row["acted_by"] or "").startswith("autonomy:") \
         else "applied directly: its class is direct"
@@ -844,18 +976,24 @@ def apply_change(row, gh=None, token_of=None, repos=None, prefix="priority:"):
             st, js = gh("POST", "/repos/%s/issues/%d/labels" % (repo, n), token, {"labels": [want]})
             _check(st, "%s#%d could not be labelled %s" % (repo, n, want), (200,), js)
         for o in others:
-            st, js = gh("DELETE", "/repos/%s/issues/%d/labels/%s" % (repo, n, o), token)
+            st, js = gh("DELETE", "/repos/%s/issues/%d/labels/%s" % (repo, n, urllib.parse.quote(o, safe="")), token)
             _check(st, "%s#%d's %s could not be taken off" % (repo, n, o), (200, 404), js)
         return "%s#%d is %s" % (repo, n, want)
     if cls == "block":
         m2 = REF_RE.match(change.get("blocked_by") or "")
         if not m2 or m2.group(1) not in repos:
             raise Refused("%s is no project fleet's issue now" % change.get("blocked_by"))
-    return _comment_once(gh, repo, n, token, app, row["id"], render(cls, change, row, by))
+    if not app and not app_id:
+        raise Refused("the engine's App has no login or id to know its own comments by — nothing posted")
+    since = _epoch(_row(row, "proposed_at"))
+    since = now_iso(since - SINCE_SLACK_S) if since else None
+    return _comment_once(gh, repo, n, token, app, app_id, marker(row["id"], ident), render(cls, change, row, by),
+                         since)
 
 
 def _finish(path, pid, ok, why, attempt):
-    """applied | failed, as an event and the row, in one transaction."""
+    """applied | failed, as an event and the row, in one transaction. Only an
+    `approved` row moves: one dismissed meanwhile stays dismissed."""
     conn = _connect(path)
     try:
         def put(c):
@@ -872,29 +1010,45 @@ def _finish(path, pid, ok, why, attempt):
         conn.close()
 
 
+def _apply_lock(path):
+    """The store's apply lock (beside it): one apply at a time on this host,
+    the floor's and the CLI's alike, so a retry never runs beside the apply
+    it retries."""
+    p = path or store_path()
+    return open(os.path.join(os.path.dirname(p) or ".", "planner-apply.lock"), "a")
+
+
 def apply_proposal(pid, path=None, gh=None, token_of=None, repos=None, prefix=None):
-    """Apply an `approved` proposal and record how it went. Returns (ok, why)."""
-    conn = _connect(path)
+    """Apply an `approved` proposal and record how it went, under the apply
+    lock: the row is read again once it is held, so a proposal another apply
+    finished meanwhile is not applied twice. Returns (ok, why)."""
+    lk = _apply_lock(path)
     try:
-        row = conn.execute("SELECT * FROM proposals WHERE id=?", (pid,)).fetchone()
-        attempt = conn.execute("SELECT COUNT(*) FROM events WHERE kind IN ('planner-applied','planner-failed')"
-                               " AND msg_id LIKE ?", ("P-%d:%%" % pid,)).fetchone()[0] + 1
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        conn = _connect(path)
+        try:
+            row = conn.execute("SELECT * FROM proposals WHERE id=?", (pid,)).fetchone()
+            attempt = conn.execute("SELECT COUNT(*) FROM events WHERE kind IN ('planner-applied','planner-failed')"
+                                   " AND msg_id LIKE ?", ("P-%d:%%" % pid,)).fetchone()[0] + 1
+            ident = store_ident(conn)
+        finally:
+            conn.close()
+        if row is None or row["state"] != "approved":
+            return False, "P-%d is not approved" % pid
+        try:
+            what = apply_change(row, gh=gh, token_of=token_of, repos=repos,
+                                prefix=prefix if prefix is not None else priority_prefix(), ident=ident)
+            ok, why = True, what
+        except Retry as e:
+            ok, why = False, "%s — approve it again to retry" % e
+        except Refused as e:
+            ok, why = False, str(e)
+        except Exception as e:                              # noqa: BLE001
+            ok, why = False, "%s: %s" % (type(e).__name__, e)
+        _finish(path, pid, ok, why, attempt)
+        return ok, why
     finally:
-        conn.close()
-    if row is None or row["state"] != "approved":
-        return False, "P-%d is not approved" % pid
-    try:
-        what = apply_change(row, gh=gh, token_of=token_of, repos=repos,
-                            prefix=prefix if prefix is not None else priority_prefix())
-        ok, why = True, what
-    except Retry as e:
-        ok, why = False, "%s — approve it again to retry" % e
-    except Refused as e:
-        ok, why = False, str(e)
-    except Exception as e:                                  # noqa: BLE001
-        ok, why = False, "%s: %s" % (type(e).__name__, e)
-    _finish(path, pid, ok, why, attempt)
-    return ok, why
+        lk.close()
 
 
 def priority_prefix():
@@ -919,6 +1073,16 @@ def _pid(ref):
     return int(m.group(1)) if m else None
 
 
+def _actionable(row, now=None):
+    """None when the operator may act on ROW (proposed, failed, or approved
+    and stuck: its apply never finished, STUCK_S on); else why not."""
+    if row["state"] in ("proposed", "failed"):
+        return None
+    if row["state"] == "approved" and (now or time.time()) - _epoch(row["acted_at"]) >= STUCK_S:
+        return None
+    return "P-%d is already %s" % (row["id"], row["state"])
+
+
 def approve(ref, actor, path=None, gh=None, token_of=None, repos=None, prefix=None):
     """(status, body): P-<n> approved, as one event, then applied as the App."""
     pid = _pid(ref)
@@ -930,11 +1094,12 @@ def approve(ref, actor, path=None, gh=None, token_of=None, repos=None, prefix=No
         return 404, {"ok": False, "error": str(e)}
     try:
         def put(c):
-            row = c.execute("SELECT state FROM proposals WHERE id=?", (pid,)).fetchone()
+            row = c.execute("SELECT id, state, acted_at FROM proposals WHERE id=?", (pid,)).fetchone()
             if row is None:
                 return "no P-%d" % pid
-            if row["state"] not in ("proposed", "failed"):
-                return "P-%d is already %s" % (pid, row["state"])
+            why = _actionable(row)
+            if why:
+                return why
             n = c.execute("SELECT COUNT(*) FROM events WHERE kind='planner-approve' AND msg_id LIKE ?",
                           ("P-%d:%%" % pid,)).fetchone()[0]
             _event(c, "planner-approve", _operator(actor), "P-%d:%d" % (pid, n + 1), "approved",
@@ -967,11 +1132,12 @@ def dismiss(ref, actor, reason="", path=None):
         return 404, {"ok": False, "error": str(e)}
     try:
         def put(c):
-            row = c.execute("SELECT state FROM proposals WHERE id=?", (pid,)).fetchone()
+            row = c.execute("SELECT id, state, acted_at FROM proposals WHERE id=?", (pid,)).fetchone()
             if row is None:
                 return "no P-%d" % pid
-            if row["state"] not in ("proposed", "failed"):
-                return "P-%d is already %s" % (pid, row["state"])
+            why = _actionable(row)
+            if why:
+                return why
             _event(c, "planner-dismiss", _operator(actor), "P-%d" % pid, "dismissed", reason or None,
                    payload={"from": row["state"]})
             c.execute("UPDATE proposals SET state='dismissed', acted_by=?, acted_at=?, reason=? WHERE id=?",
@@ -998,8 +1164,9 @@ def describe(row):
 
 
 def needs_items(path=None):
-    """Needs you's planner cards: every proposal proposed or failed, with its
-    class. The planner's words are untrusted, for whatever draws them."""
+    """Needs you's planner cards: every proposal proposed or failed, or
+    approved and stuck (STUCK_S), with its class. The planner's words are
+    untrusted, for whatever draws them."""
     try:
         p = path or store_path()
     except Exception:                                       # noqa: BLE001
@@ -1008,7 +1175,8 @@ def needs_items(path=None):
         return []
     conn = fleet_store.connect(p)
     try:
-        rows = conn.execute("SELECT * FROM proposals WHERE state IN ('proposed','failed') ORDER BY id").fetchall()
+        rows = conn.execute("SELECT * FROM proposals WHERE state IN ('proposed','failed') OR (state='approved' AND"
+                            " acted_at <= ?) ORDER BY id", (now_iso(time.time() - STUCK_S),)).fetchall()
     finally:
         conn.close()
     out = []
@@ -1017,17 +1185,20 @@ def needs_items(path=None):
         target = ch.get("escalation") or ch.get("issue") or ""
         m = REF_RE.match(target)
         url = "https://github.com/%s/issues/%s" % (m.group(1), m.group(2)) if m else ""
-        failed = r["state"] == "failed"
+        failed, stuck = r["state"] == "failed", r["state"] == "approved"
         detail = "%s.\nWhy: %s" % (describe(r), r["why"] or "")
         if r["class"] == "comment":
             detail += "\nThe comment:\n" + fence(ch.get("body") or "")
         if failed:
             detail += "\nApplying it failed: %s" % (r["reason"] or "")
+        if stuck:
+            detail += "\nApproved at %s, its apply never finished (the floor or the CLI stopped meanwhile)" % r["acted_at"]
         out.append({"source": "planner", "kind": r["class"], "class": r["class"], "ref": "P-%d" % r["id"],
                     "repo": m.group(1) if m else "", "state": r["state"],
-                    "title": ("failed — approve retries: " if failed else "") + (r["summary"] or describe(r)),
+                    "title": ("failed — approve retries: " if failed else "stuck — approve retries: " if stuck else "")
+                             + (r["summary"] or describe(r)),
                     "change": describe(r), "detail": detail, "url": url,
-                    "at": (r["acted_at"] if failed else r["proposed_at"]) or "",
+                    "at": (r["acted_at"] if failed or stuck else r["proposed_at"]) or "",
                     "actions": ["approve", "reject"], "untrusted": True,
                     "untrusted_fields": ["title", "detail"]})
     return out
@@ -1064,6 +1235,11 @@ def handle(box, mtype, msg_id, msg, path=None, sdir=None, repos=None, gh=None, t
             raise Refused("the message says it was written in the future (%s)" % msg_id, "invalid")
         stage = staged(m.get("wake"), sdir)
         ask = parse(mtype, m, stage, project_repos() if repos is None else repos)
+        if mtype == T_PLAN:
+            newer = newer_period(ask["kind"], ask["period"], sdir)
+            if newer:
+                raise Refused("the host has moved past %s: a later staging owes the %s plan for %s"
+                              % (ask["period"], ask["kind"], newer), "invalid")
         res, to_apply = accept(box, msg_id, mtype, m["wake"], ask, path=path, mark=mark)
         if res is None:
             return None
@@ -1100,9 +1276,10 @@ def on_message(box, mtype, msg, msg_id=None, asks=None, handler=None):
                        "%s's %s %s" % (box, mtype, msg_id))
 
 
-def recover(asks=None, handler=None, path=None, now=None):
+def recover(asks=None, handler=None, path=None, now=None, applier=None):
     """At the floor's start: every accepted planner message with no outcome
-    is queued again; one older than RECOVER_S is answered `error`."""
+    is queued again; one older than RECOVER_S is answered `error`; and every
+    proposal still `approved` is applied again. Returns how many were queued."""
     now = time.time() if now is None else now
     conn = _connect(path)
     try:
@@ -1131,7 +1308,27 @@ def recover(asks=None, handler=None, path=None, now=None):
                                                                 handler or handle),
                     "%s's %s %s" % (r["box"], r["type"], r["msg_id"]))
         queued += 1
+    # Every proposal left `approved` (the floor stopped between an approve,
+    # or a direct accept, and its apply's outcome) is applied again: a label
+    # move holds once made, and a comment is found by its marker, so nothing
+    # is done twice; the apply lock keeps it from running beside a CLI's.
+    conn = _connect(path)
+    try:
+        stuck = [r[0] for r in conn.execute("SELECT id FROM proposals WHERE state='approved' ORDER BY id")]
+    finally:
+        conn.close()
+    for pid in stuck:
+        asks.submit(("planner-apply", "engine", "P-%d" % pid, 0), _apply_job(pid, applier, path),
+                    "P-%d's apply, again" % pid)
+        queued += 1
     return queued
+
+
+def _apply_job(pid, applier=None, path=None):
+    def job():
+        ok, why = (applier or apply_proposal)(pid, path=path)
+        return "P-%d applied again after a restart: %s — %s" % (pid, "applied" if ok else "failed", why)
+    return job
 
 
 # --------------------------------------------------------------------------
@@ -1145,18 +1342,21 @@ def _period(now):
 
 
 def _reader(token_of=None):
-    """repo -> (token, None) or (None, why): the App's token per repository."""
+    """repo -> (token, None) or (None, why): the App's token per repository.
+    tok.app(repo): (the App's login, its id), to know its own comments by."""
     from floor import engine
-    cache = {}
+    cache, apps = {}, {}
 
     def tok(repo):
         if repo not in cache:
             try:
                 t = (token_of or engine.repo_token)(repo)
                 cache[repo] = (t["token"], None) if t else (None, "the engine has no GitHub App")
+                apps[repo] = ((t or {}).get("actor") or "", (t or {}).get("app_id") or _app_id())
             except engine.EngineError as e:
                 cache[repo] = (None, str(e)[:200])
         return cache[repo]
+    tok.app = lambda repo: apps.get(repo, ("", None))
     return tok
 
 
@@ -1168,11 +1368,34 @@ def _labels(i):
     return [(lb or {}).get("name") for lb in i.get("labels") or [] if isinstance(lb, dict)]
 
 
+def _esc_stamp(gh, repo, i, token, app, app_id):
+    """What an escalation's item key changes with: its title and body, and
+    its newest comment that is not the App's own — never its updated_at, which
+    the App's routing comment moves (that would hand the planner the same
+    escalation again, and again). None when its comments cannot be read."""
+    h = hashlib.sha256(("%s\n%s" % (i.get("title") or "", i.get("body") or "")).encode("utf-8", "replace")).hexdigest()
+    n = i.get("comments") if isinstance(i.get("comments"), int) and not isinstance(i.get("comments"), bool) else 0
+    cid, last = 0, (max(n, 0) + 99) // 100
+    for page in (last, last - 1):
+        if page < 1:
+            break
+        st, js = gh("GET", "/repos/%s/issues/%d/comments?per_page=100&page=%d" % (repo, i["number"], page), token)
+        if st != 200 or not isinstance(js, list):
+            return None
+        theirs = [c.get("id") for c in js if isinstance(c, dict) and not _is_app(c, app, app_id)
+                  and isinstance(c.get("id"), int)]
+        if theirs:
+            cid = max(theirs)
+            break
+    return "%s.%d" % (h[:12], cid)
+
+
 def items(path, repos, cross="cross-repo", hour=6, now=None, gh=None, token_of=None):
     """Every OPEN item the planner answers, as the layer's ledger wants them
     ({key, label, kind, …}): today's plan from the host's hour until the
     store holds it; the week's digest from Monday's hour until it holds
-    that; each open request; each open escalation (`<repo>#<n> <updated>`).
+    that; each open request; each open escalation (`<repo>#<n> <stamp>`,
+    _esc_stamp: a new key when a person, never the App, says more).
     Unreadable repositories are left out, said on stderr."""
     now = time.time() if now is None else now
     day, week, h, wday = _period(now)
@@ -1198,15 +1421,28 @@ def items(path, repos, cross="cross-repo", hour=6, now=None, gh=None, token_of=N
         if not token:
             sys.stderr.write("planner: %s's escalations unread (%s)\n" % (repo, why))
             continue
-        st, js = gh("GET", "/repos/%s/issues?labels=%s&state=open&per_page=50" % (repo, cross), token)
+        esc, st = [], 200
+        for page in range(1, ESC_LIST_PAGES + 1):
+            st, js = gh("GET", "/repos/%s/issues?labels=%s&state=open&per_page=100&page=%d"
+                        % (repo, urllib.parse.quote(cross, safe=""), page), token)
+            if st != 200 or not isinstance(js, list):
+                break
+            esc.extend(js)
+            if len(js) < 100:
+                break
         if st != 200 or not isinstance(js, list):
             sys.stderr.write("planner: %s's escalations unread (%s)\n" % (repo, st))
             continue
-        for i in js:
+        app, app_id = tok.app(repo)
+        for i in esc:
             if not isinstance(i, dict) or i.get("pull_request") or not isinstance(i.get("number"), int):
                 continue
             ref = "%s#%d" % (repo, i["number"])
-            out.append({"key": "esc:%s %s" % (ref, i.get("updated_at") or ""), "label": ref, "kind": "escalation",
+            stamp = _esc_stamp(gh, repo, i, token, app, app_id)
+            if stamp is None:
+                sys.stderr.write("planner: %s's comments unread; left out this pass\n" % ref)
+                continue
+            out.append({"key": "esc:%s %s" % (ref, stamp), "label": ref, "kind": "escalation",
                         "ref": ref, "title": _cut(i.get("title"), TITLE_MAX),
                         "body": _cut(i.get("body"), ESCALATION_BODY), "labels": _labels(i)})
     return out

@@ -17,10 +17,14 @@
 #   digest:<week>    the week's digest (its weekly plan), from Monday's hour
 #                    on, until the store holds it
 #   request:<id>     an operator's open request (crew planner request)
-#   esc:<repo>#<n> <updatedAt>
+#   esc:<repo>#<n> <stamp>
 #                    an open cross-repo escalation in a project repository,
 #                    read as the engine's App: its routing is always a card
-#                    (filing waits for the maintainer, #986)
+#                    (filing waits for the maintainer, #986). Its stamp is
+#                    its title and body and its newest comment not the App's
+#                    (plans.py _esc_stamp): the App's own routing comment
+#                    never hands it to the planner again. A route or a
+#                    decision naming it answers it.
 # At most 8 a wake. Each is staged with the picture (plans.py stage: every
 # project repository's open issues, its recent activity on a plan or digest
 # wake, the store's plan, digest, proposals and decisions, and the per-class

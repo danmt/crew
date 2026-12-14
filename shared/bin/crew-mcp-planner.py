@@ -31,7 +31,7 @@ tool is one of the above, and takes no argument it does not name; every ref
 (owner/repo#n) is one the host staged for this wake (an escalation, or an
 open issue of a staged repository), every repository a staged one; a plan's
 kind and period are a staged item's, once per wake; an escalation is routed
-once, and a request answered once; every text field is bounded plain text
+once (a route, or a decision naming it), and a request answered once; every text field is bounded plain text
 with no control character, no `crew-action:` line and no `<!-- crew-`
 marker (text_problem, floor/plans.py's own rule); at most MAX_ACTS acts and
 MAX_CALLS calls a wake; no string in a request holds a lone surrogate.
@@ -131,12 +131,15 @@ TOOLS = [
                                         owner=dict(_TEXT, description="owner/repo, a staged repository"))}},
     {"name": "record_decision",
      "description": "Record a decision that acts on nothing: the question, the options weighed (2-4, one line each), "
-                    "the one chosen (as written among them), and why.",
+                    "the one chosen (as written among them), and why. Name a staged escalation (`escalation`) to "
+                    "answer it by leaving it as it is.",
      "inputSchema": {"type": "object", "additionalProperties": False,
                      "required": ["question", "options", "choice", "why"],
                      "properties": {"question": _TEXT, "options": {"type": "array", "items": _TEXT},
                                     "choice": _TEXT, "why": _TEXT,
-                                    "refs": {"type": "array", "items": _TEXT}}}},
+                                    "refs": {"type": "array", "items": _TEXT},
+                                    "escalation": dict(_TEXT, description="owner/repo#n, a staged escalation this "
+                                                                          "decision answers (left as it is)")}}},
     {"name": "answer_request",
      "description": "Answer an operator's staged request (by its number), in plain text.",
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["request", "body"],
@@ -370,7 +373,7 @@ class Planner:
             raise Refused("the escalation is one staged for this wake (%s)" % (", ".join(sorted(self.escalations))
                                                                               or "none"))
         if "esc:" + esc in self.answered:
-            raise Refused("%s was already routed in this wake" % esc)
+            raise Refused("%s was already answered in this wake (routed, or left as it is)" % esc)
         fields = {"escalation": esc, "owner": self._repo(args.get("owner"), "the owner"),
                   "summary": _need(args.get("summary"), "the summary", SUMMARY_MAX, True),
                   "why": _need(args.get("why"), "why", WHY_MAX, True), "read": self._read(args)}
@@ -379,7 +382,7 @@ class Planner:
                 "for that fleet's maintainer." % (esc, fields["owner"]))
 
     def record_decision(self, args):
-        self._args(args, ("question", "options", "choice", "why", "refs"))
+        self._args(args, ("question", "options", "choice", "why", "refs", "escalation"))
         opts = args.get("options")
         if not isinstance(opts, list) or not OPTIONS_MIN <= len(opts) <= OPTIONS_MAX:
             raise Refused("options is %d to %d lines" % (OPTIONS_MIN, OPTIONS_MAX))
@@ -390,11 +393,21 @@ class Planner:
         refs = args.get("refs", [])
         if not isinstance(refs, list) or len(refs) > ITEM_REFS_MAX:
             raise Refused("refs is a list of at most %d issues" % ITEM_REFS_MAX)
+        esc = args.get("escalation")
+        if esc is not None:
+            if esc not in self.escalations:
+                raise Refused("the escalation is one staged for this wake (%s)"
+                              % (", ".join(sorted(self.escalations)) or "none"))
+            if "esc:" + esc in self.answered:
+                raise Refused("%s was already answered in this wake (routed, or left as it is)" % esc)
         fields = {"question": _need(args.get("question"), "the question", SUMMARY_MAX, True), "options": opts,
                   "choice": choice.strip(), "why": _need(args.get("why"), "why", WHY_MAX, True),
                   "refs": [self._ref(r, "a ref") for r in refs]}
-        self._post(None, "planner-decision", fields, act=False)
-        return "Recorded by the host as a decision in crew's store."
+        if esc is not None:
+            fields["escalation"] = esc
+        self._post("esc:" + esc if esc is not None else None, "planner-decision", fields, act=False)
+        return "Recorded by the host as a decision in crew's store%s." % (
+            "; it answers %s, left as it is" % esc if esc is not None else "")
 
     def answer_request(self, args):
         self._args(args, ("request", "body"))
