@@ -24,7 +24,7 @@ wake_store() { store_py "$@"; }
 # and 1 when any read failed (an unreadable board is "no change": the next
 # tick reads again, and nothing starts on a guess).
 #   I <num> <updatedAt> <labels,csv|-> <assignees,csv|->
-#   P <num> <updatedAt> <author> <draft 0|1> <requested,csv|-> <conflict|ok|unknown> <red|ok> <labels,csv|-> <closes|-> <review-ci|-> <head|->
+#   P <num> <updatedAt> <author> <draft 0|1> <requested,csv|-> <conflict|ok|unknown> <red|ok> <labels,csv|-> <closes|-> <review-ci|-> <head|-> <review|->
 # The PR's own labels and the first issue its body closes ride last (#936):
 # the scheduler reads a PR's priority off them at no extra call.
 # A PR's merge state and whether its checks are red ride its row (#763
@@ -44,9 +44,16 @@ wake_store() { store_py "$@"; }
 # draft, so a draft's CI moves no board. CI finishing, and a grace running
 # out, change no `updatedAt`: this is what wakes a builder or a reviewer
 # that stopped while its gate held a request for CI.
-#   D <num> <updatedAt>
 # The head rides after it (#981): the host's merge cache keeps it, so the
 # sentinel can tell a CI gate's stuck alert from a PR whose head moved on.
+# The review state rides last (#1061): the newest review of any kind, as
+# `<state>@<submittedAt>` (approved, changes_requested, commented), with a
+# trailing `!` while an author's latest opinionated review (one per author,
+# APPROVED or CHANGES_REQUESTED — latestOpinionatedReviews' rule, never
+# reviewDecision) requests changes at the current head: commits are owed. `-`
+# with no review. A review moves the PR's reason context (wake_reason_ctx), so
+# a builder asleep awaiting review wakes for it and not for a label.
+#   D <num> <updatedAt>
 # The pull-request read takes at most WAKE_PR_LIMIT open PRs.
 WAKE_PR_LIMIT="${WAKE_PR_LIMIT:-100}"
 wake_board_rows() {
@@ -60,8 +67,8 @@ wake_board_rows() {
     --jq '.[] | "I \(.number) \(.updatedAt) \(([.labels[].name] | join(",")) | if . == "" then "-" else . end) \(([.assignees[].login] | join(",")) | if . == "" then "-" else . end)"' 2>"$err")" \
     || { wake_read_failed issues "$err"; return 1; }
   prs="$(wake_gh pr list -R "$repo" --state open --limit "$WAKE_PR_LIMIT" \
-    --json number,updatedAt,author,isDraft,reviewRequests,mergeable,statusCheckRollup,labels,body,headRefOid \
-    --jq '.[] | "P \(.number) \(.updatedAt) \(.author.login // "-") \(if .isDraft then 1 else 0 end) \(([.reviewRequests[]?.login // .reviewRequests[]?.name // empty] | join(",")) | if . == "" then "-" else . end) \(if .mergeable == "CONFLICTING" then "conflict" elif .mergeable == "MERGEABLE" then "ok" else "unknown" end) \([.statusCheckRollup[]? | ((.conclusion // .state // "") | ascii_upcase)] as $c | if any($c[]; . == "FAILURE" or . == "ERROR" or . == "CANCELLED" or . == "TIMED_OUT" or . == "ACTION_REQUIRED" or . == "STARTUP_FAILURE") then "red" else "ok" end) \(([.labels[]?.name] | join(",")) | if . == "" then "-" else . end) \((.body // "") | (first(capture("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#(?<n>[0-9]+)")) | .n) // "-") \(if .isDraft then "-" else ([.statusCheckRollup[]? | select((.workflowName // "") != "housekeeping") | {k: ((.workflowName // "") + "/" + (.name // .context // "")), s: ((.status // "") | ascii_upcase), c: ((.conclusion // .state // "") | ascii_upcase), t: (.startedAt // "~")}] | group_by(.k) | map((map(select(.c != "CANCELLED")) | if length > 0 then . else null end) as $nc | ($nc // .) | max_by(.t) | if (.c == "" and .s != "COMPLETED") or .c == "PENDING" or .c == "EXPECTED" then "pending" elif .c == "SUCCESS" then "green" elif .c == "SKIPPED" or .c == "NEUTRAL" then "notrun" else "red" end) | if index("red") != null then "red" elif index("pending") != null then "pending" elif index("green") != null then "green" else "notrun" end) as $g | if $g == "notrun" and (now - (.updatedAt | try fromdateiso8601 catch now)) >= '"${READY_CI_GRACE_SECONDS:-900}"' then "none" else $g end end) \(.headRefOid // "-")"' 2>"$err")" \
+    --json number,updatedAt,author,isDraft,reviewRequests,mergeable,statusCheckRollup,labels,body,headRefOid,reviews \
+    --jq '.[] | "P \(.number) \(.updatedAt) \(.author.login // "-") \(if .isDraft then 1 else 0 end) \(([.reviewRequests[]?.login // .reviewRequests[]?.name // empty] | join(",")) | if . == "" then "-" else . end) \(if .mergeable == "CONFLICTING" then "conflict" elif .mergeable == "MERGEABLE" then "ok" else "unknown" end) \([.statusCheckRollup[]? | ((.conclusion // .state // "") | ascii_upcase)] as $c | if any($c[]; . == "FAILURE" or . == "ERROR" or . == "CANCELLED" or . == "TIMED_OUT" or . == "ACTION_REQUIRED" or . == "STARTUP_FAILURE") then "red" else "ok" end) \(([.labels[]?.name] | join(",")) | if . == "" then "-" else . end) \((.body // "") | (first(capture("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#(?<n>[0-9]+)")) | .n) // "-") \(if .isDraft then "-" else ([.statusCheckRollup[]? | select((.workflowName // "") != "housekeeping") | {k: ((.workflowName // "") + "/" + (.name // .context // "")), s: ((.status // "") | ascii_upcase), c: ((.conclusion // .state // "") | ascii_upcase), t: (.startedAt // "~")}] | group_by(.k) | map((map(select(.c != "CANCELLED")) | if length > 0 then . else null end) as $nc | ($nc // .) | max_by(.t) | if (.c == "" and .s != "COMPLETED") or .c == "PENDING" or .c == "EXPECTED" then "pending" elif .c == "SUCCESS" then "green" elif .c == "SKIPPED" or .c == "NEUTRAL" then "notrun" else "red" end) | if index("red") != null then "red" elif index("pending") != null then "pending" elif index("green") != null then "green" else "notrun" end) as $g | if $g == "notrun" and (now - (.updatedAt | try fromdateiso8601 catch now)) >= '"${READY_CI_GRACE_SECONDS:-900}"' then "none" else $g end end) \(.headRefOid // "-") \(.headRefOid as $h | [.reviews[]? | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "COMMENTED")] | sort_by(.submittedAt // "") as $rv | if ($rv | length) == 0 then "-" else (($rv | last | ((.state | ascii_downcase) + "@" + (.submittedAt // "-"))) + (if any($rv | map(select(.state != "COMMENTED")) | group_by(.author.login // "") | map(max_by(.submittedAt // ""))[]; .state == "CHANGES_REQUESTED" and (.commit.oid // $h) == $h) then "!" else "" end)) end)"' 2>"$err")" \
     || { wake_read_failed "pull requests" "$err"; return 1; }
   discs="$(wake_gh api graphql -f owner="$owner" -f name="$name" -f query='
     query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){
@@ -155,7 +162,8 @@ wake_reasons() {
 # round 6). A `pr#` rests on the PR's merge state and checks — a rebase owed
 # or a red head is new work at the same `updatedAt`, and on the CI gate's
 # grade when the PR is ready (#981: its gate holds the panel request until
-# CI settles). A `review#` rests on that grade alone. A `ready#` rests on the
+# CI settles), and on its review state (#1061: a review posted is new work
+# at any `updatedAt`). A `review#` rests on that grade alone. A `ready#` rests on the
 # member's own open PRs on that board: the builder passes on a ready issue
 # because a PR holds its slot, and that PR merging or closing frees it. Every
 # other reason rests on nothing more: `-`.
@@ -163,7 +171,7 @@ wake_reason_ctx() {
   local login="$1" rows="$2" reason="$3" kind item num
   kind="${reason%%#*}"; item="${reason#*#}"; num="${item##*#}"
   case "$kind" in
-    pr) awk -v n="$num" '$1 == "P" && $2 == n { print ($7 == "" ? "-" : $7) "/" ($8 == "" ? "-" : $8) (($11 == "" || $11 == "-") ? "" : "/" $11); f = 1 } END { if (!f) print "-" }' <<<"$rows" ;;
+    pr) awk -v n="$num" '$1 == "P" && $2 == n { print ($7 == "" ? "-" : $7) "/" ($8 == "" ? "-" : $8) (($11 == "" || $11 == "-") ? "" : "/" $11) (($13 == "" || $13 == "-") ? "" : "/" $13); f = 1 } END { if (!f) print "-" }' <<<"$rows" ;;
     # A review request rests on the head's CI as the gate grades it (#981):
     # the box holds it until CI ran and passed, so a grade change is a new
     # reason, never one already passed.
@@ -236,7 +244,7 @@ wake_veto() {
     # A due wait is answered by the RESUME session, so it is vetoed by that
     # lane's budget: a wait the budget refused would otherwise wake the box
     # every tick until the window rolls.
-    case "$kind" in attention) lane=attention ;; ready|pr) lane=build ;; review) lane=review ;; board) lane=triage ;; wait) lane=resume ;; escalation|log) lane=planner ;; finding) lane=sentinel ;; remedy) lane=mechanic ;; *) lane="$kind" ;; esac
+    case "$kind" in attention) lane=attention ;; ready|pr|closed|comment) lane=build ;; review) lane=review ;; board) lane=triage ;; wait) lane=resume ;; escalation|log) lane=planner ;; finding) lane=sentinel ;; remedy) lane=mechanic ;; *) lane="$kind" ;; esac
     if [ "$kind" != board ] && [ "$ts" != - ] && wake_ledger_seen "$box" "$item" "$ts"; then
       echo "veto:$reason:seen"; continue
     fi
@@ -310,4 +318,164 @@ wake_release_reasons() {
 # the surviving reasons' names, comma-joined, one token.
 wake_why() {
   printf '%s\n' "$1" | grep -v '^veto:' | awk 'NF {print $1}' | paste -sd, - | tr -d ' '
+}
+
+# --- asleep awaiting review (#1061) -------------------------------------------
+# A builder whose one PR waits on its reviewers is stopped by the idle stop
+# like any member (cli/crew tick_run); these name that sleep and keep it quiet
+# until the PR needs the builder again. The record is
+# `<config>/store/in-review/<member>`: `<repo>#<pr> <slept-at> <closes|-> <ctx>`,
+# written at the idle stop when the PR qualifies (wake_review_note), read by
+# the floor as the unit's `reason`, and dropped once the box runs again. The
+# board is the tick's own (ROWS, cli/crew tick_run's), so the record costs no
+# read; a sleeper costs one comments read a tick (wake_review_commented).
+wake_review_file() { printf '%s/store/in-review/%s' "$CONFIG_DIR" "$1"; }
+
+# wake_review_needs_human LOGIN REPO CLOSES — rc 0 when the member waits on a
+# person instead (#898's record, LABEL_NEEDS_HUMAN): an issue assigned to it,
+# or the issue its PR closes, carries the label.
+wake_review_needs_human() {
+  local repo
+  for repo in "${!ROWS[@]}"; do
+    awk -v me="$1" -v l="${LABEL_NEEDS_HUMAN:-state:needs-human}" -v r="$repo" -v cr="$2" -v c="$3" '
+      $1 == "I" && index("," $4 ",", "," l ",") && (index("," $5 ",", "," me ",") || (r == cr && $2 == c)) { f = 1 }
+      END { exit !f }' <<<"${ROWS[$repo]}" && return 0
+  done
+  return 1
+}
+
+# wake_review_pr BOX LOGIN — `<repo>#<pr> <closes|-> <ctx>` when the member
+# may sleep awaiting review, nothing otherwise: exactly one open PR of its
+# own on the boards read, not a draft, not conflicting, no changes owed on its
+# head (the review column's `!`), its CI gate green — or pending with a wait
+# parked on that PR (park-until.sh's `.wait-*`) — and no item of its waiting
+# on a person. The idle guards are the caller's.
+wake_review_pr() {
+  local box="$1" login="$2" repo hits="" line n=0 num draft merge closes gate rv
+  [ -n "$login" ] || return 0
+  for repo in "${!ROWS[@]}"; do
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      hits="$repo $line"; n=$((n + 1))
+    done < <(awk -v me="$login" '$1 == "P" && $4 == me' <<<"${ROWS[$repo]}")
+  done
+  [ "$n" -eq 1 ] || return 0
+  read -r repo _ num _ _ draft _ merge _ _ closes gate _ rv <<<"$hits"
+  { [ "$draft" = 0 ] && [ "$merge" != conflict ]; } || return 0
+  case "${rv:--}" in *'!') return 0 ;; esac
+  case "${gate:-}" in
+    green) ;;
+    pending)
+      wake_states "$box" .wait- 2>/dev/null | awk -F'\t' -v r="$repo" -v n="$num" '
+        { split($2, w, " "); if (w[1] == r && w[2] == n) f = 1 } END { exit !f }' || return 0 ;;
+    *) return 0 ;;
+  esac
+  ! wake_review_needs_human "$login" "$repo" "${closes:--}" || return 0
+  printf '%s#%s %s %s\n' "$repo" "$num" "${closes:--}" "$(wake_reason_ctx "$login" "${ROWS[$repo]}" "pr#$repo#$num")"
+}
+
+# wake_review_note BOX LOGIN ROLES — at the idle stop: the record written when
+# a builder's PR qualifies (wake_review_pr), removed otherwise.
+wake_review_note() {
+  local f pr="" ref closes ctx
+  f="$(wake_review_file "$1")"
+  case " $3 " in *" builder "*) pr="$(wake_review_pr "$1" "$2")" ;; esac
+  if [ -z "$pr" ]; then rm -f "$f"; return 0; fi
+  read -r ref closes ctx <<<"$pr"
+  mkdir -p "${f%/*}" && printf '%s %s %s %s\n' "$ref" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$closes" "$ctx" >"$f"
+}
+
+# wake_review_bots LOGIN — the logins whose comments never wake a sleeper,
+# lowercased, space-separated: the member's own, the fleet's declared bench
+# and triage (FLEET_BENCH, FLEET_TRIAGE) and every roster member's login as
+# the store holds it. The engine's App and other Apps are GitHub's `Bot`
+# type, and an account named as one (`…[bot]`, a `bot` word) is a bot too:
+# wake_review_commented reads those off the comment itself.
+wake_review_bots() {
+  local box
+  {
+    printf '%s\n' "$1"
+    if declare -F tick_conf_value >/dev/null; then tick_conf_value FLEET_BENCH; tick_conf_value FLEET_TRIAGE; fi
+    if declare -F read_roster >/dev/null; then
+      while read -r box _; do
+        [ -z "$box" ] || wake_store state --box "$box" --name .identity 2>/dev/null | head -1
+      done < <(read_roster)
+    fi
+  } | sed 's/[[:space:],]\+/\n/g' | awk 'NF' | tr '[:upper:]' '[:lower:]' | sort -u | paste -sd' ' -
+}
+
+# wake_review_commented REPO PR CLOSES SINCE LOGIN — rc 0 when a person (a
+# GitHub `User`, not a bot account: wake_review_bots) commented on the PR or
+# on the issue it closes after SINCE. One read, both threads.
+wake_review_commented() {
+  local repo="$1" num="$2" closes="$3" since="$4" q nodes='comments(last:50){nodes{createdAt author{__typename login}}}'
+  q="query(\$owner:String!,\$name:String!,\$pr:Int!){repository(owner:\$owner,name:\$name){pr:pullRequest(number:\$pr){$nodes}"
+  case "$closes" in ''|-|*[!0-9]*) ;; *) q="$q issue:issue(number:$closes){$nodes}" ;; esac
+  wake_gh api graphql -f owner="${repo%%/*}" -f name="${repo#*/}" -F pr="$num" -f query="$q}}" 2>/dev/null \
+    | jq -e --arg since "$since" --arg bots " $(wake_review_bots "$5") " '
+        [.data.repository.pr.comments.nodes[]?, .data.repository.issue.comments.nodes[]?]
+        | any(.[]; (.createdAt // "") > $since and (.author.__typename // "") == "User"
+              and ((.author.login // "") | ascii_downcase) as $l
+              | $l != "" and ($l | test("\\[bot\\]$|(^|[-_])bot([-_]|$)") | not)
+                and ($bots | contains(" " + $l + " ") | not))' >/dev/null 2>&1
+}
+
+# wake_review_reasons BOX STATE LOGIN DRY — the reasons a member asleep
+# awaiting review has beside its board's: `closed#<repo>#<pr>` once the PR is
+# off the open list (merged or closed: it cleans up and takes the next issue,
+# ready or not), and `comment#<repo>#<pr>` for a person's comment since it
+# slept. Neither carries a timestamp, so no ledger and no set-aside answers
+# them. A sleeper whose item now waits on a person reads none of them (its
+# record goes in wake_review_filter). A RUNNING member's record goes, and its idle count with it
+# (once, as the record goes): a woken sleeper earns a full dwell before it
+# sleeps again. A board not read this tick says nothing.
+wake_review_reasons() {
+  local f ref since closes repo num rows
+  f="$(wake_review_file "$1")"
+  [ -f "$f" ] || return 0
+  if [ "$2" = running ]; then
+    [ "${4:-0}" = 1 ] || { bxn "$1" 'printf "0\n" >~/duty/.idle-ticks' >/dev/null 2>&1 || true; rm -f "$f"; }
+    return 0
+  fi
+  read -r ref since closes _ <"$f" || return 0
+  repo="${ref%#*}"; num="${ref##*#}"
+  [ -n "${ROWS[$repo]+x}" ] || return 0
+  rows="${ROWS[$repo]}"
+  if ! awk -v n="$num" '$1 == "P" && $2 == n { f = 1 } END { exit !f }' <<<"$rows"; then
+    # A read that hit WAKE_PR_LIMIT may have left it out: nothing assumed.
+    [ "$(grep -c '^P ' <<<"$rows")" -ge "${WAKE_PR_LIMIT:-100}" ] || echo "closed#$ref -"
+    return 0
+  fi
+  wake_review_needs_human "$3" "$repo" "$closes" && return 0
+  if wake_review_commented "$repo" "$num" "$closes" "$since" "$3"; then echo "comment#$ref -"; fi
+  return 0
+}
+
+# wake_review_filter BOX STATE LOGIN DRY — stdin's surviving reasons, with the
+# sleeper's own `pr#` turned into `veto:pr#…:in-review` while its context is
+# the one it slept on: a label, a bot's comment or any other bare `updatedAt`
+# move costs no boot. A review, the gate, a conflict move the context and wake.
+# A sleeper whose item now waits on a person sleeps on, plainly: the record
+# goes once this tick's reasons are read.
+wake_review_filter() {
+  local f ref closes ctx line
+  f="$(wake_review_file "$1")"
+  if [ "$2" = running ] || [ ! -f "$f" ]; then cat; return 0; fi
+  read -r ref _ closes ctx <"$f"
+  while IFS= read -r line; do
+    if [ "${line%% *}" = "pr#$ref" ] && [ "$(wake_reason_ctx "$3" "${ROWS[${ref%#*}]:-}" "pr#$ref")" = "$ctx" ]; then
+      echo "veto:pr#$ref:in-review"; continue
+    fi
+    printf '%s\n' "$line"
+  done
+  [ "${4:-0}" = 1 ] || [ -z "${ROWS[${ref%#*}]+x}" ] || ! wake_review_needs_human "$3" "${ref%#*}" "$closes" || rm -f "$f"
+}
+
+# wake_operator_probe_sh — the shell drain_probe runs first in the box: an
+# operator's session from the floor (floor/actions.py MESSAGE_SH) runs outside
+# the duty's lock and holds `~/duty/.operator-session.<tok>` with its pid
+# while it runs. A live one reads busy; one whose process is gone is removed.
+wake_operator_probe_sh() {
+  # shellcheck disable=SC2016  # expanded in the box, not here
+  printf '%s' 'for m in "$HOME"/duty/.operator-session.*; do [ -f "$m" ] || continue; if kill -0 "$(head -n1 "$m" 2>/dev/null)" 2>/dev/null; then printf "busy -1\n"; exit 0; fi; rm -f "$m"; done'
 }

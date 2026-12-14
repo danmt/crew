@@ -18,6 +18,7 @@ drain_probe() {
     lock="$HOME/duty/.duty.lock"
     since="$HOME/duty/.duty.lock.since"
     command -v flock >/dev/null 2>&1 || { printf "unreadable -1\n"; exit 0; }
+    '"$(wake_operator_probe_sh)"'
     rc=0
     flock -n "$lock" true >/dev/null 2>&1 || rc=$?
     if [ "$rc" -eq 0 ]; then printf "idle 0\n"; exit 0; fi

@@ -342,11 +342,17 @@ case "$cmd" in
       *'.wake-reason'*) echo "wake $name $(printf '%s' "$script" | sed -n "s/.*printf '%s\\\\n' '\([^']*\)'.*/\1/p")" >>"$HT_STATE/calls" ;;
       # The live waits and due cuts a running box answers (#763 round 5).
       *'.release-due-*'*) echo "states $name" >>"$HT_STATE/calls"; cat "$HT_STATE/$name.live" 2>/dev/null; exit 0 ;;
+      # A woken review sleeper's dwell restarts (#1061).
+      *'printf "0\n" >~/duty/.idle-ticks'*) echo "idle-reset $name" >>"$HT_STATE/calls"; echo 0 >"$HT_STATE/$name.idle" ;;
       *'.idle-ticks'*) cat "$HT_STATE/$name.idle" 2>/dev/null || echo 0 ;;
       # The live ledger read a running box answers (#763 round 4).
       *'.seen-'*) echo "ledger $name" >>"$HT_STATE/calls"; cat "$HT_STATE/$name.ledger" 2>/dev/null ;;
       # The busy probe the stop path makes: `<box>.lock` names a held lock.
-      *'flock -n "$lock" true'*) echo "probe $name" >>"$HT_STATE/calls"; [ ! -e "$HT_STATE/$name.probe-mute" ] || exit 0; if [ -s "$HT_STATE/$name.lock" ]; then echo "busy $(cat "$HT_STATE/$name.lock")"; else echo "idle 0"; fi ;;
+      *'flock -n "$lock" true'*) echo "probe $name" >>"$HT_STATE/calls"; [ ! -e "$HT_STATE/$name.probe-mute" ] || exit 0
+        # An operator's floor session (#1061): <box>.operator, read only by a
+        # probe that asks for it.
+        case "$script" in *'.operator-session.'*) [ ! -e "$HT_STATE/$name.operator" ] || { echo "busy -1"; exit 0; } ;; esac
+        if [ -s "$HT_STATE/$name.lock" ]; then echo "busy $(cat "$HT_STATE/$name.lock")"; else echo "idle 0"; fi ;;
       *'CREW-FLOOR-PAUSED'*)
         echo "crontab $name" >>"$HT_STATE/calls"
         # Which way, for the tests that need it (#1013): its own log line.
@@ -371,7 +377,11 @@ case "$1 $2" in
   "auth status") [ -z "${HT_GH_DEAD:-}" ] || exit 1; exit 0 ;;
   "issue list") cat "$HT_STATE/board.issues" 2>/dev/null || exit 1 ;;
   "pr list")    cat "$HT_STATE/board.prs" 2>/dev/null || { echo "GraphQL: Resource not accessible by integration (repository.pullRequests.nodes.0.statusCheckRollup.nodes.0)" >&2; exit 1; } ;;
-  "api graphql") cat "$HT_STATE/board.discs" 2>/dev/null || exit 1 ;;
+  # A sleeper's one comments read (#1061): logged, answered from board.comments.
+  "api graphql") case "$*" in
+      *'comments(last'*) echo "comments $*" >>"$HT_STATE/calls"; cat "$HT_STATE/board.comments" 2>/dev/null || exit 1 ;;
+      *) cat "$HT_STATE/board.discs" 2>/dev/null || exit 1 ;;
+    esac ;;
   *) exit 1 ;;
 esac
 EOF
@@ -1765,6 +1775,143 @@ ht_board $'I 18 2026-10-23T19:00:00Z lista -\nI 31 2026-10-23T19:50:00Z blocked 
 capture tick
 t unstaged-sets-nothing-aside 0 "$(grep -c 'alpha: veto .*:passed' <<<"$OUT")"
 t unstaged-says-why 1 "$(grep -c 'alpha: its box was staged without o/r — its work there is not set aside; a wake re-stages it' <<<"$OUT")"
+
+# ── #1061: a builder sleeps while its PR awaits review ─────────────────────
+# The idle stop names the sleep `awaiting-review` when the builder's one PR
+# waits on its reviewers (<config>/store/in-review/<member>), and that sleep
+# wakes for the PR needing the builder again, never for a label or a bot.
+# The board's gh, with the sleeper's comments read and a parked wait whose
+# checks still run (pr view: pending).
+cat >"$SHIM/gh" <<'GH'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "issue list") cat "$HT_STATE/board.issues" 2>/dev/null || exit 1 ;;
+  "pr list")    cat "$HT_STATE/board.prs" 2>/dev/null || exit 1 ;;
+  "api graphql") case "$*" in
+      *'comments(last'*) echo "comments $*" >>"$HT_STATE/calls"; cat "$HT_STATE/board.comments" 2>/dev/null || exit 1 ;;
+      *) cat "$HT_STATE/board.discs" 2>/dev/null || exit 1 ;;
+    esac ;;
+  "pr view")    printf '{"headRefOid":"h1","statusCheckRollup":[{"status":"IN_PROGRESS","conclusion":null}]}\n' ;;
+  *) exit 1 ;;
+esac
+GH
+chmod +x "$SHIM/gh"
+mkdir -p "$CONF/store/staged"; printf 'o/r\n' >"$CONF/store/staged/alpha.repos"
+printf 'FLEET_BENCH="panelist"\n' >>"$CONF/fleet.conf"
+echo stopped >"$STATE/beta.state"; echo stopped >"$STATE/gamma.state"
+ht_record gamma triage-bot '' 3; ht_record beta codex-bot '' 3
+RS_FILE="$CONF/store/in-review/alpha"
+RS_I='I 60 2026-10-24T09:00:00Z claimed dan-claude-bot'
+RS_P='P 61 2026-10-24T10:00:00Z dan-claude-bot 0 - ok ok - 60 green h1 -'
+# rs_idle_stop ISSUES PRS — alpha running and woken for this board, then idle
+# past the threshold on the same board: the tick that idle-stops it, or not.
+rs_idle_stop() {
+  echo running >"$STATE/alpha.state"; printf '0\n' >"$STATE/alpha.idle"; ht_record alpha dan-claude-bot '' 0
+  rm -f "$CONF/store/wake"/alpha.* "$RS_FILE" "$STATE/alpha.lock" "$STATE/alpha.operator" "$STATE/alpha.live" "$STATE/board.comments"
+  ht_board "$1" "$2" ''
+  : >"$STATE/calls"; capture tick
+  printf '3\n' >"$STATE/alpha.idle"; ht_record alpha dan-claude-bot '' 3
+  : >"$STATE/calls"; capture tick
+}
+# rs_asleep — alpha asleep in review of o/r#61 since a fixed time, its
+# board unseen (a new digest), the comments read answering nothing new.
+rs_asleep() {
+  echo stopped >"$STATE/alpha.state"; ht_record alpha dan-claude-bot '' 3
+  rm -f "$CONF/store/wake"/alpha.*; mkdir -p "${RS_FILE%/*}"
+  printf 'o/r#61 2026-10-24T11:00:00Z 60 ok/ok/green\n' >"$RS_FILE"
+  printf '{"data":{"repository":{"pr":{"comments":{"nodes":[]}},"issue":{"comments":{"nodes":[]}}}}}\n' >"$STATE/board.comments"
+  : >"$STATE/calls"
+}
+rs_comment() { # TYPE LOGIN AT — one comment on the claimed issue
+  printf '{"data":{"repository":{"pr":{"comments":{"nodes":[]}},"issue":{"comments":{"nodes":[{"createdAt":"%s","author":{"__typename":"%s","login":"%s"}}]}}}}}\n' "$3" "$1" "$2" >"$STATE/board.comments"
+}
+
+# The trigger: one open PR, ready, green, mergeable, nothing owed, idle.
+rs_idle_stop "$RS_I" "$RS_P"
+t review-sleep-the-builder-is-idle-stopped 1 "$(calls 'down alpha')"
+t review-sleep-the-sleep-is-awaiting-review "o/r#61 60 ok/ok/green" "$(awk '{print $1, $3, $4}' "$RS_FILE" 2>/dev/null)"
+# A gate still pending sleeps in review only with a wait parked on that PR.
+rs_idle_stop "$RS_I" "${RS_P/green/pending}"
+t review-sleep-pending-without-a-wait-is-a-plain-sleep "1 0" "$(calls 'down alpha') $([ -f "$RS_FILE" ] && echo 1 || echo 0)"
+echo running >"$STATE/alpha.state"; printf '0\n' >"$STATE/alpha.idle"; ht_record alpha dan-claude-bot '' 0
+rm -f "$CONF/store/wake"/alpha.*; printf '.wait-o_r-61\to/r 61 h1 2026-10-24T10:00:00Z\n' >"$STATE/alpha.live"
+: >"$STATE/calls"; capture tick
+printf '3\n' >"$STATE/alpha.idle"; ht_record alpha dan-claude-bot '' 3
+: >"$STATE/calls"; capture tick
+t review-sleep-pending-with-a-parked-wait-sleeps-in-review "o/r#61" "$(awk '{print $1}' "$RS_FILE" 2>/dev/null)"
+rm -f "$STATE/alpha.live"
+
+# Don't-sleep rules: each still idle-stops (or not), never in review.
+rs_idle_stop "$RS_I" "${RS_P/ ok ok / conflict ok }"
+t review-sleep-a-conflict-is-not-in-review "1 0" "$(calls 'down alpha') $([ -f "$RS_FILE" ] && echo 1 || echo 0)"
+rs_idle_stop "$RS_I" "${RS_P% -} changes_requested@2026-10-24T10:30:00Z!"
+t review-sleep-changes-owed-is-not-in-review "1 0" "$(calls 'down alpha') $([ -f "$RS_FILE" ] && echo 1 || echo 0)"
+rs_idle_stop "${RS_I/claimed/claimed,state:needs-human}" "$RS_P"
+t review-sleep-a-needs-human-claim-is-not-in-review "1 0" "$(calls 'down alpha') $([ -f "$RS_FILE" ] && echo 1 || echo 0)"
+rs_idle_stop "$RS_I" "${RS_P/dan-claude-bot 0 /dan-claude-bot 1 }"
+t review-sleep-a-draft-is-not-in-review "1 0" "$(calls 'down alpha') $([ -f "$RS_FILE" ] && echo 1 || echo 0)"
+rs_idle_stop "$RS_I" "$RS_P"$'\n''P 62 2026-10-24T10:05:00Z dan-claude-bot 0 - ok ok - - green h2 -'
+t review-sleep-two-prs-is-not-in-review "1 0" "$(calls 'down alpha') $([ -f "$RS_FILE" ] && echo 1 || echo 0)"
+# The dwell: short of IDLE_TICKS_BEFORE_STOP the box stays up.
+echo running >"$STATE/alpha.state"; printf '1\n' >"$STATE/alpha.idle"; rm -f "$RS_FILE"; : >"$STATE/calls"
+capture tick
+t review-sleep-the-dwell-keeps-it-up "0 0" "$(calls 'down alpha') $([ -f "$RS_FILE" ] && echo 1 || echo 0)"
+# An operator's floor session (a human conversation) holds the box up.
+rm -f "$CONF/store/wake"/alpha.*; printf '0\n' >"$STATE/alpha.idle"; ht_board "$RS_I" "$RS_P" ''
+: >"$STATE/calls"; capture tick
+printf '3\n' >"$STATE/alpha.idle"; : >"$STATE/alpha.operator"; : >"$STATE/calls"
+capture tick
+t review-sleep-an-operator-session-holds-the-box-up "0 0" "$(calls 'down alpha') $([ -f "$RS_FILE" ] && echo 1 || echo 0)"
+t review-sleep-the-operator-session-is-said-busy 1 "$(grep -c 'alpha: idle 3 ticks, but a duty holds its lock (busy)' <<<"$OUT")"
+rm -f "$STATE/alpha.operator"
+
+# Asleep: a label or another bare updatedAt move does not wake it...
+rs_asleep
+ht_board "$RS_I" "${RS_P/2026-10-24T10:00:00Z/2026-10-24T12:00:00Z}" ''
+capture tick
+t review-sleep-a-label-does-not-wake-it "1 0" "$(grep -c 'alpha: veto pr#o/r#61:in-review' <<<"$OUT") $(calls 'start alpha')"
+t review-sleep-one-comments-read-a-tick 1 "$(calls 'comments ')"
+# ...nor a bot's comment, an App's, or one from before the sleep...
+for rs_c in 'User claude-bot-x 2026-10-24T12:00:00Z' 'Bot crew-engine 2026-10-24T12:00:00Z' 'User codex-bot 2026-10-24T12:00:00Z' 'User Panelist 2026-10-24T12:00:00Z' 'User danmt 2026-10-24T10:59:00Z'; do
+  rs_asleep; ht_board "$RS_I" "$RS_P" ''
+  # shellcheck disable=SC2086  # three words by construction
+  rs_comment $rs_c; capture tick
+  t "review-sleep-no-wake-for-${rs_c// /-}" 0 "$(calls 'start alpha')"
+done
+# ...a person's comment on the claimed issue does.
+rs_asleep; ht_board "$RS_I" "$RS_P" ''; rs_comment User danmt 2026-10-24T12:00:00Z
+capture tick
+t review-sleep-a-human-comment-wakes-it 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+# Woken, the record goes and the dwell restarts: it is not stopped next tick.
+printf '3\n' >"$STATE/alpha.idle"; : >"$STATE/calls"
+capture tick
+t review-sleep-a-woken-sleeper-restarts-its-dwell "1 0 0" "$(calls 'idle-reset alpha') $(calls 'down alpha') $([ -f "$RS_FILE" ] && echo 1 || echo 0)"
+# A review posted (changes requested, or findings) wakes it.
+rs_asleep; ht_board "$RS_I" "${RS_P% -} commented@2026-10-24T12:00:00Z" ''
+capture tick
+t review-sleep-a-review-wakes-it 1 "$(grep -c 'alpha: starting why=pr#o/r#61$' <<<"$OUT")"
+# CI red and a conflict wake it, by the context.
+rs_asleep; ht_board "$RS_I" "${RS_P/ green / red }" ''
+capture tick
+t review-sleep-ci-red-wakes-it 1 "$(grep -c 'alpha: starting why=pr#o/r#61$' <<<"$OUT")"
+rs_asleep; ht_board "$RS_I" "${RS_P/ ok ok / conflict ok }" ''
+capture tick
+t review-sleep-a-conflict-wakes-it 1 "$(grep -c 'alpha: starting why=pr#o/r#61$' <<<"$OUT")"
+# Merged or closed: off the open list, it wakes with no ready issue at all.
+rs_asleep; ht_board "$RS_I" '' ''
+capture tick
+t review-sleep-a-merge-wakes-it 1 "$(grep -c 'alpha: starting why=closed#o/r#61$' <<<"$OUT")"
+# A read cut at WAKE_PR_LIMIT may have left it out: nothing assumed.
+rs_asleep; ht_board "$RS_I" 'P 70 2026-10-24T10:00:00Z someone 0 - ok ok - - green h7 -' ''
+WAKE_PR_LIMIT=1 capture tick
+t review-sleep-a-truncated-board-is-no-merge 0 "$(grep -c 'closed#o/r#61' <<<"$OUT")"
+# A needs-human label on the claim while asleep: a plain sleep, no wake.
+rs_asleep; ht_board "${RS_I/claimed/claimed,state:needs-human}" "$RS_P" ''
+capture tick
+t review-sleep-needs-human-while-asleep-ends-the-review-sleep "0 0" "$(calls 'start alpha') $([ -f "$RS_FILE" ] && echo 1 || echo 0)"
+echo stopped >"$STATE/alpha.state"; rm -f "$RS_FILE" "$STATE/board.comments"
+sed -i '/^FLEET_BENCH="panelist"$/d' "$CONF/fleet.conf"
 
 # ── #985: the maintain step is its own unit, never the tick's ───────────────
 # A stub runner records each call and probes the host maintenance lock. An

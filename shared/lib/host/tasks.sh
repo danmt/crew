@@ -302,7 +302,7 @@ task_wake_filter() {
     NF == 0 { next }
     {
       r = $1; kind = r; sub(/#.*/, "", kind); item = substr(r, length(kind) + 2)
-      if ((kind == "pr" || kind == "wait" || kind == "review") && index(prs, " " item " ")) next
+      if ((kind == "pr" || kind == "wait" || kind == "review" || kind == "closed" || kind == "comment") && index(prs, " " item " ")) next
       if (kind == "ready" && (hold == 1 || index(cx, " " item " "))) next
       print
     }'

@@ -44,13 +44,13 @@ tick_conf_knobs() {
   # names (a renamed `ready` is still the builder's queue, and not a stray for
   # triage), with the defaults the engine ships (#763 round 4).
   for line in FLEET_MAX_RUNNING HOST_MAX_RUNNING IDLE_TICKS_BEFORE_STOP HOST_TICK_READY_S BUDGET_WINDOW TICK_BLIND_TICKS \
-              LABEL_NEEDS_TRIAGE LABEL_READY LABEL_CLAIMED LABEL_BLOCKED LABEL_EPIC LABEL_ATTENTION; do
+              LABEL_NEEDS_TRIAGE LABEL_READY LABEL_CLAIMED LABEL_BLOCKED LABEL_EPIC LABEL_ATTENTION LABEL_NEEDS_HUMAN; do
     eval "$line=\"\$(tick_conf_value $line)\""
   done
   # HOST_MAX_RUNNING is the host's (host.conf, #935): a fleet that still sets
   # its own is read as a stand-in only, and the host pass says so.
   : "${FLEET_MAX_RUNNING:=2}" "${IDLE_TICKS_BEFORE_STOP:=3}" "${HOST_TICK_READY_S:=180}" "${BUDGET_WINDOW:=86400}" "${TICK_BLIND_TICKS:=3}"
-  : "${LABEL_NEEDS_TRIAGE:=needs-triage}" "${LABEL_READY:=ready}" "${LABEL_CLAIMED:=claimed}" "${LABEL_BLOCKED:=blocked}" "${LABEL_EPIC:=epic}" "${LABEL_ATTENTION:=attention}"
+  : "${LABEL_NEEDS_TRIAGE:=needs-triage}" "${LABEL_READY:=ready}" "${LABEL_CLAIMED:=claimed}" "${LABEL_BLOCKED:=blocked}" "${LABEL_EPIC:=epic}" "${LABEL_ATTENTION:=attention}" "${LABEL_NEEDS_HUMAN:=state:needs-human}"
 }
 # host_other_running — how many boxes the host's OTHER fleets are running:
 # every member of every other fleet definition (fleet_dirs) whose box reads
@@ -586,6 +586,7 @@ tick_run() { # DRY_RUN
       reasons="$reasons$(wake_wait_reasons "$name")"$'\n'
       reasons="$reasons$(wake_release_reasons "$name")"$'\n'
     fi
+    reasons="$reasons$(wake_review_reasons "$name" "$state" "$login" "$dry")"$'\n'   # asleep in review (#1061)
     reasons="$(printf '%s' "$reasons" | sed '/^$/d')"
     # The operator's task orders (#1013): a parked claim's pull requests wake
     # nothing, nor does a ready issue under the no-new-claims hold or one
@@ -630,7 +631,7 @@ tick_run() { # DRY_RUN
     if [ -n "$mem_frozen" ] && [ "$state" != running ] && [ "$idle" -lt "$IDLE_TICKS_BEFORE_STOP" ]; then
       idle="$IDLE_TICKS_BEFORE_STOP"
     fi
-    surviving="$(tick_passed "$name" "$surviving" "$idle" "$login" "$([ -z "$mem_frozen" ] || [ "$state" = running ] || echo frozen)")"
+    surviving="$(tick_passed "$name" "$surviving" "$idle" "$login" "$([ -z "$mem_frozen" ] || [ "$state" = running ] || echo frozen)" | wake_review_filter "$name" "$state" "$login" "$dry")"
     held_repos="$(tick_held_repos "$surviving")"
     while IFS= read -r line; do
       case "$line" in veto:*) echo "  $name: veto ${line#veto:}"; vetoed=$((vetoed + 1)) ;; esac
@@ -733,6 +734,7 @@ tick_run() { # DRY_RUN
             box down "$name" </dev/null || { drain_hold_release "$name"; echo "  $name: stop FAILED"; continue; }
             sleep_note_stop "$name" 1
             sched_awake_drop "$name"
+            wake_review_note "$name" "$login" "$roles"   # asleep in review (#1061)
           fi
           running=$((running - 1)); stopped=$((stopped + 1))
         else

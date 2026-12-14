@@ -57,7 +57,7 @@ sched_dir() { printf '%s/sched\n' "$HOST_STATE_DIR"; }
 sched_reason_class() {
   case "$1" in
     attention) echo 0 ;;
-    wait|pr|review|release|escalation|log|plan|finding|remedy) echo 1 ;;
+    wait|pr|closed|comment|review|release|escalation|log|plan|finding|remedy) echo 1 ;;
     ready|triage) echo 2 ;;
     board) echo 3 ;;
     *) echo 2 ;;
@@ -92,7 +92,7 @@ sched_item_prio() {
     ready|triage|attention|escalation)
       labels="$(awk -v n="$num" '$1 == "I" && $2 == n { print $4; exit }' <<<"$rows")"
       p="$(sched_prio_of_labels "$labels")" ;;
-    pr|review|wait)
+    pr|review|wait|comment)
       read -r labels closing < <(awk -v n="$num" '$1 == "P" && $2 == n { print ($9 == "" ? "-" : $9), ($10 == "" ? "-" : $10); exit }' <<<"$rows")
       p="$(sched_prio_of_labels "${labels:--}")"
       if [ -z "$p" ] && [ -n "${closing:-}" ] && [ "$closing" != - ]; then
