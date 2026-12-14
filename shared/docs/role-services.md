@@ -874,8 +874,13 @@ as for the mechanic. What differs:
   project repository, read as the engine's App and keyed by its title and
   body and its newest comment that is not the App's own (never its
   `updatedAt`: the App's routing comment moves that, and would hand the
-  planner the same escalation again). A route, or a `record_decision`
-  naming the escalation ("left as is"), answers it.
+  planner the same escalation again). Its comments are read only when its
+  `updatedAt` or comment count moved since the last pass, and a comment
+  moves its key at most once an hour (the newest then; an edit of its
+  title or body at once), so a run of comments buys one wake. A route, or
+  a `record_decision` naming the escalation ("left as is"), answers it. An
+  escalation left as is is never silent: `crew planner`, `crew queue` and
+  the floor's Needs you show it, with the planner's why, for 7 days.
   At most 8 a wake. The staging (`planner.json`) adds each project
   repository's open issues (and, on a plan or digest wake, what merged,
   closed and was released), the store's current plan, digest, recent
@@ -900,14 +905,21 @@ as for the mechanic. What differs:
   failure leaves the card `failed`, to approve again or reject. Under
   `direct` the engine applies it as it accepts it. The same change is
   proposed once: while one waits, is being applied or failed, and once
-  applied (a route to the same owner always, any other act for 7 days),
-  it is a `duplicate`, never a second card or a second comment.
+  applied it is a `duplicate`, never a second card or a second comment: a
+  route to the same owner while the escalation's key is the one it
+  answered (after a person spoke, it is a card again); a priority for 7
+  days while its issue still holds it (one the operator moved back by
+  hand is a card again, under `direct` too); a comment or a block for 7
+  days.
 - **Exactly once, through a restart.** The App's comment ends with a
   marker naming the store and `P-<n>`, looked for among the App's own
   comments since the proposal was made before anything is posted. One
   apply runs at a time. A proposal left `approved` by a floor that stopped
   mid-apply is applied again when the floor starts; one a CLI left is a
-  card again after 15 minutes, for approve to retry or reject to dismiss.
+  card again after 15 minutes, while no apply runs, for approve to retry
+  or reject to dismiss; either refuses, changing nothing, while an apply
+  holds the lock. An apply lock that cannot be opened fails the apply (a
+  card at once).
 - **The switch unset** (the default) leaves the planner box as it was: its
   `proposal` issues are listed in Needs you by number, and
   `crew queue approve|reject planner <n>` labels them as before. A `P-<n>`
@@ -915,11 +927,12 @@ as for the mechanic. What differs:
 - **Escalations wait for the maintainer.** A routing is always a card: its
   approval comments the routing on the escalation; no child issue is filed
   in another repository.
-- **`service restart`** (every role): stops a wake in flight and settles
-  it, then clears its failures and ledger as `retry` does. When that wake
-  ended within `SVC_SETTLE_GRACE_S` (60s), its answers may still be on
-  their way to the floor: the ledger is kept, and the next tick settles the
-  wake first and stages only what it left unanswered. It takes the host
+- **`service restart`** (every role): stops a wake in flight, settles
+  every recorded wake (one that ended but no tick settled yet too), then
+  clears its failures and ledger as `retry` does. When that wake ended
+  within `SVC_SETTLE_GRACE_S` (60s), or could not be settled, its answers
+  may still be on their way to the floor: the ledger is kept, and the next
+  tick settles the wake first and stages only what it left unanswered. It takes the host
   maintenance lock, and does nothing with the switch off.
 
 Deferred to the next PRs of #1042: the floor's `/api/planner/*` read routes
