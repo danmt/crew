@@ -703,6 +703,30 @@ cli_sourced="$(sed -n 's|^source "\$CREW_ROOT/cli/lib/\([^"]*\)"$|\1|p' "$ROOT/c
 cli_on_disk="$(cd "$ROOT/cli/lib" && printf '%s\n' *.sh | sort)"
 t cli-modules-on-disk-are-the-sourced-ones "$cli_on_disk" "$cli_sourced"
 
+# The source lines read above are the ones that run. They form one block, only
+# "# shellcheck source=" lines between them, and the block ends before the
+# dispatch: a line past the dispatch, inside an if, or inside a string is
+# counted as loaded and never runs. And nothing else in cli/crew or cli/lib/
+# sources a file under cli/: such a file would load and never be scanned.
+# shellcheck disable=SC2016  # $CREW_ROOT is the text a source line carries
+cli_block="$(awk '
+  /^source "\$CREW_ROOT\/cli\/lib\/[^"\/]+\.sh"$/ { if (!first) first = NR; last = NR }
+  /^# --- dispatch/ && !disp { disp = NR }
+  { line[NR] = $0 }
+  END {
+    if (!first) { print "no module source line"; exit }
+    for (i = first; i <= last; i++)
+      if (line[i] !~ /^source "\$CREW_ROOT\/cli\/lib\/[^"\/]+\.sh"$/ && line[i] !~ /^# shellcheck source=cli\/lib\/[^ \/]+\.sh$/)
+        print "cli/crew:" i ": " line[i]
+    if (!disp || last > disp) print "the source block does not end before the dispatch"
+  }' "$ROOT/cli/crew")"
+t cli-module-sources-are-one-block-before-the-dispatch "" "$cli_block"
+# shellcheck disable=SC2016  # $CREW_ROOT is the text a source line carries
+cli_stray="$(cd "$ROOT" || exit 1
+  grep -nE '(^|[;&|({]|then|do|else)[[:space:]]*(source|\.)[[:space:]]+[^;#]*cli/' cli/crew cli/lib/*.sh |
+  grep -vE '^cli/crew:[0-9]+:source "\$CREW_ROOT/cli/lib/[^"/]+\.sh"$' || true)"
+t cli-no-other-source-of-a-cli-path "" "$cli_stray"
+
 # Every row's function EXISTS. This is the assertion that makes the table safe
 # to dispatch from: a row naming a function nobody wrote is a runtime
 # "command not found" on a verb the help advertises.
