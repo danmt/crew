@@ -1989,6 +1989,16 @@ rs_idle_stop "$RS_I" "${RS_P/dan-claude-bot 0 /dan-claude-bot 1 }"
 t review-sleep-a-draft-is-not-in-review "1 0" "$(calls 'down alpha') $(rs_has)"
 rs_idle_stop "$RS_I" "$RS_P"$'\n''P 62 2026-10-24T10:05:00Z dan-claude-bot 0 - ok ok - - green h2 -'
 t review-sleep-two-prs-is-not-in-review "1 0" "$(calls 'down alpha') $(rs_has)"
+# Only a builder sleeps in review: a reviewer with a PR of its own idles to
+# a plain sleep.
+echo running >"$STATE/beta.state"; printf '0\n' >"$STATE/beta.idle"; ht_record beta codex-bot '' 0
+rm -f "$CONF/store/wake"/beta.* "$CONF/store/in-review/beta" "$STATE/beta.lock" "$STATE/beta.live"
+ht_board "$RS_I" "${RS_P/dan-claude-bot 0/codex-bot 0}" ''
+: >"$STATE/calls"; capture tick
+printf '3\n' >"$STATE/beta.idle"; ht_record beta codex-bot '' 3
+: >"$STATE/calls"; capture tick
+t review-sleep-only-a-builder-sleeps-in-review "1 no" "$(calls 'down beta') $([ -e "$CONF/store/in-review/beta" ] && echo yes || echo no)"
+echo stopped >"$STATE/beta.state"; ht_record beta codex-bot '' 3
 # The dwell: short of IDLE_TICKS_BEFORE_STOP the box stays up.
 echo running >"$STATE/alpha.state"; printf '1\n' >"$STATE/alpha.idle"; rm -f "$RS_FILE"; : >"$STATE/calls"
 capture tick
@@ -2008,6 +2018,11 @@ ht_board "$RS_I" "${RS_P/2026-10-24T10:00:00Z/2026-10-24T12:00:00Z}" ''
 capture tick
 t review-sleep-a-label-does-not-wake-it "1 0" "$(grep -c 'alpha: veto pr#o/r#61:in-review' <<<"$OUT") $(calls 'start alpha')"
 t review-sleep-one-comments-read-a-thread "1 1" "$(grep -cxF 'comments 61 repos/o/r/issues/61/comments?since=2026-10-24T11:00:00Z&per_page=100' "$STATE/calls") $(calls 'comments 60 ')"
+# ...nor findings it slept on already (the column unchanged)...
+rs_asleep; printf 'o/r#61 2026-10-24T11:00:00Z 60 ok/ok/commented@2026-10-24T10:30:00Z\n' >"$RS_FILE"
+ht_board "$RS_I" "${RS_P% -} commented@2026-10-24T10:30:00Z" ''
+capture tick
+t review-sleep-findings-it-slept-on-do-not-wake-it 0 "$(calls 'start alpha')"
 # ...nor a red check outside the CI gate, nor the gate rerun (pending)...
 rs_asleep; ht_board "$RS_I" "${RS_P/ ok ok / ok red }" ''
 capture tick
