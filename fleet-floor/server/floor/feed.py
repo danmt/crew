@@ -33,16 +33,22 @@ change. It invents nothing:
             answer is `ask`, every other row `bus`
   ci        a fleet's traffic moved: a run's state, a pull request's head or
             state, a release (floor/traffic.py)
+  reset     a source gave more than one pass reads (200 activity lines or
+            more): re-read the state
 
 The first sight of a source records it and says nothing: a client reads the
-state first and the stream after.
+state first and the stream after. A fleet whose floor has not polled yet is
+no data (never every unit removed, then added). A pass writes its events and
+its new baseline in one transaction.
 
 THE BOUNDS. At most MAX_STREAMS streams at once (one more is a 503 with
 Retry-After); each its own thread, ended by the client going away (seen on
 the next write, within HEARTBEAT_S), by a write that blocks WRITE_TIMEOUT_S,
 or at MAX_AGE_S (the client reconnects with its Last-Event-ID). Each stream
 holds at most BUFFER events not yet written: past that it is dropped (the
-connection closes) and resumes. A resume replays at most REPLAY_MAX events;
+connection closes) and resumes; a batch larger than BUFFER is handed over a
+buffer at a time, so only a stream that does not drain is dropped. Its age
+is checked before every write, a replay's too. A resume replays at most REPLAY_MAX events;
 past that, or from an id the log no longer holds, the stream says `reset`.
 
 Stdlib only.
@@ -83,6 +89,12 @@ MAX_AGE_S = _env_int("CREW_EVENTS_MAX_AGE_S", 3600)
 COLLECT_S = _env_int("CREW_EVENTS_COLLECT_S", 5)
 IDLE_S = _env_int("CREW_EVENTS_IDLE_S", 30)
 RETRY_MS = 3000
+# How long a publish waits for a stream to make room for the next chunk of a
+# batch larger than its buffer before it calls that stream slow.
+PUBLISH_WAIT_S = 2
+# world.activity() answers at most this many lines: a pass that gets them all
+# may have missed older ones, and says so with a reset.
+ACTIVITY_LIMIT = 200
 STARTED = time.time()
 
 
@@ -123,14 +135,26 @@ class Log:
         self.retain_max = RETAIN_MAX if retain_max is None else retain_max
         self.lock = threading.Lock()
         self.path, self.persisted, self.error = path or feed_path(), True, ""
+        conn = None
         try:
             os.makedirs(os.path.dirname(self.path) or ".", mode=0o700, exist_ok=True)
-            self.conn = sqlite3.connect(self.path, timeout=10, isolation_level=None, check_same_thread=False)
-            self.conn.execute("PRAGMA journal_mode=WAL")
-            self.conn.executescript(SCHEMA)
+            conn = sqlite3.connect(self.path, timeout=10, isolation_level=None, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(SCHEMA)
+            # A file that opens but cannot be written (its owner changed in a
+            # restore, a sudo run) would fail every append while the heartbeat
+            # said `persisted: true`: write once, undone, to know.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('write_probe', '1')")
+            finally:
+                conn.execute("ROLLBACK")
+            self.conn = conn
         except (OSError, sqlite3.Error) as e:
             # The stream still works, from memory: its ids still rise (they
             # start at the clock), and a resume across a restart is a reset.
+            if conn is not None:
+                conn.close()
             self.persisted, self.error = False, "the event log is in memory: %s: %s" % (self.path, e)
             log("events: %s" % self.error)
             self.conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
@@ -181,17 +205,23 @@ class Log:
         return [_row(r) for r in rows], ""
 
     # -- writing -----------------------------------------------------------------
-    def append(self, events):
+    def append(self, events, seen=None):
         """Append EVENTS (dicts: kind, fleet, box, sev, subject, repeat,
-        payload); returns them with their id and at, in order."""
+        payload); returns them with their id and at, in order. SEEN, a
+        (name, value), is the collector's new baseline: it is written in the
+        same transaction, so a baseline never moves past events that were
+        not written (a failed append leaves both as they were)."""
         out = []
-        if not events:
+        if not events and seen is None:
             return out
         now = self.clock()
         with self.lock:
             self.conn.execute("BEGIN IMMEDIATE")
             try:
-                for e in events:
+                if seen is not None:
+                    self.conn.execute("INSERT OR REPLACE INTO seen(name, value) VALUES(?, ?)",
+                                      (seen[0], json.dumps(seen[1])))
+                for e in events or []:
                     ev = envelope(e, now)
                     cur = self.conn.execute(
                         "INSERT INTO feed(at, at_epoch, kind, fleet, box, sev, subject, repeat, payload)"
@@ -200,7 +230,8 @@ class Log:
                          json.dumps(ev["subject"]), ev["repeat"], json.dumps(ev["payload"])))
                     ev["id"] = cur.lastrowid
                     out.append(ev)
-                self._prune(now)
+                if out:
+                    self._prune(now)
                 self.conn.execute("COMMIT")
             except Exception:
                 self.conn.execute("ROLLBACK")
@@ -266,9 +297,10 @@ class Stream:
 class Hub:
     """The open streams: at most MAX open, each with its own bounded buffer."""
 
-    def __init__(self, max_streams=None, buffer=None):
+    def __init__(self, max_streams=None, buffer=None, wait_s=None):
         self.max = MAX_STREAMS if max_streams is None else max_streams
         self.buffer = BUFFER if buffer is None else buffer
+        self.wait_s = PUBLISH_WAIT_S if wait_s is None else wait_s
         self.cond = threading.Condition()
         self.streams = set()
         self.refused = 0
@@ -292,21 +324,36 @@ class Hub:
             return len(self.streams)
 
     def publish(self, events):
+        """Hand EVENTS to every open stream, at most a buffer's worth at a
+        time. A batch larger than the buffer (a burst of sentinel lines) goes
+        in chunks: before each, the streams get up to WAIT_S to make room, so
+        only a stream that does not drain (a slow client) is dropped, never
+        one that merely had a big batch to take."""
         if not events:
             return
+        size = max(1, self.buffer)
         with self.cond:
-            for s in self.streams:
-                if s.dropped:
-                    continue
-                if len(s.q) + len(events) > s.buffer:
-                    # A client this far behind is dropped, not waited for: it
-                    # resumes from the last id it read.
-                    s.dropped = True
-                    s.q.clear()
-                    self.drops += 1
-                    continue
-                s.q.extend(events)
-            self.cond.notify_all()
+            for i in range(0, len(events), size):
+                chunk = events[i:i + size]
+                end = time.time() + self.wait_s
+                while True:
+                    full = [s for s in self.streams if not s.dropped and len(s.q) + len(chunk) > s.buffer]
+                    left = end - time.time()
+                    if not full or left <= 0:
+                        break
+                    self.cond.wait(left)
+                for s in self.streams:
+                    if s.dropped:
+                        continue
+                    if len(s.q) + len(chunk) > s.buffer:
+                        # A client this far behind is dropped, not waited for
+                        # longer: it resumes from the last id it read.
+                        s.dropped = True
+                        s.q.clear()
+                        self.drops += 1
+                        continue
+                    s.q.extend(chunk)
+                self.cond.notify_all()
 
     def take(self, s, timeout):
         """What S holds (and whether it was dropped), waiting up to TIMEOUT."""
@@ -315,6 +362,9 @@ class Hub:
                 self.cond.wait(timeout)
             out = list(s.q)
             s.q.clear()
+            if out:
+                # Room again: a publish waiting on this stream goes on.
+                self.cond.notify_all()
             return out, s.dropped
 
 
@@ -326,8 +376,10 @@ class Feed:
         self.hub = hub or Hub()
         self.collected_at, self.collect_error = 0.0, ""
 
-    def emit(self, events):
-        out = self.log.append(events)
+    def emit(self, events, seen=None):
+        """Write EVENTS (and the collector's baseline SEEN with them, in one
+        transaction), then hand them to the streams: never the other way."""
+        out = self.log.append(events, seen=seen)
         self.hub.publish(out)
         return out
 
@@ -405,6 +457,10 @@ def reset_event(f, reason, asked):
                      "payload": {"reason": reason, "asked": str(asked)[:40], "last_id": last, "oldest_id": oldest}})
 
 
+class _Aged(Exception):
+    """A stream reached MAX_AGE_S in the middle of a write loop."""
+
+
 def serve_events(handler, query, f=None):
     """GET /api/v1/events: hold the connection and write events as they come.
     Runs on the request's own thread, which it ends whatever happens."""
@@ -415,6 +471,10 @@ def serve_events(handler, query, f=None):
     if bad:
         return handler.send_json(400, {"ok": False, "error": "unknown kind %s (one of: %s)" % (bad[0], ", ".join(KINDS))})
     last = (handler.headers.get("Last-Event-ID") or (qs.get("last_event_id") or [""])[0]).strip()
+    # The log's last id BEFORE the stream is open: an event written after it
+    # is either in the log past it (replayed below) or handed to the open
+    # stream (sent live), never neither.
+    start = f.last_id()
     s = f.hub.open()
     if s is None:
         body = json.dumps({"ok": False, "error": "%d event streams are open, the most this floor holds: retry later"
@@ -442,39 +502,50 @@ def serve_events(handler, query, f=None):
         except (AttributeError, OSError):
             pass
         w = handler.wfile
+        # The stream's life is checked before every write, a replay's and a
+        # batch's too: a client that reads slowly enough never to block a
+        # write still cannot hold its thread past MAX_AGE_S.
+        end = s.opened + MAX_AGE_S
+
+        def put(ev):
+            if time.time() >= end:
+                raise _Aged()
+            w.write(_sse(ev))
         w.write(("retry: %d\n: crew floor events %s\n\n" % (RETRY_MS, API)).encode("ascii"))
-        sent = f.last_id()
-        if last:
-            evs, why = f.log.since(last)
-            if why:
-                r = reset_event(f, why, last)
-                w.write(_sse(r))
-                sent = r["id"]
-            else:
-                for ev in evs:
-                    if _wanted(ev, kinds, fleets):
-                        w.write(_sse(ev))
-                    sent = ev["id"]
-        w.write(_sse(f.heartbeat()))
+        sent = start
+        evs, why = f.log.since(last or start)
+        if why:
+            r = reset_event(f, why, last or start)
+            put(r)
+            sent = r["id"]
+        else:
+            for ev in evs:
+                if _wanted(ev, kinds, fleets):
+                    put(ev)
+                sent = ev["id"]
+        put(f.heartbeat())
         beat = time.time()
         while True:
             now = time.time()
-            if now - s.opened >= MAX_AGE_S:
+            if now >= end:
                 break
-            evs, dropped = f.hub.take(s, max(0.05, beat + HEARTBEAT_S - now))
+            evs, dropped = f.hub.take(s, max(0.05, min(beat + HEARTBEAT_S, end) - now))
             if dropped:
                 break
             for ev in evs:
+                # What the replay above already sent (it may also have been
+                # handed to the stream while the replay ran) is not sent twice.
                 if not isinstance(ev.get("id"), int) or ev["id"] <= sent:
                     continue
                 if _wanted(ev, kinds, fleets):
-                    w.write(_sse(ev))
+                    put(ev)
                 sent = ev["id"]
             if time.time() - beat >= HEARTBEAT_S:
-                w.write(_sse(f.heartbeat()))
+                put(f.heartbeat())
                 beat = time.time()
-    except (OSError, ValueError):
-        # The client went away, or stopped reading for WRITE_TIMEOUT_S.
+    except (OSError, ValueError, _Aged):
+        # The client went away, stopped reading for WRITE_TIMEOUT_S, or the
+        # stream reached its age (the client resumes with its last id).
         pass
     finally:
         f.hub.close(s)
@@ -535,6 +606,23 @@ def fleet_traffic(fid):
             "runs": [], "prs": [], "releases": [], "deploys": [], "reads": {}, "budget": {}, "interval": tr.TRAFFIC_S}
 
 
+def cross_site_refusal(handler, path):
+    """The v1 routes' guard against another site's page (A16): the same
+    `Sec-Fetch-Site: cross-site` refusal as the world's mutating routes
+    (world.csrf_refusal), so a page the operator has open cannot spend the
+    stream slots with the browser's cached login. The stream is also read
+    only as EventSource or fetch reads it (`Sec-Fetch-Dest: empty`), never
+    as an image, a frame or a script. A client that sends no Sec-Fetch
+    header (curl, a native app) is not a browser page and passes. "" when
+    the request passes."""
+    if (handler.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+        return "a cross-site request is refused"
+    dest = (handler.headers.get("Sec-Fetch-Dest") or "").strip().lower()
+    if path == "/api/v1/events" and dest and dest != "empty":
+        return "the event stream is read with EventSource or fetch, not loaded as %s" % dest[:20]
+    return ""
+
+
 def route(handler, method, path, query):
     """Answer a /api/v1/… request; False when the path is not one."""
     if not path.startswith("/api/v1/") and path != "/api/v1":
@@ -547,6 +635,10 @@ def route(handler, method, path, query):
         return True
     if method != "GET":
         handler.send_bytes(405, "text/plain; charset=utf-8", b"method not allowed\n")
+        return True
+    why = cross_site_refusal(handler, path)
+    if why:
+        handler.send_json(403, {"ok": False, "error": why})
         return True
     try:
         if path == "/api/v1/events":
@@ -609,6 +701,22 @@ def diff_units(fid, was, units):
     return out, now
 
 
+def polled(snap):
+    """Whether a fleet snapshot holds a poll's answer. A floor that has just
+    started serves a placeholder (`generated: null`, no units) until its
+    first poll lands; that is no data, not a fleet whose members all left."""
+    return isinstance(snap, dict) and bool(snap.get("generated"))
+
+
+def diff_fleet(fid, was, snap):
+    """(events, now) for fleet FID's snapshot SNAP: diff_units over a polled
+    snapshot; an unpolled one changes nothing and keeps the baseline, so a
+    restart is not every unit removed and then added again."""
+    if not polled(snap):
+        return [], was
+    return diff_units(fid, was, snap.get("units"))
+
+
 def _item_id(it):
     return "%s:%s" % (it.get("source", ""), it.get("ref", ""))
 
@@ -656,17 +764,63 @@ def diff_job(was, rec):
              "payload": dict(pub, op=op)}], sig
 
 
+def _last_at(path, nbytes=65536):
+    """The `at` of the last line of the JSON-lines log PATH that has one."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - nbytes))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("at"):
+            return str(ev["at"])
+    return ""
+
+
+FINDING_META = ("fleet", "severity", "subject", "kind", "what", "needs_human")
+KNOWN_MAX = 2000
+
+
 def read_sentinel_log(was, path, findings=None):
     """(events, now) for the sentinel's log.jsonl past the offset in WAS
-    ({"size", "ino"}). The first sight starts at the end."""
+    ({"size", "ino", "at", "known"}). The first sight starts at the end.
+
+    A line holds only at, event, id and what: the finding's fleet, severity
+    and subject come from findings.json, which the sentinel rewrites WITHOUT
+    a finding before it logs that finding `cleared`. So what each finding
+    was is kept in `known` while it is open, and its clear carries it.
+
+    A log with a new inode (a restore, an editor) or one that shrank is read
+    from its start, but only its lines stamped after the newest line already
+    read (`at`) are new: the same lines are never sent twice as fresh alerts.
+    """
     try:
         st = os.stat(path)
     except OSError:
         return [], was
-    now = {"size": st.st_size, "ino": st.st_ino}
+    findings = findings if isinstance(findings, dict) else {}
+    known = dict((was or {}).get("known") or {})
+    for i, f in findings.items():
+        if isinstance(f, dict):
+            known[str(i)] = {k: f.get(k) for k in FINDING_META}
+    now = {"size": st.st_size, "ino": st.st_ino, "at": (was or {}).get("at") or "", "known": known}
     if was is None:
+        now["at"] = _last_at(path)
         return [], now
-    start = was.get("size", 0) if was.get("ino") == st.st_ino and was.get("size", 0) <= st.st_size else 0
+    same = was.get("ino") == st.st_ino and was.get("size", 0) <= st.st_size
+    if not same and not now["at"]:
+        # Replaced, and no line was ever read with a time to tell old from
+        # new: start at its end, as on a first sight.
+        now["at"] = _last_at(path)
+        return [], now
+    start = was.get("size", 0) if same else 0
+    after = "" if same else now["at"]
     if start == st.st_size:
         return [], now
     out = []
@@ -686,9 +840,16 @@ def read_sentinel_log(was, path, findings=None):
             continue
         if not isinstance(ev, dict) or not ev.get("id"):
             continue
+        at = str(ev.get("at") or "")
+        if after and at <= after:
+            continue
+        if at > now["at"]:
+            now["at"] = at
         fid = str(ev["id"])
-        f = (findings or {}).get(fid) or {}
+        f = findings.get(fid) if isinstance(findings.get(fid), dict) else known.get(fid) or {}
         event = str(ev.get("event") or "")
+        if event == "cleared":
+            known.pop(fid, None)
         sev = "info"
         if event == "opened":
             sev = "critical" if f.get("severity") == "critical" else "warning"
@@ -699,14 +860,22 @@ def read_sentinel_log(was, path, findings=None):
                                 "by": ev.get("by") or "", "finding_subject": f.get("subject") or "",
                                 "finding_kind": f.get("kind") or fid.split(":", 1)[0],
                                 "severity": f.get("severity") or "", "needs_human": bool(f.get("needs_human"))}})
+    if len(known) > KNOWN_MAX:
+        now["known"] = dict(list(known.items())[-KNOWN_MAX:])
     return out, now
 
 
-def diff_activity(was, items):
+def diff_activity(was, items, limit=None):
     """(events, now) for activity items newer than WAS ({"cursor", "keys"}).
     The member-session lines are the unit events' (their times are
-    estimated from minutes ago, so they would repeat)."""
+    estimated from minutes ago, so they would repeat).
+
+    ITEMS is world.activity()'s answer, which holds at most LIMIT lines (the
+    newest). An answer that full may have left older new lines out: those
+    are not silently lost, the pass opens with a `reset` (re-read the
+    activity), then sends the lines it has."""
     import hashlib
+    full = was is not None and bool(limit) and len(items or []) >= limit
     items = [i for i in items or [] if isinstance(i, dict) and i.get("source") != "session" and i.get("at")]
     cursor = max([i["at"] for i in items] or [""])
     if was is None:
@@ -715,6 +884,10 @@ def diff_activity(was, items):
         return [], {"cursor": cursor, "keys": keys}
     prev, seen = was.get("cursor", ""), set(was.get("keys") or [])
     out, keys = [], []
+    if full:
+        out.append({"kind": "reset", "sev": "warning", "subject": None, "repeat": "reset",
+                    "payload": {"reason": "%d activity lines or more since the last pass: older ones may not have "
+                                          "been read; re-read the activity" % limit, "source": "activity"}})
     for i in sorted(items, key=lambda x: x["at"]):
         if i["at"] < prev:
             continue
@@ -822,13 +995,14 @@ class Collector:
         self.stop = threading.Event()
 
     def _swap(self, name, fn):
-        """Run FN(was) -> (events, now), remember now, emit the events."""
+        """Run FN(was) -> (events, now); write the events and the new
+        baseline in one transaction, then publish. A write that fails moves
+        neither, so the next pass finds the same change again."""
         was = self.f.log.seen_get(name)
         events, now = fn(was)
-        if now is not None and now != was:
-            self.f.log.seen_set(name, now)
-        if events:
-            self.f.emit(events)
+        seen = (name, now) if now is not None and now != was else None
+        if events or seen:
+            self.f.emit(events, seen=seen)
         return events
 
     def pass_once(self, active=True):
@@ -849,7 +1023,7 @@ class Collector:
         for fid in names:
             snap, err = snaps.get(fid, (None, "not read"))
             if snap is not None:
-                guard("units", lambda: self._swap("units:%s" % fid, lambda was: diff_units(fid, was, snap.get("units"))))
+                guard("units", lambda: self._swap("units:%s" % fid, lambda was: diff_fleet(fid, was, snap)))
             guard("traffic", lambda: self._swap("traffic:%s" % fid, lambda was: diff_traffic(fid, was, traffics.get(fid))))
         # A fleet that is gone: its units leave the world.
         for name in self._names("units:"):
@@ -873,7 +1047,8 @@ class Collector:
             guard("alert", lambda: self._swap("sentinel", lambda was: read_sentinel_log(
                 was, os.path.join(d, "log.jsonl"), findings if isinstance(findings, dict) else {})))
         guard("activity", lambda: self._swap("activity", lambda was: diff_activity(
-            was, world.activity(since=_before((was or {}).get("cursor", "")))["items"])))
+            was, world.activity(since=_before((was or {}).get("cursor", "")), limit=ACTIVITY_LIMIT)["items"],
+            ACTIVITY_LIMIT)))
         try:
             stores = ask.stores()
         except (Exception, SystemExit) as e:                # noqa: BLE001

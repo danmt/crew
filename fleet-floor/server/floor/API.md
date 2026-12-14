@@ -22,6 +22,13 @@ replace.
 - **The front alone.** A fleet's child floor answers `/api/v1/…` with `404`.
 - **Read-only.** Every v1 route is `GET`; any other method is `405`, an
   unknown path under `/api/v1/` is `404`.
+- **Not from another site.** A request with `Sec-Fetch-Site: cross-site` is
+  `403`, as on the world's mutating routes, so a page the operator has open
+  cannot spend the stream slots with the browser's cached login. The stream
+  is also `403` for a `Sec-Fetch-Dest` other than `empty` (what
+  `EventSource` and `fetch` send): it is never loaded as an image, a frame
+  or a script. A client that sends no `Sec-Fetch-*` header (curl, a native
+  app) passes.
 - **Errors** are `{"ok": false, "error": "<one sentence>"}`.
 
 ## The event
@@ -39,7 +46,7 @@ Every event, whatever made it, has this shape:
 | --- | --- |
 | `id` | an integer that only rises: the log's AUTOINCREMENT, which starts at the log's creation time in milliseconds. Stable across restarts; a log that was lost and made again starts above every id the old one gave. `null` on a heartbeat |
 | `at` | when crew recorded it (ISO, UTC); for a source with its own time (a sentinel line, a store row, an activity line) that time |
-| `kind` | `unit`, `queue`, `alert`, `job`, `activity`, `ask`, `bus`, `ci`, and on the stream `heartbeat` and `reset` |
+| `kind` | `unit`, `queue`, `alert`, `job`, `activity`, `ask`, `bus`, `ci`, `reset` (the stream's, or the collector's in the log), and on the stream `heartbeat` |
 | `fleet`, `box` | the fleet id and member box it is about, or `""` (host-wide) |
 | `sev` | `critical`, `warning` or `info` |
 | `subject` | `{kind, id}`: what it is about (below), or `null` |
@@ -51,15 +58,21 @@ Every event, whatever made it, has this shape:
 Each is a change the front's collector saw in what crew already records,
 compared with its last pass (kept in the log, so a restart compares with the
 last pass, not with nothing). The first sight of a source records it and
-says nothing: a client reads the state first, then the stream.
+says nothing: a client reads the state first, then the stream. A fleet
+whose floor has not polled yet (it has just started: `generated` is null)
+is no data, not a fleet whose members all left: it changes nothing until
+its first poll. Each pass writes its events and its new baseline in one
+transaction, so a write that fails loses neither: the next pass finds the
+same change again.
 
 | kind | source | subject | payload | sev |
 | --- | --- | --- | --- | --- |
 | `unit` | each fleet's `/api/fleet` units | `unit`, `<fleet>/<box>` | `op` (`added`, `changed`, `removed`), `changed` (the fields), `status`, `hired`, `behaviour`, `plate`, `role`, `session` (`"<kind> <key>"` of the running session, or `""`), `was` (the same fields before, or null) | `warning` for a STUCK, LIMITED, LOGIN NEEDED, SILENT, UNREACHABLE or WAITING ON A HUMAN plate |
 | `queue` | Needs you (`GET /api/queue`) | `need`, `<source>:<ref>` | `op` `add` with the whole `item`, or `resolve` with `id` and `source` | a sentinel item's `critical`/`warn` as `critical`/`warning` |
-| `alert` | the sentinel's log (`<state>/sentinel/log.jsonl`) | `finding`, its id (`<kind>:<subject>`) | `event` (`opened`, `cleared`, `dismissed`), `id`, `what`, `by`, `finding_kind`, `finding_subject`, `severity`, `needs_human` | `opened`: the finding's `critical` or `warning`; else `info` |
+| `alert` | the sentinel's log (`<state>/sentinel/log.jsonl`) | `finding`, its id (`<kind>:<subject>`) | `event` (`opened`, `cleared`, `dismissed`), `id`, `what`, `by`, `finding_kind`, `finding_subject`, `severity`, `needs_human`; a `cleared` carries the fleet, severity and subject the finding had while open. A log that was replaced (a restore) or shrank is read again from its start, but only its lines stamped after the newest already read are sent | `opened`: the finding's `critical` or `warning`; else `info` |
 | `job` | the host's one job slot (`floor-job.json`) | `job`, its id | `op` (`started`, `step`, `ended`), `id`, `fleet`, `verb`, `box`, `plan`, `argv`, `state`, `rc`, `started`, `ended`, `actor`, `step` | `warning` when it failed |
 | `activity` | `GET /api/world/activity` (not its `session` lines: those are `unit` events) | its `source`, `""` | `source`, `text`, `level` | `warning` for a `bad` line |
+| `reset` | the collector, when a source gave it more than it can read in one pass (200 activity lines or more: older ones may be missed) | `null` | `reason`, `source` (what lost track, e.g. `activity`) | `warning` |
 | `ask` | a fleet store's event log (#984): an ask's message or its answer | `message`, `<box>:<msg id>` | `store_kind`, `type`, `verdict`, `reason`, `msg_id`, `seq` | `warning` when rejected |
 | `bus` | the same log's every other row | as `ask` | as `ask` | as `ask` |
 | `ci` | each fleet's traffic (below) | `run` (its id), `pr` (its number) or `release` (its id) | a run: the run record and `op: "run"`; a PR: the PR record and `op` (`opened`, `head`, `state`), or `op: "gone"` with `number`, `repo`, `head`, `state: "closed"` when it left the open list (closed or merged: the list does not say which); a release: the release record and `op: "release"` | `warning` for a run that ended not ok |
@@ -90,7 +103,12 @@ The stream opens with `retry: 3000`, then:
    (`/api/world/state`, …), then follow the stream*. It carries the last id as
    its `id`, so the stream continues from there:
    `{"id": <last>, "kind": "reset", "payload": {"reason", "asked", "last_id", "oldest_id"}}`.
-   With no id, no replay: the stream starts at now.
+   With no id, no replay: the stream starts at now (an event written while
+   the stream opens is sent, never lost between the two).
+
+   A `reset` can also be in the log itself (the kinds above): the
+   collector's, with its own `id` and `payload.source`. It means the same:
+   re-read the state, then follow the stream.
 2. **A heartbeat** (below), then one every HEARTBEAT_S (5 s), with no `id:`
    line, so it never moves the client's Last-Event-ID.
 3. **Every new event**, as it is recorded.
@@ -104,9 +122,9 @@ ones are not sent). `heartbeat` and `reset` are always sent.
 | bound | default | knob | what happens |
 | --- | --- | --- | --- |
 | open streams | 16 | `CREW_EVENTS_MAX_STREAMS` | one more is `503` `{"ok": false, "error", "retry_after": 5}` with `Retry-After: 5` |
-| a stream's buffer | 512 events | `CREW_EVENTS_BUFFER` | a client that far behind is dropped: the connection closes, and it resumes with its Last-Event-ID |
+| a stream's buffer | 512 events | `CREW_EVENTS_BUFFER` | a client that far behind is dropped: the connection closes, and it resumes with its Last-Event-ID. A batch larger than the buffer is handed over a buffer at a time, each stream given 2 s to make room, so only a stream that does not drain is dropped |
 | a blocked write | 15 s | `CREW_EVENTS_WRITE_TIMEOUT_S` | a client that stops reading is dropped the same way |
-| a stream's life | 1 h | `CREW_EVENTS_MAX_AGE_S` | the connection closes; the client resumes |
+| a stream's life | 1 h | `CREW_EVENTS_MAX_AGE_S` | the connection closes, during a replay too; the client resumes |
 | replay | 2000 events | `CREW_EVENTS_REPLAY_MAX` | more behind than that is a `reset` |
 | retention | 24 h and 20000 events | `CREW_EVENTS_RETAIN_S`, `CREW_EVENTS_RETAIN_MAX` | older events are pruned; a resume from them is a `reset` |
 
@@ -117,7 +135,8 @@ write, at most HEARTBEAT_S later), at a blocked write, at its age, or when
 dropped; its thread and its place end with it.
 
 The log is `<host state dir>/feed/events.sqlite` (`CREW_EVENTS_DB`
-overrides). A state dir that cannot be written keeps it in memory: the
+overrides). A state dir that cannot be written, or a log file that opens but
+cannot be written (it is tried once at start), keeps it in memory: the
 heartbeat says `persisted: false`, and a resume across a restart is then a
 `reset`.
 
@@ -193,11 +212,11 @@ crew's classification of a run, from the run's own facts, first match wins:
 
 | lane | when |
 | --- | --- |
+| `untrusted` | started by `pull_request`, `pull_request_target`, `pull_request_review`, `pull_request_review_comment` or `issue_comment` (a comment can run a pull request's code: the ok-to-test pattern), or its head lives in a fork, or a `workflow_run` whose head repository is gone (a deleted fork): it runs code that has not landed. First, so a dynamic workflow on a fork's pull request is `untrusted` too |
 | `hosted` | a GitHub-run dynamic workflow: its path is `dynamic/…` (Pages, CodeQL default setup, Dependabot), not a file of the repository |
-| `untrusted` | started by `pull_request`, `pull_request_target`, `pull_request_review` or `pull_request_review_comment`, or its head lives in a fork: it runs code that has not landed |
 | `deploy` | started by `deployment` / `deployment_status`, or a word of its workflow file's name or its name starts with `deploy` |
 | `release` | started by `release`, or a word of its file name or name starts with `release`, or its head branch is a version tag (`v1.2.3`, `1.2.3`) |
-| `trusted` | anything else: a push, a schedule, a dispatch, a merge group, on the repository's own refs |
+| `trusted` | anything else: a push, a schedule, a dispatch, a merge group, a `workflow_run` from the repository's own head, on the repository's own refs |
 
 `lane_why` names the fact that decided. The runs list carries no runner
 labels (one more read per run), so a runner is not a fact here.
