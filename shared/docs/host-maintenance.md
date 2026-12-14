@@ -949,7 +949,7 @@ command.
 | `HOST_AGING_TICKS` | `6` | held ticks per priority step gained |
 | `HOST_MIN_STAY_TICKS` | `2` | a started box is not stopped for room sooner |
 | `HOST_LIMITED_RETRY_S` | `3600` | a LIMITED login with no reset named is tried this often |
-| `PLANNER_AUTONOMY` | `propose` | the planner proposes (`propose`) or acts (`direct`) |
+| `PLANNER_AUTONOMY` | `propose` | the planner box proposes (`propose`) or acts (`direct`). A planner run as a service (#1042) ignores it: its autonomy is per action class, `crew planner autonomy <class> propose\|direct`, in the host store |
 | `PLANNER_PLAN_HOUR` | `06` | the planner's daily pass, host time |
 | `TRUSTED_MINTERS` | none | logins every triage treats as its own (the planner's) |
 | `MECHANIC_AUTONOMY` | `propose` | the mechanic's remedies wait for approval, or ring 1 runs at once (`ring1`) |

@@ -25,7 +25,10 @@
 #   HOST_AGING_TICKS          6      held ticks per priority step gained
 #   HOST_MIN_STAY_TICKS       2      a started box is not stopped for room sooner
 #   HOST_LIMITED_RETRY_S      3600   a LIMITED login with no known reset is tried this often
-#   PLANNER_AUTONOMY             propose  the planner proposes (propose) or acts (direct)
+#   PLANNER_AUTONOMY             propose  the planner BOX proposes (propose) or acts (direct);
+#                                     a planner run as a service (#1042) ignores it: its
+#                                     autonomy is per action class, in the host store
+#                                     (crew planner autonomy <class> propose|direct)
 #   PLANNER_PLAN_HOUR            06     the planner's daily planning pass, host time
 #   TRUSTED_MINTERS           (none) logins every fleet's triage treats as its own
 #   MECHANIC_AUTONOMY         propose  the mechanic's remedies wait for approval (propose)
