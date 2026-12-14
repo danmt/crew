@@ -2,6 +2,7 @@
 # and its plumbing (die, need_box, the host's fleets). It runs at load time,
 # so cli/crew sources it first, where this code stood.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 # config_file NAME — the fleet definition's own copy of NAME, or the shipped
 # `examples/` one when the definition has none. This is the fallback the floor
@@ -296,9 +297,11 @@ agent_names() {
     done
   fi
 }
+# shellcheck disable=SC2034  # read in other modules
 ROSTER="${CREW_ROSTER:-$CONFIG_DIR/fleet.roster}"
 FLEET_CONF="$(config_file fleet.conf)"
 NOTIFY_REPOS_SEED="$(config_file notify-repos.txt)"
+# shellcheck disable=SC2034  # read in other modules
 DOCTRINE_CONF="$(config_file doctrine.conf)"
 CREW_REPO="${CREW_REPO:-heavy-duty/crew}"
 # Two tick boundaries — the fleet's death rule. MUST equal fleet-floor's
@@ -309,6 +312,7 @@ SILENT_AFTER_S="${CREW_SILENT_AFTER:-600}"
 # These are shared operator verdicts, not display tuning. The floor accepts the
 # same override for STUCK and treats an unmatched START as live for six hours;
 # shared/test pins both readers so either side moving alone fails loudly.
+# shellcheck disable=SC2034  # read in other modules
 STUCK_AFTER_S="${CREW_FLOOR_STUCK_AFTER:-$SILENT_AFTER_S}"
 # The engine's kill grace, from shared/lib/common/operating-limits.sh:18
 # (`session_kill_grace_seconds`), and spelled here rather than sourced because
@@ -322,6 +326,7 @@ STUCK_AFTER_S="${CREW_FLOOR_STUCK_AFTER:-$SILENT_AFTER_S}"
 # `kill-grace-cli-matches-floor` in shared/test/builder-flow.sh reds if either reader
 # moves alone. A knob on one side would leave that pin comparing two defaults
 # while the two consoles disagreed in front of the operator (#624 D4).
+# shellcheck disable=SC2034  # read in other modules
 SESSION_KILL_GRACE_S=60
 # The widest ceiling this reader GRADES arithmetically, and the reason it needs
 # naming is that the floor has no equivalent: Python's int is unbounded, bash's
@@ -334,11 +339,14 @@ SESSION_KILL_GRACE_S=60
 # this width the ceiling is not computed with, it is saturated at it — which
 # grades identically to the floor's unbounded arithmetic, because 10^18 seconds
 # is 31.7 billion years and no lock age off `date +%s` reaches it (#624 D3).
+# shellcheck disable=SC2034  # read in other modules
 SESSION_CEILING_MAX_S=999999999999999999
 # Twice the longest shipped role-session ceiling (builder: 3600s). A normal
 # session gets its whole governed budget; a lock held through another whole
 # budget is maintenance-wedge evidence rather than ordinary work (#588 D4).
+# shellcheck disable=SC2034  # read in other modules
 RESTART_FORCE_AFTER_HOURS="${CREW_RESTART_FORCE_AFTER_HOURS:-2}"
+# shellcheck disable=SC2034  # read in other modules
 RESTART_DRAIN_POLL_S="${CREW_DRAIN_POLL_SECONDS:-10}"
 # A cold VM may accept `box start` before its guest agent can serve `box exec`.
 # Keep that readiness wait bounded while allowing tests to collapse the clock.
@@ -350,12 +358,16 @@ RESTART_DRAIN_POLL_S="${CREW_DRAIN_POLL_SECONDS:-10}"
 # cutting it would make 90% the floor the fleet restores to every week. 80%
 # sits above a swept box's real working set (a crew box's base plus worktrees
 # is ~50%) and below the point where the image becomes the drift.
+# shellcheck disable=SC2034  # read in other modules
 RESET_MAX_USED_PCT="${CREW_RESET_CUT_MAX_USED_PCT:-80}"
 # The checkpoint every reset restores to. One label, fixed by the ruling of
 # 2026-08-29: `bootstrapped` and `pristine` are NOT reset targets, and this is
 # spelled once so no branch can drift into a fallback (#589 D-out).
+# shellcheck disable=SC2034  # read in other modules
 RESET_LABEL=armed
+# shellcheck disable=SC2034  # read in other modules
 RESTART_READY_ATTEMPTS="${CREW_RESTART_READY_ATTEMPTS:-60}"
+# shellcheck disable=SC2034  # read in other modules
 RESTART_READY_POLL_S="${CREW_RESTART_READY_POLL_SECONDS:-2}"
 
 # --- host maintenance state (#590) -------------------------------------------
@@ -375,10 +387,13 @@ RESTART_READY_POLL_S="${CREW_RESTART_READY_POLL_SECONDS:-2}"
 # On a service host, the service's own data dir (#822).
 if [ "$SERVICE_ON" -eq 1 ]; then HOST_STATE_DIR="${CREW_HOST_STATE_DIR:-$CREW_DATA_DIR/state}"
 else HOST_STATE_DIR="${CREW_HOST_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/crew}"; fi
+# shellcheck disable=SC2034  # read in other modules
 HOST_JOB_LOG="$HOST_STATE_DIR/host-maintenance.log"
+# shellcheck disable=SC2034  # read in other modules
 HOST_JOB_LOCK="$HOST_STATE_DIR/.host-maintenance.lock"
 # tick.sh's number, for tick.sh's reason: a log that grows without bound is a
 # disk-full incident on the host that runs the fleet.
+# shellcheck disable=SC2034  # read in other modules
 HOST_JOB_LOG_MAX=5242880
 
 # The maintenance verbs' exit statuses, spelled once. 1 and 2 keep crew's
@@ -388,8 +403,11 @@ HOST_JOB_LOG_MAX=5242880
 # and "everything I attempted worked" are different facts, and the schedule is
 # exactly where they get confused — a `reset --all` that skipped the whole run
 # behind the lock used to be indistinguishable from one that restored the fleet.
+# shellcheck disable=SC2034  # read in other modules
 EXIT_BOX_FAILED=1
+# shellcheck disable=SC2034  # read in other modules
 EXIT_SKIPPED_BUSY=3
+# shellcheck disable=SC2034  # read in other modules
 EXIT_NOTHING_TO_DO=4
 
 # Two failures, two exit codes — because crew is called from scripts and from

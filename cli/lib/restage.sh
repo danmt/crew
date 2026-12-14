@@ -1,6 +1,7 @@
 # cli/lib/restage.sh — re-staging a member's fleet definition: what is owed,
 # the backoff, the epoch and the lock.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # tick_restage MEMBER — the member's fleet definition, staged again on a wake

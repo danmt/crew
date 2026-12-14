@@ -1,6 +1,7 @@
 # cli/lib/members.sh — a member's lifecycle: its size and crew resize, stop,
 # start, pause, resume and unhire.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # --- a member's box size (#922) -----------------------------------------------
@@ -75,6 +76,7 @@ cmd_resize() {
   local line agent role _rest
   line="$(roster_line "$box")"
   [ -n "$line" ] || die "$box is not on the roster ($ROSTER) — a box off the roster is resized with box itself: box incus $box -- config set {} limits.memory <size>"
+  # shellcheck disable=SC2034  # agent only holds its field's place
   read -r agent role _rest <<<"$line"
   local want wc wm wd src rolesize tc tm td spec exists=0 state=absent carried cc cm cd
   want="$(member_size_want "$box")" || die "$box: its roster line's size=$(roster_size_of "$ROSTER" "$box") is not a size (s, m, l, xl, or <cpu>/<memory>/<disk>)"
@@ -110,9 +112,11 @@ cmd_resize() {
   fi
   # The room. Memory is weighed against the boxes that will be running; a
   # CPU count or a disk past the host's whole is refused; --force overrides.
+  # shellcheck disable=SC2034  # pool is declared and never read, as on main
   local cpus mt rows rm=0 b st c m d after pool pt pu pn refuse=""
   cpus="$(host_cpus)"; mt="$(host_mem_bytes total)"
   rows="$(host_report_tsv)"
+  # shellcheck disable=SC2034  # c and d only hold their fields' places
   while IFS=$'\t' read -r b st c m d _rest; do
     if [ -z "$b" ] || [ "$b" = "$box" ] || [ "$st" != running ]; then continue; fi
     rm=$((rm + $(size_bytes "$m" 2>/dev/null || echo 0)))
@@ -126,6 +130,7 @@ cmd_resize() {
   [ "$state" != running ] || before=$((rm + $(size_bytes "$cm" 2>/dev/null || echo 0)))
   after="$rm"
   if [ "$state" = running ] || [ "$restart" -eq 1 ]; then after=$((rm + $(size_bytes "$tm"))); fi
+  # shellcheck disable=SC2034  # pn only holds its field's place
   read -r pt pu pn <<<"$(host_pool_bytes)"
   [ "$cpus" -eq 0 ] || [ "$tc" -le "$cpus" ] || refuse="$refuse cpu $tc is more than the host's $cpus;"
   [ "$mt" -eq 0 ] || [ "$after" -le "$mt" ] || [ "$after" -le "$before" ] \

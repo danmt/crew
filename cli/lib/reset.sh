@@ -1,6 +1,7 @@
 # cli/lib/reset.sh — crew reset and its armed checkpoint: cut, restore, the
 # settle and the memory carry.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # --- crew reset: the `armed` checkpoint (#589) -------------------------------

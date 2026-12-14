@@ -1,6 +1,7 @@
 # cli/lib/restart.sh — draining and cycling a box, the host maintenance job,
 # crew restart and crew down.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # drain_probe NAME — print `idle|busy|unreadable AGE_SECONDS`.

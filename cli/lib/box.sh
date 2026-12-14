@@ -1,6 +1,7 @@
 # cli/lib/box.sh — the door into a box (bxn, bxput), staging the engine and
 # the fleet definition, the roster, and making a box.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # EVERY `box exec` in this file takes stdin from /dev/null.

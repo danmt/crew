@@ -1,6 +1,7 @@
 # cli/lib/help.sh — the command table (CMDS: the one place a verb is
 # declared), the verb lookup and the help text.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # ---------------------------------------------------------------------------

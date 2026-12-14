@@ -1,6 +1,7 @@
 # cli/lib/usage.sh — the host's store, read and filled: crew usage and crew
 # drain.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # crew status — no argument: the whole crew as a table, one roster member

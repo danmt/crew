@@ -1,5 +1,6 @@
 # cli/lib/config.sh — crew policy, config, pressure, flow and operator.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # crew policy — the host's policy (#935): show it, or set keys in host.conf.
@@ -35,6 +36,7 @@ cmd_config() {
   case "$fleet" in ''|-*) usage_error "crew config $sub needs a fleet (usage: $(synopsis_of config))" ;; esac
   shift
   for arg in "$@"; do
+    # shellcheck disable=SC2034  # FLEETCONF_ALERT_HOST_ONLY: read in shared/lib/host/fleetconf.sh
     case "$arg" in
       --json) json=1 ;;
       --dry-run) case "$sub" in get|alert) usage_error "config $sub takes no --dry-run" ;; esac; dry=1 ;;

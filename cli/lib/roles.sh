@@ -1,6 +1,7 @@
 # cli/lib/roles.sh — the role services: crew planner, sentinel and mechanic,
 # and crew queue.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # crew planner — the host's planner (#938). `init` makes the reserved

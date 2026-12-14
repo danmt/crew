@@ -1,6 +1,7 @@
 # cli/lib/hire.sh — putting a box on duty: the registries, the hire guards,
 # hire_box, and new, create-all, hire, hire-all and up.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # production_registry — the repository THIS checkout would seed into a box:
@@ -361,6 +362,7 @@ cmd_new() {
     case "$1" in --*) : ;; *) name="$1"; shift ;; esac
   fi
   while [ $# -gt 0 ]; do
+    # shellcheck disable=SC2034  # CREW_DISK_FORCE: read in cli/lib/box.sh
     case "$1" in
       --role)  need_value "$@"; role="$2";  shift 2 ;;
       --agent) need_value "$@"; agent="$2"; shift 2 ;;

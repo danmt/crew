@@ -1,6 +1,7 @@
 # cli/lib/upgrade.sh — the host's installed versions (versions, use,
 # uninstall), crew upgrade and gold, crew service and crew backup.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # --- versioned host install -------------------------------------------------

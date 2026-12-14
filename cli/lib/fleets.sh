@@ -2,6 +2,7 @@
 # every fleet, the repository gate and hold, box rm, fleet rm and
 # migrate-repo, crew mirror.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # crew floor — serve the fleet-floor console from THIS host, on IP:PORT.
@@ -366,6 +367,7 @@ fleet_repo_gate() { # VERB ARGS...
   # (tick_run), the hold in one of its own. A lock held elsewhere skips them
   # with the tick, and "no box was touched" stays true.
   if [ -z "$problem" ]; then
+    # shellcheck disable=SC2034  # read in cli/lib/tick-run.sh
     [ "$verb" != tick ] || [ -n "${CREW_SCHED_INTERNAL:-}" ] || FLEET_REPO_LIFT_DUE=1
     return 0
   fi

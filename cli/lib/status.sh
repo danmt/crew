@@ -1,6 +1,7 @@
 # cli/lib/status.sh — what a box reports: the engine and vitals rows,
 # convergence, crew status and crew host.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # engine_report NAME [--paths] — ONE exec: which engine this box carries, and

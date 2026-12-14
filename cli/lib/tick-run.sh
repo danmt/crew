@@ -1,6 +1,7 @@
 # cli/lib/tick-run.sh — the host tick: its records and wake reasons,
 # tick_run, admission, crew engine, tick and maintain.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # --- The host tick (#759) -----------------------------------------------------
@@ -608,6 +609,7 @@ tick_run() { # DRY_RUN
     # woken every tick, never idle-stopped (#763 round 4). A box that does
     # not answer leaves the store's copy as the answer.
     WAKE_LEDGER_LIVE=""
+    # shellcheck disable=SC2034  # read in shared/lib/host/wake.sh
     [ "$state" != running ] || [ -z "$reasons" ] \
       || WAKE_LEDGER_LIVE="$(bxn "$name" 'cat ~/duty/.seen-* 2>/dev/null' 2>/dev/null | tr -d '\r')"
     surviving="$(tick_veto "$name" "$roles" "$reasons" "$state")"

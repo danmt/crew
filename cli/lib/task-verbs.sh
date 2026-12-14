@@ -1,5 +1,6 @@
 # cli/lib/task-verbs.sh — a member's task: park, unpark, cancel and finish.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # --- a member's task: park / unpark / cancel, and finish (#1013) ---------------

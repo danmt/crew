@@ -1,6 +1,7 @@
 # cli/lib/logins.sh — logins and the credential pool: crew logout, login and
 # creds.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # --- logout (#898) ----------------------------------------------------------------

@@ -1,6 +1,7 @@
 # cli/lib/disk-sleep.sh — crew disk, and a member's sleep and wake: the
 # tick's sleep, evict and restore.
 # Sourced by cli/crew; no module runs on its own (#1058).
+# shellcheck shell=bash
 
 
 # crew disk — the storage pool, its gap, every box's disk, and a trim now
@@ -319,6 +320,7 @@ sleep_restore_superseded() {
   [ "$(intent_of "$name")" != off-duty ] || die "$name is off duty — 'crew hire $name' puts it back on duty"
   tick_conf_knobs
   sleep_diverged "$name" || { echo "  $name: nothing to restore — its last wake did not diverge"; return 0; }
+  # shellcheck disable=SC2034  # at only holds its field's place
   read -r at keep <"$(sleep_dir)/diverged/$name"
   # Fail CLOSED (#993 r3): the restore wipes the disk, so it goes ahead only
   # on proof that nothing on it is lost — every tree pushed, and what it ran
