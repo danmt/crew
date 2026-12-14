@@ -412,11 +412,13 @@ out="$(recv many-on "$ph")"
 t recv-need-cap-refused "refused bundle" "$(cut -d: -f1 <<<"$out")"
 t recv-need-cap-says-resend yes "$([[ "$out" == *"needs commits"*"past the 64"* ]] && echo yes || echo "no: $out")"
 t recv-need-cap-not-on-fork none "$(fork_sha many-on)"
-# M-B: the gate's byte budget. One commit naming one 1 MiB blob 300 times
-# would have the gate read 300 MiB: refused as unscanned, at once.
+# M-B: the gate's byte budget. One commit naming one 1 MiB blob 200 times
+# would have the gate read 200 MiB: refused as unscanned, at once. Within
+# the budget it pushes, under the default caps: the gate writes out about
+# 200 MiB of those random lines, under its scratch's 256 MiB a file (r5, L3).
 git -C "$BOX" checkout -qb fan
 fb="$(head -c 1048576 /dev/urandom | git -C "$BOX" hash-object -w --stdin)"
-ft="$({ git -C "$BOX" ls-tree HEAD; for i in $(seq 1 300); do printf '100644 blob %s\tf%05d.txt\n' "$fb" "$i"; done; } | git -C "$BOX" mktree)"
+ft="$({ git -C "$BOX" ls-tree HEAD; for i in $(seq 1 200); do printf '100644 blob %s\tf%05d.txt\n' "$fb" "$i"; done; } | git -C "$BOX" mktree)"
 fc="$(git -C "$BOX" commit-tree "$ft" -p HEAD -m fan)"
 bundle "$fc"
 SECONDS=0
@@ -424,7 +426,7 @@ out="$(CREW_PUSH_GATE_BYTES=104857600 recv fan "$fc")"
 t recv-gate-budget-unscanned "refused unscanned" "$(cut -d: -f1 <<<"$out")"
 t recv-gate-budget-said yes "$(grep -q 'would read more than 100 MiB' <<<"$out" && echo yes || echo "no: $out")"
 t recv-gate-budget-quick yes "$([ "$SECONDS" -lt 60 ] && echo yes || echo "no: ${SECONDS}s")"
-t recv-gate-budget-within "pushed $fc" "$(CREW_PUSH_GATE_BYTES=1073741824 recv fan "$fc")"
+t recv-gate-budget-within "pushed $fc" "$(recv fan "$fc")"
 git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD fan
 # H1 (round 4): the gate never writes a line's file name once a line, and its
 # scratch is capped. A file of 1 MiB of newlines at a path near 1000 bytes
@@ -455,6 +457,61 @@ t recv-gate-scratch-within "pushed $ln" "$(CREW_PUSH_GATE_DISK=1048576 recv gate
 lm="$(git -C "$BOX" commit-tree "$(git -C "$BOX" rev-parse "HEAD^{tree}")" -p HEAD -F "$TMP/lines")"
 bundle "$lm"
 t recv-gate-message-capped "refused size" "$(CREW_PUSH_GATE_DISK=65536 recv gate-lm "$lm" | cut -d: -f1)"
+# The cap is exact (r5, L5; PUSH_DISK holds two such files, no slack): 96
+# KiB of lines under a 64 KiB cap is refused, 48 KiB of them is not.
+yes 'abcdefghijklmnopqrst' | head -c 98304 >"$TMP/lines96"
+l96="$(deep "$(git -C "$BOX" hash-object -w "$TMP/lines96")")"
+bundle "$l96"
+t recv-gate-cap-exact-over "refused size" "$(CREW_PUSH_GATE_DISK=65536 recv gate-l96 "$l96" | cut -d: -f1)"
+yes 'abcdefghijklmnopqrst' | head -c 49152 >"$TMP/lines48"
+l48="$(deep "$(git -C "$BOX" hash-object -w "$TMP/lines48")")"
+bundle "$l48"
+t recv-gate-cap-exact-under "pushed $l48" "$(CREW_PUSH_GATE_DISK=65536 recv gate-l48 "$l48")"
+# A host whose awk swallows its EFBIG (busybox awk; here a stand-in that
+# drops awk's error and exits 0): the scratch cut short at the cap, with a
+# token after the cut, is still `refused size`, never pushed (r5, L1).
+mkdir -p "$TMP/swallow"
+HP_REAL_AWK="$(command -v awk)"; export HP_REAL_AWK
+# Its own errors pass, with its status; a write past the cap is dropped
+# silently, status 0, as busybox awk does.
+cat >"$TMP/swallow/awk" <<'SWALLOW'
+#!/bin/bash
+e="$(mktemp)"; "$HP_REAL_AWK" "$@" 2>"$e"; rc=$?
+if grep -qi 'file too large' "$e"; then rm -f "$e"; exit 0; fi
+cat "$e" >&2; rm -f "$e"; exit "$rc"
+SWALLOW
+chmod +x "$TMP/swallow/awk"
+git -C "$BOX" checkout -qb swallow fix-1
+cp "$TMP/lines" "$BOX/aa-fill.txt"
+sw="$(commit zz-key.txt "k=gh""p_$(head -c 400 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 36)")"
+bundle "$sw"
+out="$(PATH="$TMP/swallow:$PATH" CREW_PUSH_GATE_DISK=65536 recv gate-sw "$sw")"
+t recv-gate-awk-swallows-efbig "refused size" "$(cut -d: -f1 <<<"$out")"
+t recv-gate-awk-swallows-not-on-fork none "$(fork_sha gate-sw)"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD swallow
+# A key at the start of a line, or of a file, is read on the host's gate
+# too (r5, M1): a file that is only the key, a key starting a line, one at
+# the end of a file with no newline, one after a CRLF line.
+hp_rand() { head -c 400 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c "$1"; }
+HP_SK="sk-""proj-$(hp_rand 40)"
+HP_ANT="sk-""ant-api03-$(hp_rand 48)"
+hp_sk=0
+for c in only start noeol crlf; do
+  git -C "$BOX" checkout -qB "sk-$c" fix-1
+  case "$c" in
+    only) printf '%s\n' "$HP_SK" >"$BOX/key.txt" ;;
+    start) printf 'notes for the build\n%s is the key\n' "$HP_SK" >"$BOX/key.txt" ;;
+    noeol) printf 'notes\n%s' "$HP_ANT" >"$BOX/key.txt" ;;
+    crlf) printf 'notes\r\n%s\r\nmore\r\n' "$HP_ANT" >"$BOX/key.txt" ;;
+  esac
+  git -C "$BOX" add key.txt; git -C "$BOX" commit -qm "$c"
+  ks="$(git -C "$BOX" rev-parse HEAD)"
+  bundle "$ks"
+  out="$(recv "sk-$c" "$ks")"
+  [ "$(cut -d: -f1 <<<"$out") $(fork_sha "sk-$c")" = "refused secrets none" ] && [[ "$out" == *"key.txt"* ]] && hp_sk=$((hp_sk + 1))
+done
+t recv-key-at-line-start-refused 4 "$hp_sk"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD sk-only sk-start sk-noeol sk-crlf
 # The budget counts what the gate reads: both sides of a change (a big file
 # taken out), and nothing the fork already holds (round 3).
 git -C "$BOX" checkout -qb bigbase "$c1"

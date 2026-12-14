@@ -25,7 +25,7 @@
 # space every git step and the gate get, `ulimit -v`; the floor also runs
 # this whole script in a memory-capped scope where it can), and on the disk
 # CREW_PUSH_MAX_BYTES (the bundle's pack once fetched, 512 MiB) and
-# CREW_PUSH_GATE_DISK (each file of the secrets gate's scratch, 512 MiB),
+# CREW_PUSH_GATE_DISK (each file of the secrets gate's scratch, 256 MiB),
 # both `ulimit -f`. Running out of memory, or past a disk cap, is `refused
 # size`, whichever step it was.
 #
@@ -85,7 +85,7 @@ MAX_EXPANDED="$(cap CREW_PUSH_MAX_EXPANDED 536870912)"
 MAX_OBJECTS="$(cap CREW_PUSH_MAX_OBJECTS 1000000)"
 MEM_MB="$(cap CREW_PUSH_MEM_MB 2048)"
 GATE_BYTES="$(cap CREW_PUSH_GATE_BYTES 1073741824)"
-GATE_DISK="$(cap CREW_PUSH_GATE_DISK 536870912)"
+GATE_DISK="$(cap CREW_PUSH_GATE_DISK 268435456)"
 FETCH_BYTES="$(cap CREW_PUSH_MAX_FETCH 536870912)"
 BUNDLE_BYTES="$(cap CREW_PUSH_MAX_BYTES 536870912)"
 SCAN="$LIB/host/bundle-scan.py"
@@ -310,8 +310,13 @@ fi
 # The gate's own scratch (its TMPDIR, its stderr, a fetch of the upstream)
 # is at most CREW_PUSH_GATE_DISK a file (`ulimit -f`), and a write past it
 # fails (EFBIG; SIGXFSZ ignored) rather than killing the writer unseen: it is
-# `refused size` (round 4, H1). The floor holds three such files of the disk
-# for every push (hostpush.PUSH_DISK).
+# `refused size` (round 4, H1). A writer that swallows its EFBIG (busybox
+# awk) leaves its scratch without the scan's end line, which is `refused
+# size` too (round 5, L1: _wt_scan_whole). The scratch is two such files at
+# once, what the scan reads out of the commits and the gate's stderr (the
+# upstream's fetch goes to the copy, through url.insteadOf, and no line is
+# ever handed to grep through a temporary file): the floor holds two of them
+# of the disk for every push (hostpush.PUSH_DISK).
 mkdir "$WORK/gate.tmp" || refuse host "the host could not make its gate's scratch"
 hits="$(
   memcap || exit 2
@@ -332,7 +337,8 @@ gate_rc=$?
 head -c 65536 "$WORK/gate.err" >&2 2>/dev/null
 # Past its scratch's cap, whatever the gate said (a write that failed there
 # fails the read it was part of, and then the push, closed: never clean).
-if grep -qi 'file too large' "$WORK/gate.err" 2>/dev/null; then
+if grep -qi 'file too large' "$WORK/gate.err" 2>/dev/null \
+  || grep -q "^unscanned: the scan's scratch was cut short" <<<"$hits"; then
   if [ "$GATE_DISK" -ge 1048576 ]; then cap_said="$((GATE_DISK >> 20)) MiB"; else cap_said="$((GATE_DISK >> 10)) KiB"; fi
   refuse size "the secrets gate would write more than $cap_said a file on the host for this push: push fewer or smaller changes at once"
 fi
