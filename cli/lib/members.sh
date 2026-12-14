@@ -116,8 +116,10 @@ cmd_resize() {
   local cpus mt rows rm=0 b st c m d after pool pt pu pn refuse=""
   cpus="$(host_cpus)"; mt="$(host_mem_bytes total)"
   rows="$(host_report_tsv)"
-  # shellcheck disable=SC2034  # c and d only hold their fields' places
-  while IFS=$'\t' read -r b st c m d _rest; do
+  while
+    # shellcheck disable=SC2034  # c and d only hold their fields' places
+    IFS=$'\t' read -r b st c m d _rest
+  do
     if [ -z "$b" ] || [ "$b" = "$box" ] || [ "$st" != running ]; then continue; fi
     rm=$((rm + $(size_bytes "$m" 2>/dev/null || echo 0)))
   done <<<"$rows"

@@ -36,11 +36,12 @@ cmd_config() {
   case "$fleet" in ''|-*) usage_error "crew config $sub needs a fleet (usage: $(synopsis_of config))" ;; esac
   shift
   for arg in "$@"; do
-    # shellcheck disable=SC2034  # FLEETCONF_ALERT_HOST_ONLY: read in shared/lib/host/fleetconf.sh
     case "$arg" in
       --json) json=1 ;;
       --dry-run) case "$sub" in get|alert) usage_error "config $sub takes no --dry-run" ;; esac; dry=1 ;;
-      --host-only) [ "$sub" = alert ] || usage_error "only config alert takes --host-only"; FLEETCONF_ALERT_HOST_ONLY=1 ;;
+      --host-only) [ "$sub" = alert ] || usage_error "only config alert takes --host-only"
+        # shellcheck disable=SC2034  # read in shared/lib/host/fleetconf.sh
+        FLEETCONF_ALERT_HOST_ONLY=1 ;;
       --*) usage_error "unknown argument $(fleetconf_named "$arg") (usage: $(synopsis_of config))" ;;
       *) rest+=("$arg") ;;
     esac

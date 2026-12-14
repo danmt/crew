@@ -362,13 +362,14 @@ cmd_new() {
     case "$1" in --*) : ;; *) name="$1"; shift ;; esac
   fi
   while [ $# -gt 0 ]; do
-    # shellcheck disable=SC2034  # CREW_DISK_FORCE: read in cli/lib/box.sh
     case "$1" in
       --role)  need_value "$@"; role="$2";  shift 2 ;;
       --agent) need_value "$@"; agent="$2"; shift 2 ;;
       --name)  need_value "$@"; name="$2";  shift 2 ;;
       --from)  need_value "$@"; from="$2";  shift 2 ;;
-      --force) CREW_DISK_FORCE=1; shift ;;
+      --force)
+        # shellcheck disable=SC2034  # read in cli/lib/box.sh
+        CREW_DISK_FORCE=1; shift ;;
       *) usage_error "unknown argument '$1' (usage: crew new <roster-name> | crew new --role <r> --agent <a> [--name <n>] [--from <box>/<snap>] [--force])" ;;
     esac
   done
