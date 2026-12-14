@@ -180,17 +180,19 @@ def detect(fleets, state_dir, policy, now=None, was=None):
                     # acknowledgement past every refusal the host records
                     # after it (#1024 PR 2, round 2).
                     soon = _iso(now + 600)
+                    acked = push_acked.get(box, "")
+                    if acked > soon:     # stored before this check: never trusted
+                        acked = ""
                     refused = [r for r in conn.execute(
                         "SELECT ts, line FROM duty_log WHERE box=? AND line LIKE '% PUSH REFUSED check=%' "
                         "AND ts <= ? ORDER BY ts DESC LIMIT 50", (box, soon)).fetchall()
-                        if PUSH_REFUSED_RE.match(r[1]) and r[0] > min(push_acked.get(box, ""), soon)]
+                        if PUSH_REFUSED_RE.match(r[1]) and r[0] > acked]
                     fid = "push-refused:" + box
                     prev = (was or {}).get(fid)
                     if refused and prev and acks.get(fid) == prev.get("since"):
                         # Dismissed: what it showed is acknowledged, and it
                         # clears now; a refusal after that opens it afresh.
-                        push_acked[box] = min(max(prev.get("evidence", {}).get("newest", ""),
-                                                  push_acked.get(box, "")), soon)
+                        push_acked[box] = min(max(prev.get("evidence", {}).get("newest", ""), acked), soon)
                         push_acked_changed = True
                         refused = []
                     if refused:

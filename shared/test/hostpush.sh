@@ -320,6 +320,18 @@ t recv-one-fork-branch-pushed "pushed $c8" "$out"
 t recv-other-fork-branch-never-fetched no "$(git -C "$w/r.git" cat-file -e "$ob" 2>/dev/null && echo yes || echo no)"
 t recv-fork-tips-listed yes "$(grep -q 'refs/heads/other-big' "$w/fork.tips" && echo yes || echo no)"
 rm -rf "$w"
+# A prerequisite the copy lacks, inside another branch of the fork (not its
+# tip): fetched by id, and counted as the fork's, so what the fork already
+# published is not scanned again.
+git -C "$BOX" checkout -qb pub "$c1"
+p1="$(commit pub.txt "token=ghp_$(printf 'Pq7%.0s' {1..12})")"
+commit pub2.txt later >/dev/null
+git -C "$BOX" push -q "$GH/bot-one/app.git" pub
+git -C "$BOX" checkout -qb on-pub "$p1"
+n1="$(commit n.txt clean)"
+bundle "$n1" "^$p1"
+t recv-prereq-inside-fork-branch "pushed $n1" "$(recv on-pub "$n1")"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD pub on-pub
 # M-B: the gate's byte budget. One commit naming one 1 MiB blob 300 times
 # would have the gate read 300 MiB: refused as unscanned, at once.
 git -C "$BOX" checkout -qb fan

@@ -813,6 +813,13 @@ t("future-line-not-counted", False, "push-refused:b1" in out)
 hostpush.record_refusal("b1", "secrets: .env", store_path=SP)
 out, _, _ = sentinel.run({"f": FL}, SS, {})
 t("host-refusal-after-future-line-raised", True, "push-refused:b1" in out)
+# An acknowledgement already stored in the future (written before this
+# check) is held to now: the host's next refusal still opens the finding.
+SS2 = os.path.join(TMP, "sstate2")
+os.makedirs(os.path.join(SS2, "sentinel"))
+json.dump({"b1": "2099-01-01T00:00:00Z"}, open(os.path.join(SS2, "sentinel", "push-refused-acked.json"), "w"))
+out, _, _ = sentinel.run({"f": FL}, SS2, {})
+t("future-ack-held-to-now", True, "push-refused:b1" in out)
 
 t("tool-reply-fits", True, bus.reply_fits(ghwrite.reply_body("m" * 120, "comment",
                                                              {"outcome": "failed", "reason": "é" * 4000})))
