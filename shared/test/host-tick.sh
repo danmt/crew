@@ -243,9 +243,10 @@ t board-981-the-check-column-is-red-or-ok ok "$(ht981_col 8 "$(ht981_pr false "$
 # listing's oldest-hundred `reviews`): the newest review that asks something
 # of the author, `!` while a reviewer's latest opinionated review requests
 # changes at the head. Through the real jq, the read's own program.
-ht1061_rv() { # reviews-nodes-json [opinionated-nodes-json] [pr-number] -> column 13 of PR 40
-  ( HT1061_G="$(jq -cn --argjson r "$1" --argjson o "${2:-[]}" --argjson n "${3:-40}" '{data:{repository:{discussions:{nodes:[]},
-      pullRequests:{nodes:[{number:$n,author:{login:"AU"},headRefOid:"h2",reviews:{nodes:$r},latestOpinionatedReviews:{nodes:$o}}]}}}}')"
+ht1061_rv() { # reviews-nodes-json [opinionated-nodes-json] [pr-number] [requested-logins-json] -> column 13 of PR 40
+  ( HT1061_G="$(jq -cn --argjson r "$1" --argjson o "${2:-[]}" --argjson n "${3:-40}" --argjson q "${4:-[]}" '{data:{repository:{discussions:{nodes:[]},
+      pullRequests:{nodes:[{number:$n,author:{login:"AU"},headRefOid:"h2",reviews:{nodes:$r},latestOpinionatedReviews:{nodes:$o},
+        reviewRequests:{nodes:[$q[] | {requestedReviewer:(if . == null then null else {__typename:"User",login:.} end)}]}}]}}}}')"
     wake_gh() { local a prev="" q=""; for a in "$@"; do [ "$prev" = --jq ] && q="$a"; prev="$a"; done
       case "$1" in
         pr) jq -r "$q" <<<"[$(ht981_pr false '[]' '[]' | jq -c '.headRefOid = "h2"')]" ;;
@@ -253,8 +254,8 @@ ht1061_rv() { # reviews-nodes-json [opinionated-nodes-json] [pr-number] -> colum
       esac; }
     wake_board_rows o/r | awk '$1 == "P" { print $13 }' )
 }
-ht1061_r() { # state login at [type] — one review node
-  jq -cn --arg s "$1" --arg l "$2" --arg t "$3" --arg y "${4:-User}" '{state:$s,submittedAt:$t,author:{__typename:$y,login:$l}}'
+ht1061_r() { # state login at [type] [association] — one review node
+  jq -cn --arg s "$1" --arg l "$2" --arg t "$3" --arg y "${4:-User}" --arg a "${5:-COLLABORATOR}" '{state:$s,submittedAt:$t,authorAssociation:$a,author:{__typename:$y,login:$l}}'
 }
 HT1061_CR="$(ht1061_r CHANGES_REQUESTED a 2026-10-24T09:00:00Z)"
 HT1061_CM="$(ht1061_r COMMENTED b 2026-10-24T10:00:00Z)"
@@ -262,14 +263,14 @@ HT1061_AP="$(ht1061_r APPROVED a 2026-10-24T11:00:00Z)"
 HT1061_BOT="$(ht1061_r COMMENTED copilot 2026-10-24T12:00:00Z Bot)"
 HT1061_OWN="$(ht1061_r COMMENTED au 2026-10-24T12:00:00Z)"
 HT1061_CLA="$(ht1061_r COMMENTED CLAassistant 2026-10-24T12:00:00Z)"
-HT1061_OCR='[{"state":"CHANGES_REQUESTED","commit":{"oid":"h2"}}]'
+HT1061_OCR='[{"state":"CHANGES_REQUESTED","authorAssociation":"MEMBER","author":{"__typename":"User","login":"a"},"commit":{"oid":"h2"}}]'
 t board-1061-no-review-is-a-dash - "$(WAKE_FLEET_LOGINS=" " WAKE_IGNORE=" " ht1061_rv '[]')"
 t board-1061-the-newest-asking-review-rides "commented@2026-10-24T10:00:00Z" "$(ht1061_rv "[$HT1061_CR,$HT1061_CM]")"
 t board-1061-changes-requested-rides "changes_requested@2026-10-24T09:00:00Z" "$(ht1061_rv "[$HT1061_CR]")"
 # Out of order on the wire, newest by time.
 t board-1061-the-newest-by-time "commented@2026-10-24T10:00:00Z" "$(ht1061_rv "[$HT1061_CM,$HT1061_CR]")"
 t board-1061-changes-at-the-head-are-owed "commented@2026-10-24T10:00:00Z!" "$(ht1061_rv "[$HT1061_CR,$HT1061_CM]" "$HT1061_OCR")"
-t board-1061-changes-at-an-old-head-are-not "commented@2026-10-24T10:00:00Z" "$(ht1061_rv "[$HT1061_CR,$HT1061_CM]" '[{"state":"CHANGES_REQUESTED","commit":{"oid":"h1"}}]')"
+t board-1061-changes-at-an-old-head-are-not "commented@2026-10-24T10:00:00Z" "$(ht1061_rv "[$HT1061_CR,$HT1061_CM]" "${HT1061_OCR/h2/h1}")"
 # An approval asks nothing: it never moves the column (a merge wakes).
 t board-1061-an-approval-does-not-ride "commented@2026-10-24T10:00:00Z" \
   "$(ht1061_rv "[$HT1061_CR,$HT1061_CM,$HT1061_AP]" '[{"state":"APPROVED","commit":{"oid":"h2"}}]')"
@@ -280,10 +281,50 @@ t board-1061-the-panels-app-rides "commented@2026-10-24T12:00:00Z" "$(WAKE_FLEET
 t board-1061-the-authors-own-does-not-ride "commented@2026-10-24T10:00:00Z" "$(ht1061_rv "[$HT1061_CM,$HT1061_OWN]")"
 t board-1061-an-ignored-account-does-not-ride "commented@2026-10-24T10:00:00Z" "$(ht1061_rv "[$HT1061_CM,$HT1061_CLA]")"
 t board-1061-the-ignore-list-is-the-fleets "commented@2026-10-24T12:00:00Z" "$(WAKE_FLEET_LOGINS=" " WAKE_IGNORE=" " ht1061_rv "[$HT1061_CM,$HT1061_CLA]")"
+# Only those who may direct the work (#1061, N3): one with write access
+# (OWNER, MEMBER, COLLABORATOR) or FLEET_HUMAN, whatever its standing; a
+# CONTRIBUTOR's, a first-timer's or a stranger's review rides nowhere, nor
+# does their changes-requested make changes owed.
+for ht_a in CONTRIBUTOR FIRST_TIME_CONTRIBUTOR NONE MANNEQUIN; do
+  t "board-1061-a-${ht_a,,}s-review-does-not-ride" "commented@2026-10-24T10:00:00Z" \
+    "$(ht1061_rv "[$HT1061_CM,$(ht1061_r COMMENTED x 2026-10-24T12:00:00Z User "$ht_a"),$(ht1061_r CHANGES_REQUESTED y 2026-10-24T13:00:00Z User "$ht_a")]" \
+       '[{"state":"CHANGES_REQUESTED","authorAssociation":"'"$ht_a"'","author":{"__typename":"User","login":"y"},"commit":{"oid":"h2"}}]')"
+done
+for ht_a in OWNER MEMBER COLLABORATOR; do
+  t "board-1061-an-${ht_a,,}s-review-rides" "commented@2026-10-24T12:00:00Z" "$(ht1061_rv "[$HT1061_CM,$(ht1061_r COMMENTED x 2026-10-24T12:00:00Z User "$ht_a")]")"
+done
+t board-1061-the-human-rides-whatever-its-standing "commented@2026-10-24T12:00:00Z" \
+  "$(WAKE_FLEET_LOGINS=" " WAKE_IGNORE=" " WAKE_HUMAN=boss ht1061_rv "[$HT1061_CM,$(ht1061_r COMMENTED Boss 2026-10-24T12:00:00Z User NONE)]")"
+# A panel's review rides only once its round is whole (N4): no review request
+# still open to one of the fleet's own — BUILDER.md's rounds answered whole.
+# A request to someone else, or one GitHub cannot name, holds nothing.
+HT1061_P1="$(ht1061_r COMMENTED panel-a 2026-10-24T12:00:00Z User NONE)"
+HT1061_PCR='[{"state":"CHANGES_REQUESTED","authorAssociation":"NONE","author":{"__typename":"User","login":"panel-a"},"commit":{"oid":"h2"}}]'
+t board-1061-a-partial-rounds-review-does-not-ride "commented@2026-10-24T10:00:00Z" \
+  "$(WAKE_FLEET_LOGINS=" panel-a panel-b " WAKE_IGNORE=" " ht1061_rv "[$HT1061_CM,$HT1061_P1]" '[]' 40 '["Panel-B"]')"
+t board-1061-a-partial-rounds-changes-are-not-owed "-" \
+  "$(WAKE_FLEET_LOGINS=" panel-a panel-b " WAKE_IGNORE=" " ht1061_rv "[$(ht1061_r CHANGES_REQUESTED panel-a 2026-10-24T12:00:00Z User NONE)]" "$HT1061_PCR" 40 '["panel-b"]')"
+t board-1061-a-whole-rounds-review-rides "commented@2026-10-24T12:00:00Z" \
+  "$(WAKE_FLEET_LOGINS=" panel-a panel-b " WAKE_IGNORE=" " ht1061_rv "[$HT1061_CM,$HT1061_P1]" '[]' 40 '["someone",null]')"
+t board-1061-a-whole-rounds-changes-are-owed "changes_requested@2026-10-24T12:00:00Z!" \
+  "$(WAKE_FLEET_LOGINS=" panel-a panel-b " WAKE_IGNORE=" " ht1061_rv "[$(ht1061_r CHANGES_REQUESTED panel-a 2026-10-24T12:00:00Z User NONE)]" "$HT1061_PCR" 40)"
+t board-1061-a-person-rides-in-a-partial-round "commented@2026-10-24T13:00:00Z" \
+  "$(WAKE_FLEET_LOGINS=" panel-a panel-b " WAKE_IGNORE=" " ht1061_rv "[$HT1061_P1,$(ht1061_r COMMENTED x 2026-10-24T13:00:00Z User MEMBER)]" '[]' 40 '["panel-b"]')"
+t board-1061-the-read-asks-for-standing-and-requests 1 "$(grep -c 'authorAssociation author{__typename login}}} latestOpinionatedReviews(first:100){nodes{state authorAssociation author{__typename login} commit{oid}}} reviewRequests(' "$ROOT/shared/lib/host/wake.sh")"
 # A PR the GraphQL read did not cover keeps `?` (never asleep in review).
 t board-1061-a-pr-the-read-missed-is-unknown "?" "$(ht1061_rv "[$HT1061_CM]" '[]' 99)"
 t board-1061-the-listing-reads-no-reviews 0 "$(grep -c 'body,headRefOid,reviews' "$ROOT/shared/lib/host/wake.sh")"
 t board-1061-the-newest-hundred 1 "$(grep -c 'reviews(last:100)' "$ROOT/shared/lib/host/wake.sh")"
+# The PR's issue (#1061): the claim on the board when there is one; of
+# several, the one the PR names, else none (never a garbled list); a
+# needs-human label counts on the PR's issue in its own repository only.
+t review-issue-of-several-claims-the-one-named 59 "$(wake_review_issue me $'I 59 t claimed me\nI 60 t claimed me' 59 -)"
+t review-issue-of-several-claims-unnamed-is-none - "$(wake_review_issue me $'I 59 t claimed me\nI 60 t claimed me' - -)"
+declare -A ROWS=([o/r]='I 5 t ready -' [o/s]='I 60 t state:needs-human -')
+t review-needs-human-another-repos-issue-is-not-the-prs 1 "$(wake_review_needs_human me o/r 60; echo $?)"
+ROWS[o/r]='I 60 t state:needs-human -'
+t review-needs-human-the-prs-own-issue 0 "$(wake_review_needs_human me o/r 60; echo $?)"
+unset ROWS
 # The body's first `Refs #N` rides last: the claimed issue's last fallback.
 t board-1061-refs-rides-last "5 6 - -" "$(ht981_col 10 "$(ht981_pr false '[]' '[]' | jq -c '.body = "Closes #5, refs #6"')") $(ht981_col 14 "$(ht981_pr false '[]' '[]' | jq -c '.body = "Closes #5, refs #6"')") $(ht981_col 14 "$(ht981_pr false '[]' '[]' | jq -c '.body = "see prefs #6"')") $(ht981_col 14 "$(ht981_pr false '[]' '[]')")"
 t board-read-asks-for-merge-state-and-checks 1 "$(grep -c 'json number,updatedAt,author,isDraft,reviewRequests,mergeable,statusCheckRollup' "$ROOT/shared/lib/host/wake.sh")"
@@ -400,7 +441,10 @@ case "$cmd" in
       *'.release-due-*'*) echo "states $name" >>"$HT_STATE/calls"; cat "$HT_STATE/$name.live" 2>/dev/null; exit 0 ;;
       # A woken review sleeper's dwell restarts (#1061).
       # <box>.reset-fail: the reset does not land.
-      *'printf "0\n" >~/duty/.idle-ticks'*) echo "idle-reset $name" >>"$HT_STATE/calls"; [ ! -e "$HT_STATE/$name.reset-fail" ] || exit 1; echo 0 >"$HT_STATE/$name.idle" ;;
+      # Made under the duty's lock: `idle-reset-locked` beside it (L2).
+      *'printf "0\n" >.idle-ticks'*) echo "idle-reset $name" >>"$HT_STATE/calls"
+        case "$script" in *'flock -w '*' 9 || exit 1'*'.duty.lock'*|*'.duty.lock'*'flock -w '*' 9 || exit 1'*) echo "idle-reset-locked $name" >>"$HT_STATE/calls" ;; esac
+        [ ! -e "$HT_STATE/$name.reset-fail" ] || exit 1; echo 0 >"$HT_STATE/$name.idle" ;;
       *'.idle-ticks'*) cat "$HT_STATE/$name.idle" 2>/dev/null || echo 0 ;;
       # The live ledger read a running box answers (#763 round 4).
       *'.seen-'*) echo "ledger $name" >>"$HT_STATE/calls"; cat "$HT_STATE/$name.ledger" 2>/dev/null ;;
@@ -1869,7 +1913,10 @@ ht1061_commented() { # comments-json -> rc
     wake_gh() { local a prev="" q=""; for a in "$@"; do [ "$prev" = --jq ] && q="$a"; prev="$a"; done; jq -r "$q" <<<"$HT1061_C"; }
     wake_review_commented o/r 61 60 2026-10-24T11:00:00Z && echo 0 || echo 1 )
 }
-t review-commented-an-edit-since-wakes 0 "$(ht1061_commented '[{"user":{"login":"danmt","type":"User"},"created_at":"2026-10-24T10:00:00Z","updated_at":"2026-10-24T12:00:00Z"}]')"
+t review-commented-an-edit-since-wakes 0 "$(ht1061_commented '[{"user":{"login":"danmt","type":"User"},"author_association":"MEMBER","created_at":"2026-10-24T10:00:00Z","updated_at":"2026-10-24T12:00:00Z"}]')"
+# Its author's standing rides through the read's jq (N3).
+t review-commented-a-contributor-does-not 1 "$(ht1061_commented '[{"user":{"login":"danmt","type":"User"},"author_association":"CONTRIBUTOR","created_at":"2026-10-24T12:00:00Z","updated_at":"2026-10-24T12:00:00Z"}]')"
+t review-commented-no-standing-does-not 1 "$(ht1061_commented '[{"user":{"login":"danmt","type":"User"},"created_at":"2026-10-24T12:00:00Z","updated_at":"2026-10-24T12:00:00Z"}]')"
 t review-commented-an-old-one-does-not 1 "$(ht1061_commented '[{"user":{"login":"danmt","type":"User"},"created_at":"2026-10-24T10:00:00Z","updated_at":"2026-10-24T10:00:00Z"}]')"
 t review-commented-an-app-does-not 1 "$(ht1061_commented '[{"user":{"login":"x[bot]","type":"Bot"},"created_at":"2026-10-24T12:00:00Z","updated_at":"2026-10-24T12:00:00Z"}]')"
 t review-commented-a-ghost-does-not 1 "$(ht1061_commented '[{"user":null,"created_at":"2026-10-24T12:00:00Z","updated_at":"2026-10-24T12:00:00Z"}]')"
@@ -1894,7 +1941,7 @@ case "$1 $2" in
   "pr list")    cat "$HT_STATE/board.prs" 2>/dev/null || exit 1 ;;
   "api graphql") case "$*" in
       *'pullRequest(number'*) echo "direct $*" >>"$HT_STATE/calls"; cat "$HT_STATE/board.direct" 2>/dev/null || exit 1 ;;
-      *) cat "$HT_STATE/board.discs" 2>/dev/null || exit 1 ;;
+      *) echo "graphql $*" >>"$HT_STATE/calls"; cat "$HT_STATE/board.discs" 2>/dev/null || exit 1 ;;
     esac ;;
   "api --paginate")
     n="${3#repos/*/issues/}"; n="${n%%/*}"; echo "comments $n $3" >>"$HT_STATE/calls"
@@ -1932,8 +1979,8 @@ rs_asleep() {
   printf '%s 2026-10-24T11:00:00Z %s %s\n' "${1:-o/r#61}" "${2:-60}" "$RS_CTX" >"$RS_FILE"
   : >"$STATE/calls"
 }
-rs_comment() { # TYPE LOGIN AT [THREAD] — one comment (updated at AT), on the claimed issue by default
-  printf '%s %s %s\n' "$2" "$1" "$3" >>"$STATE/board.comments.${4:-60}"
+rs_comment() { # TYPE LOGIN AT [THREAD] [ASSOCIATION] — one comment (updated at AT), on the claimed issue by default, by a collaborator by default
+  printf '%s %s %s %s\n' "$2" "$1" "$3" "${5:-COLLABORATOR}" >>"$STATE/board.comments.${4:-60}"
 }
 
 # The trigger: one open PR, ready, green, mergeable, nothing owed, idle.
@@ -1985,6 +2032,11 @@ rs_idle_stop 'I 60 2026-10-24T09:00:00Z state:needs-human -' "$RS_P"
 t review-sleep-the-prs-issue-needing-a-human-is-not-in-review "1 0" "$(calls 'down alpha') $(rs_has)"
 rs_idle_stop "$RS_I"$'\nI 99 2026-10-24T09:00:00Z state:needs-human dan-claude-bot' "$RS_P"
 t review-sleep-another-item-needing-a-human-is-not-in-review "1 0" "$(calls 'down alpha') $(rs_has)"
+# The label is the fleet's (LABEL_NEEDS_HUMAN), renamed or not.
+printf 'LABEL_NEEDS_HUMAN="waits:human"\n' >>"$CONF/fleet.conf"
+rs_idle_stop "${RS_I/claimed/claimed,waits:human}" "$RS_P"
+t review-sleep-a-renamed-needs-human-label-is-read "1 0" "$(calls 'down alpha') $(rs_has)"
+sed -i '/^LABEL_NEEDS_HUMAN="waits:human"$/d' "$CONF/fleet.conf"
 rs_idle_stop "$RS_I" "${RS_P/dan-claude-bot 0 /dan-claude-bot 1 }"
 t review-sleep-a-draft-is-not-in-review "1 0" "$(calls 'down alpha') $(rs_has)"
 rs_idle_stop "$RS_I" "$RS_P"$'\n''P 62 2026-10-24T10:05:00Z dan-claude-bot 0 - ok ok - - green h2 -'
@@ -2017,7 +2069,9 @@ rs_asleep
 ht_board "$RS_I" "${RS_P/2026-10-24T10:00:00Z/2026-10-24T12:00:00Z}" ''
 capture tick
 t review-sleep-a-label-does-not-wake-it "1 0" "$(grep -c 'alpha: veto pr#o/r#61:in-review' <<<"$OUT") $(calls 'start alpha')"
-t review-sleep-one-comments-read-a-thread "1 1" "$(grep -cxF 'comments 61 repos/o/r/issues/61/comments?since=2026-10-24T11:00:00Z&per_page=100' "$STATE/calls") $(calls 'comments 60 ')"
+# Read from two minutes before it slept: a host clock ahead of GitHub's loses
+# no comment (N6).
+t review-sleep-one-comments-read-a-thread "1 1" "$(grep -cxF 'comments 61 repos/o/r/issues/61/comments?since=2026-10-24T10:58:00Z&per_page=100' "$STATE/calls") $(calls 'comments 60 ')"
 # ...nor findings it slept on already (the column unchanged)...
 rs_asleep; printf 'o/r#61 2026-10-24T11:00:00Z 60 ok/ok/commented@2026-10-24T10:30:00Z\n' >"$RS_FILE"
 ht_board "$RS_I" "${RS_P% -} commented@2026-10-24T10:30:00Z" ''
@@ -2035,7 +2089,7 @@ t review-sleep-a-gate-rerun-does-not-wake-it "1 0" "$(grep -c 'alpha: veto pr#o/
 # before the sleep (or at it)...
 for rs_c in 'Bot crew-engine 2026-10-24T12:00:00Z' 'User codex-bot 2026-10-24T12:00:00Z' 'User Panelist 2026-10-24T12:00:00Z' \
             'User dan-claude-bot 2026-10-24T12:00:00Z' 'User triage-bot 2026-10-24T12:00:00Z' 'User CLAassistant 2026-10-24T12:00:00Z' \
-            '- claude-bot-x 2026-10-24T12:00:00Z' 'User danmt 2026-10-24T10:59:00Z' 'User danmt 2026-10-24T11:00:00Z'; do
+            '- claude-bot-x 2026-10-24T12:00:00Z' 'User danmt 2026-10-24T10:57:00Z' 'User danmt 2026-10-24T10:58:00Z'; do
   rs_asleep; ht_board "$RS_I" "$RS_P" ''
   # shellcheck disable=SC2086  # three words by construction
   rs_comment $rs_c; capture tick
@@ -2043,7 +2097,8 @@ for rs_c in 'Bot crew-engine 2026-10-24T12:00:00Z' 'User codex-bot 2026-10-24T12
 done
 # ...a person's comment does: a GitHub User (a `bot` word in a person's name
 # is no bot), one of unknown type without one, on the issue or on the PR.
-for rs_c in 'User danmt 2026-10-24T12:00:00Z 60' 'User bot-hunter 2026-10-24T12:00:00Z 60' '- danny 2026-10-24T12:00:00Z 60' 'User danmt 2026-10-24T11:00:01Z 61'; do
+for rs_c in 'User danmt 2026-10-24T12:00:00Z 60' 'User bot-hunter 2026-10-24T12:00:00Z 60' '- danny 2026-10-24T12:00:00Z 60' 'User danmt 2026-10-24T11:00:01Z 61' \
+            'User alice 2026-10-24T10:58:01Z 61'; do
   rs_asleep; ht_board "$RS_I" "$RS_P" ''
   # shellcheck disable=SC2086  # four words by construction
   rs_comment $rs_c; capture tick
@@ -2055,6 +2110,28 @@ rs_asleep; ht_board "$RS_I" "$RS_P" ''; rs_comment User codex-bot 2026-10-24T12:
 capture tick
 t review-sleep-the-human-always-wakes-it 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
 sed -i '/^FLEET_HUMAN="codex-bot"$/d' "$CONF/fleet.conf"
+# Who may direct the work (N3): write access (OWNER, MEMBER, COLLABORATOR)
+# wakes it; anyone else's comment does not, and buys no session — FLEET_HUMAN
+# (danmt, examples/fleet.conf) whatever GitHub says of it.
+for rs_a in OWNER MEMBER COLLABORATOR; do
+  rs_asleep; ht_board "$RS_I" "$RS_P" ''; rs_comment User alice 2026-10-24T12:00:00Z 61 "$rs_a"
+  capture tick
+  t "review-sleep-wakes-for-an-${rs_a,,}" 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+done
+for rs_a in CONTRIBUTOR FIRST_TIME_CONTRIBUTOR FIRST_TIMER NONE MANNEQUIN -; do
+  rs_asleep; ht_board "$RS_I" "$RS_P" ''; rs_comment User alice 2026-10-24T12:00:00Z 61 "$rs_a"; rs_comment - bob 2026-10-24T12:00:00Z 60 "$rs_a"
+  capture tick
+  t "review-sleep-no-wake-for-a-${rs_a,,}" 0 "$(calls 'start alpha')"
+done
+rs_asleep; ht_board "$RS_I" "$RS_P" ''; rs_comment User danmt 2026-10-24T12:00:00Z 61 NONE
+capture tick
+t review-sleep-the-human-wakes-it-whatever-its-standing 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+# The triage login is the fleet's, roster member or not (FLEET_TRIAGE).
+printf 'FLEET_TRIAGE="triage-app"\n' >>"$CONF/fleet.conf"
+rs_asleep; ht_board "$RS_I" "$RS_P" ''; rs_comment User triage-app 2026-10-24T12:00:00Z
+capture tick
+t review-sleep-no-wake-for-the-triage-login 0 "$(calls 'start alpha')"
+sed -i '/^FLEET_TRIAGE="triage-app"$/d' "$CONF/fleet.conf"
 # An issue thread that cannot be read (a number that is a PR, an issue
 # deleted or moved) mutes neither the PR's thread nor what it did return.
 rs_asleep; ht_board "$RS_I" "$RS_P" ''; : >"$STATE/board.comments-rc.60"; rs_comment User danmt 2026-10-24T12:00:00Z 61
@@ -2063,23 +2140,36 @@ t review-sleep-an-unreadable-issue-thread-mutes-nothing 1 "$(grep -c 'alpha: sta
 rs_asleep; ht_board "$RS_I" "$RS_P" ''; : >"$STATE/board.comments-rc.60"; rs_comment User danmt 2026-10-24T12:00:00Z 60
 capture tick
 t review-sleep-a-half-read-thread-still-counts 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+# A read that failed is said, once a tick for the sleeper (N5): the board's
+# reads are (#876).
+t review-sleep-a-failed-comment-read-is-said 1 "$(grep -c '^  alpha: the comment read of o/r failed (#60: gh gave no reason)' <<<"$OUT")"
+rs_asleep; ht_board "$RS_I" "$RS_P" ''; : >"$STATE/board.comments-rc.60"; : >"$STATE/board.comments-rc.61"
+capture tick
+t review-sleep-two-failed-reads-are-one-line "1 0" "$(grep -c 'alpha: the comment read of o/r failed (#61: gh gave no reason; #60: gh gave no reason)' <<<"$OUT") $(calls 'start alpha')"
 rs_asleep; ht_board "$RS_I" "$RS_P" ''; rs_comment User danmt 2026-10-24T12:00:00Z
 capture tick
 # Woken, the record goes and the dwell restarts: it is not stopped next tick.
 printf '3\n' >"$STATE/alpha.idle"; : >"$STATE/calls"
 capture tick
 t review-sleep-a-woken-sleeper-restarts-its-dwell "1 0 0" "$(calls 'idle-reset alpha') $(calls 'down alpha') $(rs_has)"
+# ...under the duty's lock (L2): a duty tick between its read and write of the
+# count would put N+1 back over it.
+t review-sleep-the-reset-is-under-the-duty-lock 1 "$(calls 'idle-reset-locked alpha')"
 # A reset that does not land keeps the record, and is tried again.
 rs_asleep; echo running >"$STATE/alpha.state"; : >"$STATE/alpha.reset-fail"; printf '0\n' >"$STATE/alpha.idle"
 capture tick
 t review-sleep-a-failed-reset-keeps-the-record "1 1" "$(calls 'idle-reset alpha') $(rs_has)"
 rm -f "$STATE/alpha.reset-fail"; : >"$STATE/calls"; capture tick
 t review-sleep-the-reset-is-tried-again "1 0" "$(calls 'idle-reset alpha') $(rs_has)"
+# A dry run resets nothing and keeps the record.
+rs_asleep; echo running >"$STATE/alpha.state"; printf '0\n' >"$STATE/alpha.idle"
+capture tick --dry-run
+t review-sleep-a-dry-run-resets-nothing "0 1" "$(calls 'idle-reset alpha') $(rs_has)"
 # A review posted wakes it: changes requested by the context, findings
 # (COMMENTED) as a person speaking too, so the resume session answers them.
 rs_asleep; ht_board "$RS_I" "${RS_P% -} commented@2026-10-24T12:00:00Z" ''
 capture tick
-t review-sleep-a-review-with-findings-wakes-it 1 "$(grep -c 'alpha: starting why=pr#o/r#61,comment#o/r#61$' <<<"$OUT")"
+t review-sleep-a-review-with-findings-wakes-it 1 "$(grep -c 'alpha: starting why=comment#o/r#61,pr#o/r#61$' <<<"$OUT")"
 rs_asleep; ht_board "$RS_I" "${RS_P% -} changes_requested@2026-10-24T12:00:00Z!" ''
 capture tick
 t review-sleep-changes-requested-wakes-it 1 "$(grep -c 'alpha: starting why=pr#o/r#61$' <<<"$OUT")"
@@ -2094,15 +2184,27 @@ t review-sleep-a-conflict-wakes-it 1 "$(grep -c 'alpha: starting why=pr#o/r#61$'
 rs_asleep; ht_board "$RS_I" '' ''
 capture tick
 t review-sleep-a-merge-wakes-it 1 "$(grep -c 'alpha: starting why=closed#o/r#61$' <<<"$OUT")"
+# The merge is kept in the record (L1): the floor drops IN REVIEW at once,
+# and `closed#` goes on, its board read or not, until the box runs.
+t review-sleep-a-merge-is-kept-in-the-record "o/r#61 2026-10-24T11:00:00Z 60 closed" "$(cat "$RS_FILE" 2>/dev/null)"
+echo stopped >"$STATE/alpha.state"; rm -f "$CONF/store/wake"/alpha.* "$STATE/board.prs"; : >"$STATE/calls"
+capture tick
+t review-sleep-a-merge-seen-still-wakes-it 1 "$(grep -c 'alpha: starting why=closed#o/r#61$' <<<"$OUT")"
+# A board whose PR read failed says nothing: never a merge (V02).
+rs_asleep; rm -f "$STATE/board.prs"; printf '%s\n' "$RS_I" >"$STATE/board.issues"
+capture tick
+t review-sleep-an-unread-board-is-no-merge "0 0" "$(grep -c 'closed#o/r#61' <<<"$OUT") $(calls 'start alpha')"
 # A read cut at WAKE_PR_LIMIT may have left it out: its PR is read directly —
 # open and unmoved is nothing, a person's comment still wakes it, a merge or
 # a moved context too. Unreadable, nothing is assumed.
-rs_direct() { # STATE [CONCLUSION] [MERGEABLE]
-  jq -cn --arg s "$1" --arg c "${2:-SUCCESS}" --arg m "${3:-MERGEABLE}" '{data:{repository:{pullRequest:{number:61,state:$s,
+rs_direct() { # STATE [CONCLUSION] [MERGEABLE] [HOUSEKEEPING-CONCLUSION]
+  jq -cn --arg s "$1" --arg c "${2:-SUCCESS}" --arg m "${3:-MERGEABLE}" --arg hk "${4:-}" '{data:{repository:{pullRequest:{number:61,state:$s,
     updatedAt:"2026-10-24T10:00:00Z",isDraft:false,mergeable:$m,author:{login:"dan-claude-bot"},headRefOid:"h1",
     reviews:{nodes:[]},latestOpinionatedReviews:{nodes:[]},
-    commits:{nodes:[{commit:{statusCheckRollup:{contexts:{nodes:[{__typename:"CheckRun",name:"ci-shell",status:"COMPLETED",
-      conclusion:$c,startedAt:"2026-10-24T09:00:00Z",checkSuite:{workflowRun:{workflow:{name:"ci"}}}}]}}}}]}}}}}' >"$STATE/board.direct"
+    commits:{nodes:[{commit:{statusCheckRollup:{contexts:{nodes:([{__typename:"CheckRun",name:"ci-shell",status:"COMPLETED",
+      conclusion:$c,startedAt:"2026-10-24T09:00:00Z",checkSuite:{workflowRun:{workflow:{name:"ci"}}}}]
+      + (if $hk == "" then [] else [{__typename:"CheckRun",name:"labels",status:"COMPLETED",conclusion:$hk,
+          startedAt:"2026-10-24T09:30:00Z",checkSuite:{workflowRun:{workflow:{name:"housekeeping"}}}}] end))}}}}]}}}}}' >"$STATE/board.direct"
 }
 RS_OTHER='P 70 2026-10-24T10:00:00Z someone 0 - ok ok - - green h7 -'
 rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''
@@ -2120,6 +2222,15 @@ t review-sleep-a-truncated-board-sees-a-merge 1 "$(grep -c 'alpha: starting why=
 rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''; rs_direct OPEN FAILURE
 WAKE_PR_LIMIT=1 capture tick
 t review-sleep-a-truncated-board-sees-ci-red 1 "$(grep -c 'alpha: starting why=pr#o/r#61$' <<<"$OUT")"
+# Housekeeping is outside the gate there too, as on the board (V17).
+rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''; rs_direct OPEN SUCCESS MERGEABLE FAILURE
+WAKE_PR_LIMIT=1 capture tick
+t review-sleep-a-truncated-board-housekeeping-red-is-nothing "0 1" "$(calls 'start alpha') $(calls 'direct ')"
+# The board's GraphQL asks for at most 100 PRs, GitHub's cap, whatever
+# WAKE_PR_LIMIT says: past it the whole read fails (EXCESSIVE_PAGINATION).
+rs_asleep; ht_board "$RS_I" "$RS_P" ''
+WAKE_PR_LIMIT=150 capture tick
+t review-sleep-graphql-first-is-capped-at-100 "1 0" "$(grep -c '^graphql .* first=100 ' "$STATE/calls") $(grep -c 'first=150' "$STATE/calls")"
 # A needs-human label on the claim while asleep: a plain sleep, no wake, even
 # with a person's comment (it waits on that person, not on the review).
 rs_asleep; ht_board "${RS_I/claimed/claimed,state:needs-human}" "$RS_P" ''
@@ -2132,7 +2243,46 @@ t review-sleep-needs-human-reads-no-comment "0 0" "$(calls 'start alpha') $(call
 rs_asleep 'x/gone#61'; ht_board "$RS_I" "$RS_P" ''
 capture tick
 t review-sleep-a-repository-gone-takes-the-record 0 "$(rs_has)"
-echo stopped >"$STATE/alpha.state"; rm -f "$RS_FILE" "$STATE"/board.comments* "$STATE/board.direct"
+# When it last woke (N1): every tick that sees it stopped stamps its board
+# read (a dry run stamps nothing); the next sleep is read from there.
+RS_SEEN="$CONF/store/in-review-seen/alpha"
+rm -f "$RS_SEEN"; echo stopped >"$STATE/alpha.state"; capture tick --dry-run
+t review-sleep-a-dry-run-stamps-nothing 0 "$([ -e "$RS_SEEN" ] && echo 1 || echo 0)"
+rs_before="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; capture tick
+t review-sleep-stopped-is-stamped 1 "$(grep -cE '^[0-9-]{10}T[0-9:]{8}Z$' "$RS_SEEN" 2>/dev/null)"
+t review-sleep-the-stamp-is-this-ticks 1 "$([[ ! "$(cat "$RS_SEEN" 2>/dev/null)" < "$rs_before" ]] && echo 1 || echo 0)"
+# A person's reply made while the box was awake — after it last woke, in its
+# idle dwell — is answered: its next sleep reads from when it woke, not from
+# the stop, so the reply wakes it (the reviewer's probe PA). One made before
+# it woke (past the clock slack) is not read.
+rs_woke_at() { date -u -d "$1 sec ago" +%Y-%m-%dT%H:%M:%SZ; }
+rs_dwell_sleep() { # COMMENT-SECONDS-AGO — woke 15 min ago, stopped, a person's comment then
+  printf '%s\n' "$(rs_woke_at 900)" >"$RS_SEEN"
+  rs_idle_stop "$RS_I" "$RS_P"
+  echo stopped >"$STATE/alpha.state"; ht_record alpha dan-claude-bot '' 3
+  rm -f "$CONF/store/wake"/alpha.* "$STATE"/board.comments*; : >"$STATE/calls"
+  ht_board "$RS_I" "${RS_P/2026-10-24T10:00:00Z/$(rs_woke_at 1)}" ''
+  rs_comment User alice "$(rs_woke_at "$1")" 61
+  capture tick
+}
+rs_dwell_sleep 300
+t review-sleep-its-since-is-when-it-woke 1 "$([ "$(awk '{print $2}' "$RS_FILE" 2>/dev/null)" \< "$(rs_woke_at 600)" ] && echo 1 || echo 0)"
+t review-sleep-a-comment-made-in-the-dwell-wakes-it 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+rs_dwell_sleep 1200
+t review-sleep-a-comment-from-before-it-woke-does-not 0 "$(calls 'start alpha')"
+# One never seen stopped: the stop's board read, as before.
+rm -f "$RS_SEEN"; rs_idle_stop "$RS_I" "$RS_P"
+t review-sleep-never-seen-stopped-is-the-stops-read 1 "$([[ ! "$(awk '{print $2}' "$RS_FILE" 2>/dev/null)" < "$(rs_woke_at 60)" ]] && echo 1 || echo 0)"
+# The comment wake rides first in why= (N2): duty.sh keeps 200 bytes of it,
+# and fresh ready issues on the same tick must not push it out (probe PB).
+rs_asleep
+rs_iss="$RS_I"; for i in $(seq 100 120); do rs_iss="$rs_iss"$'\n'"I $i 2026-10-24T12:00:00Z ready -"; done
+ht_board "$rs_iss" "$RS_P" ''; rs_comment User danmt 2026-10-24T12:00:00Z 61
+capture tick
+rs_why="$(grep -o 'alpha: starting why=.*' <<<"$OUT" | head -1 | sed 's/^alpha: starting why=//')"
+t review-sleep-a-long-why-is-cut-by-the-box 1 "$([ "${#rs_why}" -gt 200 ] && echo 1 || echo 0)"
+t review-sleep-the-box-sees-the-comment-wake 1 "$(printf '%s\n' "$rs_why" | head -c 200 | tr -d '\r\n' | tr ',' '\n' | grep -cx 'comment#o/r#61')"
+echo stopped >"$STATE/alpha.state"; rm -f "$RS_FILE" "$RS_SEEN" "$STATE"/board.comments* "$STATE/board.direct"
 sed -i '/^FLEET_BENCH="panelist"$/d' "$CONF/fleet.conf"
 
 # ── #985: the maintain step is its own unit, never the tick's ───────────────

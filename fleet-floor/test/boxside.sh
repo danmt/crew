@@ -352,6 +352,13 @@ open(os.environ["BS_PROMPT_FILE"], "w").write(prompt)
 PY
 
 printf '5\n' >"$BS_M/duty/.idle-ticks"
+# A duty tick holds the duty's lock as the session ends (#1061): it read the
+# idle count and writes it back (7) as it lets go. The session's reset waits
+# for the lock, so it lands after that write, never under it.
+( flock 9 && : >"$BS_TMP/duty-tick.held" && sleep 2 && printf '7\n' >"$BS_M/duty/.idle-ticks" ) 9>>"$BS_M/duty/.duty.lock" &
+BS_DUTY_TICK=$!
+# shellcheck disable=SC2016  # expanded by the inner bash
+timeout 10 bash -c 'until [ -e "$1" ]; do sleep 0.05; done' _ "$BS_TMP/duty-tick.held"
 HOME="$BS_M" DUTY_DIR="$BS_M/duty" PATH="$BS_M/bin:$PATH" \
   BS_STAMP_FILE="$BS_TMP/message.stamp" BS_MARK_FILE="$BS_TMP/message.mark" \
   BS_TIMEOUT_FILE="$BS_TMP/message.timeout" \
@@ -415,6 +422,7 @@ t "message: evidence fields follow reply_tail in order" 'reply_tail log left' "$
 t "message: the running session holds its marker: pid, boot, start, started, deadline" 1 "$(grep -cxE '[0-9]+ [0-9a-f-]+ [0-9]+ [0-9]+ [0-9]+' "$BS_TMP/message.mark" 2>/dev/null)"
 t "message: the marker's deadline is its timeout and ten minutes on" 1 "$(awk '{ print ($5 - $4) }' "$BS_TMP/message.mark" 2>/dev/null | grep -cx 2400)"
 t "message: the marker is gone once the session ends" 0 "$(find "$BS_M/duty" -name '.operator-session.*' | wc -l | tr -d ' ')"
+wait "$BS_DUTY_TICK" 2>/dev/null
 t "message: the idle count restarts when it ends" 0 "$(cat "$BS_M/duty/.idle-ticks")"
 
 # An operator session must show up in the console's history like any other, so

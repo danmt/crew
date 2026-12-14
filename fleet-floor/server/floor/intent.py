@@ -261,13 +261,18 @@ def tasks_note(t):
 def in_review(box, config_dir=None):
     """The pull request BOX's member sleeps awaiting review of (#1061),
     `repo#num`, as the host tick recorded it at the idle stop
-    (`<config>/store/in-review/<box>`), or ""."""
+    (`<config>/store/in-review/<box>`), or "". A record whose context reads
+    `closed` is a PR merged or closed while the wake waits on admission: no
+    longer in review."""
     path = os.path.join(config_dir or _config_dir(), "store", "in-review", box)
     try:
         with open(path, encoding="utf-8") as f:
-            return (f.read().split() or [""])[0]
+            fields = f.read().split()
     except OSError:
         return ""
+    if not fields or (len(fields) > 3 and fields[3] == "closed"):
+        return ""
+    return fields[0]
 
 
 def waiting(box, config_dir=None):

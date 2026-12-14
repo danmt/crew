@@ -3337,10 +3337,12 @@ _builder_forget_drafts() {
 }
 
 # _builder_commented_prs REPO LISTING — the PRs of mine (LISTING: my open,
-# unparked PRs, resume's) on which a person spoke while I slept awaiting
-# review (#1061), space-separated: the host woke this box for each with a
-# `comment#<repo>#<pr>` in WAKE_REASON, which duty.sh consumes, so a comment
-# buys one resume session — no other lane buys one for a comment on a ready PR.
+# unparked PRs, resume's) commented on while I slept awaiting review (#1061),
+# space-separated: by the operator or someone with write access, or a whole
+# panel round's findings. The host woke this box for each with a
+# `comment#<repo>#<pr>` in WAKE_REASON (first in it, so duty.sh's 200-byte cut
+# never takes it), so a comment buys one resume session — no other lane buys
+# one for a comment on a ready PR.
 _builder_commented_prs() {
   local n out=""
   for n in ${WAKE_REASON//,/ }; do
@@ -3562,10 +3564,10 @@ _builder_repo() {
     done
     [ -z "$next_nums" ] || log "$R: unparked by the operator — its next work: issue(s) ${next_nums// /, }${next_prs:+ (PR ${next_prs// /, })} (#1013)"
     # <<< 1013:next
-    # A person spoke on a PR of mine asleep awaiting review (#1061): resume
-    # answers it (_builder_commented_prs).
+    # Commented on while asleep awaiting review (#1061): resume answers it
+    # (_builder_commented_prs).
     commented_nums="$(_builder_commented_prs "$R" "$resume_json")"
-    [ -z "$commented_nums" ] || log "$R: a person commented on PR(s) ${commented_nums// /, } asleep in review — resume answers (#1061)"
+    [ -z "$commented_nums" ] || log "$R: commented on while asleep in review: PR(s) ${commented_nums// /, } — resume answers (#1061)"
   fi
 
   # --- The round cap, counted before any session is dispatched (#502). Placed

@@ -104,6 +104,10 @@ t("reason: any other sleep is idle", "idle",
 t("reason: a member awake carries none, record or not", "",
   units.apply_sleep_reason({"box": "w-review", "status": "idle", "note": ""})["reason"])
 t("reason: every unit carries the key", "", units.unit_defaults()["reason"])
+with open(os.path.join(CONF, "store", "in-review", "w-merged"), "w") as f:
+    f.write("acme/site#21 2026-10-23T12:00:00Z 12 closed\n")
+t("reason: a PR merged while the wake waits is no longer in review", "idle",
+  units.apply_sleep_reason({"box": "w-merged", "status": "asleep", "note": _n})["reason"])
 
 
 # --- health (doc 09 §3.7) --------------------------------------------------------
