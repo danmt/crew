@@ -181,15 +181,15 @@ done
 # which is exactly the kind of silence that stops being harmless the day
 # somebody inserts a function between the two. So this one closes on its own
 # line when the definition is self-contained.
-cv_extract() { awk -v f="$2" '
+cv_extract() { awk -v f="$1" '
   $0 ~ "^"f"\\(\\) \\{" { print; if ($0 ~ /\}[[:space:]]*$/) exit; p=1; next }
   p { print; if ($0 ~ /^\}$/) exit }
-' "$1"; }
-eval "$(cv_extract "$ROOT/cli/crew" report_field)"
-eval "$(cv_extract "$ROOT/cli/crew" marker_fault)"
-eval "$(cv_extract "$ROOT/cli/crew" convergence_of)"
-eval "$(cv_extract "$ROOT/cli/crew" convergence_detail)"
-eval "$(cv_extract "$ROOT/cli/crew" convergence_recovery)"
+' "${CREW_CLI_SOURCES[@]}"; }
+eval "$(cv_extract report_field)"
+eval "$(cv_extract marker_fault)"
+eval "$(cv_extract convergence_of)"
+eval "$(cv_extract convergence_detail)"
+eval "$(cv_extract convergence_recovery)"
 # An extraction that came back empty leaves every assertion below testing a
 # function that does not exist — and `t` between two empty strings passes. The
 # suite would report the gate as covered while executing none of it, which is
@@ -642,7 +642,7 @@ t convergence-manifest-without-a-marker-is-incomplete incomplete \
 # source so a refactor that "tidies" it to a crew-shaped path is caught here
 # rather than on a real host — crew reads what rig writes, and rig writes these
 # two (rig#61 for the manifest).
-if grep -q '/etc/rig/role' "$ROOT/cli/crew" && grep -q '/etc/rig/manifest' "$ROOT/cli/crew"; then
+if grep -q '/etc/rig/role' "${CREW_CLI_SOURCES[@]}" && grep -q '/etc/rig/manifest' "${CREW_CLI_SOURCES[@]}"; then
   r1=rigs
 else
   r1=INVENTED
@@ -653,7 +653,7 @@ t convergence-reads-rigs-own-paths rigs "$r1"
 # never acquire one. A `sudo` in a NON-INTERACTIVE `box exec` prompts, or fails,
 # and either way turns a converged box into a false INCOMPLETE: the refusal
 # would then be crew's own doing, on a box that was fine.
-rig_report_source="$(cv_extract "$ROOT/cli/crew" rig_report)"
+rig_report_source="$(cv_extract rig_report)"
 if grep -q 'sudo' <<<"$rig_report_source"; then
   r1=ESCALATES
 else
@@ -698,8 +698,8 @@ crewrc()  { PATH="$CLISHIM:$PATH" bash "$CLIBIN" "$@" >/dev/null 2>&1; echo $?; 
 missing_fn=""
 while IFS='^' read -r verb _ _ fn; do
   [ -n "$verb" ] || continue
-  grep -q "^$fn()" "$CLIBIN" || missing_fn="$missing_fn $verb->$fn"
-done < <(sed -n '/^CMDS=(/,/^)/p' "$CLIBIN" | sed -n 's/^  "\(.*\)"$/\1/p')
+  grep -q "^$fn()" "${CREW_CLI_SOURCES[@]}" || missing_fn="$missing_fn $verb->$fn"
+done < <(sed -n '/^CMDS=(/,/^)/p' "${CREW_CLI_SOURCES[@]}" | sed -n 's/^  "\(.*\)"$/\1/p')
 t cli-table-functions-exist "" "$missing_fn"
 
 # Every row has a summary — an empty one renders a blank line in `crew help`,
@@ -708,7 +708,7 @@ empty_sum=""
 while IFS='^' read -r verb _ sum _; do
   [ -n "$verb" ] || continue
   [ -n "$sum" ] || empty_sum="$empty_sum $verb"
-done < <(sed -n '/^CMDS=(/,/^)/p' "$CLIBIN" | sed -n 's/^  "\(.*\)"$/\1/p')
+done < <(sed -n '/^CMDS=(/,/^)/p' "${CREW_CLI_SOURCES[@]}" | sed -n 's/^  "\(.*\)"$/\1/p')
 t cli-table-summaries-present "" "$empty_sum"
 
 # ...and the REVERSE, which is the direction that actually rots: a verb
@@ -719,8 +719,8 @@ t cli-table-summaries-present "" "$empty_sum"
 # sibling PR could have introduced one.
 orphan=""
 while read -r fn; do
-  grep -qF "^$fn\"" "$CLIBIN" || orphan="$orphan $fn"
-done < <(grep -oE '^cmd_[a-z_]+\(\)' "$CLIBIN" | sed 's/()//')
+  grep -qF "^$fn\"" "${CREW_CLI_SOURCES[@]}" || orphan="$orphan $fn"
+done < <(grep -ohE '^cmd_[a-z_]+\(\)' "${CREW_CLI_SOURCES[@]}" | sed 's/()//')
 t cli-every-verb-has-a-table-row "" "$orphan"
 
 # Every verb appears in `crew help`, and `crew help <verb>` works for each.
@@ -730,7 +730,7 @@ while IFS='^' read -r verb _ _ _; do
   [ -n "$verb" ] || continue
   case "$help_all" in *"  $verb "*) : ;; *) absent="$absent $verb" ;; esac
   [ "$(crewrc help "$verb")" = 0 ] || helpfail="$helpfail $verb"
-done < <(sed -n '/^CMDS=(/,/^)/p' "$CLIBIN" | sed -n 's/^  "\(.*\)"$/\1/p')
+done < <(sed -n '/^CMDS=(/,/^)/p' "${CREW_CLI_SOURCES[@]}" | sed -n 's/^  "\(.*\)"$/\1/p')
 t cli-help-lists-every-verb "" "$absent"
 t cli-help-per-command-works "" "$helpfail"
 
@@ -1182,6 +1182,7 @@ t cli-init-seeds-an-empty-fleet-repo "" \
 FBROOT2="$TMP/fallback-root-noconf"
 mkdir -p "$FBROOT2/cli"
 cp "$CLIBIN" "$FBROOT2/cli/crew"
+cp -R "$ROOT/cli/lib" "$FBROOT2/cli/lib"
 cp "$ROOT/VERSION" "$FBROOT2/VERSION"
 ln -s "$SHARED" "$FBROOT2/shared"
 cp -R "$ROOT/examples" "$FBROOT2/examples"
@@ -1255,23 +1256,23 @@ case "$CI_PR_PATHS" in *'.ceremony/**'*) r1=present ;; *) r1=MISSING ;; esac
 t ci-keeps-ceremony-fixtures present "$r1"
 
 # The walk wakes on ci-floor.yml's old filters, path for path: on a pull
-# request for the floor, the workflow, cli/crew and shared/lib/host/** (#902);
+# request for the floor, the workflow, cli/crew, cli/lib/ and shared/lib/host/** (#902);
 # on a push to main for the floor and the workflow only. Each of those paths
 # also passes ci.yml's own filter, or the walk could never wake for it.
 ci_wake() { printf '%s\n' "$2" | "$CI_WAKE" --classify "$1" 2>/dev/null; }
-for ci_p in fleet-floor/src/app.js .github/workflows/ci.yml cli/crew shared/lib/host/run.sh; do
+for ci_p in fleet-floor/src/app.js .github/workflows/ci.yml cli/crew cli/lib/core.sh shared/lib/host/run.sh; do
   t "ci-floor-wakes-on-a-pr-for[$ci_p]" floor=true "$(ci_wake pr "$ci_p")"
 done
 for ci_p in fleet-floor/src/app.js .github/workflows/ci.yml; do
   t "ci-floor-wakes-on-a-push-for[$ci_p]" floor=true "$(ci_wake push "$ci_p")"
 done
-for ci_p in cli/crew shared/lib/host/run.sh; do
+for ci_p in cli/crew cli/lib/core.sh shared/lib/host/run.sh; do
   t "ci-floor-sleeps-on-a-push-for[$ci_p]" floor=false "$(ci_wake push "$ci_p")"
 done
 t ci-floor-sleeps-for-the-engine floor=false "$(ci_wake pr shared/lib/common/ledger.sh)"
 t ci-floor-sleeps-for-a-docs-change floor=false "$(ci_wake pr README.md)"
 ci_unfiltered=""
-for ci_p in fleet-floor/src/app.js .github/workflows/ci.yml cli/crew shared/lib/host/run.sh; do
+for ci_p in fleet-floor/src/app.js .github/workflows/ci.yml cli/crew cli/lib/core.sh shared/lib/host/run.sh; do
   ci_hit=0
   while IFS= read -r ci_glob; do
     # shellcheck disable=SC2053  # the filter's glob, matched as a pattern
@@ -1427,8 +1428,8 @@ t ci-floor-keeps-shellcheck 1 "$(grep -c '^      - name: shellcheck (floor)$' "$
 # The cheap cross-layer contracts that make a browser skip safe (#138 edges 1
 # and 6). cmd_floor must keep the server/build/env bridge, and every operator
 # command the console names must remain in the CLI's dispatch table.
-CI_CREW="$ROOT/cli/crew"
-CI_FLOOR_FN="$(sed -n '/^cmd_floor()/,/^}/p' "$CI_CREW")"
+CI_CREW=("${CREW_CLI_SOURCES[@]}")
+CI_FLOOR_FN="$(sed -n '/^cmd_floor()/,/^}/p' "${CI_CREW[@]}")"
 case "$CI_FLOOR_FN" in *'fleet-floor/index.html'*'CREW_FLOOR_PORT='*'CREW_FLOOR_BIND='*'CREW_FLOOR_USER='*'CREW_FLOOR_PASS='*'CREW_FLOOR_INTERVAL='*'CREW_FLOOR_ROSTER='*'fleet-floor/server/floor.py'*) r1=bridged ;; *) r1=BROKEN ;; esac
 t cli-floor-server-contract bridged "$r1"
 CI_CONSOLE_VERBS='backup box cancel config creds disk down drain engine finish fleet floor flow hire host init logout mechanic mirror new operator park pause planner policy pressure profiles queue resize sentinel start status stop unhire unpark up upgrade usage'
@@ -1440,7 +1441,7 @@ CI_CONSOLE_CANDIDATES="$(grep -ohE 'crew [a-z][a-z-]*' \
   | grep -Ev "^($(printf '%s' "$CI_CONSOLE_PROSE_VERBS" | tr ' ' '|'))$")"
 t floor-named-crew-verb-roster-is-complete "$CI_CONSOLE_VERBS" \
   "$(printf '%s\n' "$CI_CONSOLE_CANDIDATES" | paste -sd ' ' -)"
-CI_COMMAND_ROWS="$(sed -n '/^CMDS=(/,/^)/p' "$CI_CREW")"
+CI_COMMAND_ROWS="$(sed -n '/^CMDS=(/,/^)/p' "${CI_CREW[@]}")"
 for verb in $CI_CONSOLE_VERBS; do
   if grep -q "crew $verb" "$ROOT/fleet-floor/server/floor.py" \
        "$ROOT"/fleet-floor/server/floor/*.py "$ROOT/fleet-floor/src/app.js" &&

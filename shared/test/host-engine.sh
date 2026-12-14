@@ -307,7 +307,7 @@ t install-triage-notify-seed fixture/wide "$(cat "$RDUTY/notify-repos.txt")"
 # subtraction is per LINE, so the qualified phrase has to be written out every
 # time it appears in these files.
 manifest_hits="$(grep -Rsinw 'manifest' "$SHARED/docs" "$SHARED/README.md" "$SHARED/conf" \
-    "$SHARED/lib" "$SHARED/install.sh" "$ROOT/examples/fleet.roster" "$ROOT/cli/crew" \
+    "$SHARED/lib" "$SHARED/install.sh" "$ROOT/examples/fleet.roster" "$ROOT/cli" \
     "$ROOT/drill" 2>/dev/null \
     | grep -vi 'engine[ ._-]manifest' | grep -vi 'rig[ /._-]manifest' | grep -vi 'assets\?[ /._-]manifest' | grep -v 'MANIFEST\.json' || true)"
 if [ -n "$manifest_hits" ]; then
@@ -316,7 +316,7 @@ else
   r1=single-source
 fi
 t install-no-second-role-registry single-source "$r1"
-if grep -q -- "--box '\$b'" "$ROOT/cli/crew" || grep -q "install_identity_args.*\\\$b" "$ROOT/cli/crew"; then
+if grep -q -- "--box '\$b'" "${CREW_CLI_SOURCES[@]}" || grep -q "install_identity_args.*\\\$b" "${CREW_CLI_SOURCES[@]}"; then
   r1="box-keyed"
 else
   r1=UNKEYED
@@ -326,8 +326,8 @@ t upgrade-passes-roster-box-key box-keyed "$r1"
 # #283 — every reader of the armed state must agree that only a live tick
 # line counts. A paused line contains tick.sh too, so an unanchored probe makes
 # routine maintenance silently resume a box the operator deliberately paused.
-status_tick_pattern="$(sed -n 's/.*grep -cE "\([^"]*tick\\\.sh\)".*/\1/p' "$ROOT/cli/crew" | head -1)"
-upgrade_tick_pattern="$(sed -n 's/.*grep -qE "\([^"]*tick\\\.sh\)".*/\1/p' "$ROOT/cli/crew" | tail -1)"
+status_tick_pattern="$(sed -n 's/.*grep -cE "\([^"]*tick\\\.sh\)".*/\1/p' "${CREW_CLI_SOURCES[@]}" | head -1)"
+upgrade_tick_pattern="$(sed -n 's/.*grep -qE "\([^"]*tick\\\.sh\)".*/\1/p' "${CREW_CLI_SOURCES[@]}" | tail -1)"
 floor_tick_pattern="$(sed -n "s/.*grep -cE '\([^']*tick\\\\\.sh\)'.*/\1/p" "$ROOT/fleet-floor/server/probe.sh" | head -1)"
 t upgrade-status-armed-pattern-is-present present "$([ -n "$status_tick_pattern" ] && printf present || printf MISSING)"
 t upgrade-armed-pattern-is-present present "$([ -n "$upgrade_tick_pattern" ] && printf present || printf MISSING)"

@@ -248,12 +248,12 @@ t "registry: problem — per-member scope left behind" "$FF_REG_PB still holds p
 ff_reg_cli_problem() {
   bash -c '
   for fn in fleet_repo_valid fleet_repo_value fleet_repo_raw fleet_legacy_entries fleet_flag fleet_repo_in_managed fleet_repo_problem registry_scope_leftovers; do
-    eval "$(sed -n "/^$fn() {/,/^}/p" "$1")"
+    eval "$(sed -n "/^$fn() {/,/^}/p" "$1"/crew "$1"/lib/*.sh)"
   done
-  eval "$(grep "^FLEET_REPO_RE=" "$1")"
+  eval "$(grep -h "^FLEET_REPO_RE=" "$1"/crew "$1"/lib/*.sh)"
   eval "$(grep "^FLEETCONF_MARK=" "$3")"
   fleet_dirs() { :; }
-  fleet_repo_problem "$2" "$2/fleet.conf"' _ "$FLOOR/../cli/crew" "$FF_REG_PB" "$FLOOR/../shared/lib/host/fleetconf.sh"
+  fleet_repo_problem "$2" "$2/fleet.conf"' _ "$FLOOR/../cli" "$FF_REG_PB" "$FLOOR/../shared/lib/host/fleetconf.sh"
 }
 FF_REG_CLIP="$(ff_reg_cli_problem)"
 t "registry: problem — the CLI's sentence is the floor's" "$(ff_reg_problem)" "$FF_REG_CLIP"
@@ -461,11 +461,11 @@ reg '{"action":"registry-set","kind":"work","entries":["heavy-duty/crew"]}' >/de
 FF_REG_ROOT="$(cd "$FLOOR/.." && pwd)"
 FF_REG_FNS="config_file registry_entries fleet_repo_valid fleet_repo_value fleet_repo_raw fleet_repo_in fleet_repo work_seed_write registry_seed registry_seed_discard"
 ff_reg_staged() { # KIND — the staged file's entries, the temp one discarded
-  CONFIG_DIR="$FF_REG_DIR" CREW_ROOT="$FF_REG_ROOT" FF_REG_CLI="$FF_REG_ROOT/cli/crew" FF_REG_FNS="$FF_REG_FNS" \
+  CONFIG_DIR="$FF_REG_DIR" CREW_ROOT="$FF_REG_ROOT" FF_REG_CLI="$FF_REG_ROOT/cli" FF_REG_FNS="$FF_REG_FNS" \
   bash -c '
     die() { echo "$*" >&2; exit 1; }
-    for fn in $FF_REG_FNS; do eval "$(sed -n "/^$fn() {/,/^}/p" "$FF_REG_CLI")"; done
-    eval "$(grep "^FLEET_REPO_RE=" "$FF_REG_CLI")"
+    for fn in $FF_REG_FNS; do eval "$(sed -n "/^$fn() {/,/^}/p" "$FF_REG_CLI"/crew "$FF_REG_CLI"/lib/*.sh)"; done
+    eval "$(grep -h "^FLEET_REPO_RE=" "$FF_REG_CLI"/crew "$FF_REG_CLI"/lib/*.sh)"
     FLEET_CONF="$(config_file fleet.conf)"
     NOTIFY_REPOS_SEED="$(config_file notify-repos.txt)"
     seed="$(registry_seed "$1")"

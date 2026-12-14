@@ -12,6 +12,9 @@ set -uo pipefail
 CL_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CL_FLOOR="$(dirname "$CL_HERE")"
 CL_ROOT="$(dirname "$CL_FLOOR")"
+# The CLI's source: its entry point and the modules it sources (#1058). What
+# this suite reads of the CLI's text, it reads in all of them.
+CL_CLI_SOURCES=("$CL_ROOT/cli/crew" "$CL_ROOT"/cli/lib/*.sh)
 # Every port this file binds sits in the suite's own band, FLOOR_TEST_PORT+5
 # to +25 (run.sh binds +0 to +4; roster.sh's +5 is gone before this file
 # runs), so two runs on bases more than 25 apart
@@ -186,6 +189,7 @@ else fail "cli: warns that a bound port sends the password in clear" "$CL_OUT"; 
 CL_VERSION_ROOT="$CL_TMP/version-root"
 mkdir -p "$CL_VERSION_ROOT/cli"
 cp "$CL_ROOT/cli/crew" "$CL_VERSION_ROOT/cli/crew"
+cp -R "$CL_ROOT/cli/lib" "$CL_VERSION_ROOT/cli/lib"
 ln -s "$CL_ROOT/shared" "$CL_VERSION_ROOT/shared"
 ln -s "$CL_ROOT/fleet-floor" "$CL_VERSION_ROOT/fleet-floor"
 CL_VERSION_PORT=$((CL_PORT_BASE + 5))
@@ -224,7 +228,7 @@ done
 
 # This is a one-way handoff from the launcher. An absent private environment
 # value degrades visibly; floor.py must not grow a second VERSION reader.
-CL_FLOOR_FN="$(sed -n '/^cmd_floor()/,/^}/p' "$CL_ROOT/cli/crew")"
+CL_FLOOR_FN="$(sed -n '/^cmd_floor()/,/^}/p' "${CL_CLI_SOURCES[@]}")"
 # shellcheck disable=SC2016  # the launcher must contain this literal handoff
 case "$CL_FLOOR_FN" in
   *'CREW_FLOOR_VERSION="$(version)"'*) ok "cli: floor hands its exact version answer to the server" ;;
@@ -696,8 +700,8 @@ fi
 # the floor stopped polling and started reading the engine's markers, a
 # `crew status` still running `gh auth status` would have disagreed with it
 # for real, on a real fleet, with nothing in CI able to see it.
-CL_CLI="$CL_ROOT/cli/crew"
-if grep -q 'auth_from_flow' "$CL_CLI"; then
+CL_CLI=("${CL_CLI_SOURCES[@]}")
+if grep -q 'auth_from_flow' "${CL_CLI[@]}"; then
   ok "crew status reads the flow markers, not a second source"
 else
   fail "crew status reads the flow markers, not a second source" \
@@ -710,7 +714,7 @@ CL_STATUS_PROBE="$(awk '
   /^cmd_status\(\)/ { inf = 1; next }
   inf && /^}/         { inf = 0 }
   inf && /gh auth status|vendor_probe/ { print "PROBES"; exit }
-' "$CL_CLI")"
+' "${CL_CLI[@]}")"
 if [ -z "$CL_STATUS_PROBE" ]; then
   ok "crew status makes no network auth probe of its own"
 else
@@ -720,7 +724,7 @@ fi
 # Both readers must speak one vocabulary, or "they agree" is a string compare
 # between two dialects.
 for cl_word in nofail waiting stale missing unknown; do
-  if grep -q "$cl_word" "$CL_CLI" && grep -q "$cl_word" "$CL_FLOOR/server/probe.sh"; then
+  if grep -q "$cl_word" "${CL_CLI[@]}" && grep -q "$cl_word" "$CL_FLOOR/server/probe.sh"; then
     ok "vocabulary '$cl_word' is shared by crew and probe.sh"
   else
     fail "vocabulary '$cl_word' is shared by crew and probe.sh" "only one side emits it"
@@ -803,7 +807,7 @@ cl_pair cli-noauth '^cli-noauth .+ MISSING +MISSING +' \
 # `%-8s` cells would shift the NOTE on every hired row of a real fleet, and
 # that is a one-character edit away. `waiting` is seven, so this contract is
 # unchanged; the golden compare means widening it has to be deliberate.
-CL_FMT="$(sed -n "s/^  local fmt='\(.*\)'\$/\1/p" "$CL_CLI" | head -1)"
+CL_FMT="$(sed -n "s/^  local fmt='\(.*\)'\$/\1/p" "${CL_CLI[@]}" | head -1)"
 t "crew status: the table's column contract is unchanged" \
   '%-20s %-10s %-12s %-15s %-10s %-8s %-8s %s\n' "$CL_FMT"
 
@@ -864,7 +868,7 @@ fi
 CL_TICK_GUARD="$(awk '
   /^cmd_status\(\)/ { inf = 1 }
   inf && /tail -n 1 ~\/duty\/duty\.log/ { print; exit }
-' "$CL_CLI")"
+' "${CL_CLI[@]}")"
 if grep -q '|| true' <<<"$CL_TICK_GUARD"; then
   ok "crew status: the duty-log read is guarded, as box_state/box_agent/box_registry are"
 else
@@ -1042,11 +1046,11 @@ fi
 # The depth is part of "unchanged output": the detail view shows five lines, and
 # a fix that quietly became `tail -n 1` (the TABLE's read, one call site over)
 # would still pass every assertion above on a two-line stub log.
-if grep -q 'tail -n 5 ~/duty/duty.log' "$CL_CLI"; then
+if grep -q 'tail -n 5 ~/duty/duty.log' "${CL_CLI[@]}"; then
   ok "crew status <box>: the detail view still reads the last 5 lines"
 else
   fail "crew status <box>: the detail view still reads the last 5 lines" \
-       "no 'tail -n 5 ~/duty/duty.log' in $CL_CLI"
+       "no 'tail -n 5 ~/duty/duty.log' in the CLI's sources"
 fi
 t "crew status <box>: the hired detail view still costs three round trips" 3 "$CL_EXECN"
 
@@ -1202,8 +1206,8 @@ if ! command -v node >/dev/null; then
 else
   # Extracted from the real files. Both functions are defined at column 0 and
   # closed by a `}` at column 0, which is the whole extraction rule.
-  awk '/^vitals_finding\(\) \{/,/^\}/' "$CL_CLI"  >"$CL_TMP/vrows.sh"
-  awk '/^vitals_rows\(\) \{/,/^\}/'    "$CL_CLI" >>"$CL_TMP/vrows.sh"
+  awk '/^vitals_finding\(\) \{/,/^\}/' "${CL_CLI[@]}"  >"$CL_TMP/vrows.sh"
+  awk '/^vitals_rows\(\) \{/,/^\}/'    "${CL_CLI[@]}" >>"$CL_TMP/vrows.sh"
   # shellcheck disable=SC2016  # $1 is the EXTRACTED script's argument, not ours
   printf 'vitals_rows "$1"\n'                    >>"$CL_TMP/vrows.sh"
   awk '/^function boxVitalsRows\(v\)\{/,/^\}/' "$CL_FLOOR/index.html" >"$CL_TMP/vrows.js"
@@ -1350,7 +1354,7 @@ fi
 CL_D5="$(awk '
   /^cmd_status\(\)/ { inf = 1 }
   inf && /tail -n 5 ~\/duty\/duty\.log/ { print; getline; print; exit }
-' "$CL_CLI")"
+' "${CL_CLI[@]}")"
 if grep -q '|| true' <<<"$CL_D5" &&
    ! grep -q 'unreachable' <<<"$CL_D5"; then
   ok "crew status <box>: the duty-log read is guarded and decides no reachability"
@@ -1391,7 +1395,7 @@ fi
 # its stdin redirect two lines below the `box exec`, so a per-line grep would
 # report the one call site that has always been correct.
 cl_code() {
-  grep -vE '^[[:space:]]*#' "$CL_ROOT/cli/crew" | sed -e :a -e '/\\$/N; s/\\\n//; ta'
+  grep -hvE '^[[:space:]]*#' "${CL_CLI_SOURCES[@]}" | sed -e :a -e '/\\$/N; s/\\\n//; ta'
 }
 # `box exec "` — an actual invocation, always `box exec "$name"`. Deliberately
 # not a bare `box exec`: cmd_floor's banner says "polling … over 'box exec'" in
@@ -1465,7 +1469,7 @@ t "crew: the text box info read is the snapshot-label reader alone" 1 "${CL_TEXT
 # must DEGRADE to a distinct answer, never to "no labels" — #589 D4 refuses on
 # the difference, so collapsing the two would restore a box on evidence
 # nobody gathered.
-CL_BSL="$(sed -n '/^box_snapshot_labels()/,/^}/p' "$CL_ROOT/cli/crew")"
+CL_BSL="$(sed -n '/^box_snapshot_labels()/,/^}/p' "${CL_CLI_SOURCES[@]}")"
 if grep -q 'return 1' <<<"$CL_BSL"; then
   ok "crew: box_snapshot_labels reports an unreadable listing rather than 'none'"
 else
@@ -1476,7 +1480,7 @@ fi
 # ...and that helper must DEGRADE rather than die. `set -euo pipefail` plus a
 # command substitution is what turned a jq error into a dead command, so the
 # fallback is the load-bearing half of the fix, not decoration.
-CL_BS="$(sed -n '/^box_state()/,/^}/p' "$CL_ROOT/cli/crew")"
+CL_BS="$(sed -n '/^box_state()/,/^}/p' "${CL_CLI_SOURCES[@]}")"
 if grep -q '|| true' <<<"$CL_BS" && grep -q '{s:-?}' <<<"$CL_BS"; then
   ok "crew: box_state degrades to '?' instead of killing the command"
 else
@@ -1510,6 +1514,7 @@ t "crew hire: an on-roster box is hired without a flag" 0 "$CL_RC"
 CL_RELEASE_ROOT="$CL_TMP/release-root"
 mkdir -p "$CL_RELEASE_ROOT/cli"
 cp "$CL_ROOT/cli/crew" "$CL_RELEASE_ROOT/cli/crew"
+cp -R "$CL_ROOT/cli/lib" "$CL_RELEASE_ROOT/cli/lib"
 cp -R "$CL_ROOT/shared" "$CL_RELEASE_ROOT/shared"
 ln -s "$CL_ROOT/examples" "$CL_RELEASE_ROOT/examples"
 ln -s "$CL_ROOT/fleet-floor" "$CL_RELEASE_ROOT/fleet-floor"
@@ -1922,13 +1927,13 @@ fi
 # 3 skipped, anything else failed) — the property is unchanged and is the only
 # thing asserted here: whatever hire_box returns, `set -e` must not see it.
 # shellcheck disable=SC2016  # matching the literal source text, not expanding it
-if grep -q 'hire_box "\$name" "\$agent" "\$role" "\$ref" 0 || rc=\$?' "$CL_ROOT/cli/crew"; then
+if grep -q 'hire_box "\$name" "\$agent" "\$role" "\$ref" 0 || rc=\$?' "${CL_CLI_SOURCES[@]}"; then
   ok "crew hire-all: a failing box is caught, not fatal"
 else
   fail "crew hire-all: a failing box is caught, not fatal" "the bare hire_box call is back — set -e will abort the fleet"
 fi
 # shellcheck disable=SC2016  # matching the literal source text, not expanding it
-if grep -q 'hire-all: \$hired hired, \$skipped skipped, \$failed failed' "$CL_ROOT/cli/crew"; then
+if grep -q 'hire-all: \$hired hired, \$skipped skipped, \$failed failed' "${CL_CLI_SOURCES[@]}"; then
   ok "crew hire-all: summarises what it could not do"
 else
   fail "crew hire-all: summarises what it could not do" "no failure summary — a partial fleet reads as a whole one"
@@ -2269,11 +2274,11 @@ CL_RIGCALL="$(awk '
   inf && /if \[ -z "\$hired" \]; then/ { arm = 1 }
   inf && arm && /rig_report/ { print "in-arm"; exit }
   inf && arm && /^    fi$/ { exit }
-' "$CL_CLI")"
+' "${CL_CLI[@]}")"
 t "crew status: the marker is read only for un-hired boxes" in-arm "${CL_RIGCALL:-hoisted}"
 
 # The old #49 origin-repair surface disappears with the box-side checkout.
-if ! grep -qE 'git clone|remote get-url origin|git -C ~/crew (fetch|pull|checkout)' "$CL_ROOT/cli/crew"; then
+if ! grep -qE 'git clone|remote get-url origin|git -C ~/crew (fetch|pull|checkout)' "${CL_CLI_SOURCES[@]}"; then
   ok "crew hire: no box-side checkout or origin repair remains"
 else
   fail "crew hire: no box-side checkout or origin repair remains" \
@@ -2349,7 +2354,7 @@ fi
 # branches through a box shim and asserts the argv each produces. This says the
 # unguarded shape cannot come back, which no single invocation shows.
 # shellcheck disable=SC2016  # matching the literal source text, not expanding it
-CL_FROM="$(sed -n '/if \[ -n "\$from" \]; then/,/^  else/p' "$CL_ROOT/cli/crew")"
+CL_FROM="$(sed -n '/if \[ -n "\$from" \]; then/,/^  else/p' "${CL_CLI_SOURCES[@]}")"
 if grep -q 'box new --name' <<<"$CL_FROM" &&
    grep -q 'box_supports_clone_sizing' <<<"$CL_FROM"; then
   ok "crew: a --from clone is sized only behind the box capability probe"
@@ -2360,7 +2365,7 @@ fi
 # The probe must fail CLOSED, which is what makes the guard above safe on a
 # host whose box cannot answer at all: no help text, no sizing flags.
 # shellcheck disable=SC2016  # matching the literal source text, not expanding it
-CL_PROBE="$(sed -n '/^box_supports_clone_sizing() {/,/^}/p' "$CL_ROOT/cli/crew")"
+CL_PROBE="$(sed -n '/^box_supports_clone_sizing() {/,/^}/p' "${CL_CLI_SOURCES[@]}")"
 if grep -q 'box new --help' <<<"$CL_PROBE" && grep -q 'grep -qE' <<<"$CL_PROBE"; then
   ok "crew: the clone-sizing probe reads box's own help and matches a needle"
 else
@@ -2413,7 +2418,7 @@ t "crew: both clone branches report what landed" 2 "${CL_FROM_REPORTS:-0}"
 # left every needle in place and the note unprinted, which is precisely the
 # silent case (#607 D5's "must not silently mint").
 # shellcheck disable=SC2016  # matching the literal source text, not expanding it
-CL_REPORT="$(sed -n '/^clone_size_report() {/,/^}/p' "$CL_ROOT/cli/crew")"
+CL_REPORT="$(sed -n '/^clone_size_report() {/,/^}/p' "${CL_CLI_SOURCES[@]}")"
 CL_NOTE="$(grep -E '^[[:space:]]*echo "note: ' <<<"$CL_REPORT" || true)"
 t "crew: the clone report is exactly one line" 1 \
   "$(grep -c . <<<"$CL_NOTE" || true)"
@@ -2436,7 +2441,7 @@ fi
 # applied, and one that does not read back at all says so rather than being
 # counted as a success.
 # shellcheck disable=SC2016  # matching the literal source text, not expanding it
-CL_VERDICT="$(sed -n '/^size_verdict() {/,/^}/p' "$CL_ROOT/cli/crew")"
+CL_VERDICT="$(sed -n '/^size_verdict() {/,/^}/p' "${CL_CLI_SOURCES[@]}")"
 if grep -q "printf 'NOT applied" <<<"$CL_VERDICT" &&
    grep -q "printf 'unverified" <<<"$CL_VERDICT" &&
    grep -q "printf 'applied" <<<"$CL_VERDICT"; then
@@ -2448,7 +2453,7 @@ fi
 
 # The status table must fit the names it prints. `crew-drill-reviewer` is 19
 # characters and overflowed an 18-wide column, shifting every field after it.
-CL_W="$(sed -n "s/^  local fmt='%-\([0-9]*\)s .*/\1/p" "$CL_ROOT/cli/crew")"
+CL_W="$(sed -n "s/^  local fmt='%-\([0-9]*\)s .*/\1/p" "${CL_CLI_SOURCES[@]}")"
 CL_LONGEST=0
 while read -r cl_name _cl_rest; do
   [ -z "$cl_name" ] && continue
@@ -2755,7 +2760,7 @@ if grep -q 'agent_actual' "$CL_FLOOR/server/floor/units.py"; then
 else
   fail "floor: compares the roster's agent claim against the box" "the claim is still taken on faith"
 fi
-if grep -q 'box_agent' "$CL_ROOT/cli/crew"; then
+if grep -q 'box_agent' "${CL_CLI_SOURCES[@]}"; then
   ok "crew status: a failing vendor probe distinguishes logged-out from mislabelled"
 else
   fail "crew status: a failing vendor probe distinguishes logged-out from mislabelled" \
@@ -3359,7 +3364,7 @@ t "floor fallback: a missing option value is still an invocation fault (2)" 2 "$
 # reach without breaking the host's python3: the config answer must come
 # before the python3 / index.html / roster preconditions, so an unconfigured
 # host is told what is actually wrong instead of that a build is missing.
-CL_FLOOR_FN="$(sed -n '/^cmd_floor()/,/^}/p' "$CL_ROOT/cli/crew")"
+CL_FLOOR_FN="$(sed -n '/^cmd_floor()/,/^}/p' "${CL_CLI_SOURCES[@]}")"
 CL_LOOP_LINE="$(printf '%s\n' "$CL_FLOOR_FN" | grep -n '^  done$' | head -1 | cut -d: -f1)"
 CL_GATE_LINE="$(printf '%s\n' "$CL_FLOOR_FN" | grep -n 'require_operator_config "crew floor"' | cut -d: -f1)"
 CL_PY_LINE="$(printf '%s\n' "$CL_FLOOR_FN" | grep -n 'command -v python3' | cut -d: -f1)"

@@ -359,7 +359,7 @@ assert_payload() {  # <case-prefix> <installed tree, symlink or version dir>
   # `crew upgrade` pushes to every box, and an `--exclude=./shared/bin` would
   # otherwise pass every assertion here (claude-bot, round 1): the deny list
   # ignores it, the bound only shrinks, and no verb below reads it.
-  for p in cli/crew VERSION install.sh examples/fleet.roster examples/fleet.conf \
+  for p in cli/crew cli/lib/core.sh VERSION install.sh examples/fleet.roster examples/fleet.conf \
            shared/install.sh shared/lib/common.sh shared/conf/roles \
            shared/conf/agents shared/prompts \
            shared/bin/engine-manifest.sh shared/bin/tick.sh shared/bin/duty.sh \

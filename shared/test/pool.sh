@@ -156,7 +156,7 @@ t pool-the-box-holds-the-agent-credential 1 "$(grep -c 'CLAUDE_CODE_OAUTH_TOKEN'
 t pool-delivery-is-recorded 2 "$(wc -l <"$POOL/delivered/alpha" | tr -d ' ')"
 # Every positional reader of the roster reads the line it always read: the
 # token is stripped by read_roster, and roster_line's fourth field stays empty.
-eval "$(sed -n '/^read_roster() {/p; /^roster_line() {/p' "$CLI")"
+eval "$(sed -n '/^read_roster() {/p; /^roster_line() {/p' "${CREW_CLI_SOURCES[@]}")"
 # shellcheck disable=SC2034  # read by the extracted readers
 ROSTER="$CONF/fleet.roster"
 t pool-read-roster-strips-the-token "alpha claude builder" "$(read_roster | awk '$1 == "alpha"' | tr -s ' ')"

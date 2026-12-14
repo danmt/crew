@@ -557,7 +557,7 @@ t defaults-name-the-release-label 1 "$(grep -c '^LABEL_RELEASE="release"$' "$DEF
 t example-conf-shows-the-site-tracks-commented 1 "$(grep -c '^# RELEASE_TRACKS="heavy-duty/la-familia-site:apps/site:site- heavy-duty/la-familia-site:apps/admin:admin-:hold"$' "$ROOT/examples/fleet.conf")"
 t example-conf-ships-no-live-track 0 "$(grep -c '^RELEASE_TRACKS=' "$ROOT/examples/fleet.conf" || true)"
 t probe-ships-the-cuts-memory 1 "$(grep -c '"$DUTY_DIR"/.release-\*' "$ROOT/fleet-floor/server/probe.sh")"
-t the-host-tick-joins-the-release-reasons 1 "$(grep -c 'reasons="$reasons$(wake_release_reasons "$name")"' "$ROOT/cli/crew")"
+t the-host-tick-joins-the-release-reasons 1 "$(cat "${CREW_CLI_SOURCES[@]}" | grep -c 'reasons="$reasons$(wake_release_reasons "$name")"')"
 t the-suite-is-planned-for-the-module 1 "$(grep -c $'^shared/lib/duty-release.sh\trelease' "$ROOT/.github/ci/suites.map")"
 t the-runbook-exists 1 "$([ -s "$SHARED/docs/release-cut.md" ] && echo 1 || echo 0)"
 t the-runbook-walks-the-doors 1 "$(grep -c 'Llevar a GitHub' "$SHARED/docs/release-cut.md" 2>/dev/null || true)"

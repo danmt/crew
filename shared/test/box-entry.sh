@@ -175,7 +175,7 @@ t skew-reads-the-stamp-as-the-agent 1 "$(grep -c '^exec --user claude s1 -- bash
 
 # --- no direct `box exec` is left where the door belongs -------------------------------
 t engine-libs-have-no-bare-agent-exec 0 \
-  "$(grep -nE '(^|[^_a-z-])box exec "' "$ROOT/cli/crew" "$ROOT/shared/lib/version-skew.sh" | grep -vE ':[0-9]+:\s*#' | grep -c . || true)"
+  "$(grep -nE '(^|[^_a-z-])box exec "' "${CREW_CLI_SOURCES[@]}" "$ROOT/shared/lib/version-skew.sh" | grep -vE ':[0-9]+:\s*#' | grep -c . || true)"
 t drill-exec-goes-through-the-door 0 \
   "$(grep -nE '(^|[^_a-z-])box exec "' "$ROOT"/drill/*.sh | grep -vE ':[0-9]+:\s*#|box_in\(\)|armed_self_box exec' | grep -c . || true)"
 t floor-exec-goes-through-the-door 0 \

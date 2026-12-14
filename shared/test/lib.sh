@@ -15,6 +15,11 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARED="$(dirname "$HERE")"
 ROOT="$(dirname "$SHARED")"
+# The CLI's source: its entry point and the modules it sources (#1058). A
+# guard that reads the CLI's text reads all of it, so a line moved from one
+# module to another is still found, and a mutant in any of them still reds.
+# shellcheck disable=SC2034  # read by the suites that source this file
+CREW_CLI_SOURCES=("$ROOT/cli/crew" "$ROOT"/cli/lib/*.sh)
 # Every suite that sources this file runs under a supervisor that kills, at
 # exit, whatever the suite started and left running (shared/test/reap.sh).
 # shellcheck source=shared/test/reap.sh
@@ -95,7 +100,7 @@ pipefail_grep_q_candidates() {
   find "$HERE" "$ROOT/drill" "$ROOT/fleet-floor/test" -type f -name '*.sh' -print
   find "$SHARED/bin" "$SHARED/lib" -type f -name '*.sh' -print
   find "$ROOT/dist" -type f -name '*.sh' -print
-  find "$ROOT/cli" -type f -name 'crew' -print
+  find "$ROOT/cli" -type f \( -name 'crew' -o -name '*.sh' \) -print
   find "$ROOT" "$SHARED" -maxdepth 1 -type f -name 'install.sh' -print
 }
 

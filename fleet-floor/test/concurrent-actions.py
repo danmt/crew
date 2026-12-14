@@ -740,7 +740,11 @@ INFLIGHT.release_box("box-c")
 # stopped again by the operator, so the stop becomes theirs and the host's
 # lift leaves it; one the operator stopped already is left as it is.
 import re as _re
-_crew = open(os.path.join(os.path.dirname(HERE), "..", "cli", "crew"), encoding="utf-8").read()
+import glob as _glob
+_cli = os.path.join(os.path.dirname(HERE), "..", "cli")
+# The CLI's text: its entry point and the modules it sources (#1058).
+_crew = "".join(open(p, encoding="utf-8").read()
+                for p in [os.path.join(_cli, "crew")] + sorted(_glob.glob(os.path.join(_cli, "lib", "*.sh"))))
 assert _re.search(r"^FLEET_REPO_HOLD_ACTOR='%s'$" % _re.escape(floor.HOST_HOLD_ACTOR), _crew, _re.M), \
     "the floor's host-hold actor is not cli/crew's"
 _held = {
