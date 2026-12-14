@@ -286,8 +286,11 @@ try:
     pause_mark = "#CREW-FLOOR-PAUSED \\1"
     hold_file = os.path.join(CONF, "store", "hold", "mm-b")
     unstaged_file = os.path.join(CONF, "store", "tasks", "mm-b.unstaged")
+    real_roster = actions.read_roster
     actions.run, actions.log = fake_run, (lambda _m: None)
     actions.box_states = lambda: {"mm-b": "stopped"}
+    # Its own roster: the suite points CREW_FLOOR_ROSTER at a fixture without mm-b.
+    actions.read_roster = lambda: [{"box": "mm-b", "agent": "claude", "room": "reviewer"}]
     try:
         del sent[:]
         actions.do_command(StartFleet(), {"action": "wake-silent"})
@@ -307,7 +310,7 @@ try:
         t("a restart of a stopped held member pauses it too", (200, 1, True),
           (status, sum(pause_mark in c for c in sent), os.path.exists(unstaged_file)))
     finally:
-        actions.run, actions.box_states, actions.log = real_run, real_states, real_log
+        actions.run, actions.box_states, actions.log, actions.read_roster = real_run, real_states, real_log, real_roster
         for path in (hold_file, unstaged_file):
             if os.path.exists(path):
                 os.remove(path)
