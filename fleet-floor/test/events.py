@@ -405,6 +405,20 @@ try:
     with open(plog, "a") as fh:
         fh.write(sline("2026-12-14T13:00:00Z", "silent:p"))
     t("alerts: and its next line is sent", ["silent:p"], [e["subject"]["id"] for e in feed.read_sentinel_log(ps, plog)[0]])
+    # Cut back to a prefix in place (its start the same, shorter), then a new line.
+    # (Longer than the 4 KiB fingerprinted, so only its size tells.)
+    long60 = [json.dumps({"at": "2026-12-14T09:%02d:00Z" % i, "event": "opened", "id": "now:%d" % i,
+                          "what": "w" * 200}) + "\n" for i in range(60)]
+    tlog = os.path.join(TMP, "cut.jsonl")
+    with open(tlog, "w") as fh:
+        fh.write("".join(long60))
+    _, ts_ = feed.read_sentinel_log(None, tlog)
+    with open(tlog, "r+") as fh:
+        fh.truncate(len("".join(long60[:30])))
+    with open(tlog, "a") as fh:
+        fh.write(sline("2026-12-14T13:30:00Z", "silent:t"))
+    t("alerts: a log cut back to its first lines, then written, sends its new line, not the old ones",
+      ["silent:t"], [e["subject"]["id"] for e in feed.read_sentinel_log(ts_, tlog)[0]])
     # A new line stamped in the second of the last one read, then the log replaced.
     qlog = os.path.join(TMP, "second.jsonl")
     with open(qlog, "w") as fh:
