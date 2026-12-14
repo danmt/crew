@@ -98,9 +98,10 @@ shared/lib/host/fleetconf.sh	cli-config,cli-host,mechanic-service,host-sched
 shared/lib/host/alert-notify.sh	cli-config,host-sched
 shared/lib/host/*	host-tick,cli-lifecycle
 fleet-floor/server/probe.sh	floor-no-browser,cli-store,host-tick,release,cli-disk
-# The CLI: its entry point and the modules it sources (#1058) need the same suites.
-cli/crew	cli-config,mechanic-service,sentinel-service,cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool,cli-backup,drill-backup,cli-disk,maintain,mirror
-cli/lib/*	cli-config,mechanic-service,sentinel-service,cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool,cli-backup,drill-backup,cli-disk,maintain,mirror
+# The CLI: its entry point and the modules it sources (#1058) need the same suites:
+# every suite with a guard that reads the CLI's text (CREW_CLI_SOURCES) is here.
+cli/crew	cli-config,mechanic-service,sentinel-service,cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool,cli-backup,drill-backup,cli-disk,maintain,mirror,drill,release,vitals
+cli/lib/*	cli-config,mechanic-service,sentinel-service,cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool,cli-backup,drill-backup,cli-disk,maintain,mirror,drill,release,vitals
 drill/*	drill,drill-backup,install-drill,drill-teardown,box-entry,drill-provision,drill-creds,rehearsal-legs,rehearsal-notify,drill-install,host-engine
 install.sh	install-lifecycle,artifact,install-drill,service,install-manifest
 shared/install.sh	install-lifecycle,artifact,install-drill,boot-gate,host-engine,install-manifest,drill-install,bus
