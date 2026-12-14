@@ -165,7 +165,7 @@
        "lockheld": null,
        "uptime": 98928
       },
-      "note": "asleep — the host tick wakes it when its board has work",
+      "note": "asleep — awaiting review of heavy-duty/box#412",
       "agent_actual": "codex",
       "source": "live",
       "vitals": null,
@@ -177,6 +177,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "awaiting-review",
       "shell": "box shell box-builder",
       "role": "builder",
       "roles": [
@@ -185,7 +186,7 @@
       "role_error": "",
       "fleet": "box",
       "behaviour": "asleep",
-      "plate": "",
+      "plate": "IN REVIEW",
       "hp": 85,
       "seat": 1
      },
@@ -347,6 +348,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell box-reviewer",
       "role": "reviewer",
       "roles": [
@@ -517,6 +519,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "idle",
       "shell": "box shell box-codex",
       "role": "reviewer",
       "roles": [
@@ -726,6 +729,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell claude-triage",
       "role": "triage",
       "roles": [
@@ -906,6 +910,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell claude-builder",
       "role": "builder",
       "roles": [
@@ -1076,6 +1081,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell claude-reviewer",
       "role": "reviewer",
       "roles": [
@@ -1256,6 +1262,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell codex-builder",
       "role": "builder",
       "roles": [
@@ -1436,6 +1443,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell codex-reviewer",
       "role": "reviewer",
       "roles": [
@@ -1606,6 +1614,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell grok-reviewer",
       "role": "reviewer",
       "roles": [
@@ -1786,6 +1795,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell kimi-reviewer",
       "role": "reviewer",
       "roles": [
@@ -1898,6 +1908,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell crew-builder-2",
       "role": "builder",
       "roles": [
@@ -2097,6 +2108,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell site-triage",
       "role": "triage",
       "roles": [
@@ -2277,6 +2289,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell site-builder",
       "role": "builder",
       "roles": [
@@ -2457,6 +2470,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell site-reviewer",
       "role": "reviewer",
       "roles": [
@@ -2627,6 +2641,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell site-builder-2",
       "role": "builder",
       "roles": [
@@ -2826,6 +2841,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell ceremony-builder",
       "role": "builder",
       "roles": [
@@ -2998,6 +3014,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell ceremony-reviewer",
       "role": "reviewer",
       "roles": [
@@ -3168,6 +3185,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "idle",
       "shell": "box shell ceremony-triage",
       "role": "triage",
       "roles": [
@@ -3368,6 +3386,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell legacy-multi",
       "role": null,
       "roles": [
@@ -3539,6 +3558,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell legacy-odd",
       "role": null,
       "roles": [
@@ -3740,6 +3760,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell planner",
       "role": "planner",
       "roles": [
@@ -3938,6 +3959,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell sentinel",
       "role": "sentinel",
       "roles": [
@@ -4136,6 +4158,7 @@
       "logout": [],
       "unstaged": "",
       "waiting": "",
+      "reason": "",
       "shell": "box shell mechanic",
       "role": "mechanic",
       "roles": [
@@ -10218,6 +10241,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell claude-triage",
     "role": "triage",
     "roles": [
@@ -10398,6 +10422,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell claude-builder",
     "role": "builder",
     "roles": [
@@ -10568,6 +10593,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell claude-reviewer",
     "role": "reviewer",
     "roles": [
@@ -10748,6 +10774,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell codex-builder",
     "role": "builder",
     "roles": [
@@ -10928,6 +10955,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell codex-reviewer",
     "role": "reviewer",
     "roles": [
@@ -11098,6 +11126,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell grok-reviewer",
     "role": "reviewer",
     "roles": [
@@ -11278,6 +11307,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell kimi-reviewer",
     "role": "reviewer",
     "roles": [
@@ -11390,6 +11420,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell crew-builder-2",
     "role": "builder",
     "roles": [
@@ -11558,7 +11589,7 @@
      "lockheld": null,
      "uptime": 98928
     },
-    "note": "asleep — the host tick wakes it when its board has work",
+    "note": "asleep — awaiting review of heavy-duty/box#412",
     "agent_actual": "codex",
     "source": "live",
     "vitals": null,
@@ -11570,6 +11601,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "awaiting-review",
     "shell": "box shell box-builder",
     "role": "builder",
     "roles": [
@@ -11578,7 +11610,7 @@
     "role_error": "",
     "fleet": "box",
     "behaviour": "asleep",
-    "plate": "",
+    "plate": "IN REVIEW",
     "hp": 85,
     "seat": 1
    },
@@ -11740,6 +11772,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell box-reviewer",
     "role": "reviewer",
     "roles": [
@@ -11910,6 +11943,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "idle",
     "shell": "box shell box-codex",
     "role": "reviewer",
     "roles": [
@@ -12090,6 +12124,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell site-triage",
     "role": "triage",
     "roles": [
@@ -12270,6 +12305,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell site-builder",
     "role": "builder",
     "roles": [
@@ -12450,6 +12486,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell site-reviewer",
     "role": "reviewer",
     "roles": [
@@ -12620,6 +12657,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell site-builder-2",
     "role": "builder",
     "roles": [
@@ -12800,6 +12838,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell ceremony-builder",
     "role": "builder",
     "roles": [
@@ -12972,6 +13011,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell ceremony-reviewer",
     "role": "reviewer",
     "roles": [
@@ -13142,6 +13182,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "idle",
     "shell": "box shell ceremony-triage",
     "role": "triage",
     "roles": [
@@ -13322,6 +13363,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell legacy-multi",
     "role": null,
     "roles": [
@@ -13493,6 +13535,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell legacy-odd",
     "role": null,
     "roles": [
@@ -13683,6 +13726,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell planner",
     "role": "planner",
     "roles": [
@@ -13863,6 +13907,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell sentinel",
     "role": "sentinel",
     "roles": [
@@ -14043,6 +14088,7 @@
     "logout": [],
     "unstaged": "",
     "waiting": "",
+    "reason": "",
     "shell": "box shell mechanic",
     "role": "mechanic",
     "roles": [

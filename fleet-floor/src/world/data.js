@@ -57,7 +57,7 @@ function behaviour(u){
   else if(st==="working")b={state:"working",badge:""};
   else if(st==="limited")b={state:"asleep",badge:"LIMITED"};
   else if(st==="auth")b={state:"held",badge:"LOGIN NEEDED"};
-  else if(st==="asleep")b={state:"asleep",badge:""};
+  else if(st==="asleep")b={state:"asleep",badge:u.reason==="awaiting-review"?"IN REVIEW":""};
   else b={state:"idle",badge:st==="waiting"?"WAITING ON A HUMAN":st==="suppressed"?"SUPPRESSED":""};
   if(u.source==="stored"&&b.state==="working")b={state:"idle",badge:"LAST SEEN "+(u.stored_at||"")};
   if(u.stopping)b.badge=(b.badge?b.badge+" · ":"")+"STOPPING";

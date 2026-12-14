@@ -84,9 +84,26 @@ t("behaviour: a stored reading never works", ("idle", "LAST SEEN"), beh(status="
 t("behaviour: limited sleeps", ("asleep", "LIMITED"), beh(status="limited"))
 t("behaviour: a login needed holds", ("held", "LOGIN NEEDED"), beh(status="auth"))
 t("behaviour: asleep", ("asleep", ""), beh(status="asleep"))
+t("behaviour: asleep awaiting review reads IN REVIEW (#1061)", ("asleep", "IN REVIEW"),
+  beh(status="asleep", reason="awaiting-review"))
+t("behaviour: asleep idle has no plate (#1061)", ("asleep", ""), beh(status="asleep", reason="idle"))
 t("behaviour: waiting is idle, flagged", ("idle", "WAITING ON A HUMAN"), beh(status="waiting"))
 t("behaviour: suppressed is idle, flagged", ("idle", "SUPPRESSED"), beh(status="suppressed"))
 t("behaviour: idle", ("idle", ""), beh(status="idle"))
+
+# --- why an asleep member sleeps (#1061) ------------------------------------------
+os.makedirs(os.path.join(CONF, "store", "in-review"), exist_ok=True)
+with open(os.path.join(CONF, "store", "in-review", "w-review"), "w") as f:
+    f.write("acme/site#20 2026-10-23T12:00:00Z 12 ok/ok/green\n")
+_n = units.ASLEEP_NOTE + " · last up 2026-10-23T12:00Z"
+_r = units.apply_sleep_reason({"box": "w-review", "status": "asleep", "note": _n})
+t("reason: the host's record makes an asleep member awaiting-review", "awaiting-review", _r["reason"])
+t("reason: its note names the PR", "asleep — awaiting review of acme/site#20 · last up 2026-10-23T12:00Z", _r["note"])
+t("reason: any other sleep is idle", "idle",
+  units.apply_sleep_reason({"box": "w-other", "status": "asleep", "note": _n})["reason"])
+t("reason: a member awake carries none, record or not", "",
+  units.apply_sleep_reason({"box": "w-review", "status": "idle", "note": ""})["reason"])
+t("reason: every unit carries the key", "", units.unit_defaults()["reason"])
 
 
 # --- health (doc 09 §3.7) --------------------------------------------------------

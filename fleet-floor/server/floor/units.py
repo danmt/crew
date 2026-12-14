@@ -751,6 +751,10 @@ def unit_defaults():
         # panel (#899): working, idle, waiting, limited, suppressed, auth,
         # stuck, silent, asleep, held, offline. Derived last, from the rest.
         "status": "offline",
+        # Why an asleep member sleeps (#1061): "awaiting-review" while its one
+        # open PR waits on its reviewers (the host's record at the idle stop),
+        # "idle" for every other sleep, "" when it is not asleep.
+        "reason": "",
     }
 
 
@@ -884,6 +888,27 @@ def apply_member_state(u, rec, state):
     if tn:
         u["note"] = "%s · %s" % (u["note"], tn) if u.get("note") else tn
     u["status"] = health_status(u)
+    apply_sleep_reason(u)
+    return u
+
+
+ASLEEP_NOTE = "asleep — the host tick wakes it when its board has work"
+
+
+def apply_sleep_reason(u):
+    """The unit's `reason` (#1061), in place: an asleep member the host
+    recorded as awaiting review says so, and its note names the PR."""
+    u["reason"] = ""
+    if u.get("status") != "asleep":
+        return u
+    try:
+        pr = member_intent.in_review(u.get("box", ""))
+    except Exception:                                       # noqa: BLE001
+        pr = ""
+    u["reason"] = "awaiting-review" if pr else "idle"
+    note = u.get("note") or ""
+    if pr and note.startswith(ASLEEP_NOTE):
+        u["note"] = "asleep — awaiting review of %s" % pr + note[len(ASLEEP_NOTE):]
     return u
 
 
@@ -966,7 +991,7 @@ def _build_unit(unit, state, agent_conf, now, inventory_ok=True, store=None):
         if seen.get("engine"):
             u["hired"] = "yes"
             u["state"] = "asleep"
-            u["note"] = "asleep — the host tick wakes it when its board has work" + (
+            u["note"] = ASLEEP_NOTE + (
                 " · last up %s" % seen["at"] if seen.get("at") else "")
             return u
         # Never seen hired: starting it is not enough, it needs Hire.
@@ -1370,7 +1395,7 @@ def droid_behaviour(u, training=False):
     if status == "auth":
         return "held", "LOGIN NEEDED"
     if status == "asleep":
-        return "asleep", ""
+        return "asleep", "IN REVIEW" if u.get("reason") == "awaiting-review" else ""
     if status == "waiting":
         return "idle", "WAITING ON A HUMAN"
     if status == "suppressed":

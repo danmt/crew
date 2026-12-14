@@ -205,8 +205,13 @@ slog="$DUTY_DIR/logs/$(date -u '+%Y%m%dT%H%M%SZ')-operator-floor-$tok.log"
 # One O_APPEND write under 4K is atomic, so this cannot interleave with a
 # tick's own line even though the operator session runs outside the duty flock.
 printf '%s SESSION START kind=operator key=floor timeout=%ss log=%s\n' "$ts" "$operator_timeout" "$slog" >>"$DUTY_DIR/duty.log"
+# The session is a human conversation (#1061): while it runs it holds
+# .operator-session.<tok> with its pid, which the host's busy probe reads
+# (drain_probe), so the idle stop never takes the box down under it; when it
+# ends, the idle count restarts, so the box stays up a full dwell for a reply.
 nohup setsid bash -c '
   DUTY_DIR="'"$DUTY_DIR"'"; slog="'"$slog"'"; conf="'"$conf"'"; operator_timeout="'"$operator_timeout"'"
+  mark="$DUTY_DIR/.operator-session.'"$tok"'"; printf "%s\n" "$$" >"$mark"
   start=$SECONDS; rc=0; session_stamp="${slog##*/}"
   source "$conf"; rm -f "$conf"
   export PATH="${BOT_PATH_PREPEND:-$HOME/.local/bin}:$PATH"
@@ -240,6 +245,7 @@ nohup setsid bash -c '
   reply_tail="$(awk '\''NF { line=$0 } END { printf "%s", substr(line, 1, 200) }'\'' "$slog" 2>/dev/null | base64 | tr -d '\''\n'\'')"
   log_bytes="$(stat -c %s -- "$slog" 2>/dev/null)" || log_bytes=unknown
   case "$log_bytes" in ""|*[!0-9]*) log_bytes=unknown;; esac
+  printf "0\n" >"$DUTY_DIR/.idle-ticks"; rm -f "$mark"
   printf "%s SESSION END kind=operator key=floor rc=%s dur=%ss outcome=%s acted=%s reply_tail=%s log=%s left=%s\n" \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$rc" "$dur" "$v" "$acted" "$reply_tail" "$log_bytes" "$left" >>"$DUTY_DIR/duty.log"
 ' _ "$prompt" </dev/null >/dev/null 2>&1 &

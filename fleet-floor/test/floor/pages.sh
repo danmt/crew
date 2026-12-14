@@ -92,8 +92,9 @@ t "asleep: the HUD vocabulary has it, before the offline split" 1 \
 # world's — the droid sleeps in its pod, never a SIGNAL LOST.
 t "asleep: it is counted, and the HUD has a tile for it" "1 1" \
   "$(grep -c 'var c={working:0,idle:0,asleep:0,' "$APP") $(grep -cF '(ct.asleep?tl(ct.asleep,"asleep"' "$APP")"
+# Its only badge is IN REVIEW, a builder asleep awaiting review (#1061).
 t "asleep: the world draws it asleep, with no alarm badge" 1 \
-  "$(grep -cF 'else if(st==="asleep")b={state:"asleep",badge:""};' "$FLOOR/src/world/data.js")"
+  "$(grep -cF 'else if(st==="asleep")b={state:"asleep",badge:u.reason==="awaiting-review"?"IN REVIEW":""};' "$FLOOR/src/world/data.js")"
 t "asleep: the room's card says ASLEEP, not SILENT" 1 \
   "$(grep -c ',sl=heldS?heldWord(unitOf(BOX)):asleep?"ASLEEP":stw||(off?"SILENT":' "$APP")"
 t "asleep: member cards draw it calm" 1 "$(grep -c '^.mst.s-asleep{' "$FLOOR/src/style.css")"

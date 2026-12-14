@@ -5379,7 +5379,7 @@ var DEMO_FLEETS = [
     ["grok-reviewer", "grok", "reviewer", "silent"],
     ["kimi-reviewer", "kimi", "reviewer", "working", "review heavy-duty/crew#935"]]],
   ["box", "heavy-duty/box", "#a23cff", [
-    ["box-builder", "codex", "builder", "asleep"],
+    ["box-builder", "codex", "builder", "review", "heavy-duty/box#412"],
     ["box-reviewer", "grok", "reviewer", "idle"],
     ["box-codex", "codex", "reviewer", "asleep"]]],
   ["site", "la-familia/site", "#ff7a00", [
@@ -5420,7 +5420,7 @@ function demoUnit(fleet, repo, m, now) {
     suppression: {active: false, age: null, kind: "", key: ""}, floor_events: [], limit_dropped: 0, authfail: [],
     ping: {ok: true, ms: 40 + h % 120, age: 4, fails: 0, stale: false, wedged: false, lockheld: null, uptime: 90000 + h % 9000},
     note: "", agent_actual: agent, source: "live", vitals: null, tick_health: null,
-    hired: "yes", intent: "on-duty", intent_since: "", stopping: false, logout: [], unstaged: "", waiting: "",
+    hired: "yes", intent: "on-duty", intent_since: "", stopping: false, logout: [], unstaged: "", waiting: "", reason: "",
     shell: "box shell " + box,
     role: role, roles: [role], role_error: "", fleet: fleet
   };
@@ -5443,7 +5443,10 @@ function demoUnit(fleet, repo, m, now) {
     u.lock = {held: 60 + h % 900, stuck: false, ceiling: 2400, bound: 2460};
     u.queue = [{repo: repo, key: String(900 + h % 99)}];
   } else if (st === "asleep") {
-    u.state = "asleep"; u.status = "asleep"; u.note = "asleep — the host tick wakes it when its board has work";
+    u.state = "asleep"; u.status = "asleep"; u.reason = "idle"; u.note = "asleep — the host tick wakes it when its board has work";
+  } else if (st === "review") {
+    /* asleep awaiting review of its one open PR (#1061) */
+    u.state = "asleep"; u.status = "asleep"; u.reason = "awaiting-review"; u.note = "asleep — awaiting review of " + doing;
   } else if (st === "silent") {
     u.state = "offline"; u.status = "silent"; u.note = "SILENT — no tick for 1h 06m";
     u.cron = {ok: false, last: demoIso(now - 3960), age: 3960};
@@ -5472,7 +5475,7 @@ function demoPlate(u) {
   if (st === "working") return ["working", ""];
   if (st === "limited") return ["asleep", "LIMITED"];
   if (st === "auth") return ["held", "LOGIN NEEDED"];
-  if (st === "asleep") return ["asleep", ""];
+  if (st === "asleep") return ["asleep", u.reason === "awaiting-review" ? "IN REVIEW" : ""];
   return ["idle", st === "waiting" ? "WAITING ON A HUMAN" : st === "suppressed" ? "SUPPRESSED" : ""];
 }
 var DEMO_HP = {silent: 5, held: 60, asleep: 85, idle: 95, working: 100};
@@ -7110,7 +7113,7 @@ function behaviour(u){
   else if(st==="working")b={state:"working",badge:""};
   else if(st==="limited")b={state:"asleep",badge:"LIMITED"};
   else if(st==="auth")b={state:"held",badge:"LOGIN NEEDED"};
-  else if(st==="asleep")b={state:"asleep",badge:""};
+  else if(st==="asleep")b={state:"asleep",badge:u.reason==="awaiting-review"?"IN REVIEW":""};
   else b={state:"idle",badge:st==="waiting"?"WAITING ON A HUMAN":st==="suppressed"?"SUPPRESSED":""};
   if(u.source==="stored"&&b.state==="working")b={state:"idle",badge:"LAST SEEN "+(u.stored_at||"")};
   if(u.stopping)b.badge=(b.badge?b.badge+" · ":"")+"STOPPING";

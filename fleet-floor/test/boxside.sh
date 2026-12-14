@@ -324,6 +324,7 @@ cat > "$BS_M/bin/fake-cli" <<'EOF'
 printf 'ARGC=%s\n' "$#"
 printf 'LAST=%s\n' "${*: -1}"
 [ -z "${BS_STAMP_FILE:-}" ] || printf '%s\n' "$DUTY_SESSION_STAMP" > "$BS_STAMP_FILE"
+[ -z "${BS_MARK_FILE:-}" ] || cat "$HOME"/duty/.operator-session.* > "$BS_MARK_FILE" 2>/dev/null
 EOF
 chmod +x "$BS_M/bin/fake-cli" "$BS_M/bin/timeout"
 
@@ -350,8 +351,9 @@ open(sys.argv[2], "w").write(prompt)
 open(os.environ["BS_PROMPT_FILE"], "w").write(prompt)
 PY
 
+printf '5\n' >"$BS_M/duty/.idle-ticks"
 HOME="$BS_M" DUTY_DIR="$BS_M/duty" PATH="$BS_M/bin:$PATH" \
-  BS_STAMP_FILE="$BS_TMP/message.stamp" \
+  BS_STAMP_FILE="$BS_TMP/message.stamp" BS_MARK_FILE="$BS_TMP/message.mark" \
   BS_TIMEOUT_FILE="$BS_TMP/message.timeout" \
   bash "$BS_SH" < "$BS_TMP/agent.conf" >/dev/null 2>&1
 t "message: script exits 0" 0 "$?"
@@ -405,6 +407,12 @@ case "$BS_END" in
   *) r1=WRONG-ORDER ;;
 esac
 t "message: evidence fields follow reply_tail in order" 'reply_tail log left' "$r1"
+# A human conversation (#1061): the session holds its marker with a pid while
+# it runs (the host's busy probe reads it), drops it when it ends, and the
+# idle count restarts so the box stays up a full dwell for the reply.
+t "message: the running session holds its marker with a pid" 1 "$(grep -cxE '[0-9]+' "$BS_TMP/message.mark" 2>/dev/null)"
+t "message: the marker is gone once the session ends" 0 "$(find "$BS_M/duty" -name '.operator-session.*' | wc -l | tr -d ' ')"
+t "message: the idle count restarts when it ends" 0 "$(cat "$BS_M/duty/.idle-ticks")"
 
 # An operator session must show up in the console's history like any other, so
 # the markers it writes have to survive the collector's own parser.

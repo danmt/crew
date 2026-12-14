@@ -258,6 +258,18 @@ def tasks_note(t):
     return " · ".join(parts)
 
 
+def in_review(box, config_dir=None):
+    """The pull request BOX's member sleeps awaiting review of (#1061),
+    `repo#num`, as the host tick recorded it at the idle stop
+    (`<config>/store/in-review/<box>`), or ""."""
+    path = os.path.join(config_dir or _config_dir(), "store", "in-review", box)
+    try:
+        with open(path, encoding="utf-8") as f:
+            return (f.read().split() or [""])[0]
+    except OSError:
+        return ""
+
+
 def waiting(box, config_dir=None):
     """The issues assigned to BOX's member that wait on a person (labelled
     LABEL_NEEDS_HUMAN), `repo#num` space-separated, as the host tick last

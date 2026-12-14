@@ -159,7 +159,8 @@ Each unit carries, beside the `/api/fleet` unit's fields:
 | `role_error` | `""`, `multi-role` or `unknown-role` |
 | `roles` | every role the line names |
 | `behaviour` | `working`, `idle`, `asleep`, `held`, `silent`, `training`, or `""` when there is no droid (not hired) |
-| `plate` | the word on its plate: `STUCK`, `LIMITED`, `LOGIN NEEDED`, `PAUSED`, `DISARMED`, `STOPPED`, `OFF DUTY`, `SILENT`, `UNREACHABLE`, `LAST SEEN`, `WAITING ON A HUMAN`, `SUPPRESSED`, `NOT CREATED`, `TRAINING · <phase>`, or `""` |
+| `plate` | the word on its plate: `STUCK`, `LIMITED`, `LOGIN NEEDED`, `PAUSED`, `DISARMED`, `STOPPED`, `OFF DUTY`, `SILENT`, `UNREACHABLE`, `LAST SEEN`, `WAITING ON A HUMAN`, `IN REVIEW`, `SUPPRESSED`, `NOT CREATED`, `TRAINING · <phase>`, or `""` |
+| `reason` | why an `asleep` member sleeps (#1061; also on the `/api/fleet` unit): `awaiting-review` while its one open PR waits on its reviewers (plate `IN REVIEW`, the note names the PR), `idle` for any other sleep, `""` when not asleep |
 | `hp` | 5–100 (silent 5, stuck 50, held 60, asleep 85, idle 95, working 100; less 5 per aborted session in 24 h, less 10 for a failing ping not yet wedged; floor 5), `null` with no droid |
 | `seat` | `"desk"`, 1–9, or `null` (a chair's member, or a member past the ninth: listed in the fleet's `overflow`) |
 
