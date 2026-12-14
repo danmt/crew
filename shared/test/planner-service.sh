@@ -447,6 +447,47 @@ wait_asleep
 t "host: ...then stages only what it left unanswered" request:4 "$(stdin_of planner.json | jq -r '[.items[].key] | join(" ")')"
 accept_staged
 
+# `service restart` after a wake ENDED in its box but before any tick settled
+# it (review round 2, M2): last-wake.rc is still the previous wake's, long
+# ago. The restart settles that wake first, so its ledger is kept while the
+# floor may take its answers, and nothing it answered is staged twice.
+items "$(item request:5 R-5 request)" "$(item request:6 R-6 request)"
+reset
+capture tick
+t "host: a wake ended in its box, not yet settled" "1 present request:5 request:6" \
+  "$(grep -c '^  planner service: staged R-5 R-6 and woke it' <<<"$OUT") $([ -f "$SVC/wake.run" ] && echo present || echo absent) $(paste -sd' ' "$SVC/handing" 2>/dev/null)"
+touch -d '-10 min' "$SVC/last-wake.rc"
+accepted request:5
+reset
+CREW_SVC_SETTLE_GRACE_S=60 capture planner service restart
+t "host: restart settles a wake that ended unsettled" "0 0 absent" \
+  "$RC $(grep -c 'stopping its wake' <<<"$OUT") $([ -f "$SVC/wake.run" ] && echo present || echo absent)"
+t "host: ...and keeps its ledger while the floor may take its answers" "1 request:5 request:5 request:6" \
+  "$(grep -c 'its ledger is kept until the floor has taken its answers (60s)' <<<"$OUT") $(paste -sd' ' "$SVC/handed") $(paste -sd' ' "$SVC/handing")"
+accepted request:6
+reset
+capture tick
+t "host: ...its answer that arrived since, and the one before, are never staged again" "1 0" \
+  "$(grep -c '^  planner service: nothing waits for the planner' <<<"$OUT") $(grep -c 'stage planner' "$STATE/exec.log" 2>/dev/null || echo 0)"
+
+# A restart long after the last wake ended, its ledger not yet settled by a
+# tick: a fresh start, the ledger cleared (nothing can still be on its way).
+printf 'request:7\n' >"$SVC/handing"
+printf 'request:6\n' >"$SVC/handed"
+printf '0\n' >"$SVC/last-wake.rc"
+touch -d '-10 min' "$SVC/last-wake.rc"
+rm -f "$SVC/wake.run"
+CREW_SVC_SETTLE_GRACE_S=60 capture planner service restart
+t "host: restart long after its last wake clears the ledger" "0 1 absent absent" \
+  "$RC $(grep -c 'its failed wakes and its ledger are cleared' <<<"$OUT") $([ -f "$SVC/handing" ] && echo present || echo absent) $([ -f "$SVC/handed" ] && echo present || echo absent)"
+# ...and with nothing handed to a wake (no handing), a restart is a fresh
+# start whenever the last wake ended.
+printf 'request:6\n' >"$SVC/handed"
+printf '0\n' >"$SVC/last-wake.rc"
+CREW_SVC_SETTLE_GRACE_S=60 capture planner service restart
+t "host: restart with no wake's ledger to settle clears what was handed" "0 1 absent" \
+  "$RC $(grep -c 'its failed wakes and its ledger are cleared' <<<"$OUT") $([ -f "$SVC/handed" ] && echo present || echo absent)"
+
 # restart while the host maintenance lock is held (a tick): it dies, and
 # clears nothing.
 printf '1 %s\n' "$(date +%s)" >"$SVC/wake.failures"

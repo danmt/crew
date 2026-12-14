@@ -1345,14 +1345,17 @@ svc_retry() {
 }
 
 # svc_restart ROLE DIR — `crew <role> service restart`: a wake in flight is
-# stopped (its unit, in the box it runs in) and settled, then its failed
-# wakes and a give-up are cleared, as `retry` clears them, and its ledger:
-# the next tick stages every open item afresh and wakes it. But when the last
-# wake ended (or was just stopped) within SVC_SETTLE_GRACE_S, its answers may
-# still be on their way to the floor: the ledger is kept, so the tick settles
-# that wake first (THE LEDGER) and stages only what it left unanswered —
-# never a second plan for one already written. Under the host maintenance
-# lock, so no tick starts a wake meanwhile. The switch off, nothing is done.
+# stopped (its unit, in the box it runs in), and every recorded wake
+# (service/wake.run) is settled — one that ended in its box but no tick has
+# settled yet too — then its failed wakes and a give-up are cleared, as
+# `retry` clears them, and its ledger: the next tick stages every open item
+# afresh and wakes it. But when the last wake ended (or was just stopped,
+# or just settled) within SVC_SETTLE_GRACE_S, or could not be settled, its
+# answers may still be on their way to the floor: the ledger is kept, so the
+# tick settles that wake first (THE LEDGER) and stages only what it left
+# unanswered — never a second plan for one already written. Under the host
+# maintenance lock, so no tick starts a wake meanwhile. The switch off,
+# nothing is done.
 svc_restart() {
   local role="$1" dir="$2" sd wbox unit _r lk keep="" age
   svc_role "$role" || die "the $role does not run as a service"
@@ -1361,20 +1364,32 @@ svc_restart() {
   mkdir -p "$HOST_STATE_DIR" 2>/dev/null
   exec {lk}>>"$HOST_JOB_LOCK" || die "cannot open the host maintenance lock at $HOST_JOB_LOCK"
   flock -w "${CREW_SVC_INIT_LOCK_WAIT_S:-120}" "$lk" || die "the host maintenance lock is held (a tick or another job) — nothing restarted; run it again"
-  if [ -f "$sd/wake.run" ] && read -r wbox unit _r 2>/dev/null <"$sd/wake.run" && svc_awake "$sd"; then
-    echo "$role service: stopping its wake in $wbox ($unit)"
-    if ! svc_systemctl "$wbox" stop "$unit" >/dev/null 2>&1; then
-      exec {lk}>&-; die "could not stop $unit in $wbox — nothing cleared; run it again"
+  if [ -f "$sd/wake.run" ] && read -r wbox unit _r 2>/dev/null <"$sd/wake.run"; then
+    if svc_awake "$sd"; then
+      echo "$role service: stopping its wake in $wbox ($unit)"
+      if ! svc_systemctl "$wbox" stop "$unit" >/dev/null 2>&1; then
+        exec {lk}>&-; die "could not stop $unit in $wbox — nothing cleared; run it again"
+      fi
     fi
+    # Settled whether it was stopped here or ended on its own: last-wake.rc
+    # is then this wake's, and its age below is how long ago it ended.
     svc_settle "$role" "$sd" >/dev/null || true
   fi
-  if [ "$SVC_LEDGER" = 1 ] && [ -f "$sd/handing" ] && [ -f "$sd/last-wake.rc" ]; then
-    age=$(( $(date +%s) - $(stat -c %Y "$sd/last-wake.rc" 2>/dev/null || echo 0) ))
-    [ "$age" -ge "$SVC_SETTLE_GRACE_S" ] || keep="keep-ledger"
+  if [ "$SVC_LEDGER" = 1 ] && [ -f "$sd/handing" ]; then
+    if [ -f "$sd/wake.run" ]; then
+      # Not settled (its box did not answer): its end is unknown, so its
+      # answers may yet arrive.
+      keep="keep-ledger"
+    elif [ -f "$sd/last-wake.rc" ]; then
+      age=$(( $(date +%s) - $(stat -c %Y "$sd/last-wake.rc" 2>/dev/null || echo 0) ))
+      [ "$age" -ge "$SVC_SETTLE_GRACE_S" ] || keep="keep-ledger"
+    fi
   fi
   svc_clear_failures "$role" "$sd" $keep || { exec {lk}>&-; return 1; }
   exec {lk}>&-
-  if [ -n "$keep" ]; then
+  if [ -n "$keep" ] && [ -z "$age" ]; then
+    echo "$role service: restarted — its failed wakes are cleared; its last wake could not be settled (its box did not answer), so its ledger is kept: the next tick settles it first and stages only what it left unanswered"
+  elif [ -n "$keep" ]; then
     echo "$role service: restarted — its failed wakes are cleared; its last wake ended ${age}s ago, so its ledger is kept until the floor has taken its answers (${SVC_SETTLE_GRACE_S}s): the next tick after that stages what it left unanswered and wakes it"
   else
     echo "$role service: restarted — its failed wakes and its ledger are cleared; the next tick stages what waits afresh and wakes it"
