@@ -5,7 +5,10 @@ sources, merged newest first:
 
   planner   its proposals in the host store (#1042, floor/plans.py): every
             act of a class under `propose`, every escalation's routing, and
-            any whose applying failed, each `P-<n>` with its class
+            any whose applying failed, each `P-<n>` with its class; and,
+            while PLANNER_SERVICE_BOX is unset (the planner box, the
+            default), its open proposals as before (issues labelled
+            `proposal`, not `approved`, by number)
   mechanic  its remedies waiting for approval (labelled `remedied`, not
             `approved` or `done`), under propose and ring1 alike. One the
             host would not choose (two mechanics answered, #994) is labelled
@@ -16,12 +19,14 @@ sources, merged newest first:
   sentinel  the instruments' open findings that need a human, unless an
             operator dismissed that opening of it
 
-Approve applies a planner proposal as the engine's App, at once, and records
-how it went (a failed one stays, to be approved again or rejected); it labels
-a mechanic remedy `approved` (the host carries it out on its next tick).
+Approve applies a planner proposal of the store (P-<n>) as the engine's App,
+at once, and records how it went (a failed one stays, to be approved again or
+rejected); it labels a planner box's proposal (a number) or a mechanic remedy
+`approved` (the planner's next wake, or the host's next tick, carries it out).
 Dismiss acknowledges a finding until it clears and opens again.
-Reject (#932, Q7) is the real "no" for every source: a planner proposal is
-dismissed in the store, with the reason; a mechanic remedy is labelled
+Reject (#932, Q7) is the real "no" for every source: a planner proposal of
+the store is dismissed there, with the reason (a planner box's is labelled
+`rejected`, commented and closed); a mechanic remedy is labelled
 `rejected` and `done` (remedy_pass skips `done`), commented and closed; a
 sentinel finding is acknowledged as Dismiss does. A fourth source, `world`,
 is a stopped training queue (floor/world.py): Retry or Remove. A fifth, `ask`
@@ -42,7 +47,7 @@ import subprocess
 import sys
 import time
 
-from floor import engine, plans
+from floor import engine, plans, planner as host_planner
 from floor.fleets import list_fleets
 from floor.roster import CONFIG_DIR, CREW_ROOT
 
@@ -369,6 +374,20 @@ def order_items(fleets=None):
     return out
 
 
+def planner_service_on():
+    """The planner runs as a service (#1042): PLANNER_SERVICE_BOX is set in
+    the planner chair fleet's fleet.conf. Unset, the planner box files its
+    `proposal` issues in its home as before, and Needs you lists them."""
+    from floor import services
+    d, _home, _member = host_planner.where()
+    return bool(d) and bool(services.conf_value("PLANNER_SERVICE_BOX", d))
+
+
+def _store_ref(ref):
+    """A planner ref the store answers (P-<n>); a number is the box planner's issue."""
+    return isinstance(ref, str) and ref.strip().upper().startswith("P-")
+
+
 def snapshot():
     items, errors = [], []
     try:
@@ -376,6 +395,15 @@ def snapshot():
     except (Exception, SystemExit) as e:                    # noqa: BLE001
         # SystemExit: the planner's store newer than this crew (store.connect).
         errors.append("planner: %s: %s" % (type(e).__name__, e))
+    if not planner_service_on():
+        # The planner box (the switch unset, the default): its open proposals,
+        # issues in its home, each by its number.
+        pl = host_planner.snapshot()
+        for p in pl.get("proposals") or []:
+            items.append({"source": "planner", "kind": "proposal", "ref": p["number"], "repo": pl.get("home"),
+                          "title": p["title"], "url": p["url"], "at": p["updated"], "actions": ["approve", "reject"]})
+        if pl.get("error"):
+            errors.append("planner: " + pl["error"])
     home = _chair_home("mechanic")
     if home:
         try:
@@ -421,16 +449,20 @@ def snapshot():
 
 
 def approve(source, ref, actor):
-    if source == "planner":
+    """A planner proposal of the store (P-<n>, #1042) is applied as the App;
+    one of the planner box's (its issue's number) is labelled `approved`, as
+    before; a mechanic remedy is labelled `approved`."""
+    if source == "planner" and _store_ref(ref):
         try:
-            return plans.approve(ref, actor)
+            return plans.approve(ref.strip().upper(), actor)
         except SystemExit as e:
             return 503, {"ok": False, "error": "the planner's store cannot be opened: %s" % e}
+    if source == "planner":
+        return host_planner.approve(ref, actor)
     if source == "mechanic":
         home = _chair_home("mechanic")
         if not home:
             return 404, {"ok": False, "error": "no mechanic on this host (crew mechanic init)"}
-        from floor import planner as host_planner
         return host_planner.approve(ref, actor, repo=home)
     return 400, {"ok": False, "error": "only a planner proposal or a mechanic remedy is approved"}
 
@@ -500,14 +532,14 @@ def reject(source, ref, actor, reason=""):
         status, body = dismiss(str(ref or ""), actor)
         _journal_reject(actor, source, ref, status == 200, reason)
         return status, body
-    if source == "planner":
+    if source == "planner" and _store_ref(ref):
         try:
-            status, body = plans.dismiss(ref, actor, reason)
+            status, body = plans.dismiss(ref.strip().upper(), actor, reason)
         except SystemExit as e:
             status, body = 503, {"ok": False, "error": "the planner's store cannot be opened: %s" % e}
         _journal_reject(actor, source, ref, status == 200, reason)
         return status, body
-    if source != "mechanic":
+    if source not in ("planner", "mechanic"):
         return 400, {"ok": False, "error": "source is planner, mechanic or sentinel, not %r" % (source,)}
     home = _chair_home(source)
     if not home:
@@ -517,7 +549,7 @@ def reject(source, ref, actor, reason=""):
     except (TypeError, ValueError):
         return 400, {"ok": False, "error": "a %s's item is an issue number" % source}
     url = "https://github.com/%s/issues/%d" % (home, n)
-    labels = ["rejected", "done"]
+    labels = ["rejected"] if source == "planner" else ["rejected", "done"]
     try:
         tok = engine.token_for(home.split("/", 1)[0])
         st, js = engine._request("POST", "/repos/%s/issues/%d/labels" % (home, n), bearer=tok,
@@ -536,6 +568,8 @@ def reject(source, ref, actor, reason=""):
         _journal_reject(actor, source, n, False, reason)
         return 400, {"ok": False, "url": url, "error": str(e)}
     _journal_reject(actor, source, "%s#%d" % (home, n), True, reason)
+    if source == "planner":
+        host_planner.snapshot(fresh=True)
     return 200, {"ok": True, "url": url, "labels": labels}
 
 
