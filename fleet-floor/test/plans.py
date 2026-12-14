@@ -19,6 +19,9 @@ digest due, escalations, caps); a restart re-queuing what had no outcome.
 """
 
 import base64
+import contextlib
+import fcntl
+import io
 import hashlib
 import importlib.util
 import json
@@ -629,14 +632,56 @@ try:
     t("cooldown: a comment soon after the last move leaves the key (no wake per comment)", k_human, k_soon)
     t("cooldown: ...past ESC_COOLDOWN_S it moves, to the newest comment", (True, True),
       (k_later != k_human, k_later[0].endswith(".9")))
+    # A steady run of comments, each within the hour of the one before, never
+    # postpones the move past ESC_COOLDOWN_S after the last move (review r3).
+    t0 = time.time() + plans.ESC_COOLDOWN_S + 1
+
+    def k_at(at):
+        return [i["key"] for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token, now=at) if i["kind"] == "escalation"]
+    g2.comments["acme/a#3"].append({"id": 11, "body": "still waiting", "user": {"login": "dev3", "type": "User"}})
+    g2.lists["/repos/acme/a/issues"][0].update(comments=4, updated_at="2026-12-14T09:20:00Z")
+    k_a = k_at(t0 + 1800)
+    g2.comments["acme/a#3"].append({"id": 13, "body": "and still", "user": {"login": "dev3", "type": "User"}})
+    g2.lists["/repos/acme/a/issues"][0].update(comments=5, updated_at="2026-12-14T09:30:00Z")
+    k_b = k_at(t0 + 3000)
+    k_c = k_at(t0 + plans.ESC_COOLDOWN_S + 1)
+    t("cooldown: a steady run of comments moves the key an hour after the last move, never later",
+      (k_later, k_later, True), (k_a, k_b, bool(k_c) and k_c[0].endswith(".13")))
+    # Review r3, L2: an edit of its title or body is held as a comment is:
+    # whoever moves it, an outsider included, the key moves once an hour.
+    t1 = t0 + plans.ESC_COOLDOWN_S + 1
     g2.lists["/repos/acme/a/issues"] = [{"number": 3, "title": "needs b", "body": "the API changed", "comments": 0}]
-    t("loop: ...and so does an edit of its body", True,
-      [i["key"] for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token) if i["kind"] == "escalation"]
-      not in (k_before, k_human, k_soon, k_later))
+    k_e1 = k_at(t1 + 60)
+    g2.lists["/repos/acme/a/issues"][0]["body"] = "the API changed again"
+    k_e2 = k_at(t1 + 300)
+    g2.lists["/repos/acme/a/issues"][0]["title"] = "needs b, now"
+    k_e3 = k_at(t1 + 1200)
+    k_e4 = k_at(t1 + plans.ESC_COOLDOWN_S + 1)
+    t("cooldown: edits within the hour of the last move leave the key (no wake per edit)", (k_c, k_c, k_c),
+      (k_e1, k_e2, k_e3))
+    t("loop: ...past ESC_COOLDOWN_S an edit moves it, to what it says now", (True, True),
+      (k_e4[0] not in (k_before + k_human + k_soon + k_later + k_c), k_e4[0].endswith(".0")))
+    # Review r3, L5: a since in the future (a hand edit, the clock stepped
+    # back) holds the key an hour at most, never until the clock catches up.
+    cache_ = plans._esc_cache(STORE)
+    cache_["acme/a#3"] = dict(cache_["acme/a#3"], key="feedfacecafe.1", since=9e18)
+    plans._esc_cache_write(STORE, cache_)
+    k_f1 = k_at(time.time())
+    k_f2 = k_at(time.time() + plans.ESC_COOLDOWN_S + 1)
+    t("cache: a since in the future is taken as now: held that hour, then it moves",
+      (["esc:acme/a#3 feedfacecafe.1"], True), (k_f1, k_f2 == k_e4))
+    t("cache: ...written whole by a rename of a file of its own (no fixed .tmp, none left)", [],
+      [f_ for f_ in os.listdir(os.path.dirname(STORE)) if f_.endswith(".tmp")])
+    ent3 = plans._esc_cache(STORE).get("acme/a#3")
+    k_u = keys(plans.items(STORE, REPOS, hour=25, gh=g2, token_of=lambda r: None if r == "acme/a" else token(r)))
+    t("cache: a repository unread this pass (no token) keeps its escalations' stamps", (False, ent3),
+      (any(k_.startswith("esc:acme/a#") for k_ in k_u), plans._esc_cache(STORE).get("acme/a#3")))
     g2.fail = {("GET", "/repos/acme/a/issues/3/comments"): 502}
     g2.lists["/repos/acme/a/issues"][0]["comments"] = 1
+    ent3 = plans._esc_cache(STORE).get("acme/a#3")
     t("loop: an escalation whose comments are unread is left out this pass", [],
       [i for i in plans.items(STORE, REPOS, hour=25, gh=g2, token_of=token) if i["kind"] == "escalation"])
+    t("cache: ...and keeps its stamps (its cool-down not reset)", (True, ent3), (bool(ent3), plans._esc_cache(STORE).get("acme/a#3")))
     g2.fail = {}
     # A decision naming a staged escalation answers it ("left as is").
     marked.clear()
@@ -660,6 +705,58 @@ try:
     r = run2("planner-decision", dict(leave, escalation="acme/a#8"))
     t("loop: a decision naming no staged escalation is refused", ("refused", True),
       (r["outcome"], "escalation" in r["reason"]))
+
+    # Review r3, M2: a follow-up the planner re-routes while the first route's
+    # card still waits is never lost when that card is then dismissed.
+    def stage_esc(wake, key):
+        with open(os.path.join(SD, "staged.d", wake + ".json"), "w") as f:
+            json.dump(dict(STAGING2, wake=wake, items=[{"key": key, "kind": "escalation", "ref": "acme/b#13"}]), f)
+    W44, W45 = "20261214T092000Z-44", "20261214T093000Z-45"
+    stage_esc(W44, "esc:acme/b#13 K1")
+    stage_esc(W45, "esc:acme/b#13 K2")
+
+    def runw(wake, m):
+        return plans.handle(KEY, "planner-route", mid(), dict(m, wake=wake), repos=REPOS, gh=g2, token_of=token, mark=mark,
+                            prefix="priority:")
+    route13 = dict(escalation="acme/b#13", owner="acme/a", summary="a owns it", why="the endpoint is a's")
+    marked.clear()
+    f1 = runw(W44, route13)
+    f2 = runw(W45, dict(route13, summary="a, urgently", why="b refused it: chase a's lead"))
+    t("followup: a re-route on a newer key while the first route's card waits is that card, its why the newest",
+      ("proposed", "duplicate", f1["proposal"], [("a, urgently", "b refused it: chase a's lead")]),
+      (f1["outcome"], f2["outcome"], f2.get("proposal"), q("SELECT summary, why FROM proposals WHERE id=?", int(f1["proposal"][2:]))))
+    t("followup: ...its key handed (no wake per tick while the card waits), one card",
+      ([("planner", "esc:acme/b#13 K1"), ("planner", "esc:acme/b#13 K2")], 1),
+      (marked, len([c_ for c_ in plans.needs_items(STORE) if c_["class"] == "escalation" and "acme/b#13" in c_["detail"]])))
+    unmarked = []
+
+    def unmark(role, keys_):
+        unmarked.append((role, keys_))
+        return True
+    st_f = plans.dismiss(f1["proposal"], "dan", "not a", unmark=unmark)
+    t("followup: ...dismissing that card un-hands the follow-up's key: the escalation is staged again",
+      (200, [("planner", ["esc:acme/b#13 K2"])], True),
+      (st_f[0], unmarked, "put before the planner again" in st_f[1].get("message", "")))
+    f3 = runw(W45, dict(route13, summary="a, urgently", why="b refused it"))
+    t("followup: ...the planner routing it again is a card of its own", ("proposed", True),
+      (f3["outcome"], any(c_["ref"] == f3.get("proposal") for c_ in plans.needs_items(STORE))))
+    st_f = plans.dismiss(f3["proposal"], "dan", "still not", unmark=unmark)
+    f4 = runw(W45, route13)
+    t("followup: ...dismissed with no follow-up since: nothing un-handed, and the same route on that key is a duplicate"
+      " (the operator's no)", (200, 1, "duplicate", f3["proposal"], True),
+      (st_f[0], len(unmarked), f4["outcome"], f4.get("proposal"), "no stands" in f4["reason"]))
+    # services.unmark_handed: the ledger's `handed` loses those keys only, written whole.
+    CD = os.path.join(TMP, "cd")
+    os.makedirs(os.path.join(CD, "service"))
+    with open(os.path.join(CD, "service", "handed"), "w") as f:
+        f.write("request:1\nesc:acme/b#13 K2\nplan:2026-12-14\n")
+    ok_u = services.unmark_handed("planner", ["esc:acme/b#13 K2", "esc:acme/b#13 K9"], config_dir=CD)
+    with open(os.path.join(CD, "service", "handed")) as f:
+        t("followup: unmark_handed takes those keys out of the ledger, the rest kept", (True, "request:1\nplan:2026-12-14\n"),
+          (ok_u, f.read()))
+    t("followup: ...a key not on record, or no ledger, is fine; a role that keeps none is refused", (True, False),
+      (services.unmark_handed("planner", ["x"], config_dir=os.path.join(TMP, "nocd")),
+       services.unmark_handed("nobody", ["x"], config_dir=CD)))
 
     # M2: the same change while one is approved, applied or failed is a duplicate.
     plans.set_autonomy("comment", "direct", "dan")
@@ -716,13 +813,37 @@ try:
     r = run2("planner-act", prio9, gh=g2)
     t("undone: ...moved back by hand, it is proposed again, a card", ("proposed", True, True),
       (r["outcome"], "no longer holds" in r["reason"], any(c["ref"] == r.get("proposal") for c in plans.needs_items(STORE))))
-    plans.dismiss(r["proposal"], "dan", "p2 is right")
+    p_no = r["proposal"]
+    plans.dismiss(p_no, "dan", "p2 is right")
     plans.set_autonomy("priority", "direct", "dan")
     n_w = len(g2.writes())
+    # Review r3, L1: the operator's dismissal is a standing no while the issue has not changed since.
+    g2.issues["acme/a#9"]["updated_at"] = store.now_iso(time.time() - 60)
     r = run2("planner-act", prio9, gh=g2)
-    t("undone: ...under direct too it is a card, never applied over the operator", ("proposed", 0),
+    t("undone: ...dismissed, the same again while its issue has not changed is a duplicate: their no stands",
+      ("duplicate", p_no, True, 0), (r["outcome"], r.get("proposal"), "no stands" in r["reason"], len(g2.writes()) - n_w))
+    g2.issues["acme/a#9"]["updated_at"] = store.now_iso(time.time() + 5)
+    r = run2("planner-act", prio9, gh=g2)
+    t("undone: ...its issue changed since, under direct too it is a card, never applied over the operator", ("proposed", 0),
       (r["outcome"], len(g2.writes()) - n_w))
-    plans.dismiss(r["proposal"], "dan", "still p2")
+    p_no = r["proposal"]
+    plans.dismiss(p_no, "dan", "still p2")
+    # ...past DUP_APPLIED_S, applied and dismissed long ago: never applied over the revert, the no still stands.
+    c = store.connect(STORE)
+    c.execute("UPDATE proposals SET acted_at=? WHERE change_json=? AND state IN ('applied','dismissed')",
+              (store.now_iso(time.time() - 8 * 86400), json.dumps(prio9["change"], sort_keys=True)))
+    c.close()
+    g2.issues["acme/a#9"]["updated_at"] = store.now_iso(time.time() - 9 * 86400)
+    r = run2("planner-act", prio9, gh=g2)
+    t("undone: ...8 days on, its issue unchanged: under direct still a duplicate of the no, nothing applied",
+      ("duplicate", p_no, 0, ["priority:p2"]),
+      (r["outcome"], r.get("proposal"), len(g2.writes()) - n_w, [x["name"] for x in g2.issues["acme/a#9"]["labels"]]))
+    g2.issues["acme/a#9"]["updated_at"] = store.now_iso(time.time() + 5)
+    r = run2("planner-act", prio9, gh=g2)
+    t("undone: ...8 days on, its issue changed: a card (the revert is the operator's), never applied directly",
+      ("proposed", 0, True), (r["outcome"], len(g2.writes()) - n_w, "no longer holds" in r["reason"]))
+    plans.dismiss(r["proposal"], "dan", "p2, still")
+    g2.issues["acme/a#9"]["updated_at"] = store.now_iso(time.time() - 60)
     plans.set_autonomy("priority", "propose", "dan")
     g2.fail = {("GET", "/repos/acme/a/issues/9"): 502}
     t("undone: ...its issue unread, a duplicate (never a card per wake)", "duplicate",
@@ -850,6 +971,59 @@ try:
     st9, js9 = plans.approve("P-1", "dan", path=S3, gh=g8, token_of=token, repos=REPOS, prefix="priority:")
     t("lockfail: approve answers it failed, no traceback, nothing posted", (400, True, 0),
       (st9, "apply lock cannot be opened" in js9.get("error", ""), len(g8.writes())))
+
+    # Review r3, L4: Needs you tells a running apply without taking the lock
+    # (a poll never makes an approve or a reject refuse), and shows no stuck
+    # card to a user who cannot open the lock (it could not act on it).
+    c = store.connect(S3)
+    c.execute("UPDATE proposals SET state='approved', acted_at=? WHERE id=1", (store.now_iso(time.time() - plans.STUCK_S - 1),))
+    c.close()
+    t("lockfail: a stuck row where the apply lock cannot be opened is no card here", [],
+      [x["ref"] for x in plans.needs_items(S3)])
+    c = store.connect(S3)
+    c.execute("UPDATE proposals SET state='failed' WHERE id=1")
+    c.close()
+    t("lockfail: ...a failed one still is (approve retries, a failed apply said)", ["P-1"], [x["ref"] for x in plans.needs_items(S3)])
+    S4 = os.path.join(TMP, "l4", "fleet.sqlite")
+    os.makedirs(os.path.dirname(S4))
+    store.init(S4)
+    plans.set_autonomy("comment", "propose", "dan", path=S4)
+    r_s4 = plans.handle(KEY, "planner-act", mid(), dict(msg("planner-act", **dict(com8, change={"issue": "acme/a#10", "body": "y"})),
+                                                         wake=WAKE2), path=S4, repos=REPOS, gh=GH(), token_of=token, mark=mark)
+    c = store.connect(S4)
+    c.execute("UPDATE proposals SET state='approved', acted_at=?", (store.now_iso(time.time() - plans.STUCK_S - 1),))
+    c.close()
+    real_hold = plans._hold
+    plans._hold = lambda *a_: (_ for _ in ()).throw(AssertionError("needs_items took the apply lock"))
+    try:
+        free = [x["ref"] for x in plans.needs_items(S4)]
+        lk4 = open(os.path.join(os.path.dirname(S4), "planner-apply.lock"), "a")
+        fcntl.flock(lk4, fcntl.LOCK_EX)
+        held = [x["ref"] for x in plans.needs_items(S4)]
+        lk4.close()
+    finally:
+        plans._hold = real_hold
+    t("busy: Needs you tells a running apply without taking the lock: a stuck card when free, none while held",
+      ([r_s4["proposal"]], []), (free, held))
+    lp4 = os.path.join(os.path.dirname(S4), "planner-apply.lock")
+    os.chmod(lp4, 0)
+    try:
+        t("busy: ...a lock this user cannot open: no stuck card", ([], "this user cannot open the apply lock"),
+          ([x["ref"] for x in plans.needs_items(S4)], plans._apply_busy(S4)) if os.geteuid() else ([], "this user cannot open the apply lock"))
+    finally:
+        os.chmod(lp4, 0o644)
+
+    # Review r3: an apply that raises after its act was accepted is said, never a traceback over the outcome.
+    plans.set_autonomy("comment", "direct", "dan", path=S4)
+    real_ap = plans.apply_proposal
+    plans.apply_proposal = lambda *a_, **k_: (_ for _ in ()).throw(RuntimeError("store gone"))
+    try:
+        r_x = plans.handle(KEY, "planner-act", mid(), dict(msg("planner-act", **dict(com8, change={"issue": "acme/a#11", "body": "z"})),
+                                                            wake=WAKE2), path=S4, repos=REPOS, gh=GH(), token_of=token, mark=mark)
+    finally:
+        plans.apply_proposal = real_ap
+    t("apply: an apply that raises leaves the act accepted, its failure said", ("accepted", False, True),
+      (r_x["outcome"], r_x.get("applied"), "applying it FAILED" in r_x["reason"] and "store gone" in r_x["reason"]))
 
     # L1-L3: the App's own comment, by its login or its id; never a person's; never another store's.
     def row_(cls, change, pid=900, **kw):
@@ -1035,6 +1209,17 @@ try:
     try:
         snap_on = queue.snapshot()
         on = [i["ref"] for i in snap_on["items"] if i["source"] == "planner"]
+        # `crew queue` prints what the planner left as is, its why escaped
+        # (a row stored before the text rule refused C1 and overrides).
+        c = store.connect(STORE)
+        c.execute("INSERT INTO decisions(at, by, question, options_json, choice, why, refs_json, wake, msg_id, escalation)"
+                  " VALUES(?, 'x', 'q', '[]', 'leave', ?, '[]', 'w', 'old-row', 'acme/b#13')",
+                  (store.now_iso(), "ok \x9b2J\x9b31mcleared \u202eevil"))
+        c.close()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_q = queue.main([])
+        cli_q = buf.getvalue()
         with open(conf, "w") as f:
             f.write(conf_text.replace("PLANNER_SERVICE_BOX=hostbox\n", ""))
         off = [i["ref"] for i in queue.snapshot()["items"] if i["source"] == "planner"]
@@ -1049,6 +1234,13 @@ try:
     t("box: the switch set, Needs you lists the store's cards only", False, 12 in on)
     t("left: GET /api/queue carries what the planner left as is", True,
       any(d["escalation"] == "acme/b#12" for d in snap_on.get("planner_left_as_is") or []))
+    t("left: `crew queue` prints what the planner left as is, with its why", (0, True),
+      (rc_q, any(ln.startswith("  planner left acme/b#12 as is (D-") and ln.endswith(": it moves") for ln in cli_q.splitlines())))
+    t("left: ...its control characters and direction overrides escaped, never sent raw", (True, False),
+      ("ok \\u009b2J\\u009b31mcleared \\u202eevil" in cli_q, any(c_ in cli_q for c_ in "\x9b\u202e")))
+    t("left: ...and `crew planner` too", (True, False),
+      (any(ln.endswith("ok \\u009b2J\\u009b31mcleared \\u202eevil") for ln in plans.show(STORE)),
+       any(c_ in "".join(plans.show(STORE)) for c_ in "\x9b\u202e")))
     t("box: the switch unset, the planner box's proposal is listed by its number", True, 12 in off)
     t("box: ...approve of its number labels it approved, as before", (200, ("approve", "12", None)), (st_a, hp_calls[0]))
     t("box: ...reject of its number labels it rejected and closes it", (200, True),
@@ -1119,8 +1311,17 @@ try:
             t("page %s: qbody and qref are there (node: %s)" % (page, bool(node)), 2, len(fn))
 
     # --- the MCP server and the engine agree ------------------------------------------------
-    for s in ("fine", "two\nlines", "crew-action: x", "  CREW-ACTION : y", "<!-- crew-x -->", "a\x1bb", "x" * 301, "", "\ud800"):
+    for s in ("fine", "two\nlines", "crew-action: x", "  CREW-ACTION : y", "<!-- crew-x -->", "a\x1bb", "x" * 301, "", "\ud800",
+              "a\x9b31mRED", "safe \u202egnp.exe", "x\u2028y", "\u2066iso", "naïve é ✓"):
         t("text-rule-agrees: %r" % s[:12], plans.text_problem(s, "x", 300, True), mcp.text_problem(s, "x", 300, True))
+    # Review r3, L3: C1, the line separators and the bidi overrides are refused, as C0 is.
+    t("text: C1, line separators and direction overrides are refused; other Unicode is not",
+      [True, True, True, True, False],
+      [bool(plans.text_problem(s_, "why", 300)) for s_ in ("a\x9b31mRED", "safe \u202egnp.exe", "x\u2028y",
+                                                           "\u2066iso", "naïve é ✓")])
+    t("text: printable() escapes C0, C1 and direction overrides, on one line",
+      "ok \\u009b2J <b>x</b> \\u202eevil \\u001b[1m",
+      plans.printable("ok\n \x9b2J <b>x</b>  \u202eevil \x1b[1m"))
     for k in ("SUMMARY_MAX", "WHY_MAX", "PLAN_BODY_MAX", "COMMENT_MAX", "ANSWER_MAX", "TITLE_MAX", "READ_MAX",
               "PLAN_ITEMS_MAX", "ITEM_REFS_MAX", "OPTIONS_MIN", "OPTIONS_MAX", "PRIORITIES", "STATUSES"):
         t("bound-agrees: %s" % k, getattr(plans, k), getattr(mcp, k))

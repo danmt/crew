@@ -258,6 +258,44 @@ def mark_handed(role, key, config_dir=None):
         return False
 
 
+def unmark_handed(role, keys, config_dir=None):
+    """KEYS taken out of `handed` (mark_handed's other half), under the same
+    lock and written whole the same way: the host stages them again (an
+    answer twice, never none). For a planner card dismissed after it took a
+    person's follow-up (floor/plans.py dismiss). True when none of KEYS is
+    on record now; False when the ledger could not be written."""
+    import fcntl
+    import tempfile
+    if role not in ROLES or not all(isinstance(k, str) and KEY_LINE_RE.match(k) for k in keys):
+        return False
+    sd = os.path.dirname(staged_path(role, config_dir))
+    if not os.path.exists(os.path.join(sd, "handed")):
+        return True                                         # no ledger: nothing on record
+    try:
+        with open(os.path.join(sd, ".failures.lock"), "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            path = os.path.join(sd, "handed")
+            try:
+                with open(path, encoding="utf-8") as f:
+                    have = [ln.rstrip("\n") for ln in f if ln.strip()]
+            except FileNotFoundError:
+                return True
+            keep = [k for k in have if k not in keys]
+            if keep == have:
+                return True
+            fd, tmp = tempfile.mkstemp(prefix="handed.", dir=sd)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write("".join(k + "\n" for k in keep))
+                os.replace(tmp, path)
+            except BaseException:
+                os.unlink(tmp)
+                raise
+            return True
+    except OSError:
+        return False
+
+
 def bus(on_accept, path=None, config_dir=None):
     """The floor's service collector: a bus.Bus over the configured service
     streams. Started only when a service is configured."""

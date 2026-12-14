@@ -666,7 +666,8 @@ def main(argv):
         actor = os.environ.get("CREW_ACTOR") or os.environ.get("SUDO_USER") or os.environ.get("USER") or "cli"
         status, body = reject(args[0], args[1], actor, reason)
         if status == 200:
-            print("rejected: %s %s%s" % (args[0], args[1], (" — " + body["url"]) if body.get("url") else ""))
+            said = body.get("url") or body.get("message")
+            print("rejected: %s %s%s" % (args[0], args[1], (" — " + said) if said else ""))
             return 0
         sys.stderr.write("crew queue reject: %s\n" % body.get("error", "refused"))
         return 2 if status == 400 and "is " in body.get("error", "") and "source" in body.get("error", "") else 1
@@ -684,7 +685,9 @@ def main(argv):
     else:
         print("Needs you: %d" % len(snap["items"]))
         for it in snap["items"]:
-            print("  %-9s %-10s %-24s %s" % (it["source"], it.get("kind", ""), it.get("ref", ""), it.get("title", "")[:100]))
+            # A title may be the planner's words: printed escaped (plans.printable).
+            print("  %-9s %-10s %-24s %s" % (it["source"], it.get("kind", ""), it.get("ref", ""),
+                                             plans.printable(it.get("title", ""), 100)))
             if it.get("source") == "ask":
                 q = it.get("ask") or {}
                 ids = [o.get("id") for o in q.get("options") or [] if isinstance(o, dict)]
@@ -693,7 +696,7 @@ def main(argv):
             if it.get("url"):
                 print("            %s" % it["url"])
     for d in snap.get("planner_left_as_is") or []:
-        print("  planner left %s as is (%s, %s): %s" % (d["escalation"], d["ref"], d["at"], " ".join(d["why"].split())))
+        print("  planner left %s as is (%s, %s): %s" % (d["escalation"], d["ref"], d["at"], plans.printable(d["why"])))
     for e in snap["errors"]:
         print("  (unreadable) %s" % e)
     return 0

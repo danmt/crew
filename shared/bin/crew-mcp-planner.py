@@ -172,6 +172,11 @@ def _has_surrogate(v):
     return False
 
 
+# The line separators and the bidi embeddings, overrides and isolates:
+# refused with C1, as floor/plans.py refuses them.
+UNSHOWN = "\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+
+
 def text_problem(s, what, limit, one_line=False):
     """floor/plans.py's rule (a test holds them in agreement)."""
     if not isinstance(s, str) or not s.strip():
@@ -186,6 +191,8 @@ def text_problem(s, what, limit, one_line=False):
         return "%s may not carry a `<!-- crew-` marker: those are the engine's" % what
     if any(ord(c) < 32 and c not in "\n\t" for c in s) or "\x7f" in s:
         return "%s may not carry control characters" % what
+    if any(0x80 <= ord(c) <= 0x9F or c in UNSHOWN for c in s):
+        return "%s may not carry control characters or direction overrides" % what
     if any(0xD800 <= ord(c) <= 0xDFFF for c in s):
         return "%s may not carry a lone surrogate" % what
     return None
