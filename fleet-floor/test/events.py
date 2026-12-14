@@ -111,6 +111,25 @@ try:
     t("retention: so a resume from inside them is a reset", True, "no longer kept" in small.since(got[-2]["id"])[1])
     t("retention: a resume from the last one pruned misses nothing, so replays", ([later[0]["id"]], ""),
       ([e["id"] for e in small.since(got[-1]["id"])[0]], small.since(got[-1]["id"])[1]))
+    # A resume reads its bounds and its rows in one snapshot (review round 4,
+    # L-4): an append that prunes between the two never hands it rows past a
+    # gap with no reset.
+    snap_log = feed.Log(os.path.join(TMP, "snap.sqlite"), retain_s=3600, retain_max=4, clock=clk)
+    first4 = snap_log.append([ev() for _ in range(4)])
+    real_bounds, raced = snap_log._bounds, []
+
+    def bounds_racing(conn=None):
+        got_ = real_bounds(conn)
+        if not raced:
+            raced.extend(snap_log.append([ev() for _ in range(4)]))    # prunes all of first4
+        return got_
+    snap_log._bounds = bounds_racing
+    sr_ = snap_log.since(first4[0]["id"])
+    snap_log._bounds = real_bounds
+    t("retention: a prune between a resume's bounds and its rows: the rows its bounds saw, or a reset; "
+      "never a gap", ([e["id"] for e in first4[1:]], ""), ([e["id"] for e in sr_[0]], sr_[1]) if not sr_[1] else 0)
+    t("retention: (the race did prune them)", True, "no longer kept" in snap_log.since(first4[0]["id"])[1])
+    snap_log.close()
 
     unwritable = os.path.join(TMP, "ro")
     os.makedirs(unwritable)
@@ -541,6 +560,68 @@ try:
     t("activity: a journal cut by the 64 KiB tail is a reset, naming it", ("reset", True),
       (lambda x: (x["kind"], "the host's jobs journal" in x["payload"]["reason"]))(
           feed.diff_activity(scur, [], limit=5, cut=["the host's jobs journal"])[0][0]))
+    # The count a capped answer keeps (review round 4, L-4): a first sight
+    # keeps the sources' count of its second, not the lines it holds; a
+    # cursor that moved keeps the new second's.
+    counts = {"2026-12-14T10:02:00Z": 7, "2026-12-14T10:02:01Z": 1}
+    _e, fcur = feed.diff_activity(None, storm, limit=5, count_at=counts.get)
+    t("activity: a capped first sight keeps the sources' count of its second (7), not its lines (5), so "
+      "the next pass holding only those is no reset", (7, []),
+      (fcur["n"], feed.diff_activity(fcur, storm, limit=5, count_at=counts.get)[0]))
+    moved_ = storm[1:] + [dict(storm[0], at="2026-12-14T10:02:01Z", text="next")]
+    mev, mcur = feed.diff_activity(fcur, moved_, limit=5, count_at=counts.get)
+    t("activity: a capped answer whose cursor moved keeps the new second's count, not the old one's",
+      (["activity"], "2026-12-14T10:02:01Z", 1), ([e["kind"] for e in mev], mcur["cursor"], mcur["n"]))
+
+    # The cut rules on journals of their own (review round 4, L-3 and L-4).
+    cdir = os.path.join(TMP, "cut4")
+    os.makedirs(cdir)
+    CA, CS = os.path.join(cdir, "a.log"), os.path.join(cdir, "log.jsonl")
+    real_sources = feed._activity_sources
+    feed._activity_sources = lambda: [("A", CA, False), ("S", CS, True)]
+
+    def wl(path, sec, n, mode="a", size=600):
+        with open(path, mode) as fh:
+            for i in range(n):
+                s_ = "2026-12-14T10:00:%02dZ box=x line %d " % (sec, i)
+                fh.write(s_ + "x" * (size - len(s_)) + "\n")
+    cur4 = "2026-12-14T10:00:01Z"
+    try:
+        wl(CA, 1, 170, "w")
+        sz4 = feed.activity_sizes()
+        ino4 = os.stat(CA).st_ino
+        with open(CA, "r+") as fh:
+            fh.truncate(0)
+        wl(CA, 2, 220)
+        t("cut: a journal truncated in place and regrown past its old size (copytruncate) is a cut",
+          (True, True, ["A"]), (os.stat(CA).st_ino == ino4, os.stat(CA).st_size > sz4[CA][1],
+                                feed.activity_cut(cur4, sz4)))
+        wl(CA, 1, 170, "w")
+        sz4 = feed.activity_sizes()
+        wl(CA, 1, 60)
+        t("cut: one grown under 64 KiB whose window starts in the cursor's second is not", [],
+          feed.activity_cut(cur4, sz4))
+        wl(CA, 0, 170, "w")
+        sz4 = feed.activity_sizes()
+        os.rename(CA, CA + ".1")
+        wl(CA, 1, 170, "w")
+        t("cut: one replaced by another file of the same size whose window starts in the cursor's second is a "
+          "cut (another inode is not growth)", (True, ["A"]),
+          (os.stat(CA).st_size == sz4[CA][1], feed.activity_cut(cur4, sz4)))
+        wl(CA, 1, 170, "w")
+        sz4 = feed.activity_sizes()
+        with open(CA, "a") as fh:
+            fh.write("y" * (feed.TAIL_BYTES + 100))
+        t("cut: 64 KiB or more of one line written (no line starts in the window) is a cut", ["A"],
+          feed.activity_cut(cur4, sz4))
+        wl(CA, 5, 2, "w")
+        with open(CS, "w") as fh:
+            for i in range(3):
+                fh.write(json.dumps({"at": "2026-12-14T10:00:05Z", "event": "opened", "id": "c:%d" % i}) + "\n")
+        t("count: the sentinel log's lines (JSON) are counted beside the journals'", 5,
+          feed.activity_count("2026-12-14T10:00:05Z"))
+    finally:
+        feed._activity_sources = real_sources
 
     from floor import store as fleet_store
     sp = os.path.join(TMP, "fleets", "alpha", "store", "fleet.sqlite")
@@ -596,9 +677,19 @@ try:
         # through. Skipped (an outsider's comment), cancelled, neutral,
         # action_required or not finished, it is untrusted; every fork's case too.
         ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "issue_comment", "repository": R,
-          "head_repository": R, "head_branch": "main", "status": "completed", "conclusion": "success"}, "deploy"),
+          "head_repository": R, "head_branch": "main", "status": "completed", "conclusion": "success",
+          "triggering_actor": {"login": "maint"}}, "deploy"),
         ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "issue_comment", "repository": R,
-          "head_repository": R, "head_branch": "main", "status": "completed", "conclusion": "failure"}, "deploy"),
+          "head_repository": R, "head_branch": "main", "status": "completed", "conclusion": "failure",
+          "triggering_actor": {"login": "maint"}}, "deploy"),
+        ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "issue_comment", "repository": R,
+          "head_repository": R, "head_branch": "main", "status": "completed", "conclusion": "success"}, "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "issues", "repository": R,
+          "head_repository": R, "head_branch": "main", "status": "completed", "conclusion": "success",
+          "triggering_actor": {"login": "outsider"}}, "untrusted"),
+        ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "issue_comment", "repository": R,
+          "head_repository": R, "head_branch": "main", "status": "completed", "conclusion": "startup_failure",
+          "triggering_actor": {"login": "maint"}}, "untrusted"),
         ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "issue_comment", "repository": R,
           "head_repository": R, "head_branch": "main", "status": "completed", "conclusion": "skipped"}, "untrusted"),
         ({"path": ".github/workflows/deploy.yml", "name": "Deploy", "event": "issue_comment", "repository": R,
@@ -637,16 +728,26 @@ try:
         ({"path": ".github/workflows/release.yml", "event": "pull_request", "repository": R,
           "head_repository": R}, "untrusted"),
     ]
-    t("lanes: each run's lane from its own facts", [w for _r, w in lanes], [traffic.lane(r)[0] for r, _w in lanes])
-    t("lanes: a deployment's run is a deploy workflow's whatever its name; a ci run is not", (True, True, False),
+    maint = (lambda login: login == "maint")
+    t("lanes: each run's lane from its own facts", [w for _r, w in lanes],
+      [traffic.lane(r, maint, {})[0] for r, _w in lanes])
+    t("lanes: a deployment's run is a deploy workflow's whatever its name; a deployment_status run (it watches "
+      "a deploy) and a ci run are not", (True, False, False, False),
       (traffic.is_deploy({"event": "deployment", "path": ".github/workflows/x.yml", "name": "x"}),
        traffic.is_deploy({"event": "deployment_status", "path": ".github/workflows/x.yml"}),
+       traffic.is_deploy({"event": "deployment_status", "path": ".github/workflows/deploy-e2e.yml"}),
        traffic.is_deploy({"event": "push", "path": ".github/workflows/ci.yml", "name": "ci"})))
+    t("lanes: a deploy workflow's pull_request run that ran is untrusted while the open pull requests are not read",
+      ("untrusted", "deploy"),
+      tuple(traffic.lane({"path": ".github/workflows/deploy.yml", "event": "pull_request", "repository": R,
+                          "head_repository": R, "status": "completed", "conclusion": "success"}, None, oh)[0]
+            for oh in (None, {})))
     t("lanes: a deploy workflow's comment run the gate skipped says why it is untrusted",
       "a deploy workflow started by issue_comment that has not run (skipped)",
       traffic.lane({"path": ".github/workflows/deploy.yml", "event": "issue_comment", "repository": R,
                     "head_repository": R, "status": "completed", "conclusion": "skipped"})[1])
-    t("lanes: every lane is one the contract names", True, all(traffic.lane(r)[0] in traffic.LANES for r, _w in lanes))
+    t("lanes: every lane is one the contract names", True,
+      all(traffic.lane(r, maint, {})[0] in traffic.LANES for r, _w in lanes))
 
     pulls = [{"number": 7, "head": {"sha": "abc", "ref": "feat"}, "base": {"ref": "main"}, "draft": False,
               "labels": [{"name": "release"}], "created_at": "c", "updated_at": "u", "html_url": "h"},
@@ -686,8 +787,8 @@ try:
     t("traffic: a running run has no end and no verdict", ("running", None, None), (r102["state"], r102["ok"], r102["ended"]))
     t("traffic: pull requests in flight, a draft as such", [(7, "abc", "open", True), (8, "def", "draft", False)],
       [(p["number"], p["head"], p["state"], p["release"]) for p in snap["prs"]])
-    t("traffic: deploys are the deploy workflows' runs that are trusted and ran, a ChatOps deploy's too", [102, 103],
-      [r["id"] for r in snap["deploys"]])
+    t("traffic: deploys are the deploy workflows' runs that are trusted and ran; a comment's whose actor "
+      "is not named is not", [102], [r["id"] for r in snap["deploys"]])
     t("traffic: every run says whether it is a deploy workflow's, beside its lane",
       [(101, False), (102, True), (103, True)], [(r["id"], r["deploy"]) for r in snap["runs"]])
 
@@ -695,6 +796,7 @@ try:
     # run is there only if it is not untrusted and it ran (or is running on
     # trusted ground); its lane is its trust, its `deploy` key its workflow.
     FORK = {"full_name": "fork/site"}
+    OUT, MAINT = {"login": "outsider"}, {"login": "maint"}
 
     def dr(i, event, conclusion, head=R, status="completed", path=".github/workflows/deploy.yml", **kw):
         return dict({"id": i, "name": "Deploy", "path": path, "event": event, "status": status,
@@ -720,19 +822,100 @@ try:
         dr(216, "pull_request", "cancelled"),
         dr(217, "workflow_dispatch", None, status="queued"),
         dr(218, "push", "success", path=".github/workflows/ci.yml", name="ci"),
+        # Review round 4: who commented (M-1), an open pull request's head
+        # (L-1), deployment_status and startup_failure (L-2).
+        dr(219, "issue_comment", "failure", triggering_actor=OUT),   # an outsider's /deploy a step-level check failed
+        dr(220, "issue_comment", "success", triggering_actor=OUT),   # the same check let it through (exit 0)
+        dr(221, "issue_comment", "success", triggering_actor=OUT,    # an outsider's /deploy-preview on a fork's PR
+           path=".github/workflows/deploy-preview.yml"),
+        dr(222, "issue_comment", "success", triggering_actor={"login": "ghost"}),  # its permission read: 404
+        dr(223, "issue_comment", "success", triggering_actor={"login": "boom"}),   # its permission read: unreachable
+        dr(224, "pull_request", "success", path=".github/workflows/deploy-preview.yml"),  # a same-repo PR's preview
+        dr(225, "pull_request", "success", path=".github/workflows/lint.yml", name="Validate deploy config"),
+        dr(226, "deployment_status", "success", path=".github/workflows/e2e.yml", name="E2E"),  # e2e after a deploy
+        dr(227, "deployment_status", "success", path=".github/workflows/e2e.yml", name="E2E"),  # ... of a PR's preview
+        dr(228, "push", "startup_failure"),                          # an invalid workflow that never ran
+        dr(229, "push", "stale"),
+        dr(230, "push", "success", path=".github/workflows/undeployed-report.yml", name="Undeployed sites report"),
+        dr(231, "issue_comment", "success", triggering_actor=MAINT,  # a maintainer's /deploy-preview on a fork's PR
+           path=".github/workflows/deploy-preview.yml"),
+        dr(233, "issue_comment", "success", actor=OUT, triggering_actor=MAINT),  # a maintainer re-ran an outsider's
+        dr(234, "pull_request", "success"),                          # a merged PR's deploy: its head is no open PR's
     ]
-    mt = traffic.Traffic("alpha", repos=lambda: ["acme/site"], token=lambda repo: "tok",
-                         get=lambda path, tok, etag, timeout: ((200, {"workflow_runs": m_runs}, "e")
-                                                              if "/actions/runs" in path else (200, [], "e")),
-                         clock=Clock(), per_hour=50)
+    m_runs[8]["triggering_actor"] = MAINT                            # 209: a maintainer's /deploy
+    # Named, but never read: a comment the gate skipped, a push, a dispatch.
+    for i_, who in ((0, "skipper"), (9, "pusher"), (16, "dispatcher")):
+        m_runs[i_]["triggering_actor"] = {"login": who}
+    m_pulls = [{"number": 50 + i, "head": {"sha": "s%d" % i, "ref": "b%d" % i}, "base": {"ref": "main"}}
+               for i in (224, 225, 227)]
+    m_perms = {"maint": (200, {"permission": "write", "role_name": "maintain"}, None),
+               "outsider": (200, {"permission": "read", "role_name": "read"}, None)}
+    m_calls = []
+
+    def m_get(path, tok, etag, timeout):
+        m_calls.append(path)
+        if "/actions/runs" in path:
+            return 200, {"workflow_runs": m_runs}, "e"
+        if "/pulls" in path:
+            return 200, m_pulls, "e"
+        if "/permission" in path:
+            login = path.split("/collaborators/", 1)[1].split("/", 1)[0]
+            if login == "boom":
+                raise engine.EngineError("GitHub could not be reached (boom)")
+            return m_perms.get(login, (404, {"message": "Not Found"}, None))
+        return 200, [], "e"
+    mclk = Clock()
+    mt = traffic.Traffic("alpha", repos=lambda: ["acme/site"], token=lambda repo: "tok", get=m_get,
+                         clock=mclk, per_hour=50)
     mt.round()
     msnap = mt.snapshot()
     t("deploys: only a trusted deploy workflow's run that ran or is on its way; never skipped, cancelled, "
-      "neutral, action_required, nor a fork's, a comment's or a pull request's that did not run",
-      [209, 210, 215, 217], [r["id"] for r in msnap["deploys"]])
+      "neutral, action_required, stale, startup_failure, nor a fork's, a pull request's, nor a comment's "
+      "but a writer's", [209, 210, 215, 217, 231, 233, 234], [r["id"] for r in msnap["deploys"]])
     t("deploys: each lane is the run's trust, apart from its deploy key",
-      [("untrusted", True)] * 8 + [("deploy", True)] * 7 + [("untrusted", True), ("deploy", True), ("trusted", False)],
+      [("untrusted", True)] * 8 + [("deploy", True)] * 7 + [("untrusted", True), ("deploy", True), ("trusted", False)]
+      + [("untrusted", True)] * 7 + [("trusted", False), ("untrusted", False)]
+      + [("deploy", True)] * 2 + [("trusted", False)] + [("deploy", True)] * 3,
       [(r["lane"], r["deploy"]) for r in msnap["runs"]])
+    mrun = {r["id"]: r for r in msnap["runs"]}
+    t("deploys: an outsider's comment run says who and why; a failed read is not known",
+      ("outsider", "a deploy workflow started by issue_comment by outsider, who cannot write to the repository",
+       "whose access is not known", "whose access is not known"),
+      (mrun[220]["actor"], mrun[220]["lane_why"], mrun[222]["lane_why"][-25:], mrun[223]["lane_why"][-25:]))
+    t("deploys: a run at an open pull request's head names it", "started by pull_request at open pull request #275's head"
+      ": code that has not landed", mrun[225]["lane_why"])
+    t("deploys: a re-run's actor is who re-ran it", "maint", mrun[233]["actor"])
+    perm_reads = sorted(p_.split("/collaborators/")[1] for p_ in m_calls if "/permission" in p_)
+    t("writers: one permission read per login a ChatOps deploy's run that ran names; none for a skipped "
+      "comment's, a push's or a dispatch's",
+      ["boom/permission", "ghost/permission", "maint/permission", "outsider/permission"], perm_reads)
+    t("writers: each counted against the budget (runs, pulls, releases, three answered reads)", 6,
+      mt.snapshot()["budget"]["used"])
+    m_calls.clear()
+    mt.round()
+    t("writers: cached: the next round reads no permission, a failed one neither, yet", [],
+      [p_ for p_ in m_calls if "/permission" in p_])
+    t("writers: and the cache still decides the lanes", [209, 210, 215, 217, 231, 233, 234],
+      [r["id"] for r in mt.snapshot()["deploys"]])
+    mclk.t += traffic.WRITER_RETRY_S + 1
+    m_calls.clear()
+    mt.round()
+    t("writers: a failed read is tried again after WRITER_RETRY_S, an answered one not",
+      ["boom", "ghost"], sorted(p_.split("/collaborators/")[1].split("/")[0] for p_ in m_calls if "/permission" in p_))
+    m_perms["maint"] = (200, {"permission": "read", "role_name": "triage"}, None)
+    mclk.t += traffic.WRITER_TTL_S
+    m_calls.clear()
+    mt.round()
+    t("writers: an hour on, each login is read again; one no longer a writer deploys no more",
+      (4, [210, 215, 217, 234]), (len([p_ for p_ in m_calls if "/permission" in p_]),
+                                  [r["id"] for r in mt.snapshot()["deploys"]]))
+    held_t = traffic.Traffic("alpha", repos=lambda: ["acme/site"], token=lambda repo: "tok", get=m_get,
+                             clock=Clock(), per_hour=3)
+    held_t.round()
+    hs_ = held_t.snapshot()
+    t("writers: a permission read the budget holds is not known: untrusted, and held is said",
+      (True, [210, 215, 217, 234]), (hs_["budget"]["held"] > 0, [r["id"] for r in hs_["deploys"]]))
+    m_perms["maint"] = (200, {"permission": "write", "role_name": "maintain"}, None)
     t("deploys: an untrusted deploy workflow's run is never there", [],
       [r["id"] for r in msnap["deploys"] if r["lane"] == "untrusted"])
     t("traffic: releases with their times", [("v1.0.0", "c", "p")], [(r["tag"], r["created"], r["published"]) for r in snap["releases"]])
@@ -1099,6 +1282,12 @@ try:
       (status("/api/v1/events", {"Accept": "*/*"}), status("/api/v1/events", {"Accept": "image/avif,image/*,*/*"}),
        status("/api/v1/events", {"Accept": ""}), status("/api/v1/events", {"Accept": "text/html, Text/Event-Stream;q=0.9"})))
     t("accept: the other routes do not ask for it", 200, get("/api/v1/version", {"Accept": "text/html"})[0])
+    # The streams status() opened and dropped hold their slot until the
+    # server's next write finds them gone (a heartbeat, 1 s): wait them out,
+    # bounded, so a loaded box does not answer the next one 503.
+    gone_by = time.time() + 15
+    while F.hub.count() and time.time() < gone_by:
+        time.sleep(0.05)
 
     base = F.emit([ev(), ev(kind="queue", fleet="beta")])
     s1, f1 = stream({"Last-Event-ID": str(base[0]["id"])})

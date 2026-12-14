@@ -200,7 +200,8 @@ cache (`GET /api/traffic` on that floor), never a GitHub read per request.
 ```json
 {"fleet": "site", "repo": "acme/site", "source": "app", "error": "", "at": "<iso of the newest read>",
  "runs": [{"id": 101, "fleet": "site", "repo": "acme/site", "workflow": "ci", "path": ".github/workflows/ci.yml",
-           "event": "pull_request", "lane": "untrusted", "lane_why": "started by pull_request", "deploy": false, "pr": 7,
+           "event": "pull_request", "actor": "octocat", "lane": "untrusted",
+           "lane_why": "started by pull_request at open pull request #7's head: code that has not landed", "deploy": false, "pr": 7,
            "head_sha": "…", "head_branch": "feat", "attempt": 1, "state": "done", "status": "completed",
            "conclusion": "failure", "ok": false, "queued": "<iso>", "started": "<iso>", "ended": "<iso>", "url": "…"}],
  "prs": [{"number": 7, "fleet": "site", "repo": "acme/site", "head": "<sha>", "head_ref": "feat", "base": "main",
@@ -221,35 +222,48 @@ cache (`GET /api/traffic` on that floor), never a GitHub read per request.
   other, `null` until done. `queued` is the run's creation, `started` its
   `run_started_at`, `ended` its last update once completed. `pr` is the run's
   own pull request, else the open pull request at its head, else `null`.
+  `actor` is the login that started this attempt (GitHub's
+  `triggering_actor`: a re-run's is who re-ran it, else `actor`), `""` when
+  GitHub names none.
 - A pull request in flight: an open one; `state` `open` or `draft`; `release`
   when it carries the `release` label.
 - A run's `deploy` is `true` when it is a deploy workflow's (started by
-  `deployment` / `deployment_status`, or a word of its workflow file's name or
-  its name starts with `deploy`), whatever its lane: the lane is its trust,
-  `deploy` its workflow. Always present; `false` for every other run.
+  `deployment`, or a word of its workflow file's name or its name starts with
+  `deploy`), whatever its lane: the lane is its trust, `deploy` its workflow.
+  Always present; `false` for every other run. A `deployment_status` run is
+  never a deploy, whatever its name: it watches one (e2e tests against a
+  preview, a notice), it does not make one. That is the whole rule: crew does
+  not read whether its sha is on the default branch.
 - `deploys` are the runs whose `deploy` is `true`, whose lane is not
   `untrusted`, and that are queued, running, or done having run: never one
-  that ended `skipped`, `cancelled`, `neutral`, `action_required` or `stale`.
-  So the deploy on merge (a push to the default branch) and a maintainer's
-  ChatOps `/deploy` that ran are there; an outsider's `/deploy` comment the
-  workflow skipped, a fork's run, a `pull_request_target` run and a pull
+  that ended `skipped`, `cancelled`, `neutral`, `action_required`, `stale` or
+  `startup_failure`. So the deploy on merge (a push to the default branch, or
+  a merged pull request's run) and a ChatOps `/deploy` that ran, commented by
+  someone who can write to the repository, are there; an outsider's `/deploy`
+  comment (whether the workflow skipped it, a step refused it, or a step let
+  it through), a fork's run, a `pull_request_target` run, a run at an open
+  pull request's head (a preview, "Validate deploy config") and a pull
   request's run that did not run never are. Releases are GitHub releases.
 
 ### The lane
 
-crew's classification of a run's trust, from the run's own facts, first
-match wins. `untrusted` means a fork's code or a pull request's, or a run
-nobody vouched for; a deploy workflow a comment or a pull request started on
-the repository's own head is vouched for once it ran (its own gate let it
-through).
+crew's classification of a run's trust, from the run's own facts, the open
+pull requests and, for a comment's deploy, who commented; first match wins.
+`untrusted` means a fork's code or a pull request's, or a run nobody vouched
+for. A comment's run looks the same whoever commented and on whichever pull
+request (GitHub runs it on the default branch with the default branch's
+head): only its `triggering_actor` tells a maintainer's `/deploy` from an
+outsider's, so crew asks GitHub whether that login can write.
 
 | lane | when |
 | --- | --- |
 | `untrusted` | a fork's: its head lives in a fork, or a pull request the run lists has a fork's head; or its head repository is not known and it was started by a pull request event, `issue_comment` or `workflow_run` (a deleted fork); or it was started by `pull_request_target`, `pull_request_review` or `pull_request_review_comment`, which a fork's pull request starts on the base's own head. First, so a dynamic workflow on a fork's pull request is `untrusted` too |
-| `deploy` | a deploy workflow's run (`deploy: true`) started by `pull_request` or `issue_comment` on the repository's own head that is done having run (a conclusion other than `skipped`, `cancelled`, `neutral`, `action_required`, `stale`): a maintainer's ChatOps `/deploy` (GitHub runs an `issue_comment` workflow on the default branch; who may deploy is the workflow's own gate) or a deploy on a merged pull request. The run's facts do not tell a comment on a fork's pull request from one on the repository's own, so a deploy-preview workflow a comment ran is here too once it ran; its gate decides both |
+| `untrusted` | started by `pull_request`, `workflow_run`, `deployment` or `deployment_status` at the head sha of a pull request still open (code that has not landed: a same-repo preview, a pull request's own "Validate deploy config", e2e against a fork's preview); a deploy workflow's `pull_request` run too while the open pull requests are not read |
+| `deploy` | a deploy workflow's run (`deploy: true`) that anyone can start on the base's own head (`issue_comment`, `issues`, `discussion`, `discussion_comment`, `fork`, `watch`), done having run (a conclusion other than `skipped`, `cancelled`, `neutral`, `action_required`, `stale`, `startup_failure`), whose `triggering_actor` has `admin`, `maintain` or `write` on the repository: a maintainer's ChatOps `/deploy`, or `/deploy-preview` on a fork's pull request (the maintainer vouched for it). Not a writer, not named, or not known (the read failed, was refused, or is held by the budget): `untrusted`, fail closed. A step-level permission check that fails or passes an outsider does not change that |
+| `deploy` | a deploy workflow's `pull_request` run on the repository's own head, done having run, whose head is no open pull request's: the deploy on a merged pull request |
 | `untrusted` | any other run started by `pull_request` (a pull request's code) or `issue_comment` (a comment can run a pull request's code: the ok-to-test pattern), a deploy workflow's among them until it is done having run: an outsider's `/deploy` comment the workflow skipped, a pull request closed unmerged that `if: merged` skipped, a run still queued or running |
 | `hosted` | a GitHub-run dynamic workflow: its path is `dynamic/…` (Pages, CodeQL default setup, Dependabot), not a file of the repository |
-| `deploy` | a deploy workflow's run (`deploy: true`): a push to the default branch (the deploy on merge), a dispatch, a schedule |
+| `deploy` | a deploy workflow's run (`deploy: true`): a push to the default branch (the deploy on merge), a dispatch (`workflow_dispatch` and `repository_dispatch` need write access to be started at all, so no read), a schedule, a `deployment` |
 | `release` | started by `release`, or a word of its file name or name starts with `release`, or its head branch is a version tag (`v1.2.3`, `1.2.3`) |
 | `trusted` | anything else: a push, a schedule, a dispatch, a merge group, a `workflow_run` from the repository's own head, on the repository's own refs |
 
@@ -267,6 +281,21 @@ no rate limit. Answers that are not a `304` are counted: past
 `CREW_TRAFFIC_READS_PER_HOUR` (150) in the last hour a list is not read until
 the hour frees room (`budget.held` counts the reads held back), and the cache
 is served. No App, no read: a person's login is never borrowed.
+
+**Who may deploy.** For a deploy workflow's run that anyone can start (a
+comment, see the lane) and that ran, the floor reads
+`GET /repos/<repo>/collaborators/<login>/permission` for its
+`triggering_actor`, with the same token, and keeps the answer an hour per
+(repository, login); a failed read is tried again after ten minutes, and the
+run is `untrusted` until then. Each read is counted against the same budget,
+and nothing else asks: a repository with no ChatOps deploy reads none. The
+GitHub App permission it needs is **Metadata: read** (GitHub's
+"Permissions required for GitHub Apps": the collaborators' GET routes are
+under Metadata), which every App holds and the engine's board token already
+asks for (`engine.PERMISSIONS`): no new grant. `role_name` `admin`,
+`maintain` or `write` (or the legacy `permission` `admin` / `write`) is a
+writer; `triage`, `read`, `none`, a 404 (not a collaborator, no such user) or
+any other answer is not.
 
 ## `GET /api/v1/version`
 

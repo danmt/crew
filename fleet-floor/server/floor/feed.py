@@ -1159,7 +1159,9 @@ def activity_cut(cursor, sizes=None):
       - the same file, grown: lost when the window now starts past where the
         last pass's read ended, whatever the lines' stamps (a write of 64 KiB
         or more in the cursor's own second, or on a first sight with nothing
-        in it, is a cut too);
+        in it, is a cut too); or when the window starts with a line stamped
+        after CURSOR (the file was truncated in place and regrew past its old
+        size: what plain growth keeps there is a line already read);
       - a file new since then, or replaced (another inode, or shorter): lost
         when the window starts with a line stamped at or after CURSOR (a
         line of the cursor's second before it may not have been read), or,
@@ -1176,15 +1178,22 @@ def activity_cut(cursor, sizes=None):
         if isinstance(prev, list) and len(prev) == 2 and prev[0] == st.st_ino and prev[1] <= st.st_size:
             if _first_line_end(path, st.st_size) > prev[1]:
                 out.append(label)
+            elif cursor and _first_at(path, is_json) > cursor:
+                out.append(label)
             continue
         if not cursor:
             if isinstance(sizes, dict):
                 out.append(label)
             continue
-        at = next((a for a in (_line_at(line, is_json) for line in _tail(path)) if a), "")
+        at = _first_at(path, is_json)
         if at and at >= cursor:
             out.append(label)
     return out
+
+
+def _first_at(path, is_json):
+    """The stamp of the first stamped line world.activity() reads of PATH."""
+    return next((a for a in (_line_at(line, is_json) for line in _tail(path)) if a), "")
 
 
 def _tail(path):
