@@ -21,7 +21,7 @@
 set -uo pipefail
 API_FILE_LIMIT=300
 
-# A pull request wakes the walk for cli/crew and shared/lib/host/ as well
+# A pull request wakes the walk for cli/crew, cli/lib/ and shared/lib/host/ as well
 # (#902: a member's actions on the floor run the CLI's own verbs over the host
 # library); a push to main only for the floor's own paths.
 floor_path() { # <pr|push> <path>
@@ -29,7 +29,7 @@ floor_path() { # <pr|push> <path>
     fleet-floor/* | .github/workflows/ci.yml) return 0 ;;
   esac
   if [ "$1" = pr ]; then
-    case "$2" in cli/crew | shared/lib/host/*) return 0 ;; esac
+    case "$2" in cli/crew | cli/lib/* | shared/lib/host/*) return 0 ;; esac
   fi
   return 1
 }

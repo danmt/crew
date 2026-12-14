@@ -43,6 +43,13 @@ out="$(plan shared/lib/duty-review.sh shared/lib/duty-reaper.sh)"
 t plan-two-paths-union-their-suites "mirror,reaper,review" "$(suites_of "$out")"
 out="$(plan .github/ci/suites.map)"
 t plan-the-map-itself-runs-everything 1 "$(full_of "$out")"
+# The CLI's modules (#1058) run exactly the suites its entry point runs.
+cli_entry="$(suites_of "$(plan cli/crew)")"
+t plan-the-cli-is-not-full 0 "$(full_of "$(plan cli/crew)")"
+for p in cli/lib/core.sh cli/lib/tick-run.sh cli/lib/help.sh; do
+  t "plan-a-cli-module-runs-the-entry-points-suites[$p]" "$cli_entry" "$(suites_of "$(plan "$p")")"
+  t "plan-a-cli-module-is-not-full[$p]" 0 "$(full_of "$(plan "$p")")"
+done
 out="$(plan fleet-floor/src/app.js)"
 t plan-the-floor-runs-its-no-browser-suite "floor-no-browser" "$(suites_of "$out")"
 out="$(plan)"

@@ -15,7 +15,7 @@
       # rule the sibling row below already applies: shared/crontab.example
       # schedules shared/bin/tick.sh and is scope:duty, and this one schedules
       # `crew restart` and `crew reset` and is therefore cli's (#590).
-      - any-glob-to-any-file: ["cli/crew", "shared/host-crontab.example"]
+      - any-glob-to-any-file: ["cli/crew", "cli/lib/**", "shared/host-crontab.example"]
 "scope:duty":
   - changed-files:
       # crontab.example is the tick's schedule, not operator scaffolding: it is

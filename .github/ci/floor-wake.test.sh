@@ -12,18 +12,18 @@ t() {  # t <name> <expected> <actual>
 of() { printf '%s\n' "${@:2}" | "$WAKE" --classify "$1" 2>/dev/null; }
 
 # ci-floor.yml's pull_request filter, path for path.
-for p in fleet-floor/server/floor.py fleet-floor/README.md .github/workflows/ci.yml cli/crew shared/lib/host/run.sh; do
+for p in fleet-floor/server/floor.py fleet-floor/README.md .github/workflows/ci.yml cli/crew cli/lib/core.sh shared/lib/host/run.sh; do
   t "pr-wakes-for-$p" floor=true "$(of pr "$p")"
 done
 # ...and its narrower push filter.
 for p in fleet-floor/build.sh .github/workflows/ci.yml; do
   t "push-wakes-for-$p" floor=true "$(of push "$p")"
 done
-for p in cli/crew shared/lib/host/run.sh; do
+for p in cli/crew cli/lib/core.sh shared/lib/host/run.sh; do
   t "push-sleeps-for-$p" floor=false "$(of push "$p")"
 done
 t engine-paths-sleep floor=false "$(of pr shared/lib/common/ledger.sh cli/README.md drill/rehearsal.sh .github/ci/plan.sh)"
-t a-prefix-is-not-the-path floor=false "$(of pr cli/crew.bak shared/lib/hostname.sh fleet-floorplan.md)"
+t a-prefix-is-not-the-path floor=false "$(of pr cli/crew.bak cli/library.sh shared/lib/hostname.sh fleet-floorplan.md)"
 t docs-sleep floor=false "$(of pr README.md changelog.d/979.md)"
 t one-floor-path-among-many-wakes floor=true "$(of pr README.md shared/lib/x.sh fleet-floor/src/app.js)"
 t nothing-sleeps floor=false "$(printf '' | "$WAKE" --classify pr)"
