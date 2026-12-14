@@ -125,6 +125,15 @@ t pipefail-tick-sets-no-pipefail sets-none "$r1"
 case "$pipefail_population" in
   *"$SHARED/bin/tick.sh"*) r1=INCLUDED ;; *) r1=excluded ;; esac
 t pipefail-population-excludes-tick.sh excluded "$r1"
+# #1058: the derivation follows a source line to every candidate of the same
+# name, so a CLI module named like another shell file pulls that file in (a
+# cli/lib/tick.sh would bring shared/bin/tick.sh, and red the row above). Each
+# module's name is its own among the candidates.
+cli_module_twins=""
+for m in "$ROOT"/cli/lib/*.sh; do
+  [ "$(grep -c "/${m##*/}\$" <<<"$pipefail_candidates")" -eq 1 ] || cli_module_twins="$cli_module_twins ${m#"$ROOT"/}"
+done
+t pipefail-cli-module-names-are-their-own "" "$cli_module_twins"
 
 # #449: the payload exemption is a shape, not a path. This fixture carries the
 # four live payload spellings under a filename no clause names — under the old
