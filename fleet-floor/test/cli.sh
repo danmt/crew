@@ -13,8 +13,14 @@ CL_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CL_FLOOR="$(dirname "$CL_HERE")"
 CL_ROOT="$(dirname "$CL_FLOOR")"
 # The CLI's source: its entry point and the modules it sources (#1058). What
-# this suite reads of the CLI's text, it reads in all of them.
-CL_CLI_SOURCES=("$CL_ROOT/cli/crew" "$CL_ROOT"/cli/lib/*.sh)
+# this suite reads of the CLI's text, it reads in all of them. The modules are
+# read off cli/crew's own source lines, as shared/test/lib.sh reads them, so
+# what is scanned is what the CLI loads.
+CL_CLI_SOURCES=("$CL_ROOT/cli/crew")
+# shellcheck disable=SC2016  # $CREW_ROOT is the text a source line carries
+while IFS= read -r cl_m; do CL_CLI_SOURCES+=("$CL_ROOT/cli/lib/$cl_m"); done \
+  < <(sed -n 's|^source "\$CREW_ROOT/cli/lib/\([^"]*\)"$|\1|p' "$CL_ROOT/cli/crew")
+unset cl_m
 # Every port this file binds sits in the suite's own band, FLOOR_TEST_PORT+5
 # to +25 (run.sh binds +0 to +4; roster.sh's +5 is gone before this file
 # runs), so two runs on bases more than 25 apart

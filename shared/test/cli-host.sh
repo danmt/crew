@@ -692,6 +692,17 @@ chmod +x "$CLISHIM/box"
 crewcli() { PATH="$CLISHIM:$PATH" bash "$CLIBIN" "$@"; }
 crewrc()  { PATH="$CLISHIM:$PATH" bash "$CLIBIN" "$@" >/dev/null 2>&1; echo $?; }
 
+# #1058: the modules the guards scan are the modules cli/crew loads, and the
+# modules on disk. CREW_CLI_SOURCES is read off cli/crew's source lines, so a
+# module cli/crew forgets to source is not scanned (a verb moved into it reds
+# the row below); this pins the other half: no module sits in cli/lib/
+# unsourced, and no source line names a module that is gone. The lint and the
+# syntax check glob cli/lib/*.sh, so they rely on it too.
+# shellcheck disable=SC2016  # $CREW_ROOT is the text a source line carries
+cli_sourced="$(sed -n 's|^source "\$CREW_ROOT/cli/lib/\([^"]*\)"$|\1|p' "$ROOT/cli/crew" | sort)"
+cli_on_disk="$(cd "$ROOT/cli/lib" && printf '%s\n' *.sh | sort)"
+t cli-modules-on-disk-are-the-sourced-ones "$cli_on_disk" "$cli_sourced"
+
 # Every row's function EXISTS. This is the assertion that makes the table safe
 # to dispatch from: a row naming a function nobody wrote is a runtime
 # "command not found" on a verb the help advertises.
