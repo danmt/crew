@@ -875,8 +875,17 @@ class Reads:
         return not self._takes_reserve() or self.load(box) < self._heavy_s
 
     def _takes_reserve(self):
-        """Whether the next worker taken is one of the last RESERVE."""
-        return bool(self._reserve) and sum(self._running.values()) >= self._workers - self._reserve
+        """Whether the next worker taken is one of the last RESERVE: every
+        regular worker is busy. A run on a reserved worker holds that one,
+        not a regular one: a regular worker that frees while it runs is
+        still a regular worker. Counted by runs alone, it was taken for the
+        reserve, so a push queued again for a regular worker waited on
+        while runs under way kept two workers busy, and never ran
+        (#1024 PR 2 r6)."""
+        if not self._reserve:
+            return False
+        held = sum(1 for r in self._reserved.values() if r)
+        return sum(self._running.values()) - held >= self._workers - self._reserve
 
     def forget(self, box):
         """BOX stopped or was removed: its waiting reads and undelivered

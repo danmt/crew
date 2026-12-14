@@ -908,6 +908,21 @@ with rq._cv:
     t("requeued-takes-a-regular-worker", ("z", False), (rq.take()[0], rq._reserved.get("z")))
 rq.done("y", "m-y", None)
 rq.done("z", "m-z", None)
+# A run on the reserved worker holds that one, not a regular one: a regular
+# worker that frees while it runs is still regular, and a requeued id takes
+# it (r6: counted by runs alone, two busy runs, one on the reserve, kept the
+# third worker "the reserve", and a requeued push never ran).
+for b in ("p", "q", "r"):
+    rq.submit(b, "m-" + b, {})
+    with rq._cv:
+        rq.take()
+t("reserve-held-by-its-run", (False, False, True), (rq._reserved.get("p"), rq._reserved.get("q"), rq._reserved.get("r")))
+rq.done("p", "m-p", None)
+rq.requeue("z", "m-z2", {})
+with rq._cv:
+    t("freed-regular-worker-is-regular", ("z", False), (rq.take() or ("none",))[0:1] + (rq._reserved.get("z"),))
+for b in ("q", "r", "z"):
+    rq.done(b, "m-" + b, None)
 rq.penalize("s", 1)
 rq.charge("u", ghread.STRIKE_USAGE_S + 100)
 clock[0] += 2
@@ -1229,7 +1244,7 @@ def smartstarve(nh, need, hold, gap, hours=4):
 
 
 keep_log, bus._log = bus._log, lambda *a: None
-for nh, need, gap, most in ((2, 300, 0, 2), (3, 300, 0, 2), (3, 160, 0, 6), (4, 300, 1200, 1)):
+for nh, need, gap, most in ((2, 300, 0, 2), (3, 300, 0, 2), (3, 160, 0, 6), (4, 300, 1200, 1), (6, 300, 1200, 1)):
     st = smartstarve(nh, need, 239, gap)
     t("smartstarve-%d-hostile-%ds-gap-%d-honest-lands" % (nh, need, gap), (True, True, 0),
       (st["asks"] - st["landed"] <= most, st["asks"] >= 8, st["pen"]))
