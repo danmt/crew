@@ -964,6 +964,28 @@ printf '{"outcome":"pushed","sha":"%s"}\n' "$head_now" >"$FD2/fake.reply.2"
 out="$(DUTY_DIR="$FD2" CREW_PUSH_LONG_WAIT_S=3000 bash "$FB/crew-push.sh" -C "$BOX" feat-long 2>&1)"; rc=$?
 t crew-push-long-asks-again-long "0 2 null true 1800 3000" "$rc $(grep -c . "$FD2/posted") $(jq -r .long "$FD2/posted" | paste -sd' ') $(jq -r .wait_s "$FD2/posted" | paste -sd' ')"
 t crew-push-long-said yes "$(grep -q 'asking again as a long push' <<<"$out" && echo yes || echo "no: $out")"
+# A host copy that lacks what the fork's tracking refs hold (`bundle` ...
+# "needs commits") is asked once more against origin alone: also after a
+# `long` re-ask (round 2, N-2), and never a second time.
+NEED='{"outcome":"refused","gate":"bundle","reason":"the host copy needs commits the fork tracking refs hold"}'
+rm -f "$FD2"/fake.reply.* "$FD2/posted"
+printf '%s\n' "$NEED" >"$FD2/fake.reply.1"
+printf '{"outcome":"pushed","sha":"%s"}\n' "$head_now" >"$FD2/fake.reply.2"
+DUTY_DIR="$FD2" bash "$FB/crew-push.sh" -C "$BOX" feat-need >/dev/null 2>&1; rc=$?
+t crew-push-needs-commits-asks-again "0 2" "$rc $(grep -c . "$FD2/posted")"
+rm -f "$FD2"/fake.reply.* "$FD2/posted"
+printf '{"outcome":"refused","gate":"long","reason":"this push needs the long lane"}\n' >"$FD2/fake.reply.1"
+printf '%s\n' "$NEED" >"$FD2/fake.reply.2"
+printf '{"outcome":"pushed","sha":"%s"}\n' "$head_now" >"$FD2/fake.reply.3"
+DUTY_DIR="$FD2" CREW_PUSH_LONG_WAIT_S=3000 bash "$FB/crew-push.sh" -C "$BOX" feat-need >/dev/null 2>&1; rc=$?
+t crew-push-long-then-needs-commits-asks-again "0 3 null true true 1800 3000 3000" \
+  "$rc $(grep -c . "$FD2/posted") $(jq -r .long "$FD2/posted" | paste -sd' ') $(jq -r .wait_s "$FD2/posted" | paste -sd' ')"
+rm -f "$FD2"/fake.reply.* "$FD2/posted"
+printf '%s\n' "$NEED" >"$FD2/fake.reply.1"
+printf '%s\n' "$NEED" >"$FD2/fake.reply.2"
+out="$(DUTY_DIR="$FD2" bash "$FB/crew-push.sh" -C "$BOX" feat-need 2>&1)"; rc=$?
+t crew-push-needs-commits-once "1 2 yes" "$rc $(grep -c . "$FD2/posted") $(grep -q 'refused bundle' <<<"$out" && echo yes || echo "no: $out")"
+rm -f "$FD2"/fake.reply.*
 # The pre-push hook: a crew:: push is the host's to gate; a push straight
 # to the member's fork goes through the host; anywhere else is refused.
 HOOK=(bash "$SHARED/bin/push-gate.sh" --hook pre-push "$TMP/nohooks")

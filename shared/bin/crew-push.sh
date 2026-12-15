@@ -192,7 +192,8 @@ push_one() {
       long=true; say "the host needs the long lane for this push: asking again as a long push"; continue
     fi
     # The host's copy lacks something the fork's tracking refs hold: once more, against origin alone.
-    if [ "$GATE" = bundle ] && [ -n "$remote" ] && [ "$tries" -eq 1 ] && [[ "$REASON" == *"needs commits"* ]]; then
+    # Once, whatever came before it (a `long` re-ask included): REMOTE emptied is the flag (round 2, N-2).
+    if [ "$GATE" = bundle ] && [ -n "$remote" ] && [[ "$REASON" == *"needs commits"* ]]; then
       remote=""; continue
     fi
     return 1

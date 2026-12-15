@@ -767,6 +767,9 @@ peer_ok = {"on": True}
 S = pushsched.Scheduler(lambda pid: peer_ok.get("fleet", ("fa", FA)) if pid == ME and peer_ok["on"] else None,
                         state=TMP, mins={"fa": 1}, fast=1, long=1, log=lambda m: None)
 t("sched-starts", True, S.start())
+# The scheduler's own clock is monotonic by default (the front passes none):
+# a wall-clock step neither ages a wait nor stretches a lease (round 2, N-3).
+t("sched-clock-is-monotonic", True, S.clock is time.monotonic)
 S2 = pushsched.Scheduler(lambda pid: None, state=TMP, mins={}, fast=1, long=1, log=lambda m: None)
 t("sched-singleton", False, S2.start())
 

@@ -954,6 +954,46 @@ cut = []
 got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
                       script=slow, cap_s=6, cut=cut)
 t("recv-own-unknown-no-cut", ("unknown", []), (hostpush.gate_of(got), cut))
+
+
+# The wall clock steps (NTP) while a push runs: the hand-over and the run are
+# timed on time.monotonic(), so a step forward neither refuses an honest
+# push `time` (a strike) nor cuts it, and a step back never holds a slot
+# past its bound (round 2, N-1).
+class SteppedClock:
+    """The time module, but time() jumps by STEP once AFTER_S real seconds
+    have passed since it was made."""
+
+    def __init__(self, step, after_s=0.5):
+        self.step, self.at = step, time.monotonic() + after_s
+
+    def time(self):
+        return time.time() + (self.step if time.monotonic() >= self.at else 0)
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+try:
+    hostpush.time = SteppedClock(3600)
+    got = gate_raised("b1", NONCE, dest, cmd("sleep 2; head -c 4096 /dev/zero"), timeout=150)
+    t("clock-step-forward-hand-over-taken", ("none", 4096), (got, os.path.getsize(dest)))
+    hostpush.time, t0 = SteppedClock(-3600), time.monotonic()
+    got = gate_raised("b1", NONCE, dest, cmd("exec sleep 30"), timeout=2)
+    t("clock-step-back-hand-over-still-cut", ("time", True), (got, time.monotonic() - t0 < 10))
+    hostpush.EMIT_TIMEOUT_S, hostpush.RUN_BASE_S = 20, 9
+    open(slow, "w").write("sleep 2; printf 'pushed %s\\n'\n" % SHA)
+    hostpush.time = SteppedClock(3600)
+    got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("sleep 1"), mirror_base=STATE, fleet="f1",
+                          script=slow, cap_s=20, fast_s=10)
+    t("clock-step-forward-run-not-cut", ("answer", ""), (got[0], hostpush.gate_of(got)))
+    open(slow, "w").write("sleep 30\n")
+    hostpush.time, t0 = SteppedClock(-3600), time.monotonic()
+    got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("sleep 1"), mirror_base=STATE, fleet="f1",
+                          script=slow, cap_s=4, fast_s=2)
+    t("clock-step-back-fast-slot-still-cut", ("move", True), (got[0], time.monotonic() - t0 < 15))
+finally:
+    hostpush.time = time
 hostpush.EMIT_TIMEOUT_S, hostpush.RUN_BASE_S = keep
 
 # Through the scheduler: a moved run is said `done cut` and granted again on

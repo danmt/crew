@@ -454,7 +454,7 @@ def _session_pids(sid):
 def _kill_session(sid, wait_s=10):
     """Kill every process of session SID, until none is left (at most
     WAIT_S); True when none is."""
-    end = time.time() + wait_s
+    end = time.monotonic() + wait_s
     while True:
         pids = _session_pids(sid)
         if not pids:
@@ -464,7 +464,7 @@ def _kill_session(sid, wait_s=10):
                 os.kill(pid, 9)
             except OSError:
                 pass
-        if time.time() > end:
+        if time.monotonic() > end:
             return False
         time.sleep(0.05)
 
@@ -485,7 +485,9 @@ def take_bundle(box, nonce, dest, command=None, cap=None, timeout=None, min_rate
     """The box's bundle into DEST (a host path): its size, or Refused. At most
     CAP bytes and TIMEOUT seconds, and MIN_RATE bytes a second on average
     after GRACE seconds; past any, the exec is killed. Only its stdout is
-    read, into the file; its stderr is never read."""
+    read, into the file; its stderr is never read. Timed on
+    time.monotonic(): a wall-clock step neither cuts an honest hand-over
+    short (a `time` strike) nor stretches it (round 2, N-1)."""
     cap = MAX_BUNDLE if cap is None else cap
     timeout = EMIT_TIMEOUT_S if timeout is None else timeout
     min_rate = EMIT_MIN_RATE if min_rate is None else min_rate
@@ -496,13 +498,13 @@ def take_bundle(box, nonce, dest, command=None, cap=None, timeout=None, min_rate
                              stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as e:
         raise Refused("the host could not reach the box for the bundle: %s" % type(e).__name__)
-    start = time.time()
+    start = time.monotonic()
     end, size = start + timeout, 0
     try:
         with open(dest, "wb") as f, selectors.DefaultSelector() as sel:
             sel.register(p.stdout, selectors.EVENT_READ)
             while True:
-                now = time.time()
+                now = time.monotonic()
                 left = end - now
                 if left <= 0:
                     raise Gated("time", "the box did not hand over its bundle within %ds" % timeout)
@@ -520,13 +522,13 @@ def take_bundle(box, nonce, dest, command=None, cap=None, timeout=None, min_rate
                     raise Gated("size", "the bundle is past %d MiB, the most a push may send" % max(1, cap >> 20))
                 f.write(chunk)
         try:
-            rc = p.wait(max(1, end - time.time()))
+            rc = p.wait(max(1, end - time.monotonic()))
         except subprocess.TimeoutExpired:
             raise Gated("time", "the box did not hand over its bundle within %ds" % timeout)
     finally:
         if p.poll() is None:
             _killpg(p)
-    held = time.time() - start
+    held = time.monotonic() - start
     if rc != 0 and held > EMIT_HELD_S:
         # It held the worker, then handed over nothing: the box's pace.
         raise Gated("time", "the box held the host's worker %ds, then handed over no bundle (rc %d)" % (held, rc))
@@ -822,10 +824,12 @@ def _attempt(ctx, cap_s=None, fast_s=None, fast_bytes=None, slot_fd=None, on_scr
     why, flags) when the fast lane cut it before its push to GitHub began.
     flags: cut (the cap stopped it after its push began: no penalty),
     lied (its bundle was bigger than the ask said), seconds (the run's
-    length). ON_SCRATCH(path): told the run's scratch once it is made."""
+    length). ON_SCRATCH(path): told the run's scratch once it is made.
+    Timed on time.monotonic(), as the scheduler is: a wall-clock step
+    never holds a slot past its cap, nor cuts a run short (N-1)."""
     box, msg_id, req = ctx["box"], ctx["msg_id"], ctx["req"]
     work = owner = None
-    t_start = time.time()
+    t_start = time.monotonic()
     flags = {"cut": False, "lied": False, "seconds": 0.0}
     try:
         work, owner = own_scratch(ctx["parent"])
@@ -834,7 +838,7 @@ def _attempt(ctx, cap_s=None, fast_s=None, fast_bytes=None, slot_fd=None, on_scr
         hold_disk(ctx["parent"], work)
         bundle = os.path.join(work, "in.bundle")
         lim = fast_s or cap_s
-        emit_s = EMIT_TIMEOUT_S if lim is None else max(5, min(EMIT_TIMEOUT_S, lim - (time.time() - t_start)))
+        emit_s = EMIT_TIMEOUT_S if lim is None else max(5, min(EMIT_TIMEOUT_S, lim - (time.monotonic() - t_start)))
         # A hand-over late in a slot is the box's `time`, penalised: never
         # moved, or a box that stalls it buys the long lane (round 5, L4).
         # In the fast lane it stops past FAST_BYTES: the rest is the long
@@ -852,8 +856,8 @@ def _attempt(ctx, cap_s=None, fast_s=None, fast_bytes=None, slot_fd=None, on_scr
                 fast_bytes >> 20, " (the ask said %d bytes)" % req["size"] if flags["lied"] else ""), flags)
         full_s = run_s = run_deadline(size)
         if cap_s is not None:
-            run_s = max(5, min(run_s, int(cap_s - (time.time() - t_start))))
-        pre_s = None if fast_s is None else max(1, int(fast_s - (time.time() - t_start)))
+            run_s = max(5, min(run_s, int(cap_s - (time.monotonic() - t_start))))
+        pre_s = None if fast_s is None else max(1, int(fast_s - (time.monotonic() - t_start)))
         argv = ["bash", ctx["script"] or recv_script(), ctx["mirror"], work, bundle, box, msg_id, ctx["upstream"],
                 ctx["fork"], ctx["default"], req["branch"], req["head"], req["base"] or "-",
                 "1" if req["force"] else "0", str(size)]
@@ -861,7 +865,7 @@ def _attempt(ctx, cap_s=None, fast_s=None, fast_bytes=None, slot_fd=None, on_scr
             # Self-bounded whatever happens to the floor: the slot's lock
             # lives exactly as long as the run (N3, C2).
             argv = ["timeout", "-k", str(pushsched.KILL_GRACE_S), str(run_s + pushsched.TIMEOUT_SLACK_S)] + argv
-        t0 = time.time()
+        t0 = time.monotonic()
         env = recv_env(ctx["token"], work, ctx["config_dir"])
         prefix = scope_prefix()
         if prefix:
@@ -877,7 +881,7 @@ def _attempt(ctx, cap_s=None, fast_s=None, fast_bytes=None, slot_fd=None, on_scr
         if fired and run_s < full_s:
             flags["cut"] = True
         bus._log("%s: push %s %s:%s %s %s (%d bytes, %.1fs)" % (
-            box, msg_id, ctx["fork"], req["branch"], outcome, what, size, time.time() - t0))
+            box, msg_id, ctx["fork"], req["branch"], outcome, what, size, time.monotonic() - t0))
         if outcome == "refused" and what == "secrets":
             record_refusal(box, reason)
         if outcome == "pushed":
@@ -886,7 +890,7 @@ def _attempt(ctx, cap_s=None, fast_s=None, fast_bytes=None, slot_fd=None, on_scr
     except Refused as e:
         return ("answer", _refused(msg_id, getattr(e, "gate", "host"), str(e)), flags)
     finally:
-        flags["seconds"] = time.time() - t_start
+        flags["seconds"] = time.monotonic() - t_start
         if work:
             free_disk(work)
             if not ctx["keep"]:
