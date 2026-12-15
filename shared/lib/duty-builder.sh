@@ -1209,27 +1209,57 @@ _wt_commit() { # $1=path $2=tree $3=parent $4=message -> commit sha
 # builder's release from forcing the tree away and a deep sleep from taking
 # the box. The hit is named by PATH only — the secret itself is never printed.
 #
-# The `sk-` shape (OpenAI, Anthropic) is the one a word can hold (`task-`,
-# `disk-`, `mask-`), so it is read two ways (#1070):
+# The `sk-` shape (OpenAI, Anthropic, and the providers that copy it) is
+# the one a word can hold (`task-`, `disk-`, `mask-`), so it is read three
+# ways (#1070):
 #
 #   - WT_SK_ANCHORED: `sk-` after the line's start or a character that is
 #     not a letter, digit, `_` or `-`, with a 20-character body;
-#   - WT_SK_GLUED: `sk-` after anything at all (`\nsk-` in a JSON string,
-#     `%22sk-`, `KEYsk-`), read by the key's own structure, a body of at
-#     least WT_SK_GLUED_MIN characters that no kebab word has: either
-#     letters and digits alone (a kebab word has a `-` every few letters),
-#     or a kind a real key names (WT_SK_KINDS) and then a capital letter
-#     with the floor's length from it on (kebab is lower case, so
-#     `task-proj-setup-…` is a word). Real keys run 48 (OpenAI's legacy),
-#     95 (Anthropic) and 150+ (OpenAI's `proj`) characters of random case.
+#   - WT_SK_ESCAPED: `sk-` right after an escape or an encoding
+#     (WT_SK_ESC: `\n`, `\r`, `\t`, `\uXXXX`, `\xXX`, `%XX`, and an ANSI
+#     colour code's `[…m`, which `\u001b`, `\033` and a raw ESC all end
+#     in), with the anchored rule's own 20-character floor: what precedes
+#     is not a word there, so a word's argument does not apply;
+#   - WT_SK_GLUED: `sk-` after anything at all (`KEYsk-`), read by the
+#     key's own structure, at least WT_SK_GLUED_MIN characters that no word
+#     or hash has:
+#       - a kind a real key names (WT_SK_KINDS), then a capital within its
+#         first 64 characters, with 39 or more from the capital on (kebab
+#         is lower case, so `task-proj-setup-…` is a word);
+#       - OpenRouter's `or-v<digit>-` and 64 hex digits;
+#       - letters and digits alone (a kebab word has a `-` every few
+#         letters), 40 or more, mixed case: a lower-case letter next to a
+#         capital (`aB` or `Ab`) within the first 64, so a hex hash
+#         (`task-<sha1>`, `disk-<sha256>`) and an all-capitals run are not
+#         keys. Real keys run 48 (OpenAI's legacy), 95 (Anthropic) and 150+
+#         (OpenAI's `proj`) characters of random case.
 #
-# A 32-hex key (`sk-` and an MD5's shape) is caught anchored only: glued to
-# a word it is a `task-<md5>` file name as often as a key.
+# Kept out on purpose: a 32-hex or a 22-character key glued to a word or a
+# digit (`KEYsk-<32 hex>`), which is a `task-<md5>` name as often as a key.
+#
+# Bounds (#1070 r1, M1): _wt_line_secret reads these with `grep -o`, which
+# runs the regex matcher from every start in turn, not the DFA, so a class
+# that loops BEFORE something a match still needs is bounded ({0,63}):
+# unbounded, a line of `sk-proj-` repeated ran it to the line's end from
+# every start (1 MiB, 6 minutes). A class that ends an alternative only
+# extends a match that has already succeeded, and the next start is past it.
 WT_SK_KINDS='(proj|svcacct|admin|None|ant-[a-z]{2,8}[0-9]{2})-'
 WT_SK_GLUED_MIN=40
+WT_SK_ESC='(\\[nrt]|\\u[0-9A-Fa-f]{4}|\\x[0-9A-Fa-f]{2}|%[0-9A-Fa-f]{2}|\[[0-9;]{0,31}m)'
 WT_SK_ANCHORED='(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}'
-WT_SK_GLUED="sk-(${WT_SK_KINDS}[a-z0-9_-]*[A-Z][A-Za-z0-9_-]{$((WT_SK_GLUED_MIN - 1)),}|[A-Za-z0-9]{$WT_SK_GLUED_MIN,})"
-WT_TOKEN_RE='gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{36}|'"$WT_SK_ANCHORED|$WT_SK_GLUED"'|[sr]k_(live|test)_[0-9A-Za-z]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
+WT_SK_ESCAPED="${WT_SK_ESC}sk-[A-Za-z0-9_-]{20,}"
+# The bare body's rule spelt in ERE: a case switch at offset i (i before it,
+# 2 in it) and the body at least WT_SK_GLUED_MIN long, one alternative an
+# offset up to where the switch alone reaches the floor, then any offset
+# up to 62.
+WT_SK_BARE=""
+for ((_wt_i = 0; _wt_i <= WT_SK_GLUED_MIN - 3; _wt_i++)); do
+  WT_SK_BARE+="${WT_SK_BARE:+|}[A-Za-z0-9]{$_wt_i}([a-z][A-Z]|[A-Z][a-z])[A-Za-z0-9]{$((WT_SK_GLUED_MIN - 2 - _wt_i)),}"
+done
+WT_SK_BARE+="|[A-Za-z0-9]{$((WT_SK_GLUED_MIN - 2)),62}([a-z][A-Z]|[A-Z][a-z])[A-Za-z0-9]*"
+unset _wt_i
+WT_SK_GLUED="sk-(${WT_SK_KINDS}[a-z0-9_-]{0,63}[A-Z][A-Za-z0-9_-]{$((WT_SK_GLUED_MIN - 1)),}|or-v[0-9]-[0-9a-f]{64}|$WT_SK_BARE)"
+WT_TOKEN_RE='gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{36}|'"$WT_SK_ANCHORED|$WT_SK_ESCAPED|$WT_SK_GLUED"'|[sr]k_(live|test)_[0-9A-Za-z]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
 # The shapes keyed by a name, read case-insensitively. Each is `name, then the
 # value`, and the value is always the LAST parenthesised group: that group is
 # what the placeholder test weighs, whole — never a cut inside it (#993 r4).
@@ -1344,7 +1374,9 @@ _wt_token_fake() {
   [ "${#v}" -le "$WT_SCAN_MAX_LINE" ] || return 1
   # AWS's documented example keys (AKIA…EXAMPLE), and only those (#993 r5).
   [[ "$1" =~ AKIA[0-9A-Z]{9}EXAMPLE ]] && return 0
-  v="$(printf '%s' "$v" | sed -E 's/^[^A-Za-z0-9]+//; s/^(gh[pousr]_|github_pat_|npm_|sk-'"$WT_SK_KINDS"'|sk-ant-(api[0-9]+-)?|sk-|[sr]k_(live|test)_|xox[baprs]-|glpat-|AKIA|AIza|hooks\.slack\.com\/services\/)//')"
+  # An escape before `sk-` (WT_SK_ESCAPED) is not the key's, nor is a kind
+  # (`proj-`, `ant-oat01-`, `or-v1-`) or a bare `ant-`.
+  v="$(printf '%s' "$v" | sed -E 's/^'"$WT_SK_ESC"'sk-/sk-/; s/^[^A-Za-z0-9]+//; s/^(gh[pousr]_|github_pat_|npm_|sk-'"$WT_SK_KINDS"'|sk-or-v[0-9]-|sk-ant-|sk-|[sr]k_(live|test)_|xox[baprs]-|glpat-|AKIA|AIza|hooks\.slack\.com\/services\/)//')"
   _wt_placeholder_word "$v" && return 0
   [ "$(printf '%s' "$v" | tr -d '_=+/-' | fold -w1 | sort -u | wc -l)" -le 2 ]
 }
@@ -1661,8 +1693,8 @@ _wt_name_secret() {
   local m body
   while IFS= read -r m; do
     [ -n "$m" ] || continue
-    if [[ "$m" =~ ^[^A-Za-z0-9_-]?sk-([A-Za-z0-9_-]+)$ ]]; then
-      body="${BASH_REMATCH[1]}"
+    if [[ "$m" =~ ^($WT_SK_ESC|[^A-Za-z0-9_-])?sk-([A-Za-z0-9_-]+)$ ]]; then
+      body="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}"
       if [ "${#body}" -lt 32 ] || ! _wt_name_value_mixed "$body"; then continue; fi
     fi
     _wt_token_fake "$m" || return 0

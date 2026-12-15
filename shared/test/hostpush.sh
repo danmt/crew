@@ -502,15 +502,16 @@ git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD swallow
 # too (r5, M1): a file that is only the key, a key starting a line, one at
 # the end of a file with no newline, one after a CRLF line; and keys glued
 # to a word character (#1070): after an escaped newline in a JSON string,
-# after a URL-encoded quote.
+# after a URL-encoded quote, after an ANSI colour code (r1, M2).
 hp_rand() { head -c 400 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c "$1"; }
 HP_SK="sk-""proj-$(hp_rand 40)"
 HP_ANT="sk-""ant-api03-$(hp_rand 48)"
 hp_b64u() { head -c 2000 /dev/urandom | tr -dc 'A-Za-z0-9_-' | head -c "$1"; }
 HP_SK_LONG="sk-""proj-$(hp_b64u 156)"
 HP_ANT_LONG="sk-""ant-api03-$(hp_b64u 93)AA"
+HP_OR="sk-""or-v1-$(head -c 400 /dev/urandom | od -An -tx1 | tr -dc 0-9a-f | head -c 64)"
 hp_sk=0
-for c in only start noeol crlf json pct; do
+for c in only start noeol crlf json pct ansi; do
   git -C "$BOX" checkout -qB "sk-$c" fix-1
   case "$c" in
     only) printf '%s\n' "$HP_SK" >"$BOX/key.txt" ;;
@@ -519,6 +520,7 @@ for c in only start noeol crlf json pct; do
     crlf) printf 'notes\r\n%s\r\nmore\r\n' "$HP_ANT" >"$BOX/key.txt" ;;
     json) printf '{"env": "A=1\\n%s"}\n' "$HP_SK_LONG" >"$BOX/key.txt" ;;
     pct) printf 'curl "https://x.invalid/?q=%%22%s%%22"\n' "$HP_ANT_LONG" >"$BOX/key.txt" ;;
+    ansi) printf '\033[32m%s\033[0m\n' "$HP_OR" >"$BOX/key.txt" ;;
   esac
   git -C "$BOX" add key.txt; git -C "$BOX" commit -qm "$c"
   ks="$(git -C "$BOX" rev-parse HEAD)"
@@ -526,8 +528,8 @@ for c in only start noeol crlf json pct; do
   out="$(recv "sk-$c" "$ks")"
   [ "$(cut -d: -f1 <<<"$out") $(fork_sha "sk-$c")" = "refused secrets none" ] && [[ "$out" == *"key.txt"* ]] && hp_sk=$((hp_sk + 1))
 done
-t recv-key-at-line-start-refused 6 "$hp_sk"
-git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD sk-only sk-start sk-noeol sk-crlf sk-json sk-pct
+t recv-key-at-line-start-refused 7 "$hp_sk"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD sk-only sk-start sk-noeol sk-crlf sk-json sk-pct sk-ansi
 # The budget counts what the gate reads: both sides of a change (a big file
 # taken out), and nothing the fork already holds (round 3).
 git -C "$BOX" checkout -qb bigbase "$c1"

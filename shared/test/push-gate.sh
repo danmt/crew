@@ -701,11 +701,12 @@ PG_ANT="sk-""ant-api03-$(pg_rand 48)"
 pg_b64u() { head -c 2000 /dev/urandom | tr -dc 'A-Za-z0-9_-' | head -c "$1"; }
 PG_SK_LONG="sk-""proj-$(pg_b64u 156)"
 PG_ANT_LONG="sk-""ant-api03-$(pg_b64u 93)AA"
+PG_OR="sk-""or-v1-$(head -c 400 /dev/urandom | od -An -tx1 | tr -dc 0-9a-f | head -c 64)"
 printf 'only\n\t%s\nstart\n\tclean line here\n\t%s and more\neof\n\tx\n\t%s' "$PG_SK" "$PG_SK" "$PG_ANT" >"$TMP/tagged-sk"
 t scan-key-at-line-start "eof only start" "$(_wt_scan_tagged "$TMP/tagged-sk" | paste -sd' ')"
 R="$(pg_repo skstart)"
 pg_sk_n=0
-for pg_case in only start noeol crlf json pct; do
+for pg_case in only start noeol crlf json pct ansi; do
   git -C "$R" checkout -q -B "build/12-$pg_case" main
   case "$pg_case" in
     only) printf '%s\n' "$PG_SK" >"$R/key.txt" ;;
@@ -713,16 +714,18 @@ for pg_case in only start noeol crlf json pct; do
     noeol) printf 'notes\n%s' "$PG_ANT" >"$R/key.txt" ;;
     crlf) printf 'notes\r\n%s\r\nmore\r\n' "$PG_ANT" >"$R/key.txt" ;;
     # Glued to a word character (#1070): an escaped newline in a JSON
-    # string, a URL-encoded quote.
+    # string, a URL-encoded quote, an ANSI colour code (r1, M2: OpenRouter's
+    # key).
     json) printf '{"env": "A=1\\n%s"}\n' "$PG_SK_LONG" >"$R/key.txt" ;;
     pct) printf 'curl "https://x.invalid/?q=%%22%s%%22"\n' "$PG_ANT_LONG" >"$R/key.txt" ;;
+    ansi) printf '\033[32m%s\033[0m\n' "$PG_OR" >"$R/key.txt" ;;
   esac
   git -C "$R" add key.txt; git -C "$R" commit -qm "$pg_case"
   pg_push "$R" fork "build/12-$pg_case"
   [ "$(grep -c 'push REFUSED by check_secrets — token-shaped content in: key.txt' <<<"$PG_ERR") $(pg_has "$R.git" "build/12-$pg_case")" = "1 no" ] \
     && pg_sk_n=$((pg_sk_n + 1))
 done
-t push-key-at-line-start-refused 6 "$pg_sk_n"
+t push-key-at-line-start-refused 7 "$pg_sk_n"
 # Every shape, at the start of a line: none is anchored on what precedes it
 # but `sk-`, and the prefilter now reads that one bare.
 pg_miss=""
@@ -745,16 +748,18 @@ t scan-every-shape-at-line-start "" "$pg_miss"
 t scan-sk-prefilter-anchored "1 5" "$(_wt_scan_tagged "$TMP/tagged-skpre" | wc -l) $(LC_ALL=C grep -caE \
   -e "^	.*($WT_TOKEN_RE_PRE)" -e "^	$WT_TOKEN_RE_SK" "$TMP/tagged-skpre")"
 # A key glued to what precedes it (#1070): every kind a real key names,
-# and the bare 48-character body, each after every character it can hide
-# behind (a word character, an escape, a URL-encoded or an HTML-escaped
-# quote, punctuation, the line's start), one block each, one scan.
+# OpenRouter's, and the bare 48-character body, each after every character
+# it can hide behind (a word character, an escape, a URL-encoded or an
+# HTML-escaped quote, an ANSI colour code, punctuation, the line's start),
+# one block each, one scan. `proj-a_Q…` has a `_` before its capital.
 PG_SK_KEYS=("sk-""$(pg_rand 20)T3BlbkFJ$(pg_rand 20)" "sk-""$(pg_rand 48)" "sk-""$(head -c 2000 /dev/urandom | tr -dc 'A-Za-z' | head -c 48)" \
-  "sk-""$(pg_rand 40)" "sk-""$(pg_rand 64)")
+  "sk-""$(pg_rand 40)" "sk-""$(pg_rand 64)" "sk-""or-v1-$(head -c 400 /dev/urandom | od -An -tx1 | tr -dc 0-9a-f | head -c 64)" \
+  "sk-""proj-a_Q$(pg_rand 39)")
 for pg_k in proj svcacct admin None ant-api03 ant-admin01 ant-oat01 ant-ort01; do
   PG_SK_KEYS+=("sk-""$pg_k-$(pg_b64u 93)AA" "sk-""$pg_k-Q$(pg_rand 39)")
 done
 PG_SK_AT=('' a z A Z 0 9 _ - KEY x_ 1 '\n' '\t' '\r' "\\\\" '\"' '%22' '%27' '%3D' '%20' '\u0022' '\x22' '&quot;' '&#34;' \
-  '"' "'" '`' '=' ':' '/' ' ' $'\t' '(' '[' '{' '<' ',' ';' '|' '+' '.' '@' '#')
+  '"' "'" '`' '=' ':' '/' ' ' $'\t' '(' '[' '{' '<' ',' ';' '|' '+' '.' '@' '#' '\u001b[32m' $'\e[0m' '\033[1;31m')
 pg_n=0
 for pg_k in "${PG_SK_KEYS[@]}"; do
   for pg_at in "${PG_SK_AT[@]}"; do
@@ -762,49 +767,101 @@ for pg_k in "${PG_SK_KEYS[@]}"; do
     if [ -z "$pg_at" ]; then printf '\t%s\n' "$pg_k"; else printf '\t{"k": "v%s%s"}\n' "$pg_at" "$pg_k"; fi
   done
 done >"$TMP/tagged-glued"
-t scan-sk-glued-cases "21 44" "${#PG_SK_KEYS[@]} ${#PG_SK_AT[@]}"
+t scan-sk-glued-cases "23 47" "${#PG_SK_KEYS[@]} ${#PG_SK_AT[@]}"
 t scan-sk-glued-every-place "$pg_n" "$(_wt_scan_tagged "$TMP/tagged-glued" | wc -l)"
+# The `sk-` keys of other providers (#1070 r1, M2), short or hex (a 32-hex
+# DeepSeek-style key, a 22-character LiteLLM-style one), are caught after
+# an escape or an encoding as after a space (WT_SK_ESCAPED), 20 characters
+# on; glued to an identifier or a digit they are left out on purpose (a
+# `task-<md5>` name), as after an ANSI code past 31 characters.
+pg_hex32="$(head -c 400 /dev/urandom | od -An -tx1 | tr -dc 0-9a-f | head -c 32)"
+pg_n=0
+for pg_k in "sk-$pg_hex32" "sk-""Ab$(pg_b64u 18)"; do
+  for pg_at in '\n' '\t' '\r' '%22' '%3D' '\u000a' '\x22' '\u001b[32m' $'\e[0m' '\033[38;5;208m' ' ' '"'; do
+    pg_n=$((pg_n + 1)); printf 'e%d\n\t{"k": "v%s%s"}\n' "$pg_n" "$pg_at" "$pg_k"
+  done
+  for pg_at in KEY x_ 1 "[$(printf '0;%.0s' $(seq 16))m"; do printf 'gap\n\t{"k": "v%s%s"}\n' "$pg_at" "$pg_k"; done
+done >"$TMP/tagged-escaped"
+t scan-sk-escaped-other-providers "24 0" "$(_wt_scan_tagged "$TMP/tagged-escaped" | grep -c '^e') $(_wt_scan_tagged "$TMP/tagged-escaped" | grep -c '^gap')"
 # The glued shape's floor (WT_SK_GLUED_MIN, 40): a 39-character body glued
-# to a word is a word; at 40 it is a key. A kind's body counts from its
-# first capital, and an all-lower-case one is kebab. Kebab ids, kinds named
-# in words, and the longest dash-free words do not reach it.
+# to a word is a word; at 40 it is a key, when it is mixed case: a
+# lower-case letter next to a capital (`aB`, `Ab`) at an offset up to 62
+# (#1070 r1, L1: a hex hash or an all-capitals run is not a key). A kind's
+# body counts from its first capital, which comes within its first 64
+# characters (r1, M1), and an all-lower-case one is kebab. Kebab ids, kinds
+# named in words, and the longest dash-free words do not reach it.
 pg_39="$(pg_rand 39)"
+pg_d() { printf '%*s' "$1" '' | tr ' ' 7; }
+pg_l() { printf '%*s' "$1" '' | tr ' ' q; }
 for pg_c in "b39 sk-$pg_39" "b40 sk-${pg_39}Q" "p39 sk-proj-Q${pg_39:1}" "p40 sk-proj-Q$pg_39" "plate sk-proj-a-${pg_39:1}" \
-  "pcap sk-proj-a-Q$pg_39" "plower sk-proj-$(pg_rand 50 | tr '[:upper:]' '[:lower:]')"; do
+  "pcap sk-proj-a-Q$pg_39" "plower sk-proj-$(pg_rand 50 | tr '[:upper:]' '[:lower:]')" \
+  "pcap63 sk-proj-$(pg_l 63)Q$pg_39" "pcap64 sk-proj-$(pg_l 64)Q$pg_39" \
+  "lu40 sk-aB$(pg_d 38)" "lu39 sk-aB$(pg_d 37)" "ul40 sk-Ab$(pg_d 38)" "at37 sk-$(pg_d 37)aB7" "at37short sk-$(pg_d 37)aB" \
+  "at38 sk-$(pg_d 38)aB" "at62 sk-$(pg_d 62)aB" "at63 sk-$(pg_d 63)aB" "hex64 sk-$(pg_d 20)$(pg_l 20)abcdef0123456789abcdef0123" \
+  "upper48 sk-$(pg_rand 48 | tr '[:lower:]' '[:upper:]')"; do
   printf '%s\n\tx%s\n' "${pg_c%% *}" "${pg_c#* }"
 done >"$TMP/tagged-floor"
 printf 'anch20\n\t"sk-%s"\n' "$(pg_rand 20)" >>"$TMP/tagged-floor"
-t scan-sk-glued-floor "anch20 b40 p40 pcap" "$(_wt_scan_tagged "$TMP/tagged-floor" | paste -sd' ')"
+t scan-sk-glued-floor "anch20 at37 at38 at62 b40 lu40 p40 pcap pcap63 ul40" "$(_wt_scan_tagged "$TMP/tagged-floor" | paste -sd' ')"
 pg_n=0
 for pg_w in task-identifiersarelongerthantwentychars risk-assessmentwithaverylongidentifier01 \
   disk-restart-of-a-stopped-box-at-critical-starts-nothing-and-more-words-here \
   task-proj-setup-and-configuration-of-the-repository-and-its-friends mask-admin-panel-component-renderer-with-a-long-name-v2 \
   risk-svcacct-rotation-plan-for-the-quarter-and-the-one-beyond-it task-None-of-these-words-are-secrets-at-all-truly \
   desk-ant-xyz01-not-a-key-but-a-long-kebab-id-of-words-here ask-internationalizationlocalizationok \
-  "the task-list-item-container-variant-$(printf 'x-%.0s' $(seq 40))end"; do
+  "the task-list-item-container-variant-$(printf 'x-%.0s' $(seq 40))end" \
+  "task-$(printf x | sha1sum | cut -c1-40)" "disk-$(printf x | sha256sum | cut -c1-64)" \
+  "kiosk-$(printf y | sha1sum | cut -c1-40).tar.gz" "TASK_ID=task-$(printf z | sha1sum | cut -c1-40)" \
+  "/builds/task-$(printf w | sha256sum | cut -c1-64)/out" "DISK-$(printf v | sha256sum | cut -c1-64 | tr a-f A-F)"; do
   pg_n=$((pg_n + 1)); printf 'w%d\n\t%s\n' "$pg_n" "$pg_w"
 done >"$TMP/tagged-words"
 t scan-sk-glued-words-clean "" "$(_wt_scan_tagged "$TMP/tagged-words" | paste -sd' ')"
-# The kinds' placeholders are placeholders, glued or not; a ref name with a
-# glued key is one, a kebab ref is not.
-for pg_k in "xsk-""proj-$(printf 'X%.0s' $(seq 48))" "sk-""ant-oat01-$(printf 'x%.0s' $(seq 48))" "\\nsk-""None-$(printf 'X%.0s' $(seq 48))"; do
+# The kinds' placeholders are placeholders, glued, escaped or not, and so
+# is `sk-ant-` with no kind; a ref name with a glued key is one, a kebab
+# ref is not.
+for pg_k in "xsk-""proj-$(printf 'X%.0s' $(seq 48))" "sk-""ant-oat01-$(printf 'x%.0s' $(seq 48))" "\\nsk-""None-$(printf 'X%.0s' $(seq 48))" \
+  "\"sk-""ant-$(printf 'x%.0s' $(seq 48))" "xsk-""or-v1-$(printf '0%.0s' $(seq 64))" "%22sk-""$(printf 'X%.0s' $(seq 24))" \
+  "\\u001b[0msk-""$(printf 'x%.0s' $(seq 24))"; do
   _wt_line_secret "$pg_k" && pg_r=REFUSED || pg_r=skipped
   t "scan-sk-kind-placeholder-${pg_k:0:12}" skipped "$pg_r"
 done
-_wt_name_secret "fix/KEYsk-""proj-$(pg_rand 45)9aZ" && pg_r=secret || pg_r=MISSED
+_wt_name_secret "fix/KEYsk-""proj-Q$(pg_rand 45)9aZ" && pg_r=secret || pg_r=MISSED
 t name-sk-glued-key-is-a-secret secret "$pg_r"
 _wt_name_secret "fix/task-proj-setup-and-configuration-of-the-repository-v2" && pg_r=FLAGGED || pg_r=fine
 t name-sk-glued-kebab-is-a-name fine "$pg_r"
-# One long line of one placeholder, repeated, is weighed once a match
-# (#1070: 20,000 weighings took minutes), and a real key after them is
-# still found.
+# After an escape in a name, the name's own rule still weighs the body: a
+# real one is a secret, a kebab one is a name.
+_wt_name_secret "docs/%22sk-""Q$(pg_rand 45)9aZ.md" && pg_r=secret || pg_r=MISSED
+t name-sk-escaped-key-is-a-secret secret "$pg_r"
+_wt_name_secret "docs/%22sk-learn-compatibility-pin-notes.md" && pg_r=FLAGGED || pg_r=fine
+t name-sk-escaped-kebab-is-a-name fine "$pg_r"
+# One long line of two placeholders, repeated in turn, is weighed once a
+# match (#1070: 20,000 weighings took minutes; never adjacent, so `uniq`
+# would not do), and a real key after them is still found.
 pg_x40="$(printf 'X%.0s' $(seq 40))"
-{ printf 'reps\n\t'; for pg_i in $(seq 1 8000); do printf 'xsk-''proj-Q%s ' "$pg_x40"; done; printf '\n'; } >"$TMP/tagged-reps"
+pg_y40="$(printf 'Y%.0s' $(seq 40))"
+{ printf 'reps\n\t'; for pg_i in $(seq 1 4000); do printf 'xsk-''proj-Q%s xsk-''proj-Q%s ' "$pg_x40" "$pg_y40"; done; printf '\n'; } >"$TMP/tagged-reps"
 SECONDS=0
 t scan-repeated-placeholders-clean "" "$(_wt_scan_tagged "$TMP/tagged-reps")"
 t scan-repeated-placeholders-quick yes "$([ "$SECONDS" -lt 20 ] && echo yes || echo "no: ${SECONDS}s")"
 { head -c -1 "$TMP/tagged-reps"; printf ' %s\n' "\\n$PG_SK_LONG"; } >"$TMP/tagged-reps2"
 t scan-repeated-placeholders-then-real reps "$(_wt_scan_tagged "$TMP/tagged-reps2")"
+# Every distinct match on a line is weighed, wherever the real one sits
+# (#1070 r1, L3): first, between two placeholders, and after 101 distinct
+# placeholders.
+{ printf 'first\n\t%s xsk-''proj-Q%s\n' "\\n$PG_SK_LONG" "$pg_x40"
+  printf 'between\n\txsk-''proj-Q%s %s xsk-''proj-Q%s\n' "$pg_x40" "\\n$PG_SK_LONG" "$pg_y40"
+  printf 'after101\n\t'; for pg_i in $(seq 1 101); do printf 'xsk-''proj-Q%s%s ' "$pg_x40" "$(pg_d "$pg_i" | tr 7 X)"; done
+  printf '%s\n' "\\n$PG_SK_LONG"; } >"$TMP/tagged-where"
+t scan-every-distinct-match-weighed "after101 between first" "$(_wt_scan_tagged "$TMP/tagged-where" | paste -sd' ')"
+# A line made to reach the weigher and fail at every start (#1070 r1, M1):
+# `sk-proj-` repeated, glued, and one placeholder token. Unbounded, the
+# kind's class ran to the line's end from every start (512 KiB: about 85 s);
+# bounded, it is linear.
+{ printf 'crafted\n\tx'; yes 'sk-''proj-' | tr -d '\n' | head -c 524288; printf ' ghp_%s\n' "$(pg_d 36 | tr 7 0)"; } >"$TMP/tagged-crafted"
+SECONDS=0
+t scan-crafted-near-miss-clean "" "$(_wt_scan_tagged "$TMP/tagged-crafted")"
+t scan-crafted-near-miss-quick yes "$([ "$SECONDS" -lt 20 ] && echo yes || echo "no: ${SECONDS}s")"
 R="$(pg_repo kebab)"
 git -C "$R" checkout -qb build/16-kebab
 # Half CSS classes, half long kebab ids naming a kind (`task-proj-…`) and
