@@ -660,8 +660,9 @@ try:
         ({"path": ".github/workflows/deploy-prod.yml", "event": "push", "head_branch": "main", "repository": R},
          "deploy"),
         ({"path": ".github/workflows/x.yml", "name": "Deploy site", "event": "workflow_dispatch", "repository": R}, "deploy"),
+        # A deployment of the default branch whose commit no push run shows.
         ({"path": ".github/workflows/x.yml", "event": "deployment", "head_branch": "main", "repository": R},
-         "deploy"),
+         "untrusted"),
         ({"path": ".github/workflows/x.yml", "event": "deployment", "repository": R}, "untrusted"),
         ({"path": ".github/workflows/release.yml", "event": "push", "repository": R}, "release"),
         ({"path": ".github/workflows/ci.yml", "event": "release", "repository": R}, "release"),
@@ -724,8 +725,8 @@ try:
       (sorted(traffic.OUTSIDER_EVENTS), set(traffic.OUTSIDER_EVENTS) & set(traffic.TRUSTED_EVENTS)))
     t("events: a deploy workflow's run that ran, started by each trusted event, is a deploy and in deploys",
       [(e, "deploy", True) for e in traffic.TRUSTED_EVENTS],
-      [(e, traffic.lane(ev_run(e), "main")[0],
-        traffic.in_deploys(traffic.run_record(ev_run(e), "alpha", "acme/site", {}, "main")))
+      [(e, traffic.lane(ev_run(e), "main", {"tip"})[0],
+        traffic.in_deploys(traffic.run_record(ev_run(e), "alpha", "acme/site", {}, "main", {"tip"})))
        for e in traffic.TRUSTED_EVENTS])
     t("events: a deploy workflow's run that ran, started by each outsider event, is untrusted, says why, and is "
       "never in deploys; its deploy key is still the workflow's (deployment_status: never one)",
@@ -746,7 +747,8 @@ try:
       ([(traffic.lane(ev_run(e, ".github/workflows/ci.yml", "ci"), "main")[0],
          traffic.is_deploy(ev_run(e, ".github/workflows/ci.yml", "ci")) and e != "deployment")
         for e in traffic.OUTSIDER_EVENTS + unknown_events],
-       [traffic.lane(ev_run(e, ".github/workflows/ci.yml", "ci"), "main")[0] for e in traffic.TRUSTED_EVENTS]))
+       [traffic.lane(ev_run(e, ".github/workflows/ci.yml", "ci"), "main", {"tip"})[0]
+        for e in traffic.TRUSTED_EVENTS]))
     t("events: a GitHub-run dynamic workflow (Pages) is hosted: a deploy workflow's, never in deploys",
       ("hosted", True, False),
       (lambda rec: (rec["lane"], rec["deploy"], traffic.in_deploys(rec)))(traffic.run_record(
@@ -765,7 +767,7 @@ try:
        for rec in [traffic.run_record(ev_run("push", head_branch=b), "alpha", "acme/site", {}, d)]])
     t("push: a deploy workflow's push to a Dependabot branch is trusted, not a deploy; a ci workflow's tag push "
       "is still a release; a deploy push from a fork's head is untrusted",
-      [("trusted", "a deploy workflow's push to a Dependabot branch (dependabot/npm_and_yarn/x-1.2), not a deploy"),
+      [("trusted", "a deploy workflow's push by Dependabot (dependabot/npm_and_yarn/x-1.2), not a deploy"),
        ("release", "its head is a version tag"),
        ("untrusted", "its head is in a fork (evil/site)"),
        ("deploy", "a deploy workflow started by a push to a ref not named")],
@@ -779,33 +781,95 @@ try:
       [(e, traffic.lane(ev_run(e, actor={"login": "github-actions[bot]"},
                                triggering_actor={"login": "github-actions[bot]"}), "main")[0])
        for e in ("workflow_dispatch", "repository_dispatch", "issue_comment")])
-    # A deployment is a deploy only of the default branch or a version tag: an
-    # integration makes one per pull request push, so a branch's is a
-    # preview whatever its pull request's state (review round 6, M-1).
-    t("deployment: of the default branch or a version tag a deploy; of any other branch untrusted, whatever "
-      "its pull request's state (open, superseded, closed unmerged, merged); with the default branch not known "
-      "only a tag's",
+    # A deployment is a deploy only of a tag, or of the default branch at a
+    # commit its push runs show: an integration makes one per pull request
+    # push, so a branch's is a preview whatever its pull request's state
+    # (review round 6, M-1); one made with a commit SHA is listed on the
+    # default branch, so its commit decides (review round 7, M-1); a
+    # version-shaped name is no tag unless a release says so (L-3).
+    t("deployment: of a tag (refs/tags/ or a release's) a deploy; of the default branch a deploy only at a "
+      "commit its push runs show; of any other branch, a version-shaped one included, untrusted, whatever its "
+      "pull request's state (open, superseded, closed unmerged, merged); with the default branch not known only "
+      "a tag's",
       [("deploy", "started by deployment of the default branch (main)"),
        ("deploy", "started by deployment of the default branch (main)"),
-       ("deploy", "started by deployment of tag v1.2.3"),
+       ("untrusted", "started by deployment of the default branch (main) of a commit not seen on the default "
+                     "branch: possibly a commit SHA's (a pull request's preview)"),
+       ("untrusted", "started by deployment of the default branch (main) of a commit not seen on the default "
+                     "branch: possibly a commit SHA's (a pull request's preview)"),
+       ("deploy", "started by deployment of tag v1.2.3, a release's"),
        ("deploy", "started by deployment of tag prod-2026-12-15"),
-       ("untrusted", "started by deployment of feat, not the default branch (main) or a tag: possibly a pull "
-                     "request's preview"),
-       ("untrusted", "started by deployment of production, not the default branch (main) or a tag: possibly a "
-                     "pull request's preview"),
-       ("untrusted", "started by deployment of a ref not named, not the default branch (main) or a tag: "
+       ("deploy", "started by deployment of tag v1.2.3"),
+       ("untrusted", "started by deployment of v1.2.3, not the default branch (main) or a release's tag: "
                      "possibly a pull request's preview"),
+       ("untrusted", "started by deployment of v2.0.0-preview, not the default branch (main) or a release's tag: "
+                     "possibly a pull request's preview"),
+       ("untrusted", "started by deployment of v1.2.3, not the default branch (main) or a release's tag: "
+                     "possibly a pull request's preview"),
+       ("untrusted", "started by deployment of visual-fix, not the default branch (main) or a release's tag: "
+                     "possibly a pull request's preview"),
+       ("untrusted", "started by deployment of main-preview, not the default branch (main) or a release's tag: "
+                     "possibly a pull request's preview"),
+       ("untrusted", "started by deployment of mainline, not the default branch (main) or a release's tag: "
+                     "possibly a pull request's preview"),
+       ("untrusted", "started by deployment of feat, not the default branch (main) or a release's tag: possibly "
+                     "a pull request's preview"),
+       ("untrusted", "started by deployment of production, not the default branch (main) or a release's tag: "
+                     "possibly a pull request's preview"),
+       ("untrusted", "started by deployment of a ref not named, not the default branch (main) or a release's "
+                     "tag: possibly a pull request's preview"),
        ("untrusted", "started by deployment of main, the default branch not known"),
-       ("deploy", "started by deployment of tag v1.2.3")],
-      [traffic.lane(ev_run("deployment"), "main"),
-       traffic.lane(ev_run("deployment", head_branch="refs/heads/main"), "main"),
-       traffic.lane(ev_run("deployment", head_branch="v1.2.3"), "main"),
+       ("deploy", "started by deployment of tag v1.2.3, a release's"),
+       ("untrusted", "started by deployment of v1.2.3, the default branch not known")],
+      [traffic.lane(ev_run("deployment"), "main", {"tip"}),
+       traffic.lane(ev_run("deployment", head_branch="refs/heads/main"), "main", {"tip"}),
+       traffic.lane(ev_run("deployment", head_sha="fork-pr-head"), "main", {"tip"}),
+       traffic.lane(ev_run("deployment"), "main"),
+       traffic.lane(ev_run("deployment", head_branch="v1.2.3"), "main", (), {"v1.2.3"}),
        traffic.lane(ev_run("deployment", head_branch="refs/tags/prod-2026-12-15"), "main"),
-       traffic.lane(ev_run("deployment", head_branch="feat"), "main"),
-       traffic.lane(ev_run("deployment", head_branch="production"), "main"),
-       traffic.lane(ev_run("deployment", head_branch=None, head_sha="c1"), "main"),
-       traffic.lane(ev_run("deployment"), ""),
-       traffic.lane(ev_run("deployment", head_branch="v1.2.3"), "")])
+       traffic.lane(ev_run("deployment", head_branch="refs/tags/v1.2.3"), "main"),
+       traffic.lane(ev_run("deployment", head_branch="v1.2.3"), "main", {"tip"}),
+       traffic.lane(ev_run("deployment", head_branch="v2.0.0-preview"), "main", {"tip"}, {"v2.0.0"}),
+       traffic.lane(ev_run("deployment", head_branch="refs/heads/v1.2.3"), "main", {"tip"}, {"v1.2.3"}),
+       traffic.lane(ev_run("deployment", head_branch="visual-fix"), "main", {"tip"}),
+       traffic.lane(ev_run("deployment", head_branch="main-preview"), "main", {"tip"}),
+       traffic.lane(ev_run("deployment", head_branch="mainline"), "main", {"tip"}),
+       traffic.lane(ev_run("deployment", head_branch="feat"), "main", {"tip"}),
+       traffic.lane(ev_run("deployment", head_branch="production"), "main", {"tip"}),
+       traffic.lane(ev_run("deployment", head_branch=None, head_sha="c1"), "main", {"c1"}),
+       traffic.lane(ev_run("deployment"), "", {"tip"}),
+       traffic.lane(ev_run("deployment", head_branch="v1.2.3"), "", (), {"v1.2.3"}),
+       traffic.lane(ev_run("deployment", head_branch="v1.2.3"), "", {"tip"})])
+    t("deployment: the commits proven on the default branch are its own push runs' heads, not a fork's, another "
+      "branch's or another event's; none with the default branch not known",
+      ({"tip", "t2"}, set()),
+      (traffic.landed([ev_run("push", path=".github/workflows/ci.yml"),
+                       ev_run("push", head_branch="refs/heads/main", head_sha="t2"),
+                       ev_run("push", head_branch="feat", head_sha="b1"),
+                       ev_run("push", head_sha="f1", head_repository={"full_name": "evil/site"}),
+                       ev_run("pull_request", head_sha="p1"), ev_run("deployment", head_sha="d1"),
+                       ev_run("push", head_sha=None), "junk"], "main"),
+       traffic.landed([ev_run("push")], "")))
+    t("deployment: a release's tag proves a tag; a draft's does not (its tag may not exist yet)",
+      {"v1.0.0", "prod-1"},
+      traffic.release_tags([{"tag_name": "v1.0.0"}, {"tag_name": "prod-1", "draft": False},
+                            {"tag_name": "v2.0.0", "draft": True}, {"tag_name": ""}, {"tag_name": None}, "junk"]))
+    # Dependabot's pushes, by its actor or its branch whatever its separator
+    # (review round 7, L-1); a branch that only mentions it is anyone's.
+    dep_cases = [
+        ({"head_branch": "dependabot/npm_and_yarn/x-1.2"}, "trusted"),
+        ({"head_branch": "dependabot-npm_and_yarn-x-1.2"}, "trusted"),
+        ({"head_branch": "dependabot_npm_and_yarn_x-1.2"}, "trusted"),
+        ({"head_branch": "deps/x", "actor": {"login": "dependabot[bot]"}}, "trusted"),
+        ({"head_branch": "deps/x", "actor": {"login": "maint"}, "triggering_actor": {"login": "dependabot[bot]"}},
+         "trusted"),
+        ({"head_branch": "fix-dependabot-config", "actor": {"login": "maint"}}, "deploy"),
+        ({"head_branch": "dependabotics", "actor": {"login": "maint"}}, "deploy"),
+        ({"head_branch": "main", "actor": {"login": "dependabot"}}, "deploy"),
+    ]
+    t("push: Dependabot's deploy push is trusted, by its actor or a dependabot/, dependabot- or dependabot_ "
+      "branch; a branch that only mentions it is a deploy",
+      [w for _k, w in dep_cases], [traffic.lane(ev_run("push", **k), "main")[0] for k, _w in dep_cases])
     # The reviewer's cases, as run records: a fork pull request #40 pushed
     # twice (c1 then c2), #41 closed unmerged, #42 squash-merged. Only #40's
     # current head is an open one; none of them is ever in deploys.
@@ -928,7 +992,7 @@ try:
               dr(218, "push", "success", path=".github/workflows/ci.yml", name="ci"),
               dr(228, "push", "startup_failure"), dr(229, "push", "stale"),
               dr(230, "push", "success", path=".github/workflows/undeployed-report.yml", name="Undeployed sites report"),
-              dr(231, "deployment", "success"), dr(232, "deployment", "success", head_branch="b"),
+              dr(231, "deployment", "success", head_sha="s210"), dr(232, "deployment", "success", head_branch="b"),
               dr(233, "issue_comment", "success", triggering_actor={"login": "maint"}),
               dr(234, "push", "success", head_branch="production"),
               dr(235, "push", "success", head_branch="dependabot/pip/x-2")]
@@ -1019,6 +1083,86 @@ try:
       "untrusted, a push's deploy is not",
       ("untrusted", [210, 215, 216, 217, 234]), ([r["lane"] for r in np_s["runs"] if r["id"] == 231][0],
                                             [r["id"] for r in np_s["deploys"]]))
+    # A failed read of the pull requests keeps the default branch seen: one
+    # GitHub error must not flip every deployment to untrusted (and re-push
+    # each as a `ci` event).
+    pulls_ok = [True]
+
+    def flaky_pulls(path, tok, etag, timeout):
+        if "/pulls" in path and not pulls_ok[0]:
+            return 500, {"message": "Server Error"}, ""
+        return m_get(path, tok, etag, timeout)
+    fl_t = traffic.Traffic("alpha", repos=lambda: ["acme/site"], token=lambda repo: "tok", get=flaky_pulls,
+                           clock=Clock(), per_hour=50)
+    fl_t.round()
+    pulls_ok[0] = False
+    fl_t.round()
+    fl_s = fl_t.snapshot()
+    t("reads: a pull requests read that fails after one that answered keeps the default branch, and a "
+      "deployment's lane", ("main", "deploy", 500),
+      (fl_s["default_branch"], [r["lane"] for r in fl_s["runs"] if r["id"] == 231][0], fl_s["reads"]["pulls"]["status"]))
+    # The snapshot hands lane() the page's own facts: the default branch's
+    # push runs' commits, and the releases' tags.
+    sd_runs = [dr(240, "push", "success", path=".github/workflows/ci.yml", name="ci", head_sha="m1"),
+               dr(241, "deployment", "success", head_sha="m1"),
+               dr(242, "deployment", "success", head_sha="fork-head"),
+               dr(243, "push", "success", path=".github/workflows/ci.yml", name="ci", head_sha="b1",
+                  head_branch="feat"),
+               dr(244, "deployment", "success", head_sha="b1"),
+               dr(245, "deployment", "success", head_sha="t1", head_branch="v3.0.0"),
+               dr(246, "deployment", "success", head_sha="t2", head_branch="v4.0.0")]
+
+    def sd_get(path, tok, etag, timeout):
+        what = what_of(path)
+        if what == "runs":
+            return 200, {"workflow_runs": sd_runs}, "e"
+        if what == "pulls":
+            return 200, list(m_pulls), "e"
+        return 200, [{"id": 1, "tag_name": "v3.0.0"}, {"id": 2, "tag_name": "v4.0.0", "draft": True}], "e"
+    sd_t = traffic.Traffic("alpha", repos=lambda: ["acme/site"], token=lambda repo: "tok", get=sd_get,
+                           clock=Clock(), per_hour=50)
+    sd_t.round()
+    sd_s = sd_t.snapshot()
+    t("deploys: a deployment of the default branch is one only at a commit the page's default-branch push runs "
+      "show (a SHA-made preview, or a branch's commit, is not); a version-shaped ref only when a published "
+      "release names it",
+      ([241, 245], [("untrusted", 242), ("untrusted", 244), ("untrusted", 246)]),
+      ([r["id"] for r in sd_s["deploys"]],
+       [(r["lane"], r["id"]) for r in sd_s["runs"] if r["id"] in (242, 244, 246)]))
+    # A deployment run outlives its push run on the page: the default
+    # branch's commits seen are kept (the newest LANDED_KEEP), and forgotten
+    # with the repository.
+    sd_runs_240 = sd_runs[0]
+    sd_runs[:] = [r for r in sd_runs if r["id"] != 240]
+    sd_t.round()
+    sd_s = sd_t.snapshot()
+    t("deploys: the push run of a deployment's commit gone from the page, the deployment is still one",
+      [241, 245], [r["id"] for r in sd_s["deploys"]])
+    unread = traffic.Traffic("alpha", repos=lambda: ["acme/site"], token=lambda repo: "tok", get=sd_get,
+                             clock=Clock(), per_hour=50)
+    sd_runs.insert(0, dict(sd_runs_240))
+    unread.round()
+    sd_runs[:] = [r for r in sd_runs if r["id"] != 240]
+    unread.round()
+    t("deploys: each runs read keeps the commits seen, though no snapshot was asked for in between", "deploy",
+      [r["lane"] for r in unread.snapshot()["runs"] if r["id"] == 241][0])
+    fresh = traffic.Traffic("alpha", repos=lambda: ["acme/site"], token=lambda repo: "tok", get=sd_get,
+                            clock=Clock(), per_hour=50)
+    fresh.round()
+    t("deploys: a floor that never saw that push run: untrusted (fail closed)", "untrusted",
+      [r["lane"] for r in fresh.snapshot()["runs"] if r["id"] == 241][0])
+    sd_which = ["acme/site"]
+    sd_moved = traffic.Traffic("alpha", repos=lambda: list(sd_which), token=lambda repo: "tok", get=sd_get,
+                               clock=Clock(), per_hour=50)
+    sd_moved._note_landed({"m1"})
+    sd_which[0] = "acme/other"
+    sd_moved.round()
+    t("deploys: a fleet whose repository changed forgets the commits seen", set(), set(sd_moved._landed))
+    sd_moved._note_landed(["old"] + ["x%d" % i for i in range(traffic.LANDED_KEEP)])
+    sd_moved._note_landed(["x0"])
+    t("deploys: the newest LANDED_KEEP commits are kept, one seen again the newest",
+      (traffic.LANDED_KEEP, False, "x0"),
+      (len(sd_moved._landed), "old" in sd_moved._landed, list(sd_moved._landed)[-1]))
     t("deploys: an untrusted deploy workflow's run is never there", [],
       [r["id"] for r in msnap["deploys"] if r["lane"] != "deploy"])
     t("traffic: releases with their times", [("v1.0.0", "c", "p")], [(r["tag"], r["created"], r["published"]) for r in snap["releases"]])

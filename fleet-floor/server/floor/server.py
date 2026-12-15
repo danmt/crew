@@ -794,7 +794,7 @@ def serve(bind, port, user, password, interval):
         world.Ctx.home_fid, world.Ctx.host_jobs = Handler.home_fid, Handler.host_jobs
         world.TRAINER.start()
         threading.Thread(target=children.start_all, daemon=True).start()
-        # The push channel's collector (#1046): what crew records, as events.
+        # The push channel's collector (#1046): what the floor records, as events.
         feed.Collector().start()
 
     if os.environ.get("CREW_FLOOR_CHILD"):

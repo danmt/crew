@@ -242,16 +242,17 @@ cache (`GET /api/traffic` on that floor), never a GitHub read per request.
   and that are queued, running, or done having run: never one that ended
   `skipped`, `cancelled`, `neutral`, `action_required`, `stale` or
   `startup_failure`. So a deploy workflow's push (to any branch or tag of the
-  repository but a Dependabot one), a dispatched, scheduled, released or
-  merge-queue deploy and a `deployment` of the default branch or a version
-  tag are there; a fork's run, a pull request's, a comment's, a
-  `workflow_run`'s, a branch's `deployment` (a preview) and every other
-  untrusted run never are. Releases are GitHub releases.
+  repository but Dependabot's), a dispatched, scheduled, released or
+  merge-queue deploy, a `deployment` of a tag and one of the default branch
+  at a commit the default branch's push runs show are there; a fork's run, a
+  pull request's, a comment's, a `workflow_run`'s, a branch's `deployment` (a
+  preview), a `deployment` of a commit not seen on the default branch and
+  every other untrusted run never are. Releases are GitHub releases.
 
 ### The lane
 
-crew's classification of a run's trust, from the run's own facts and the
-default branch; first match wins. It is display
+crew's classification of a run's trust, from the run's own facts, the
+default branch, its push runs seen and the releases' tags; first match wins. It is display
 only: nothing gates on it. Trust is by the event that started the run alone,
 against an allowlist: only `push`, `workflow_dispatch`,
 `repository_dispatch`, `release`, `schedule`, `merge_group` and
@@ -288,10 +289,11 @@ relay's to guard. The comment's own run stays `untrusted`.
 | `untrusted` | a fork's: its head lives in a fork, or a pull request into this repository that the run lists has a fork's head. GitHub lists on a run every open pull request whose head is the run's branch, in any repository: a fork's "sync upstream" pull request (head this repository, base the fork) is ignored. First, so a dynamic workflow on a fork's pull request is `untrusted` too |
 | `untrusted` | started by an event that is not in the trusted list above (an outsider's, or one not known) |
 | `hosted` | a GitHub-run dynamic workflow: its path is `dynamic/…` (Pages, CodeQL default setup, Dependabot), not a file of the repository, started by `dynamic` or a trusted event. Never in `deploys`, Pages' included |
-| `untrusted` | started by `deployment` of a ref that is neither the default branch nor a version tag (`v1.2.3`, `1.2.3`, or a `refs/tags/…` ref): a branch's, possibly a pull request's preview, whatever that pull request's state (open, superseded, closed, merged); or the default branch not known (fail closed). An integration (a preview host, a bot) makes a deployment per pull request push, a fork's included |
-| `deploy` | a deploy workflow's run (`deploy: true`) started by `deployment` of the default branch or a version tag, by `workflow_dispatch`, `repository_dispatch`, `release`, `schedule` or `merge_group`, or by a `push` to any branch or tag of the repository itself (a push needs write: `production`, `v1.2.3` and `prod-2026-12-15` alike), but not a Dependabot branch's (`dependabot/…`). A `merge_group` deploy runs before its code lands on the default branch: the queue may still reject it |
+| `untrusted` | started by `deployment` of a ref that is neither the default branch nor a tag (a `refs/tags/…` ref, or a published release's tag: a version-shaped name alone, `v2.0.0-preview`, may be a branch's): a branch's, possibly a pull request's preview, whatever that pull request's state (open, superseded, closed, merged); or the default branch not known (fail closed). An integration (a preview host, a bot) makes a deployment per pull request push, a fork's included |
+| `untrusted` | started by `deployment` of the default branch at a commit not seen on the default branch: no `push` run of the default branch that the floor has seen on the runs page (since it started; the newest 500 commits are kept) has its `head_sha`. GitHub lists a deployment made with a commit SHA (a fork's pull request's preview) on the default branch, so only a push run, which only a writer can cause, proves the commit landed. A deployment of an older default-branch commit whose push run the floor never saw is `untrusted` too (fail closed) |
+| `deploy` | a deploy workflow's run (`deploy: true`) started by `deployment` of a tag or of the default branch at a commit its push runs show, by `workflow_dispatch`, `repository_dispatch`, `release`, `schedule` or `merge_group`, or by a `push` to any branch or tag of the repository itself (a push needs write: `production`, `v1.2.3` and `prod-2026-12-15` alike), but not Dependabot's (its actor `dependabot[bot]`, or a `dependabot/…`, `dependabot-…` or `dependabot_…` branch). A `merge_group` deploy runs before its code lands on the default branch: the queue may still reject it |
 | `release` | a run that is not a deploy workflow's, started by `release`, or a word of its file name or name starts with `release`, or its head branch is a version tag (`v1.2.3`, `1.2.3`) |
-| `trusted` | anything else: a push, a schedule, a dispatch, a merge group; a deploy workflow's push to a Dependabot branch (GitHub runs it without write) |
+| `trusted` | anything else: a push, a schedule, a dispatch, a merge group; a deploy workflow's push by Dependabot (GitHub runs it without write) |
 
 `lane_why` names the fact that decided. The runs list carries no runner
 labels (one more read per run), so a runner is not a fact here.

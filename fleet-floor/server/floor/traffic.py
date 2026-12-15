@@ -104,8 +104,8 @@ LANES = ("untrusted", "trusted", "release", "deploy", "hosted")
 # write, either dispatch needs a write token, a release, a schedule and a
 # merge queue are the repository's own; a `deployment` needs write, but an
 # integration makes one per pull request push, so lane() trusts only one of
-# the default branch or a version tag). The allowlist: every other event is
-# untrusted.
+# a release's tag, or of a commit the default branch's push runs show). The
+# allowlist: every other event is untrusted.
 TRUSTED_EVENTS = ("push", "workflow_dispatch", "repository_dispatch", "release", "schedule", "merge_group",
                   "deployment")
 # An outsider can cause these (or another run sends them, so the run cannot
@@ -120,9 +120,14 @@ HOSTED_EVENT = "dynamic"
 OK_CONCLUSIONS = ("success", "neutral", "skipped")
 # A finished run with one of these did not do its work: never a deploy.
 NOT_RAN = ("skipped", "cancelled", "neutral", "action_required", "stale", "startup_failure")
+# How many default-branch commits (push runs' heads) a floor remembers.
+LANDED_KEEP = 500
 RE_TAG = re.compile(r"^v?\d+\.\d+\.\d+([.-].*)?$")
-# Dependabot's branches: GitHub runs their pushes without write (as a fork's).
-DEPENDABOT = "dependabot/"
+# Dependabot's pushes: GitHub runs them without write (as a fork's). Known by
+# the actor, as GitHub knows them, and by the branch whatever its separator
+# (`pull-request-branch-name.separator`: `/`, `-` or `_`).
+DEPENDABOT = "dependabot[bot]"
+RE_DEPENDABOT = re.compile(r"^dependabot[/_-]")
 RE_REPO = engine.RE_REPO
 
 
@@ -159,9 +164,19 @@ def actor(run):
     return ""
 
 
-def lane(run, default_branch=""):
+def _dependabot(run, branch):
+    """Whether RUN is Dependabot's push: its actor (or this attempt's) is
+    Dependabot, or its branch is a Dependabot branch."""
+    logins = [(run.get(k) or {}).get("login") for k in ("actor", "triggering_actor") if isinstance(run.get(k), dict)]
+    return DEPENDABOT in logins or bool(RE_DEPENDABOT.match(branch))
+
+
+def lane(run, default_branch="", landed=(), tags=()):
     """(lane, why) for one workflow run as GitHub lists it: its trust.
-    DEFAULT_BRANCH is the repository's ("": not known)."""
+    DEFAULT_BRANCH is the repository's ("": not known). LANDED holds the head
+    SHAs of the default branch's push runs on the same page (landed(): the
+    commits proven on it), TAGS the tags of the repository's releases
+    (release_tags()): only these make a `deployment` a deploy."""
     run = run if isinstance(run, dict) else {}
     path = str(run.get("path") or "")
     name = str(run.get("name") or "")
@@ -188,22 +203,30 @@ def lane(run, default_branch=""):
         return "hosted", "a GitHub-run dynamic workflow (%s)" % path
     if event == "deployment":
         # An integration (a preview host, a bot) makes a deployment per pull
-        # request push, a fork's included: only the default branch's or a
-        # version tag's is a deploy, never a branch's, whatever its pull
-        # request's state (open, superseded, closed, merged).
-        ref = branch[len("refs/tags/"):] if branch.startswith("refs/tags/") else branch
-        if branch.startswith("refs/tags/") or RE_TAG.match(ref):
-            return "deploy", "started by deployment of tag %s" % ref
-        ref = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        # request push, a fork's included: only a tag's, or the default
+        # branch's of a commit its push runs show, is a deploy; never a
+        # branch's, whatever its pull request's state (open, superseded,
+        # closed, merged). A deployment made with a commit SHA (a fork's
+        # preview) is listed on the default branch: its commit tells them
+        # apart. A version-shaped name is no proof of a tag (a branch can
+        # have one): a `refs/tags/` ref or a release's tag is.
+        if branch.startswith("refs/tags/"):
+            return "deploy", "started by deployment of tag %s" % branch[len("refs/tags/"):]
+        if branch and branch in tags:
+            return "deploy", "started by deployment of tag %s, a release's" % branch
+        ref = branch[len("refs/heads/"):] if branch.startswith("refs/heads/") else branch
         if not default_branch:
             return "untrusted", "started by deployment of %s, the default branch not known" % (ref or "a ref not named")
         if ref == default_branch:
-            return "deploy", "started by deployment of the default branch (%s)" % ref
-        return "untrusted", ("started by deployment of %s, not the default branch (%s) or a tag: possibly a pull "
-                             "request's preview" % (ref or "a ref not named", default_branch))
+            if str(run.get("head_sha") or "") in landed:
+                return "deploy", "started by deployment of the default branch (%s)" % ref
+            return "untrusted", ("started by deployment of the default branch (%s) of a commit not seen on the "
+                                 "default branch: possibly a commit SHA's (a pull request's preview)" % ref)
+        return "untrusted", ("started by deployment of %s, not the default branch (%s) or a release's tag: "
+                             "possibly a pull request's preview" % (ref or "a ref not named", default_branch))
     if deploy and event == "push":
-        if branch.startswith(DEPENDABOT):
-            return "trusted", "a deploy workflow's push to a Dependabot branch (%s), not a deploy" % branch
+        if _dependabot(run, branch):
+            return "trusted", "a deploy workflow's push by Dependabot (%s), not a deploy" % (branch or "a ref not named")
         return "deploy", "a deploy workflow started by a push to %s" % (branch or "a ref not named")
     if deploy:
         return "deploy", "a deploy workflow started by %s" % event
@@ -268,8 +291,31 @@ def _state(status):
     return "queued"
 
 
-def run_record(run, fleet, repo, pr_by_head=None, default_branch=""):
-    ln, why = lane(run, default_branch)
+def landed(runs, default_branch):
+    """The head SHAs of DEFAULT_BRANCH's push runs in RUNS, the repository's
+    own: commits proven on the default branch (only a writer can push)."""
+    out = set()
+    for r in runs if default_branch else []:
+        if not isinstance(r, dict) or str(r.get("event") or "") != "push":
+            continue
+        head_repo = ((r.get("head_repository") or {}).get("full_name") or "").lower()
+        repo = ((r.get("repository") or {}).get("full_name") or "").lower()
+        branch = str(r.get("head_branch") or "")
+        branch = branch[len("refs/heads/"):] if branch.startswith("refs/heads/") else branch
+        if branch == default_branch and not (head_repo and repo and head_repo != repo) and r.get("head_sha"):
+            out.add(str(r["head_sha"]))
+    return out
+
+
+def release_tags(releases):
+    """The tags of RELEASES that are published (a draft's tag may not exist
+    yet)."""
+    return {str(r["tag_name"]) for r in releases if isinstance(r, dict) and not r.get("draft")
+            and isinstance(r.get("tag_name"), str) and r["tag_name"]}
+
+
+def run_record(run, fleet, repo, pr_by_head=None, default_branch="", landed_shas=(), tags=()):
+    ln, why = lane(run, default_branch, landed_shas, tags)
     status = str(run.get("status") or "")
     conclusion = run.get("conclusion")
     done = status == "completed"
@@ -334,6 +380,7 @@ class Traffic:
         self._lists = {}                # (repo, what) -> {"data", "etag", "at", "status", "error"}
         self._repo, self._source, self._error, self._held = "", "off", "", 0
         self._default = ""              # the default branch last seen (a pull request's base)
+        self._landed = {}               # sha -> None: the default branch's push runs' heads seen, oldest first
 
     # -- the budget ------------------------------------------------------------
     def _room(self):
@@ -367,10 +414,22 @@ class Traffic:
                 self._lists[key] = {"data": js, "etag": etag, "at": now, "status": 200, "error": ""}
                 if what == "pulls":
                     self._default = _default_branch(js, []) or self._default
+                if what == "runs" and isinstance(js, dict):
+                    self._note_landed(landed(js.get("workflow_runs") or [], self._default))
             else:
                 msg = (js or {}).get("message") if isinstance(js, dict) else ""
                 self._lists[key] = dict(have, status=st,
                                         error="GitHub answered %s%s" % (st, (": " + msg) if msg else ""))
+
+    def _note_landed(self, shas):
+        """Keep SHAS, commits a push run showed on the default branch, past
+        the runs page they were on (under the lock): a deployment run
+        outlives its push run on the page. The newest LANDED_KEEP."""
+        for sha in shas:
+            self._landed.pop(sha, None)
+            self._landed[sha] = None
+        while len(self._landed) > LANDED_KEEP:
+            del self._landed[next(iter(self._landed))]
 
     # -- a round -----------------------------------------------------------------
     def round(self):
@@ -385,6 +444,7 @@ class Traffic:
             if repo.lower() != self._repo.lower():
                 self._lists.clear()
                 self._default = ""
+                self._landed.clear()
             self._repo = repo
         if not repo:
             with self.lock:
@@ -431,10 +491,14 @@ class Traffic:
             run_list = [r for r in (runs_js.get("workflow_runs") or [] if isinstance(runs_js, dict) else [])
                         if isinstance(r, dict) and r.get("id") is not None]
             default = self._default or _default_branch([], run_list)
+            # The page's own, and those seen on earlier pages.
+            self._note_landed(landed(run_list, default))
+            shas = set(self._landed)
         prs = [pr_record(p, self.fleet, repo) for p in pulls_js
                if isinstance(p, dict) and isinstance(p.get("number"), int)]
         by_head = _open_heads(pulls_js)
-        runs = [run_record(r, self.fleet, repo, by_head, default) for r in run_list]
+        tags = release_tags(rel_js if isinstance(rel_js, list) else [])
+        runs = [run_record(r, self.fleet, repo, by_head, default, shas, tags) for r in run_list]
         releases = [release_record(r, self.fleet, repo) for r in rel_js
                     if isinstance(r, dict) and r.get("id") is not None]
         ats = [v["at"] for v in reads.values() if v["at"]]

@@ -1,4 +1,4 @@
-"""The push channel (#1046, A16, A13, A19): one stream of what crew records,
+"""The push channel (#1046, A16, A13, A19): one stream of what the floor records,
 the heartbeat, and the API's version. The front's alone, behind the same
 Basic auth as every route. The contract is fleet-floor/server/floor/API.md.
 
@@ -18,7 +18,7 @@ range is a `reset`, never a silent gap. A host state dir that cannot be
 written keeps the log in memory (`persisted: false` on the heartbeat).
 
 THE COLLECTOR. One thread in the front, every COLLECT_S seconds while a
-stream is open and every IDLE_S otherwise. It compares what crew already
+stream is open and every IDLE_S otherwise. It compares what the floor already
 records with what it saw last (kept in the log's `seen` table, so a restart
 compares with the last pass, not with nothing) and appends one event per
 change. It invents nothing:
