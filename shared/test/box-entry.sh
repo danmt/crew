@@ -179,6 +179,6 @@ t engine-libs-have-no-bare-agent-exec 0 \
 t drill-exec-goes-through-the-door 0 \
   "$(grep -nE '(^|[^_a-z-])box exec "' "$ROOT"/drill/*.sh | grep -vE ':[0-9]+:\s*#|box_in\(\)|armed_self_box exec' | grep -c . || true)"
 t floor-exec-goes-through-the-door 0 \
-  "$(grep -nE '"box", "exec"' "$ROOT"/fleet-floor/server/floor/*.py | grep -v 'boxentry.py' | grep -c . || true)"
+  "$(grep -nE '"box", "exec"' "$ROOT"/fleet-floor/server/floor/*.py "$ROOT"/fleet-floor/server/floor/*/*.py | grep -v 'boxentry.py' | grep -c . || true)"
 
 suite_finish

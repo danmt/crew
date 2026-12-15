@@ -1220,7 +1220,7 @@ CREW_CLI=("${CREW_CLI_SOURCES[@]}")
 # a package, so a rule pinned by a `sed` over one file would silently stop
 # being pinned the moment its owning section moved into a module.
 FLOOR_SRV="$(cd "$(dirname "$SHARED")" && pwd)/fleet-floor/server"
-FLOOR_PY=("$FLOOR_SRV/floor.py" "$FLOOR_SRV"/floor/*.py)
+FLOOR_PY=("$FLOOR_SRV/floor.py" "$FLOOR_SRV"/floor/*.py "$FLOOR_SRV"/floor/*/*.py)
 # ...and CODE, not the prose describing it. Every floor pin below is a literal
 # match, and a literal match against a whole source file is satisfied by a
 # sentence quoting the rule just as happily as by the rule. #610 is how that

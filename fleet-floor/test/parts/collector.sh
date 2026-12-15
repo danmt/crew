@@ -93,6 +93,15 @@ if [ "$PART" = collector ]; then
     fail "events: the /api/v1 log, streams, bounds, diffs and traffic lanes (#1046)" "see output above"
   fi
 
+  # #1085 (L0): the day-one contract — roles, bus types, event families, the
+  # engine database's schema, the areas' routes, the review strategy — pinned
+  # as shapes, with nothing acting on them.
+  if python3 "$HERE/contract.py"; then
+    ok "contract: the day-one shapes are pinned and nothing acts on them (#1085)"
+  else
+    fail "contract: the day-one shapes are pinned and nothing acts on them (#1085)" "see output above"
+  fi
+
   # #864: the engine's GitHub App — tokens, the manifest flow, the floor's routes.
   if python3 "$HERE/engine.py"; then
     ok "engine: the host reads GitHub as its App, and no reply or journal holds the key (#864)"

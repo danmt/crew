@@ -246,7 +246,7 @@ esac
 collector_derives_version() {
   grep -qE '(open|os\.path\.join|Path|pathlib).*VERSION|VERSION.*(read_text|read_bytes)|CREW_ROOT.*VERSION' "$@"
 }
-if collector_derives_version "$CL_FLOOR/server/floor.py" "$CL_FLOOR"/server/floor/*.py; then
+if collector_derives_version "$CL_FLOOR/server/floor.py" "$CL_FLOOR"/server/floor/*.py "$CL_FLOOR"/server/floor/*/*.py; then
   fail "collector: version stays launcher-owned" "the collector reads VERSION itself"
 else
   ok "collector: version stays launcher-owned"

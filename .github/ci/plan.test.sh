@@ -141,6 +141,12 @@ for p in fleet-floor/test/lib.sh fleet-floor/test/parts/collector.sh fleet-floor
 done
 out="$(plan fleet-floor/server/floor/inflight.py)"
 t plan-the-rest-of-the-floor-is-the-floors "floor-no-browser" "$(suites_of "$out")"
+# The day-one contract (#1085, L0) sits on server.py's import path: its row
+# covers server.py's suites and the bus's (C12), above the floor's catch-all.
+out="$(plan fleet-floor/server/floor/contract/roles.py)"
+t plan-the-contract-plans-the-servers-suites "bus,cli-config,cli-host,floor-no-browser,maintain" "$(suites_of "$out")"
+out="$(plan fleet-floor/test/contract.py)"
+t plan-the-contract-test-is-the-floors "floor-no-browser" "$(suites_of "$out")"
 # run-suite.sh refuses an id it does not know and names it.
 t run-suite-refuses-an-unknown-id 2 "$("$HERE/run-suite.sh" no-such-suite >/dev/null 2>&1; echo $?)"
 echo "passed $PASS, failed $FAIL"

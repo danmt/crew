@@ -1479,7 +1479,7 @@ t cli-floor-server-contract bridged "$r1"
 CI_CONSOLE_VERBS='backup box cancel config creds disk down drain engine finish fleet floor flow hire host init logout mechanic mirror new operator park pause planner policy pressure profiles queue resize sentinel start status stop unhire unpark up upgrade usage'
 CI_CONSOLE_PROSE_VERBS='and cut hangs makes on reads sources stopped would'
 CI_CONSOLE_CANDIDATES="$(grep -ohE 'crew [a-z][a-z-]*' \
-  "$ROOT/fleet-floor/server/floor.py" "$ROOT"/fleet-floor/server/floor/*.py \
+  "$ROOT/fleet-floor/server/floor.py" "$ROOT"/fleet-floor/server/floor/*.py "$ROOT"/fleet-floor/server/floor/*/*.py \
   "$ROOT/fleet-floor/src/app.js" \
   | sed 's/^crew //' | sort -u \
   | grep -Ev "^($(printf '%s' "$CI_CONSOLE_PROSE_VERBS" | tr ' ' '|'))$")"
@@ -1488,7 +1488,7 @@ t floor-named-crew-verb-roster-is-complete "$CI_CONSOLE_VERBS" \
 CI_COMMAND_ROWS="$(sed -n '/^CMDS=(/,/^)/p' "${CI_CREW[@]}")"
 for verb in $CI_CONSOLE_VERBS; do
   if grep -q "crew $verb" "$ROOT/fleet-floor/server/floor.py" \
-       "$ROOT"/fleet-floor/server/floor/*.py "$ROOT/fleet-floor/src/app.js" &&
+       "$ROOT"/fleet-floor/server/floor/*.py "$ROOT"/fleet-floor/server/floor/*/*.py "$ROOT/fleet-floor/src/app.js" &&
      grep -q "^  \"$verb\\^" <<<"$CI_COMMAND_ROWS"; then
     r1=dispatchable
   else
