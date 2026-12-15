@@ -455,7 +455,8 @@ ghwrite_parse_api() {
   if [[ "$endpoint" =~ ^repos/([A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*)/pulls/([0-9]{1,9})/reviews$ ]]; then
     [ "$method" = POST ] && [ -z "$input" ] && [ -n "$commit" ] && [ -n "$event" ] && [ "$has_body" = 1 ] \
       && [ "$has_title" = 0 ] && [ ${#revs[@]} -eq 0 ] || return 1
-    if [ -n "$bodyat" ]; then _text body _body_file "$bodyat" || return 1; fi
+    # An unreadable file is unmapped: the real gh that runs next says why.
+    if [ -n "$bodyat" ]; then _text body _body_file "$bodyat" 2>/dev/null || return 1; fi
     _w review-submit "$(jq -nc --arg repo "${BASH_REMATCH[1]}" --argjson n "${BASH_REMATCH[2]}" --arg h "$commit" \
       --arg e "$event" --arg body "$body" '{repo: $repo, pr: $n, head: $h, event: $e, body: $body}')"
     WOUT=json; return 0
