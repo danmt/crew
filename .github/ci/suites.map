@@ -136,6 +136,7 @@ fleet-floor/test/ghread.py	ghread
 fleet-floor/server/floor/hostpush.py	hostpush,floor-no-browser
 fleet-floor/server/floor/ghwrite.py	hostpush,floor-no-browser
 fleet-floor/test/hostwrite.py	hostpush
+fleet-floor/test/hostops.py	hostpush
 fleet-floor/server/floor/rerun.py	maintain,floor-no-browser
 fleet-floor/test/rerun.py	maintain
 fleet-floor/server/floor/merge.py	maintain,floor-no-browser

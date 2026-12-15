@@ -12,6 +12,13 @@
 #   api user
 #   api [-X GET] [--paginate] repos/<owner>/<name>/…[?k=v&…] [-f k=v]…
 #   api graphql -f query=<the engine's pull request query> -f owner=… -f name=… -F num=…
+#     [-f me=…]       (`$me` is the member's login as the HOST knows it: the
+#                      shim drops the box's, and the host fills its own in)
+#   api [--paginate] notifications   (the member's unread threads, those of its
+#                      repositories only, newest first, capped: #1024 PR 3b)
+#
+# An endpoint given as a URL is read only on https://api.github.com/ (the
+# path after it); any other URL is not mapped.
 #
 # with the flags ghread_parse below knows. The ENGINE runs gh on the host as
 # this member's own GitHub entry, scoped to its repositories, and writes the
@@ -32,6 +39,18 @@
 #   api [-X POST] repos/R/issues/N/comments -f body=…            comment
 #   api [-X POST] repos/R/pulls/N/requested_reviewers -f reviewers[]=…  review-request
 #   api -X PATCH repos/R/pulls/N --input - (title, body)          pr-edit
+#
+# and #1024 PR 3b's:
+#
+#   pr close N [-c …]                          pr-close (the member's own PR)
+#   api -X POST repos/R/pulls/N/reviews -f commit_id=… -f event=… -F body=@FILE
+#                                              review-submit (FILE read HERE)
+#   api -X DELETE repos/O/N/git/refs/heads/B   branch-delete (its own fork's)
+#   api -X DELETE repos/R/issues/N/labels/L    label-rm (`attention`: L-ATT)
+#   api -X PATCH notifications/threads/ID      notification-read
+#   issue edit N --add-label|--remove-label <LABEL_SET_ASIDE>   issue-claim aside-on|aside-off
+#   issue edit N --remove-label <claimed> --remove-assignee ME --add-label <ready>
+#                                              issue-claim hand-back (a cancel's)
 #
 # `issue edit --add-assignee|--remove-assignee NAME` names NAME to the host,
 # which assigns or unassigns only the member itself (`@me`, or its login).
@@ -147,6 +166,18 @@ ghread_parse() {
   _set op "$op"
 }
 
+# api_endpoint ENDPOINT — gh's endpoint as a path: a leading `/` dropped, and
+# a URL only on https://api.github.com/ (the path after it; the host checks
+# that path as any other). Any other URL: rc 1, not mapped (#1024 PR 3b, m1).
+api_endpoint() {
+  local e="$1"
+  case "$e" in
+    https://api.github.com/*) e="${e#https://api.github.com/}" ;;
+    *://*) return 1 ;;
+  esac
+  printf '%s\n' "${e#/}"
+}
+
 # api: GET of user or repos/…, or the engine's pull request graphql query.
 ghread_parse_api() {
   local a v flag method="" endpoint="" paginate=0 fields=() q kv qs=()
@@ -165,7 +196,7 @@ ghread_parse_api() {
       *) [ -z "$endpoint" ] || return 1; endpoint="$a" ;;
     esac
   done
-  endpoint="${endpoint#/}"
+  endpoint="$(api_endpoint "$endpoint")" || return 1
   [ -z "$method" ] || [ "$method" = GET ] || return 1
   if [ "$endpoint" = graphql ]; then
     [ -z "$method" ] && [ "$paginate" -eq 0 ] || return 1
@@ -178,6 +209,8 @@ ghread_parse_api() {
         -f:owner=*|--raw-field:owner=*|-F:owner=*|--field:owner=*) owner="${kv#owner=}" ;;
         -f:name=*|--raw-field:name=*|-F:name=*|--field:name=*) name="${kv#name=}" ;;
         -F:num=*|--field:num=*) num="${kv#num=}" ;;
+        # `$me`: the host fills in the member's own login; the box's is dropped.
+        -f:me=*|--raw-field:me=*|-F:me=*|--field:me=*) ;;
         *) return 1 ;;
       esac
     done
@@ -190,6 +223,10 @@ ghread_parse_api() {
   if [ "$endpoint" = user ]; then
     [ ${#fields[@]} -eq 0 ] && [ "$paginate" -eq 0 ] || return 1
     _set op user; return 0
+  fi
+  if [ "$endpoint" = notifications ]; then
+    [ ${#fields[@]} -eq 0 ] || return 1
+    _set op notifications; return 0
   fi
   [ -z "$CWD_REPO" ] || { endpoint="${endpoint//\{owner\}/${CWD_REPO%%/*}}"; endpoint="${endpoint//\{repo\}/${CWD_REPO#*/}}"; }
   case "$endpoint" in repos/?*/?*) ;; *) return 1 ;; esac
@@ -250,7 +287,7 @@ ghwrite_parse() {
   local -a pos=() addl=() rml=() adda=() rma=() revs=()
   WT=() WB=() WOUT=""
   case "$cmd $sub" in
-    "pr create"|"pr edit"|"pr ready"|"pr comment"|"issue comment"|"issue edit") shift 2 ;;
+    "pr create"|"pr edit"|"pr ready"|"pr comment"|"issue comment"|"issue edit"|"pr close") shift 2 ;;
     api*) shift; ghwrite_parse_api "$@"; return ;;
     *) return 1 ;;
   esac
@@ -260,8 +297,9 @@ ghwrite_parse() {
     case "$a" in
       -R|--repo) [ $# -gt 0 ] || return 1; repo="$1"; shift ;;
       -t|--title) [ $# -gt 0 ] || return 1; title="$1"; has_title=1; shift ;;
-      -b|--body) [ $# -gt 0 ] || return 1; body="$1"; has_body=1; shift ;;
-      -F|--body-file) [ $# -gt 0 ] || return 1; _text body _body_file "$1" || return 1; has_body=1; shift ;;
+      -b|--body) [ "$cmd $sub" != "pr close" ] && [ $# -gt 0 ] || return 1; body="$1"; has_body=1; shift ;;
+      -c|--comment) [ "$cmd $sub" = "pr close" ] && [ $# -gt 0 ] || return 1; body="$1"; has_body=1; shift ;;
+      -F|--body-file) [ "$cmd $sub" != "pr close" ] && [ $# -gt 0 ] || return 1; _text body _body_file "$1" || return 1; has_body=1; shift ;;
       -B|--base) [ "$cmd $sub" = "pr create" ] && [ $# -gt 0 ] || return 1; base="$1"; shift ;;
       -H|--head) [ "$cmd $sub" = "pr create" ] && [ $# -gt 0 ] || return 1; head="${1##*:}"; shift ;;
       -d|--draft) [ "$cmd $sub" = "pr create" ] || return 1 ;;
@@ -299,6 +337,11 @@ ghwrite_parse() {
     "pr comment"|"issue comment")
       [ "$has_body" = 1 ] && [ "$has_title" = 0 ] && [ ${#addl[@]} -eq 0 ] && [ ${#rml[@]} -eq 0 ] || return 1
       _w comment "$(jq -nc "${r[@]}" "${n[@]}" --arg body "$body" "$rj + {number: \$n, body: \$body}")" ;;
+    "pr close")
+      [ "$has_title" = 0 ] && [ ${#addl[@]} -eq 0 ] && [ ${#rml[@]} -eq 0 ] || return 1
+      _w pr-close "$(jq -nc "${r[@]}" "${n[@]}" --arg c "$body" --argjson hc "$has_body" \
+        "$rj + {pr: \$n} + (if \$hc == 1 then {comment: \$c} else {} end)")"
+      WOUT=""; return 0 ;;
     "pr edit"|"issue edit")
       if [ "$cmd" = issue ]; then
         [ "$has_title$has_body" = 00 ] || return 1
@@ -321,11 +364,15 @@ ghwrite_parse() {
 # three edits as issue-claim, any other label as label-add/label-rm. Uses
 # the caller's r, rj, n, addl, rml, adda, rma.
 ghwrite_issue_edit() {
-  local ready claimed sig x
+  local ready claimed aside sig x
   ready="$(conf_label LABEL_READY ready)" claimed="$(conf_label LABEL_CLAIMED claimed)"
+  aside="$(conf_label LABEL_SET_ASIDE set-aside)"
   sig="a${#adda[@]}r${#rma[@]}"
   for x in "${addl[@]}" "${rml[@]}"; do
     if [ "$x" = "$ready" ] || [ "$x" = "$claimed" ]; then sig="$sig:claimlabels"; break; fi
+  done
+  for x in "${addl[@]}" "${rml[@]}"; do
+    if [ "$x" = "$aside" ]; then sig="$sig:aside"; break; fi
   done
   # The assignee named goes to the host, which assigns or unassigns only the
   # member itself (`@me`, or its own login): never another name.
@@ -340,6 +387,14 @@ ghwrite_issue_edit() {
     a0r0:claimlabels)
       [ "${addl[*]}" = "$ready" ] && { [ ${#rml[@]} -eq 0 ] || [ "${rml[*]}" = "$claimed" ]; } || return 1
       _claim restore ;;
+    # The operator's task orders (#1013), checked by the host against its
+    # own record: `set-aside` on or off alone, and a cancel's hand-back.
+    a0r0:aside)
+      if [ "${addl[*]}" = "$aside" ] && [ ${#rml[@]} -eq 0 ]; then _claim aside-on
+      elif [ "${rml[*]}" = "$aside" ] && [ ${#addl[@]} -eq 0 ]; then _claim aside-off
+      else return 1; fi ;;
+    a0r1:claimlabels)
+      [ "${rml[*]}" = "$claimed" ] && [ "${addl[*]}" = "$ready" ] || return 1; _claim hand-back "${rma[0]}" ;;
     a0r0)
       [ ${#rml[@]} -eq 0 ] || _w label-rm "$(jq -nc "${r[@]}" "${n[@]}" '$ARGS.positional as $l | '"$rj"' + {number: $n, labels: $l}' --args "${rml[@]}")"
       [ ${#addl[@]} -eq 0 ] || _w label-add "$(jq -nc "${r[@]}" "${n[@]}" '$ARGS.positional as $l | '"$rj"' + {number: $n, labels: $l}' --args "${addl[@]}")" ;;
@@ -368,21 +423,44 @@ ghwrite_parse_api() {
       *) [ -z "$endpoint" ] || return 1; endpoint="$a" ;;
     esac
   done
-  endpoint="${endpoint#/}"
+  endpoint="$(api_endpoint "$endpoint")" || return 1
   # Fields or an input without a method make gh POST.
   if [ -z "$method" ] && { [ ${#fields[@]} -gt 0 ] || [ -n "$input" ]; }; then method=POST; fi
-  local body="" has_title=0 has_body=0 title="" i
+  local body="" has_title=0 has_body=0 title="" i commit="" event="" bodyat=""
+  # Bodiless writes on their own paths (#1024 PR 3b): nothing else goes with them.
+  if [ "$method" = DELETE ] || [ "$method" = PATCH ]; then
+    if [ ${#fields[@]} -eq 0 ] && [ -z "$input" ]; then
+      ghwrite_parse_api_bare "$method" "$endpoint"; return
+    fi
+  fi
   for ((i = 0; i < ${#fields[@]}; i += 2)); do
     kv="${fields[i+1]}"; [[ "$kv" == *=* ]] || return 1
     k="${kv%%=*}" v="${kv#*=}"
-    case "${fields[i]}" in -F|--field) [[ "$v" != @* ]] || return 1 ;; esac
+    case "${fields[i]}:$k" in
+      # A review's body file (submit-verdict.sh's `-F body=@FILE`), read as
+      # gh would read it: in the box, below, its bytes then sent as text —
+      # never a file the host reads. For a review only.
+      -F:body|--field:body) if [[ "$v" == @?* ]]; then bodyat="${v#@}"; fi ;;
+      -F:*|--field:*) [[ "$v" != @* ]] || return 1 ;;
+    esac
     case "$k" in
       body) body="$v"; has_body=1 ;;
       title) title="$v"; has_title=1 ;;
       'reviewers[]') revs+=("$v") ;;
+      commit_id) commit="$v" ;;
+      event) event="$v" ;;
       *) return 1 ;;
     esac
   done
+  if [[ "$endpoint" =~ ^repos/([A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*)/pulls/([0-9]{1,9})/reviews$ ]]; then
+    [ "$method" = POST ] && [ -z "$input" ] && [ -n "$commit" ] && [ -n "$event" ] && [ "$has_body" = 1 ] \
+      && [ "$has_title" = 0 ] && [ ${#revs[@]} -eq 0 ] || return 1
+    if [ -n "$bodyat" ]; then _text body _body_file "$bodyat" || return 1; fi
+    _w review-submit "$(jq -nc --arg repo "${BASH_REMATCH[1]}" --argjson n "${BASH_REMATCH[2]}" --arg h "$commit" \
+      --arg e "$event" --arg body "$body" '{repo: $repo, pr: $n, head: $h, event: $e, body: $body}')"
+    WOUT=json; return 0
+  fi
+  [ -z "$commit$event$bodyat" ] || return 1
   if [ -n "$input" ]; then
     [ "$input" = - ] || return 1
     [ ${#fields[@]} -eq 0 ] || return 1
@@ -407,6 +485,26 @@ ghwrite_parse_api() {
     *) return 1 ;;
   esac
   WOUT=json
+}
+
+# ghwrite_parse_api_bare METHOD ENDPOINT — the writes with no fields: a
+# branch of the fork deleted, a label off, a notification thread read.
+ghwrite_parse_api_bare() {
+  local m="$1" e="$2" rp='[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*'
+  WOUT=""
+  if [ "$m" = DELETE ] && [[ "$e" =~ ^repos/($rp)/git/refs/heads/([A-Za-z0-9_][A-Za-z0-9._/-]{0,199})$ ]]; then
+    local fork="${BASH_REMATCH[1]}" branch="${BASH_REMATCH[2]}"
+    # No repository: the host takes the member's own (one per fleet, #1014),
+    # whose PRs say whether the branch may go.
+    _w branch-delete "$(jq -nc --arg f "$fork" --arg b "$branch" '{fork: $f, branch: $b}')"
+  elif [ "$m" = DELETE ] && [[ "$e" =~ ^repos/($rp)/issues/([0-9]{1,9})/labels/([^%/?#]{1,100})$ ]]; then
+    _w label-rm "$(jq -nc --arg repo "${BASH_REMATCH[1]}" --argjson n "${BASH_REMATCH[2]}" --arg l "${BASH_REMATCH[3]}" \
+      '{repo: $repo, number: $n, labels: [$l]}')"
+  elif [ "$m" = PATCH ] && [[ "$e" =~ ^notifications/threads/([0-9]{1,20})$ ]]; then
+    _w notification-read "$(jq -nc --arg t "${BASH_REMATCH[1]}" '{thread: $t}')"
+  else
+    return 1
+  fi
 }
 
 # wait_reply ID — the host's reply to ID, into RJSON; 1 when none came in time.

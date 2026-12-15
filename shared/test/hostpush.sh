@@ -34,6 +34,10 @@ ZERO=0000000000000000000000000000000000000000
 if out="$(python3 "$ROOT/fleet-floor/test/hostwrite.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep '^FAIL'; fi
 t engine-suite ok "$r"
 t engine-suite-ran-its-assertions 1 "$(grep -c '^hostwrite: passed [1-9][0-9]*, failed 0$' <<<"$out")"
+# ...and #1024 PR 3b's host operations (fleet-floor/test/hostops.py).
+if out="$(python3 "$ROOT/fleet-floor/test/hostops.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep '^FAIL'; fi
+t hostops-suite ok "$r"
+t hostops-suite-ran-its-assertions 1 "$(grep -c '^hostops: passed [1-9][0-9]*, failed 0$' <<<"$out")"
 
 # --- "GitHub", the host's copy, the box ---------------------------------------
 GH="$TMP/github"
@@ -743,17 +747,84 @@ t parse-api-pr-body 'write pr-edit {"repo":"acme/app","pr":3,"body":"round log"}
 # Everything else still runs the box's own gh (refused from #1024's PR 3).
 t parse-claim-odd-shape pass "$(parse issue edit 5 --add-assignee x --add-label ready)"
 t parse-issue-edit-title pass "$(parse issue edit 5 --title x)"
-t parse-pr-close pass "$(parse pr close 5)"
+t parse-pr-close-delete-branch pass "$(parse pr close 5 --delete-branch)"
 t parse-pr-merge pass "$(parse pr merge 5)"
 t parse-pr-create-fill pass "$(parse pr create --fill)"
 t parse-pr-create-no-title pass "$(parse pr create --body x)"
 t parse-api-file-body pass "$(parse api repos/acme/app/issues/3/comments -F body=@/etc/passwd)"
 t parse-api-other-field pass "$(parse api repos/acme/app/issues/3/comments -f body=x -f extra=y)"
-t parse-api-delete-ref pass "$(parse api -X DELETE repos/acme/app/git/refs/heads/x)"
+t parse-api-delete-ref-field pass "$(parse api -X DELETE repos/acme/app/git/refs/heads/x -f sha=y)"
 t parse-api-input-file pass "$(parse api -X PATCH repos/acme/app/pulls/3 --input body.json)"
 t parse-api-input-other-key pass "$(cd "$TMP/cwd" && printf '{"base":"x"}' | DUTY_DIR="$TMP/nowhere" bash "$SHIM" --parse api -X PATCH repos/acme/app/pulls/3 --input - 2>&1 || echo pass)"
 t parse-review-verdict pass "$(parse api repos/acme/app/pulls/3/reviews -X POST -f event=APPROVE)"
-t parse-notifications pass "$(parse api -X PATCH notifications/threads/9)"
+t parse-notifications-other-path pass "$(parse api -X PATCH notifications/threads/9/subscription)"
+# --- #1024 PR 3b: the shim's new mappings ------------------------------------------
+printf 'my verdict\n\n' >"$TMP/verdict.md"
+H40="$(printf 'a%.0s' {1..40})"
+t parse-review-submit "write review-submit {\"repo\":\"acme/app\",\"pr\":3,\"head\":\"$H40\",\"event\":\"APPROVE\",\"body\":\"my verdict\\n\\n\"}" \
+  "$(parse api repos/acme/app/pulls/3/reviews -X POST -f commit_id="$H40" -f event=APPROVE -F body=@"$TMP/verdict.md")"
+t parse-review-submit-raw-body "write review-submit {\"repo\":\"acme/app\",\"pr\":3,\"head\":\"$H40\",\"event\":\"COMMENT\",\"body\":\"@x\"}" \
+  "$(parse api repos/acme/app/pulls/3/reviews -X POST -f commit_id="$H40" -f event=COMMENT -f body=@x)"
+t parse-review-submit-no-head pass "$(parse api repos/acme/app/pulls/3/reviews -X POST -f event=APPROVE -f body=x)"
+t parse-review-submit-other-field pass \
+  "$(parse api repos/acme/app/pulls/3/reviews -X POST -f commit_id="$H40" -f event=APPROVE -f body=x -f comments=y)"
+t parse-review-submit-missing-file pass \
+  "$(parse api repos/acme/app/pulls/3/reviews -X POST -f commit_id="$H40" -f event=APPROVE -F body=@"$TMP/no-such")"
+t parse-file-body-only-for-a-review pass "$(parse api repos/acme/app/issues/3/comments -X POST -F body=@"$TMP/verdict.md")"
+t parse-pr-close 'write pr-close {"repo":"acme/app","pr":5}' "$(parse pr close 5)"
+t parse-pr-close-comment 'write pr-close {"repo":"acme/app","pr":5,"comment":"Withdrawn: x"}' \
+  "$(parse pr close 5 -R acme/app --comment 'Withdrawn: x')"
+t parse-pr-close-body-flag pass "$(parse pr close 5 --body x)"
+t parse-branch-delete 'write branch-delete {"fork":"bot-one/app","branch":"release/v1.2"}' \
+  "$(parse api -X DELETE repos/bot-one/app/git/refs/heads/release/v1.2)"
+t parse-branch-delete-tag pass "$(parse api -X DELETE repos/bot-one/app/git/refs/tags/v1)"
+t parse-label-rm-api 'write label-rm {"repo":"acme/app","number":4,"labels":["attention"]}' \
+  "$(parse api -X DELETE repos/acme/app/issues/4/labels/attention)"
+t parse-label-rm-api-encoded pass "$(parse api -X DELETE repos/acme/app/issues/4/labels/a%2Fb)"
+t parse-notification-read 'write notification-read {"thread":"9"}' "$(parse api --method PATCH /notifications/threads/9)"
+t parse-notification-read-x 'write notification-read {"thread":"9"}' "$(parse api -X PATCH notifications/threads/9)"
+t parse-notification-read-delete pass "$(parse api -X DELETE notifications/threads/9)"
+t parse-notifications-read '{"op":"notifications"}' "$(parse api notifications --paginate)"
+t parse-notifications-query pass "$(parse api 'notifications?all=true')"
+t parse-notifications-field pass "$(parse api notifications -f all=true)"
+t parse-api-url-prefix '{"query":{},"op":"api_get","path":"repos/acme/app/issues/3"}' \
+  "$(parse api https://api.github.com/repos/acme/app/issues/3)"
+t parse-api-url-other-host pass "$(parse api https://api.github.com.evil.example/repos/acme/app/issues/3)"
+t parse-api-url-http pass "$(parse api http://api.github.com/repos/acme/app/issues/3)"
+t parse-api-url-write 'write comment {"repo":"acme/app","number":3,"body":"x"}' \
+  "$(parse api https://api.github.com/repos/acme/app/issues/3/comments -f body=x)"
+t parse-aside-on 'write issue-claim {"repo":"acme/app","number":5,"action":"aside-on"}' \
+  "$(parse issue edit 5 -R acme/app --add-label set-aside)"
+t parse-aside-off 'write issue-claim {"repo":"acme/app","number":5,"action":"aside-off"}' \
+  "$(parse issue edit 5 -R acme/app --remove-label set-aside)"
+t parse-aside-with-another pass "$(parse issue edit 5 -R acme/app --add-label set-aside --add-label bug)"
+t parse-hand-back 'write issue-claim {"repo":"acme/app","number":5,"action":"hand-back","assignee":"bot-one"}' \
+  "$(parse issue edit 5 -R acme/app --remove-label claimed --remove-assignee bot-one --add-label ready)"
+t parse-hand-back-odd pass "$(parse issue edit 5 -R acme/app --remove-label claimed --remove-assignee bot-one --add-label bug)"
+QM='query($owner:String!,$name:String!,$num:Int!,$me:String!){ repository(owner:$owner,name:$name){ pullRequest(number:$num){ headRefOid } } }'
+t parse-graphql-me-dropped "$(jq -nc --arg q "$QM" '{op: "graphql_pr", repo: "acme/app", number: "3", query: $q}')" \
+  "$(parse api graphql -f query="$QM" -f owner=acme -f name=app -F num=3 -f me=someone-else)"
+# T-prompt-forms: every gh form a prompt names is mapped through the host, or
+# listed here as not mapped on purpose (the line says why). A new form in a
+# prompt reds here until it is one or the other.
+forms="$(grep -ohE 'gh (api|pr [a-z]+|issue [a-z]+|run [a-z]+|repo [a-z]+|release [a-z]+|label [a-z]+|search [a-z]+|workflow [a-z]+|auth [a-z]+|secret [a-z]+)' \
+  "$SHARED"/prompts/*.txt | sort -u | paste -sd'|' -)"
+t prompt-forms-known 'gh api|gh issue edit|gh pr create|gh pr ready|gh pr review|gh pr view|gh run rerun' "$forms"
+mapped() { local o; o="$(parse "$@")"; case "$o" in pass) echo "unmapped: $*" ;; *) echo mapped ;; esac; }
+t prompt-form-attention-label mapped "$(mapped api -X DELETE repos/acme/app/issues/4/labels/attention)"
+t prompt-form-mention-read mapped "$(mapped api --method PATCH /notifications/threads/9)"
+t prompt-form-mention-doctrine mapped "$(mapped api repos/acme/app/contents/AGENTS.md)"
+t prompt-form-pr-create-draft mapped "$(mapped pr create --draft --title T --body B)"
+t prompt-form-pr-ready-undo mapped "$(mapped pr ready 4 -R acme/app --undo)"
+t prompt-form-pr-view-isdraft mapped "$(mapped pr view 4 -R acme/app --json isDraft)"
+t prompt-form-issue-edit-label mapped "$(mapped issue edit 4 -R acme/app --add-label state:needs-human)"
+# Not mapped, on purpose: `gh pr review` is forbidden (fragment-oneshot-rules:
+# verdicts go through submit-verdict.sh, whose form is review-submit); `gh run
+# rerun` is the engine's `rerun` bus type (#985); the release PR's `--label`
+# is triage's, #1024 PR 3b part 2 (H3e).
+t prompt-form-pr-review-refused pass "$(parse pr review 4 --approve)"
+t prompt-form-run-rerun-refused pass "$(parse run rerun 99)"
+t prompt-form-release-label-later pass "$(parse pr create --base main --head bot-one:rel --label release --title T --body B)"
 # What was piped in reaches the box's own gh whole when the shim does not
 # map the command (review round 1, M2).
 cat >"$TMP/realgh" <<'STUB'

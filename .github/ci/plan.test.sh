@@ -41,6 +41,9 @@ out="$(plan shared/lib/common/ledger.sh shared/test/lib.sh)"
 t plan-full-wins-the-union 1 "$(full_of "$out")"
 out="$(plan shared/lib/duty-review.sh shared/lib/duty-reaper.sh)"
 t plan-two-paths-union-their-suites "mirror,reaper,review" "$(suites_of "$out")"
+# #1024 PR 3b's engine tests run in the hostpush suite, which runs them.
+out="$(plan fleet-floor/test/hostops.py)"
+t plan-hostops-runs-in-hostpush "hostpush" "$(suites_of "$out")"
 out="$(plan .github/ci/suites.map)"
 t plan-the-map-itself-runs-everything 1 "$(full_of "$out")"
 # The CLI's modules (#1058) run exactly the suites its entry point runs.

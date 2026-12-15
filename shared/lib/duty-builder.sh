@@ -434,10 +434,16 @@ _redraft_authored_pr() {
         warn "$repo#$num: draft conversion missing pull request id; retrying on the author's next tick"
       else
         log "$repo#$num: round closed without full approval — author converting to draft"
-        gh api graphql -f query='mutation($id:ID!){
-          convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{isDraft}}
-        }' -f id="$pr_id" >/dev/null 2>&1 \
-          || warn "$repo#$num: could not convert to draft; retrying on the author's next tick"
+        if [ "${HOST_MIRROR:-}" = 1 ]; then
+          # Through the host's `pr-draft` tool (#1024 PR 3b): its own PR.
+          gh pr ready "$num" -R "$repo" --undo >/dev/null 2>&1 \
+            || warn "$repo#$num: could not convert to draft; retrying on the author's next tick"
+        else
+          gh api graphql -f query='mutation($id:ID!){
+            convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{isDraft}}
+          }' -f id="$pr_id" >/dev/null 2>&1 \
+            || warn "$repo#$num: could not convert to draft; retrying on the author's next tick"
+        fi
       fi
       ;;
     false) : ;;

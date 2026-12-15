@@ -125,13 +125,32 @@ duty_attention_audit() {
   return 0
 }
 
+# _attention_rows_by_repo — the same rows as /issues?filter=assigned, read
+# repository by repository (`repos/<R>/issues?assignee=<me>`): a fleet that
+# reads through the host (HOST_MIRROR=1) reads only its own repositories
+# (#1014: one), so there is nothing outside them to report (#1024 PR 3b).
+# rc 1 when any read failed.
+_attention_rows_by_repo() {
+  local R
+  while IFS= read -r R; do
+    [ -n "$R" ] || continue
+    gh api "repos/$R/issues?assignee=$ME&state=open&labels=$LABEL_ATTENTION&per_page=100" \
+      --jq '.[] | "\(.repository_url | split("/") | .[-2:] | join("/")) \(.number) \(.updated_at)"' 2>/dev/null \
+      || return 1
+  done < <(read_repo_list "$REPOS_FILE")
+}
+
 duty_attention() {
   local rows
   # updated_at travels so the out-of-scope report can name WHEN, and so a
   # re-parked demand reads as new rather than as the same stale row.
-  rows="$(gh api "/issues?filter=assigned&state=open&labels=$LABEL_ATTENTION&per_page=100" \
-    --jq '.[] | "\(.repository.full_name) \(.number) \(.updated_at)"' 2>/dev/null)" \
-    || { warn "attention fetch failed this tick"; return 0; }
+  if [ "${HOST_MIRROR:-}" = 1 ]; then
+    rows="$(_attention_rows_by_repo)" || { warn "attention fetch failed this tick"; return 0; }
+  else
+    rows="$(gh api "/issues?filter=assigned&state=open&labels=$LABEL_ATTENTION&per_page=100" \
+      --jq '.[] | "\(.repository.full_name) \(.number) \(.updated_at)"' 2>/dev/null)" \
+      || { warn "attention fetch failed this tick"; return 0; }
+  fi
   if [ -z "$rows" ]; then
     log "attention: none"
     return 0

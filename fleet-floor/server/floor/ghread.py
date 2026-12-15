@@ -30,7 +30,12 @@ THE OPERATIONS (OPS), each with its fields:
     repo_view    repo fields
     api_get      path query paginate              (path: repos/<owner>/<name>[/<resource>/…],
                                                    resource in API_RESOURCES)
-    graphql_pr   repo number select               (select: named field groups, GQL_GROUPS)
+    graphql_pr   repo number select               (select: named field groups, GQL_GROUPS;
+                                                   the `$me` groups, GQL_ME_GROUPS, get the
+                                                   member's login from the HOST, never the box)
+    notifications                                 (the member's unread threads, those of its
+                                                   repositories only, newest first, at most
+                                                   NOTIF_PAGES x NOTIF_PER_PAGE: #1024 PR 3b)
     user
 
 `fields` given asks for gh's JSON (`--json`); absent, gh's own text. Every
@@ -245,6 +250,11 @@ def _gql_norm(text):
 
 GQL_PREFIX = _gql_norm("query($owner:String!,$name:String!,$num:Int!){"
                        " repository(owner:$owner,name:$name){ pullRequest(number:$num){")
+# The same shape with `$me` (#1024 PR 3b, H2a): the reviewer's own verdicts.
+# `me` is the member's login as the HOST knows it (its pool entry), filled in
+# here; a request that names `me` itself is refused (KEYS has no `me`).
+GQL_PREFIX_ME = _gql_norm("query($owner:String!,$name:String!,$num:Int!,$me:String!){"
+                          " repository(owner:$owner,name:$name){ pullRequest(number:$num){")
 GQL_SUFFIX = "}}}"
 # The field groups a pull request query may select: name -> its text, with N a
 # count from 1 to 100. Scalars match only as whole words.
@@ -276,9 +286,21 @@ GQL_GROUPS = collections.OrderedDict((name, _gql_norm(text)) for name, text in (
                 " status conclusion createdAt app{slug} workflowRun{event file{path} workflow{name resourcePath}}"
                 " checkRuns(first:100, filterBy:{checkType:LATEST}){totalCount nodes{status conclusion}} }}"
                 " status{contexts{state}} }}}"),
+    # The reviewer's reads (#1024 PR 3b, H2a: duty-review.sh, submit-verdict.sh):
+    # its own verdicts by `$me`, and the review requests with who they named.
+    ("my_verdicts", "reviews(author:$me,last:N,states:[APPROVED,CHANGES_REQUESTED,DISMISSED]){"
+                    "nodes{commit{oid} submittedAt state}}"),
+    ("my_verdicts_ac", "reviews(author:$me,last:N,states:[APPROVED,CHANGES_REQUESTED]){nodes{commit{oid} submittedAt}}"),
+    ("requested_events", "timelineItems(itemTypes:[REVIEW_REQUESTED_EVENT],last:N){"
+                         "nodes{... on ReviewRequestedEvent{createdAt requestedReviewer{... on User{login}}}}}"),
 ))
+# The groups that read `$me`: a query selecting one is sent with GQL_PREFIX_ME.
+GQL_ME_GROUPS = frozenset(name for name, text in GQL_GROUPS.items() if "$me" in text)
+# A count N stands before `)` or `,`; it is 1 to 100.
+RE_GQL_N = re.compile(r":N(?=[),])")
 _GQL_RX = collections.OrderedDict(
-    (name, re.compile(re.escape(text).replace(":N\\)", ":([1-9][0-9]?|100)\\)") + (r"(?![A-Za-z0-9_])" if text.isalnum() else "")))
+    (name, re.compile(re.sub(r":N(?=\\\)|,)", lambda m: ":([1-9][0-9]?|100)", re.escape(text))
+                      + (r"(?![A-Za-z0-9_])" if text.isalnum() else "")))
     for name, text in GQL_GROUPS.items())
 
 
@@ -286,9 +308,10 @@ def gql_select(query):
     """The named groups (name, count) a pull request query selects, or Refused.
     The box's text is only read here; the query gh runs is built from GQL_GROUPS."""
     q = _gql_norm(query)
-    if not (q.startswith(GQL_PREFIX) and q.endswith(GQL_SUFFIX)):
+    prefix = next((p for p in (GQL_PREFIX, GQL_PREFIX_ME) if q.startswith(p)), None)
+    if prefix is None or not q.endswith(GQL_SUFFIX):
         raise Refused("graphql is answered only for the engine's pull request query shape")
-    body, pos, out = q[len(GQL_PREFIX):-len(GQL_SUFFIX)], 0, []
+    body, pos, out = q[len(prefix):-len(GQL_SUFFIX)], 0, []
     while pos < len(body):
         if body[pos] == " ":
             pos += 1
@@ -303,7 +326,13 @@ def gql_select(query):
             raise Refused("graphql selects a field the engine does not answer (at %r)" % body[pos:pos + 40])
     if not out or len(out) > 20:
         raise Refused("graphql selects nothing, or too much")
+    if prefix == GQL_PREFIX and any(o["g"] in GQL_ME_GROUPS for o in out):
+        raise Refused("graphql reads $me without declaring it")
     return out
+
+
+def gql_needs_me(select):
+    return isinstance(select, list) and any(isinstance(s, dict) and s.get("g") in GQL_ME_GROUPS for s in select)
 
 
 def gql_query(select):
@@ -314,13 +343,13 @@ def gql_query(select):
         if not isinstance(s, dict) or s.get("g") not in GQL_GROUPS:
             raise Refused("an unknown graphql group")
         text = GQL_GROUPS[s["g"]]
-        if ":N)" in text:
+        if RE_GQL_N.search(text):
             n = s.get("n")
             if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 100:
                 raise Refused("a graphql count is 1 to 100")
-            text = text.replace(":N)", ":%d)" % n)
+            text = RE_GQL_N.sub(":%d" % n, text)
         parts.append(text)
-    return GQL_PREFIX + " ".join(parts) + GQL_SUFFIX
+    return (GQL_PREFIX_ME if gql_needs_me(select) else GQL_PREFIX) + " ".join(parts) + GQL_SUFFIX
 
 
 def _str(req, key, rx, what=None, required=False):
@@ -463,8 +492,17 @@ KEYS = {
     "pr_diff": ("repo", "pr", "name_only", "patch"), "issue_view": ("repo", "number", "fields", "comments"),
     "run_list": ("repo", "branch", "workflow", "status", "commit", "limit", "fields"),
     "run_view": ("repo", "run", "job", "mode", "fields"), "repo_view": ("repo", "fields"),
-    "graphql_pr": ("repo", "number", "query", "select"),
+    "graphql_pr": ("repo", "number", "query", "select"), "notifications": (),
 }
+# notifications: the member's unread threads, read page by page (never gh's
+# --paginate, which has no cap), at most NOTIF_PAGES of NOTIF_PER_PAGE, newest
+# first as GitHub lists them, in one RUN_TIMEOUT_S for them all; only threads
+# of the member's repositories reach the box. Past the last page the answer is
+# cut, and its stderr says so (NOTIF_TRUNCATED): the oldest are read once the
+# newer ones are marked read.
+NOTIF_PAGES = 10
+NOTIF_PER_PAGE = 50
+NOTIF_TRUNCATED = b"crew-gh: notifications truncated: the host read the newest %d; the rest come once these are read\n"
 
 
 def build(req, repos, login=""):
@@ -483,6 +521,8 @@ def build(req, repos, login=""):
         raise Refused("%s takes no %s" % (op, ", ".join(extra)))
     if op == "user":
         return ["api", "--method=GET", "--", "user"]
+    if op == "notifications":
+        return ["api", "--method=GET", "--", "notifications?per_page=%d&page=1" % NOTIF_PER_PAGE]
     if op == "api_get":
         argv = ["api", "--method=GET"] + (["--paginate"] if _bool(req, "paginate") else [])
         return argv + ["--", api_path(req, repos, login)]
@@ -544,8 +584,15 @@ def build(req, repos, login=""):
     if not isinstance(sel, list):
         raise Refused("graphql_pr needs its query or its selection")
     owner, name = repo.split("/", 1)
-    return ["api", "graphql", "--raw-field=query=" + gql_query(sel),
-            "--raw-field=owner=" + owner, "--raw-field=name=" + name, "--field=num=%d" % n]
+    me = []
+    if gql_needs_me(sel):
+        # The member's login, as the host knows it; at the judge (REPOS None)
+        # no member is known yet, and the form alone is checked.
+        if repos is not None and not (isinstance(login, str) and RE_LOGIN.match(login)):
+            raise Refused("the host does not know this member's login, which $me needs")
+        me = ["--raw-field=me=" + (login or "-")]
+    return (["api", "graphql", "--raw-field=query=" + gql_query(sel),
+             "--raw-field=owner=" + owner, "--raw-field=name=" + name, "--field=num=%d" % n] + me)
 
 
 # --------------------------------------------------------------------------
@@ -691,16 +738,53 @@ def answer(box, msg, config_dir=None, roster=None, gh=None):
         except (ValueError, TypeError, RecursionError):
             raise Refused("body must be a JSON object naming an op")
         token, login = credential_of(box, config_dir, roster)
-        argv = build(req, member_repos(box, config_dir), login)
+        repos = member_repos(box, config_dir)
+        if (isinstance(req, dict) and req.get("op") == "graphql_pr" and not RE_LOGIN.match(login or "")
+                and gql_needs_me(gql_select(req["query"]) if isinstance(req.get("query"), str) else req.get("select"))):
+            from floor import hostpush               # imports this module: not at the top
+            login = hostpush.login_of(token, login, gh or run_gh)
+        argv = build(req, repos, login)
     except Refused as e:
         return ("refuse", str(e))
     except Exception as e:                                  # noqa: BLE001
         return ("refuse", "the host could not read this ask: %s" % type(e).__name__)
+    if req.get("op") == "notifications":
+        try:
+            return ("answer",) + notifications(token, repos, gh or run_gh)
+        except Exception as e:                              # noqa: BLE001
+            return ("answer",) + refusal("gh failed on the host: %s" % type(e).__name__)
     try:
         rc, out, err = (gh or run_gh)(argv, token)
     except Exception as e:                                  # noqa: BLE001
         return ("answer",) + refusal("gh failed on the host: %s" % type(e).__name__)
     return ("answer", rc, out, err)
+
+
+def notifications(token, repos, gh, clock=time.monotonic):
+    """(rc, out, err): the member's unread threads of REPOS, as one JSON list
+    (what `gh api notifications --paginate` gives a jq -s), newest first;
+    page by page, at most NOTIF_PAGES, all within one RUN_TIMEOUT_S."""
+    mine = {r.lower() for r in repos}
+    kept, t0 = [], clock()
+    for page in range(1, NOTIF_PAGES + 1):
+        left = RUN_TIMEOUT_S - (clock() - t0)
+        if left < 1:
+            return 1, b"", b"crew-gh: GitHub's notifications did not answer within %ds on the host\n" % RUN_TIMEOUT_S
+        rc, out, err = gh(["api", "--method=GET", "--", "notifications?per_page=%d&page=%d" % (NOTIF_PER_PAGE, page)],
+                          token, timeout=left)
+        if rc != 0:
+            return rc, b"", err
+        try:
+            items = json.loads(out.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            items = None
+        if not isinstance(items, list):
+            return 1, b"", b"crew-gh: GitHub's notifications did not read as a list\n"
+        kept += [t for t in items if isinstance(t, dict) and isinstance(t.get("repository"), dict)
+                 and str(t["repository"].get("full_name", "")).lower() in mine]
+        if len(items) < NOTIF_PER_PAGE:
+            return 0, json.dumps(kept).encode(), b""
+    return 0, json.dumps(kept).encode(), NOTIF_TRUNCATED % (NOTIF_PAGES * NOTIF_PER_PAGE)
 
 
 def reply_refusal(box, msg_id, why, path=None):

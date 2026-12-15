@@ -133,9 +133,15 @@ task_builder_orders() {
 }
 
 # _task_redraft REPO PR — the pull request back to draft (#1018), as the
-# engine's round-close conversion does it; nonzero where it could not.
+# engine's round-close conversion does it; nonzero where it could not. A
+# fleet that writes through the host (HOST_MIRROR=1) asks its `pr-draft` tool
+# (`gh pr ready --undo`: the member's own PR; #1024 PR 3b).
 _task_redraft() {
   local id
+  if [ "${HOST_MIRROR:-}" = 1 ]; then
+    gh pr ready "$2" -R "$1" --undo >/dev/null 2>&1
+    return
+  fi
   id="$(gh pr view "$2" -R "$1" --json id --jq .id 2>/dev/null)" || return 1
   [ -n "$id" ] || return 1
   # shellcheck disable=SC2016  # a GraphQL variable, for gh to bind
@@ -458,7 +464,16 @@ task_order_cancel() {
     echo "  $repo#$num: the \`$label\` label could not be removed — not handed back yet; the order is retried"
     return 1
   fi
-  if ! gh issue edit "$num" -R "$repo" --remove-label "${LABEL_CLAIMED:-claimed}" >/dev/null 2>&1 \
+  # Through the host (HOST_MIRROR=1, #1024 PR 3b), the hand-back is ONE ask
+  # of its `issue-claim hand-back` tool, which makes the same three writes in
+  # the same order, and only while the host's record holds this cancel.
+  if [ "${HOST_MIRROR:-}" = 1 ]; then
+    if ! gh issue edit "$num" -R "$repo" --remove-label "${LABEL_CLAIMED:-claimed}" --remove-assignee "$ME" \
+         --add-label "${LABEL_READY:-ready}" >/dev/null 2>&1; then
+      echo "  $repo#$num: could NOT be handed back whole — not ready for anyone yet; the order is retried"
+      return 1
+    fi
+  elif ! gh issue edit "$num" -R "$repo" --remove-label "${LABEL_CLAIMED:-claimed}" >/dev/null 2>&1 \
      || ! gh issue edit "$num" -R "$repo" --remove-assignee "$ME" >/dev/null 2>&1 \
      || ! gh issue edit "$num" -R "$repo" --add-label "${LABEL_READY:-ready}" >/dev/null 2>&1; then
     echo "  $repo#$num: could NOT be handed back whole — not ready for anyone yet; the order is retried"

@@ -22,7 +22,26 @@ ghread.run_gh's empty, minimal environment:
     issue-claim     repo number action [assignee]     claim-issue.sh's edits: claim,
                                                       withdraw, restore (CLAIM_RULES);
                                                       the assignee, when named, only
-                                                      `@me` or the member's own login
+                                                      `@me` or the member's own login;
+                                                      and the operator's task orders'
+                                                      (#1013): aside-on, aside-off,
+                                                      hand-back, each only while the
+                                                      host's own record names it (S8)
+
+#1024 PR 3b, the operations a box needs once it holds no token:
+
+    review-submit   repo pr head event body           a reviewer's verdict: never its
+                                                      own PR, at the live head, only as
+                                                      a requested or prior reviewer,
+                                                      and the round rule (REVIEW_RULES)
+    pr-close        repo pr [comment]                 the member's own open PR
+    branch-delete   [repo] fork branch                a branch of the member's own fork
+                                                      whose last PR is the member's,
+                                                      closed, unmerged
+    notification-read thread                          a thread of the member's own,
+                                                      about one of its repositories
+    label-rm `attention`                              on an issue or PR assigned to the
+                                                      member (L-ATT), any role
 
 Posted by the box's shim (shared/bin/crew-gh.sh), which maps `gh pr create`,
 `gh pr edit`, `gh pr ready [--undo]`, `gh pr|issue comment`, `gh issue edit
@@ -41,8 +60,10 @@ these types: the log says a member wrote, not what.
 """
 
 import json
+import os
 import re
 import threading
+import time
 import urllib.parse
 
 from floor import bus, ghread, hostpush
@@ -61,7 +82,26 @@ TOOLS = {
     "label-rm": ("repo", "number", "labels"),
     "review-request": ("repo", "pr", "reviewers"),
     "issue-claim": ("repo", "number", "action", "assignee"),
+    "review-submit": ("repo", "pr", "head", "event", "body"),
+    "pr-close": ("repo", "pr", "comment"),
+    "branch-delete": ("repo", "fork", "branch"),
+    "notification-read": ("thread",),
 }
+# The tools that name no repository of the member's: the thread names its own.
+NO_REPO = ("notification-read",)
+CLAIM_ACTIONS = ("claim", "withdraw", "restore", "aside-on", "aside-off", "hand-back")
+EVENTS = ("APPROVE", "REQUEST_CHANGES", "COMMENT")
+# Write limiters (#1024 PR 3b, m2), in this floor process's memory, trimmed on
+# use; a floor restart empties them (P's act; each write is idempotent or
+# self-limiting at GitHub anyway).
+REVIEW_EVERY_S = 60            # one landed review per (box, PR) a minute
+BRANCH_DEL_MAX = 10            # branch deletes per box an hour
+BRANCH_DEL_WINDOW_S = 3600
+_limits_lock = threading.Lock()
+_reviewed = {}                 # (box, repo lower, pr) -> when its last review landed
+_branch_dels = {}              # box -> [when, ...] within BRANCH_DEL_WINDOW_S
+RE_THREAD = re.compile(r"\A[0-9]{1,20}\Z")
+TASK_RECORD_MAX = 64 * 1024    # what of a task record the host reads
 TITLE_MAX = 256
 BODY_MAX = 48 * 1024
 WORKERS = 2
@@ -78,7 +118,8 @@ def label_names(config_dir=None):
     return {"ready": v("LABEL_READY", "ready"), "claimed": v("LABEL_CLAIMED", "claimed"),
             "needs_human": v("LABEL_NEEDS_HUMAN", "state:needs-human"),
             "bots_reviewing": v("LABEL_BOTS_REVIEWING", "state:bots-reviewing"),
-            "addressing": v("LABEL_ADDRESSING", "state:addressing"), "rerun": "rerun-owed"}
+            "addressing": v("LABEL_ADDRESSING", "state:addressing"), "rerun": "rerun-owed",
+            "attention": v("LABEL_ATTENTION", "attention"), "set_aside": v("LABEL_SET_ASIDE", "set-aside")}
 
 
 def label_policy(op, names, roles):
@@ -164,10 +205,34 @@ def parse(mtype, msg):
         out.update(number=_num(req, "number"), labels=_names(req, "labels", ghread.RE_LABEL, "label names"))
     elif mtype == "review-request":
         out.update(pr=_num(req, "pr"), reviewers=_names(req, "reviewers", ghread.RE_LOGIN, "logins"))
+    elif mtype == "review-submit":
+        head = req.get("head")
+        if not (isinstance(head, str) and hostpush.RE_SHA40.match(head)):
+            raise Refused("head must be a full commit id")
+        if req.get("event") not in EVENTS:
+            raise Refused("event must be one of %s" % ", ".join(EVENTS))
+        out.update(pr=_num(req, "pr"), head=head, event=req["event"],
+                   body=_text(req, "body", BODY_MAX, required=True))
+    elif mtype == "pr-close":
+        out.update(pr=_num(req, "pr"), comment=_text(req, "comment", BODY_MAX))
+    elif mtype == "branch-delete":
+        if not hostpush.branch_ok(req.get("branch")):
+            raise Refused("branch is not a branch name")
+        fork = req.get("fork")
+        if fork is not None and not (isinstance(fork, str) and ghread.RE_REPO.match(fork)):
+            raise Refused("fork must be OWNER/NAME")
+        out.update(branch=req["branch"], fork=fork)
+    elif mtype == "notification-read":
+        th = req.get("thread")
+        if isinstance(th, int) and not isinstance(th, bool) and th > 0:
+            th = str(th)
+        if not (isinstance(th, str) and RE_THREAD.match(th)):
+            raise Refused("thread must be a thread id (digits)")
+        out["thread"] = th
     else:
         out["number"] = _num(req, "number")
-        if req.get("action") not in ("claim", "withdraw", "restore"):
-            raise Refused("action must be claim, withdraw or restore")
+        if req.get("action") not in CLAIM_ACTIONS:
+            raise Refused("action must be one of %s" % ", ".join(CLAIM_ACTIONS))
         out["action"] = req["action"]
         who = req.get("assignee")
         if who is not None and not (isinstance(who, str) and (who == "@me" or ghread.RE_LOGIN.match(who))):
@@ -249,7 +314,7 @@ def _done(out=b""):
     return res
 
 
-def write(mtype, req, repo, login, token, roles, gh, config_dir=None, box=None):
+def write(mtype, req, repo, login, token, roles, gh, config_dir=None, box=None, repos=None):
     """Make one write; its result dict, or Refused / Failed."""
     if mtype == "pr-create":
         fork, _ = hostpush.fork_of(box, repo, token, login, gh)
@@ -283,10 +348,18 @@ def write(mtype, req, repo, login, token, roles, gh, config_dir=None, box=None):
         names = label_names(config_dir)
         own, anyone = label_policy(mtype, names, roles)
         issue = _issue(gh, token, repo, req["number"])
-        if "pull_request" not in issue:
+        rest = req["labels"]
+        if mtype == "label-rm" and names["attention"] in rest:
+            # L-ATT: the ack of a demand parked on the member, any role, only
+            # on an issue or PR assigned to it (attention.txt).
+            if login.lower() not in _assignees(issue):
+                raise Refused("%s#%d is not assigned to %s: only its assignee takes `%s` off"
+                              % (repo, req["number"], login, names["attention"]))
+            rest = [lb for lb in rest if lb != names["attention"]]
+        if "pull_request" not in issue and rest:
             raise Refused("an issue's labels are issue-claim's (gh issue edit --add-assignee/--remove-assignee)")
         mine = str((issue.get("user") or {}).get("login", "")).lower() == login.lower()
-        for lb in req["labels"]:
+        for lb in rest:
             if lb in anyone or (lb in own and mine):
                 continue
             if lb in own:
@@ -302,16 +375,28 @@ def write(mtype, req, repo, login, token, roles, gh, config_dir=None, box=None):
                     _gh(gh, ["api", "--method=DELETE", "--", "repos/%s/issues/%d/labels/%s" % (
                         repo, req["number"], urllib.parse.quote(lb, safe=""))], token)
         return {"outcome": "done", "url": str(issue.get("html_url", ""))[:300], "number": req["number"]}
+    if mtype == "review-submit":
+        return review_submit(req, repo, login, token, roles, gh, box)
+    if mtype == "pr-close":
+        pr = _own_pr(gh, token, repo, req["pr"], login)
+        if req.get("comment"):
+            _gh(gh, _api("POST", "repos/%s/issues/%d/comments" % (repo, req["pr"]), [("body", req["comment"])]), token)
+        _gh(gh, _api("PATCH", "repos/%s/pulls/%d" % (repo, req["pr"]), [("state", "closed")]), token)
+        return {"outcome": "done", "url": str(pr.get("html_url", ""))[:300], "number": req["pr"]}
+    if mtype == "branch-delete":
+        return branch_delete(req, repo, login, token, gh, box)
+    if mtype == "notification-read":
+        return notification_read(req, repos, token, gh)
     if mtype == "review-request":
         _own_pr(gh, token, repo, req["pr"], login)
         if any(r.lower() == login.lower() for r in req["reviewers"]):
             raise Refused("a member does not request its own review")
         return _done(_gh(gh, _api("POST", "repos/%s/pulls/%d/requested_reviewers" % (repo, req["pr"]),
                                   [("reviewers[]", r) for r in req["reviewers"]]), token))
-    return claim(req, repo, login, token, roles, gh, config_dir)
+    return claim(req, repo, login, token, roles, gh, config_dir, box)
 
 
-def claim(req, repo, login, token, roles, gh, config_dir=None):
+def claim(req, repo, login, token, roles, gh, config_dir=None, box=None):
     """CLAIM_RULES, claim-issue.sh's three edits, each only from the state
     that script makes it in:
       claim     an open issue with `ready`, without `claimed`, unassigned:
@@ -323,22 +408,50 @@ def claim(req, repo, login, token, roles, gh, config_dir=None):
                 restore_ready_if_unowned sends `--add-label ready` alone),
                 only if the last hand to take `ready` off was the member's
                 own (the issue's events), so a restore never mints `ready`.
-    An assignee named is only ever the member itself (`@me`, its login)."""
+    An assignee named is only ever the member itself (`@me`, its login).
+
+    The operator's task orders (#1013; #1024 PR 3b, H3g), each only while the
+    HOST's own record names it (`<config>/store/tasks/<box>.*`, read now, never
+    the box's word: TASK_RULES), on an open issue (not a PR):
+      aside-on   `set-aside` on: the claim is the member's (claimed, assigned),
+                 and `.order` is the park of it, or `.parked` lists it;
+      aside-off  `set-aside` off: the claim is the member's, and `.unboard`
+                 lists it (an unpark's board half), or `.order` is its cancel;
+      hand-back  `.order` is its cancel; `set-aside` already off; no one else
+                 assigned: `claimed` off, the member unassigned, `ready` on, in
+                 that order, each skipped when already so. A retry after the
+                 unassign landed adds `ready` only when the member's own hand
+                 unassigned it and no one has touched who owns it since."""
     if "builder" not in roles:
         raise Refused("only a builder claims issues")
     who = req.get("assignee")
     if who is not None and who != "@me" and who.lower() != login.lower():
         raise Refused("issue-claim assigns and unassigns only %s itself, not %s" % (login, who))
     names = label_names(config_dir)
+    act = req["action"]
+    ref = "%s#%d" % (repo, req["number"])
+    if act in ("aside-on", "aside-off", "hand-back") and not task_names(config_dir, box, act, ref):
+        raise Refused("no order of the operator's for %s names a %s of %s (crew park|unpark|cancel)"
+                      % (box, act, ref))
     issue = _issue(gh, token, repo, req["number"])
     if "pull_request" in issue:
         raise Refused("%s#%d is a pull request, not an issue" % (repo, req["number"]))
     labels = {str(x.get("name")) for x in issue.get("labels") or [] if isinstance(x, dict)}
-    assignees = [str(a.get("login", "")).lower() for a in issue.get("assignees") or [] if isinstance(a, dict)]
+    assignees = _assignees(issue)
     is_open = issue.get("state") == "open"
     base = ["issue", "edit", "--repo=" + repo]
     tail = ["--", str(req["number"])]
-    act = req["action"]
+    done = {"outcome": "done", "url": str(issue.get("html_url", ""))[:300], "number": req["number"]}
+    if act in ("aside-on", "aside-off"):
+        if not (is_open and names["claimed"] in labels and login.lower() in assignees):
+            raise Refused("%s is not open, claimed and assigned to %s" % (ref, login))
+        on = act == "aside-on"
+        if (names["set_aside"] in labels) == on:
+            return done                  # already so
+        _gh(gh, base + ["--%s-label=%s" % ("add" if on else "remove", names["set_aside"])] + tail, token)
+        return done
+    if act == "hand-back":
+        return hand_back(issue, labels, assignees, names, repo, req["number"], login, token, gh, done)
     if act == "claim":
         if not (is_open and names["ready"] in labels and names["claimed"] not in labels and not assignees):
             raise Refused("%s#%d is not open, ready, unclaimed and unassigned" % (repo, req["number"]))
@@ -361,6 +474,218 @@ def claim(req, repo, login, token, roles, gh, config_dir=None):
             argv = base + ["--add-label=" + names["ready"]] + tail
     _gh(gh, argv, token)
     return {"outcome": "done", "url": str(issue.get("html_url", ""))[:300], "number": req["number"]}
+
+
+def _assignees(issue):
+    return [str(a.get("login", "")).lower() for a in issue.get("assignees") or [] if isinstance(a, dict)]
+
+
+def _task_lines(config_dir, box, kind):
+    """The host's record `<config>/store/tasks/<box>.<kind>` (shared/lib/host/
+    tasks.sh), its lines split; [] when there is none. Never the box's copy."""
+    if not (isinstance(box, str) and hostpush.RE_BOX.match(box)):
+        return []
+    path = os.path.join(config_dir or ghread._config_dir(), "store", "tasks", "%s.%s" % (box, kind))
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [ln.split() for ln in f.read(TASK_RECORD_MAX).splitlines() if ln.strip()]
+    except OSError:
+        return []
+
+
+def task_names(config_dir, box, act, ref):
+    """Whether the host's task records name ACT on REF (`owner/name#N`, the
+    repository's case ignored) for BOX — TASK_RULES."""
+    def same(r):
+        a, _, n = r.rpartition("#")
+        b, _, m = ref.rpartition("#")
+        return a.lower() == b.lower() and n == m
+    order = (_task_lines(config_dir, box, "order") or [[]])[0]
+    verb, oref = (order[0], order[1]) if len(order) >= 2 else ("", "")
+    if act == "aside-on":
+        return (verb == "park" and same(oref)) or any(same(ln[0]) for ln in _task_lines(config_dir, box, "parked"))
+    if act == "aside-off":
+        return (verb == "cancel" and same(oref)) or any(same(ln[0]) for ln in _task_lines(config_dir, box, "unboard"))
+    return verb == "cancel" and same(oref)
+
+
+def hand_back(issue, labels, assignees, names, repo, n, login, token, gh, done):
+    """A cancel's hand-back (task_order_cancel): `claimed` off while it is
+    still the member's, then the member unassigned, then `ready` LAST, each a
+    write of its own, each skipped when already so."""
+    ref = "%s#%d" % (repo, n)
+    if issue.get("state") != "open":
+        raise Refused("%s is not open" % ref)
+    if names["set_aside"] in labels:
+        raise Refused("%s still carries `%s`: it goes first (aside-off)" % (ref, names["set_aside"]))
+    if [a for a in assignees if a != login.lower()]:
+        raise Refused("%s is assigned to someone else: not %s's to hand back" % (ref, login))
+    base, tail = ["issue", "edit", "--repo=" + repo], ["--", str(n)]
+    if login.lower() not in assignees:
+        # A retry after the unassign landed: `ready` only when the member's own
+        # hand unassigned it, and no one has touched who owns it since.
+        if names["ready"] in labels:
+            return done
+        if names["claimed"] in labels or _last_unassign_by(gh, token, repo, n, login, names) != login.lower():
+            raise Refused("%s is not %s's claim any more, and %s did not hand it back: a hand-back never adds"
+                          " `%s` then" % (ref, login, login, names["ready"]))
+    else:
+        if names["claimed"] in labels:
+            _gh(gh, base + ["--remove-label=" + names["claimed"]] + tail, token)
+        _gh(gh, base + ["--remove-assignee=" + login] + tail, token)
+    if names["ready"] not in labels:
+        _gh(gh, base + ["--add-label=" + names["ready"]] + tail, token)
+    return done
+
+
+def _events(gh, token, repo, n):
+    out = _gh(gh, ["api", "--method=GET", "--paginate", "--",
+                   "repos/%s/issues/%d/events?per_page=100" % (repo, n)], token)
+    try:
+        pages = hostpush._json_values(out)
+    except ValueError:
+        raise Failed("GitHub's events for %s#%d did not read as JSON" % (repo, n))
+    return [e for p in pages if isinstance(p, list) for e in p if isinstance(e, dict)]
+
+
+def _last_unassign_by(gh, token, repo, n, login, names):
+    """The login (lower case) that last unassigned LOGIN from issue N; "" when
+    no one did, when anyone assigned it since, or when anyone else has since
+    touched `ready` or `claimed`."""
+    who = ""
+    for e in _events(gh, token, repo, n):
+        kind = e.get("event")
+        actor = str((e.get("actor") or {}).get("login", "")).lower()
+        label = (e.get("label") or {}).get("name")
+        if kind == "unassigned" and str((e.get("assignee") or {}).get("login", "")).lower() == login.lower():
+            who = actor
+        elif kind == "assigned":
+            who = ""
+        elif who and actor != who and kind in ("labeled", "unlabeled") and label in (names["ready"], names["claimed"]):
+            who = ""
+    return who
+
+
+def _limit_review(box, repo, pr, now, charge=False):
+    """REVIEW_EVERY_S between two landed reviews of one PR by one box."""
+    key = (box, repo.lower(), pr)
+    with _limits_lock:
+        for k in [k for k, at in _reviewed.items() if now - at >= REVIEW_EVERY_S or at > now]:
+            del _reviewed[k]
+        if charge:
+            _reviewed[key] = now
+        elif key in _reviewed:
+            raise Refused("%s reviewed %s#%d less than %ds ago; one review a minute" % (box, repo, pr, REVIEW_EVERY_S))
+
+
+def review_submit(req, repo, login, token, roles, gh, box, now=None):
+    """REVIEW_RULES (#1024 PR 3b, H3a; operator ruling Q7). A reviewer's
+    verdict on a pull request of its repository, made by the host only when:
+      1. the PR is open;
+      2. its author is not the member;
+      3. HEAD is its live head (read now);
+      4. the event is APPROVE, REQUEST_CHANGES or COMMENT;
+      5. the member is a requested reviewer now, or has already reviewed it
+         (an APPROVED, CHANGES_REQUESTED or DISMISSED review of its own);
+      6. the round rule (submit-verdict.sh's round_decision, on the host): an
+         APPROVE or REQUEST_CHANGES when one of the member's already sits at
+         HEAD only if a review request naming it is newer than that one.
+    The body is a --raw-field, never a file the host reads."""
+    now = time.time() if now is None else now
+    if "reviewer" not in roles:
+        raise Refused("only a reviewer submits a review")
+    n, me = req["pr"], login.lower()
+    _limit_review(box, repo, n, now)
+    pr = _get(gh, token, "repos/%s/pulls/%d" % (repo, n))
+    if pr.get("state") != "open":
+        raise Refused("%s#%d is not open" % (repo, n))
+    if str((pr.get("user") or {}).get("login", "")).lower() == me:
+        raise Refused("%s#%d is %s's own pull request: a member never reviews its own" % (repo, n, login))
+    live = str((pr.get("head") or {}).get("sha", ""))
+    if live != req["head"]:
+        raise Refused("%s#%d's head is %s, not %s: it moved; review the new head" % (repo, n, live[:12], req["head"][:12]))
+    out = _gh(gh, ["api", "--method=GET", "--paginate", "--", "repos/%s/pulls/%d/reviews?per_page=100" % (repo, n)], token)
+    try:
+        pages = hostpush._json_values(out)
+    except ValueError:
+        raise Failed("GitHub's reviews of %s#%d did not read as JSON" % (repo, n))
+    mine = [r for p in pages if isinstance(p, list) for r in p
+            if isinstance(r, dict) and str((r.get("user") or {}).get("login", "")).lower() == me]
+    requested = me in [str(r.get("login", "")).lower() for r in pr.get("requested_reviewers") or [] if isinstance(r, dict)]
+    if not requested and not [r for r in mine if r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")]:
+        raise Refused("%s is not a requested reviewer of %s#%d and has not reviewed it" % (login, repo, n))
+    if req["event"] != "COMMENT":
+        at_head = [str(r.get("submitted_at") or "") for r in mine
+                   if r.get("state") in ("APPROVED", "CHANGES_REQUESTED") and r.get("commit_id") == live]
+        if at_head:
+            mine_at = max(at_head)
+            asked = [str(e.get("created_at") or "") for e in _events(gh, token, repo, n)
+                     if e.get("event") == "review_requested"
+                     and str((e.get("requested_reviewer") or {}).get("login", "")).lower() == me]
+            if not asked or max(asked) <= mine_at:
+                raise Refused("a verdict of %s already sits at %s on %s#%d, and no review request for it is newer:"
+                              " the round is covered" % (login, live[:12], repo, n))
+    res = _done(_gh(gh, _api("POST", "repos/%s/pulls/%d/reviews" % (repo, n),
+                             [("commit_id", live), ("event", req["event"]), ("body", req["body"])]), token))
+    _limit_review(box, repo, n, now, charge=True)
+    return res
+
+
+def branch_delete(req, repo, login, token, gh, box, now=None):
+    """BRANCH_RULES (#1024 PR 3b, H3c): a branch of the member's OWN fork of
+    REPO (the host resolves it; a fork the box names must be that one), never
+    its default branch, and only when the newest pull request of REPO with it
+    as its head is the member's, closed and unmerged, and none is open.
+    A branch already gone is done. BRANCH_DEL_MAX an hour per box."""
+    now = time.time() if now is None else now
+    fork, default = hostpush.fork_of(box, repo, token, login, gh)
+    if req.get("fork") and req["fork"].lower() != fork.lower():
+        raise Refused("%s is not %s's fork of %s (%s is): the host deletes branches there only"
+                      % (req["fork"], login, repo, fork))
+    branch = req["branch"]
+    if branch == default:
+        raise Refused("%s is %s's default branch" % (branch, fork))
+    owner = fork.split("/", 1)[0]
+    out = _gh(gh, ["api", "--method=GET", "--paginate", "--", "repos/%s/pulls?%s" % (repo, urllib.parse.urlencode(
+        [("state", "all"), ("head", "%s:%s" % (owner, branch)), ("per_page", "100")]))], token)
+    try:
+        pages = hostpush._json_values(out)
+    except ValueError:
+        raise Failed("GitHub's pull requests of %s did not read as JSON" % repo)
+    prs = [p for pg in pages if isinstance(pg, list) for p in pg if isinstance(p, dict)
+           and (p.get("head") or {}).get("ref") == branch
+           and str(((p.get("head") or {}).get("repo") or {}).get("full_name", "")).lower() == fork.lower()
+           and isinstance(p.get("number"), int)]
+    if any(p.get("state") == "open" for p in prs):
+        raise Refused("an open pull request of %s still has %s:%s as its head" % (repo, owner, branch))
+    last = max(prs, key=lambda p: p["number"]) if prs else None
+    if (last is None or str((last.get("user") or {}).get("login", "")).lower() != login.lower()
+            or last.get("merged_at")):
+        raise Refused("%s:%s is not the head of a closed, unmerged pull request of %s's in %s"
+                      % (owner, branch, login, repo))
+    with _limits_lock:
+        seen = [t for t in _branch_dels.get(box, []) if 0 <= now - t < BRANCH_DEL_WINDOW_S]
+        if len(seen) >= BRANCH_DEL_MAX:
+            _branch_dels[box] = seen
+            raise Refused("%s deleted %d branches this hour, the most it may" % (box, BRANCH_DEL_MAX))
+        _branch_dels[box] = seen + [now]
+    rc, _, err = gh(["api", "--method=DELETE", "--", "repos/%s/git/refs/heads/%s" % (
+        fork, urllib.parse.quote(branch, safe="/"))], token)
+    text = err.decode("utf-8", "replace")
+    if rc != 0 and not re.search(r"HTTP 404|HTTP 422|Reference does not exist", text):
+        raise Failed((text.strip().splitlines() or ["gh failed (rc %d)" % rc])[-1][:400])
+    return {"outcome": "done", "number": last["number"]}
+
+
+def notification_read(req, repos, token, gh):
+    """H3f: a thread of the member's own notifications (its own token) marked
+    read, only when it is about one of the member's repositories."""
+    th = _get(gh, token, "notifications/threads/%s" % req["thread"])
+    full = str((th.get("repository") or {}).get("full_name", ""))
+    if full.lower() not in {r.lower() for r in repos or ()}:
+        raise Refused("thread %s is not about one of this member's repositories" % req["thread"])
+    _gh(gh, ["api", "--method=PATCH", "--", "notifications/threads/%s" % req["thread"]], token)
+    return {"outcome": "done"}
 
 
 def _last_unready_by(gh, token, repo, n, ready, claimed="claimed"):
@@ -412,9 +737,10 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, roles=None):
         token, login = ghread.credential_of(box, config_dir, roster)
         run = gh or ghread.run_gh
         login = hostpush.login_of(token, login, run)
-        repo = ghread._repo({"repo": req["repo"]} if req["repo"] else {}, ghread.member_repos(box, config_dir))
+        repos = ghread.member_repos(box, config_dir)
+        repo = None if mtype in NO_REPO else ghread._repo({"repo": req["repo"]} if req["repo"] else {}, repos)
         res = write(mtype, req, repo, login, token, roles if roles is not None else bus.roles_of(box), run,
-                    config_dir, box)
+                    config_dir, box, repos)
     except Refused as e:
         res = {"outcome": "refused", "reason": str(e)}
     except Failed as e:

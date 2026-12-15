@@ -813,8 +813,10 @@ $(printf '%s' "$page" | jq -r --arg me "$ME" --arg sr "$SR" \
   # an operator signal ("should this box carry that repo?"), not a licence to
   # write to it. Cheap by construction: one search call, and the index's lag
   # is acceptable for a hint in a way it never was for the queue itself.
-  local outside cand repo_list unscoped=""
-  outside="$(gh search prs --review-requested="$ME" --state open --limit 50 \
+  # A fleet that reads through the host (HOST_MIRROR=1) has one repository
+  # (#1014) and no search: nothing outside it to report (#1024 PR 3b).
+  local outside="" cand repo_list unscoped=""
+  [ "${HOST_MIRROR:-}" = 1 ] || outside="$(gh search prs --review-requested="$ME" --state open --limit 50 \
     --json repository,number --jq '.[] | "\(.repository.nameWithOwner)#\(.number)"' 2>/dev/null || true)"
   while IFS= read -r cand; do
     [ -n "$cand" ] || continue
