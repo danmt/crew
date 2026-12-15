@@ -75,6 +75,14 @@ def is_refused(fn, *a, **k):
     return refused(fn, *a, **k).startswith("refused")
 
 
+def refusal_of(fn, *a, **k):
+    try:
+        fn(*a, **k)
+    except ghread.Refused as e:
+        return e
+    return None
+
+
 class GH:
     """gh, as a table: (argv prefix) -> (rc, out); every call recorded."""
 
@@ -99,7 +107,7 @@ NONCE = "0123456789abcdef0123456789abcdef"
 
 
 def push_msg(**k):
-    body = {"branch": "fix-1", "head": SHA, "force": False, "nonce": NONCE}
+    body = {"branch": "fix-1", "head": SHA, "force": False, "nonce": NONCE, "wait_s": 1800, "size": 0}
     body.update(k)
     return {"type": "push", "body": json.dumps(body)}
 
@@ -110,7 +118,7 @@ ghwrite.register()
 spec = bus.TYPES["push"]
 t("push-is-a-box-type", ("box",), bus.vias_of(spec))
 # N1 (#1024 PR 3a): every member role has a fork remote, so every role pushes
-# through the host; the scheduler gives the fast lane to builder and triage.
+# through the host, and a small push from any role starts fast (P-A).
 t("push-is-every-member-role-s", set(ghread.ROLES), spec["roles"])
 t("push-keeps-no-payload", False, spec["payload"])
 t("tools-registered", sorted(ghwrite.TOOLS), sorted(k for k in bus.TYPES if k in ghwrite.TOOLS))
@@ -135,9 +143,19 @@ for name, kw in (("dotdot", {"branch": "a..b"}), ("flag", {"branch": "-f"}), ("l
                  ("head-expr", {"head": "HEAD~1"}), ("bad-base", {"base": "main"}),
                  ("force-str", {"force": "true"}), ("bad-nonce", {"nonce": "../x"}),
                  ("extra", {"url": "https://evil"}), ("sender", {"sender": "b2"}),
-                 ("repo-path", {"repo": "../x"})):
+                 ("repo-path", {"repo": "../x"}), ("size-negative", {"size": -1}), ("size-str", {"size": "1"}),
+                 ("size-bool", {"size": True}), ("size-past-the-cap", {"size": hostpush.MAX_BUNDLE + 1}),
+                 ("long-str", {"long": "yes"})):
     t("push-form-refuses-" + name, True, isinstance(hostpush.check(push_msg(**kw)), str))
 t("push-form-takes-a-plain-ask", None, hostpush.check(push_msg()))
+t("push-form-takes-long", None, hostpush.check(push_msg(long=True, size=hostpush.MAX_BUNDLE)))
+# No transition: a box that names no wait or no size is refused.
+for k in ("wait_s", "size"):
+    b = json.loads(push_msg()["body"])
+    del b[k]
+    t("push-form-needs-" + k, True, isinstance(hostpush.check({"type": "push", "body": json.dumps(b)}), str))
+t("push-size-past-the-cap-is-size", "size", getattr(refusal_of(hostpush.parse, push_msg(
+    size=hostpush.MAX_BUNDLE + 1)), "gate", None))
 t("push-form-takes-base-and-force", None, hostpush.check(push_msg(base=SHA2, force=True, branch="feat/12-x")))
 t("push-form-not-json", True, isinstance(hostpush.check({"body": "[1]"}), str))
 with open(os.path.join(CONF, "fleet.conf"), "w") as f:
@@ -487,12 +505,17 @@ class FakeSched:
     def __init__(self, grants=(), refuse=None):
         self.grants, self.refuse_with, self.said = list(grants), refuse, []
 
-    def want(self, box, wait_s):
+    def want(self, box, wait_s, size=0, long=False):
         self.said.append(("want", box, wait_s))
+        self.asked = (size, long)
         if self.refuse_with:
             raise pushsched.Refuse(*self.refuse_with)
 
+    def scratch(self, path):
+        self.scratches = getattr(self, "scratches", []) + [path]
+
     def grant(self, timeout):
+        self.timeouts = getattr(self, "timeouts", []) + [timeout]
         if not self.grants:
             raise pushsched.Refuse("host", "no grant")
         return self.grants.pop(0)
@@ -512,11 +535,12 @@ fs = FakeSched()
 r = reply_of(hostpush.answer("b1", "m1", old, gh=GH(), command=no_exec, mirror_base=STATE, fleet="f1", sched=fs))
 t("push-no-wait-left-refused", ("refused", True, []), (r["outcome"], "nothing was pushed" in r["reason"], fs.said))
 fs = FakeSched(refuse=("busy", "3 pushes are ahead of yours"))
-r = reply_of(hostpush.answer("b1", "m1", dict(push_msg(wait_s=900), **{hostpush.ACCEPTED: time.time()}), gh=GH(),
+r = reply_of(hostpush.answer("b1", "m1", dict(push_msg(wait_s=900, size=77, long=True),
+                                              **{hostpush.ACCEPTED: time.monotonic()}), gh=GH(),
                              command=no_exec, mirror_base=STATE, fleet="f1", sched=fs))
 t("push-admission-refused-busy-at-once", ("busy", "want", True), (r["gate"], fs.said[0][0],
                                                                880 <= fs.said[0][2] <= 900))
-t("push-old-box-waits-default", pushsched.WAIT_DEFAULT_S, hostpush.parse(push_msg())["wait_s"])
+t("push-size-and-long-reach-the-scheduler", (77, True), fs.asked)
 for bad in (59, 7201, "900", True, 1.5):
     t("push-wait-s-bad-%r" % (bad,), True, is_refused(hostpush.parse, push_msg(wait_s=bad)))
 
@@ -531,7 +555,7 @@ class Box:
 
 q = Box()
 hostpush.on_message("b1", "push", dict(push_msg(), **{hostpush.ACCEPTED: 1.0}), "m1", pushes=q)
-t("push-stamped-by-the-host", True, q.got[0][hostpush.ACCEPTED] > 1e9)
+t("push-stamped-by-the-host", True, abs(q.got[0][hostpush.ACCEPTED] - time.monotonic()) < 5)
 
 # The bundle over the door: a box that trickles is cut off.
 t("bundle-trickle-refused", True, "slower" in refused(hostpush.take_bundle, "b1", NONCE, dest,
@@ -943,7 +967,7 @@ open(looks, "w").write('flock -n %s true && seen=free || seen=held\n'
 fs = FakeSched(grants=[{"slot": "F0", "slot_path": held, "lane": "F", "cap_s": 20, "fast_s": 10, "fast_bytes": 100},
                        {"slot": "L0", "slot_path": free_slot, "lane": "L", "cap_s": 30, "fast_s": 0,
                         "fast_bytes": 0}])
-fresh = dict(push_msg(), **{hostpush.ACCEPTED: time.time()})
+fresh = dict(push_msg(size=5000), **{hostpush.ACCEPTED: time.monotonic()})
 got = hostpush.answer("b1", "m1", fresh, gh=GH3, command=cmd("head -c 5000 /dev/zero"), mirror_base=STATE,
                       fleet="f1", script=looks, sched=fs)
 t("sched-held-slot-said-orphan", ("orphan",), fs.said[1])
@@ -959,6 +983,46 @@ t("sched-moved-then-granted-long", (["want", "done", "done"], (True, False), (Fa
   ([x[0] for x in fs.said], fs.said[1][1:], fs.said[2][1:], hostpush.gate_of(got)))
 t("sched-slot-lock-held-by-the-run", "held inherited", seen)
 t("sched-slot-let-go-after", True, pushsched.probe_slot(free_slot))
+# I-6: the floor waits for a grant no longer than the box waits (the
+# scheduler grants nothing past the ask's last start).
+t("sched-grant-wait-is-the-box-wait", True, 1790 <= fs.timeouts[0] <= 1800)
+# I-11: the run's scratch is told to the scheduler (its disk check charges
+# only what the run may still write).
+t("sched-scratch-said", True, bool(fs.scratches) and fs.scratches[0].startswith(
+    os.path.join(STATE, "pushes", "f1", "push.")))
+# A bundle bigger than the ask said: moved, and a strike.
+fs = FakeSched(grants=[{"slot": "F0", "slot_path": held, "lane": "F", "cap_s": 20, "fast_s": 10, "fast_bytes": 100},
+                       {"slot": "L0", "slot_path": free_slot, "lane": "L", "cap_s": 30, "fast_s": 0,
+                        "fast_bytes": 0}])
+hostpush.answer("b1", "m1", dict(push_msg(size=10), **{hostpush.ACCEPTED: time.monotonic()}), gh=GH3,
+                command=cmd("head -c 5000 /dev/zero"), mirror_base=STATE, fleet="f1", script=looks, sched=fs)
+t("sched-lied-size-moved-with-a-strike", ("done", True, True), fs.said[1])
+
+
+# I-9: the floor's strike reaches the scheduler: a run that ends in a cap
+# (here `size`) is said `done penalize`; one refused for a reason that is no
+# cap, quickly, is not. I-10: a long-lane run is struck for its length only
+# past the long lane's run (RUN_MAX), not the fast lane's.
+def said_after(script_text, lane):
+    open(looks, "w").write(script_text)
+    f_ = FakeSched(grants=[{"slot": lane + "0", "slot_path": free_slot, "lane": lane, "cap_s": 30,
+                            "fast_s": 10 if lane == "F" else 0, "fast_bytes": 0}])
+    hostpush.answer("b1", "m1", dict(push_msg(size=10), **{hostpush.ACCEPTED: time.monotonic()}), gh=GH3,
+                    command=cmd("true"), mirror_base=STATE, fleet="f1", script=looks, sched=f_)
+    return f_.said[-1]
+
+
+t("sched-cap-refusal-struck", ("done", False, True), said_after("echo 'refused size: too big'\n", "F"))
+t("sched-quick-refusal-not-struck", ("done", False, False), said_after("echo 'refused ready: no'\n", "F"))
+keep_long = hostpush.LONG_S
+hostpush.LONG_S = 0
+t("sched-fast-refusal-past-long-s-struck", ("done", False, True),
+  said_after("sleep 1; echo 'refused ready: no'\n", "F"))
+t("sched-long-lane-refusal-before-run-max-not-struck", ("done", False, False),
+  said_after("sleep 1; echo 'refused ready: no'\n", "L"))
+hostpush.LONG_S = keep_long
+t("long-lane-threshold", (True, False), (hostpush.should_penalize("ready", 400),
+                                         hostpush.should_penalize("ready", 400, pushsched.RUN_MAX)))
 fired = []
 recv_of("sleep 30", timeout=1, fired=fired)
 t("run-recv-says-its-timeout-fired", [True], fired)

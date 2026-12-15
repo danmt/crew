@@ -7,19 +7,25 @@ front floor (the process that owns the port), behind a singleton lock; every
 fleet's child floor reaches it over a unix socket under the host's state.
 
 THE RULE (SC3, with a guaranteed fast slot per fleet, plan r3 §A.2, the
-operator's ruling (ii) of 2026-12-15):
+operator's rulings (ii) and P-A of 2026-12-15):
 
   Slots. FAST fast slots and LONG long slots (host.conf HOST_PUSH_FAST,
-  HOST_PUSH_LONG; 3 and 1). A fast run may do FAST_S of host work before its
-  push to GitHub begins (push-recv.sh writes $WORK/pushing), at most
-  RUN_FAST in all; a run cut at FAST_S before `pushing`, or whose bundle is
-  past FAST_BYTES, moves to the LONG lane inside the scheduler with a NEW
-  `e` and no penalty, and marks its box MARK_S, so its next asks start long.
-  A long run holds its slot at most RUN_MAX. Only builder and triage boxes
-  (PUSH_ROLES) start fast; every other role's push is long only.
+  HOST_PUSH_LONG; 3 and 1). The LANE comes from the size the ask carries
+  (the box made its bundle before it asked): at most FAST_BYTES starts fast,
+  from ANY role (P-A); past it, or an ask that says `long`, starts long. A
+  fast run may do FAST_S of host work before its push to GitHub begins
+  (push-recv.sh writes $WORK/pushing), at most RUN_FAST in all. A fast run
+  cut at FAST_S before `pushing`, or whose bundle turns out past FAST_BYTES
+  (a size it did not say: a strike), moves to the long lane inside the
+  scheduler with a NEW `e` when the long lane can still start it within the
+  box's wait; else it is answered `long` at once, and the box asks again as
+  a long push with its long wait (HOST_PUSH_LONG_WAIT_S). Nothing marks a
+  box: its next ask starts in the lane its size says. A long run holds its
+  slot at most RUN_MAX.
 
-  Class. An ask is `under` when its box used its lane less than its share in
-  the last WIN seconds (n x WIN / max(active boxes, n)), else `over`.
+  Class. An ask is `under` when its box used the host's slots less than its
+  share in the last WIN seconds (n x WIN / max(active boxes, n)), else
+  `over`.
 
   The guarantee. FLEET_PUSH_FAST_MIN (fleet.conf, default 1) fast slots that
   a fleet's boxes can always get WHEN THEY ASK: a priority on the next freed
@@ -27,7 +33,11 @@ operator's ruling (ii) of 2026-12-15):
   When the minimums leave no slot shared for some fleet, FAST - 1 is
   apportioned (largest remainder, ties by fleet id): FAST - G_o >= 1 for
   every fleet (architect r3 C1). A fleet the scheduler did not know at its
-  start has g' = 0 until the front restarts (C6).
+  start (made later, or with no member then) joins the table on its first
+  ask, with its fleet.conf minimum, and the table is apportioned again
+  (C6): its guarantee counts from that ask, as any fleet's does (ii). A
+  fleet whose g' the new table lowers has its waiting asks counted as
+  exceptions to their bound (the table changed under them), logged.
 
   The epoch (ruling (ii)). A fleet's guarantee starts when it starts asking:
   a fleet is ACTIVE while it has a fast ask waiting or a fast run under way;
@@ -41,7 +51,7 @@ operator's ruling (ii) of 2026-12-15):
   is below g' and has an under ask), guarantee (the oldest under ask of a
   fleet below g'), shared (the oldest under ask host-wide), over (by use plus
   STRIKE_USAGE_S a recent strike, then age). Within a fleet, oldest first.
-  The long slot: under by age, then over by use.
+  A long slot: under by age (FIFO), then over by use.
 
   The bound, fixed at `e` for an under fast ask of fleet f:
     K   = fast runs under way + under fast asks ahead, host-wide
@@ -54,18 +64,25 @@ operator's ruling (ii) of 2026-12-15):
             = floor(K_f / g'_f) x HOLD_FAST + (HOLD_FAST if f runs < g'_f)  else
               (none when g'_f = 0)
     dl = min(B_host, B_fleet)
-  For a long ask: floor(K_L / LONG) x HOLD_LONG. HOLD_* is the slot's real
+  For an under long ask: K_L = long runs under way + under long asks ahead
+  (FIFO), dl = floor(K_L / LONG) x HOLD_LONG. HOLD_* is the slot's real
   hold: the run's cap, the kill grace of `timeout -k`, and the probe period
   (C2).
 
-  Admission instead of a drop. An under ask whose dl + HOLD + MARGIN_S is
-  past the box's own wait (the ask's wait_s, less what it already waited) is
-  refused at once, `busy`, no strike: nothing was pushed. An over ask has no
-  bound: it is refused `share` once it could no longer finish in its wait.
-  Nothing an ask was admitted with is ever taken back; an under ask past its
-  dl is logged "SC3 bound broken" and still granted in its turn, never
-  refused. A slot left idle by disk short of a push or by an orphaned slot
-  lock is an EXCEPTION to the bound (C3), logged as such.
+  Admission instead of a drop. Every ask has a LAST START, fixed at `e`:
+  e + what is left of the box's wait - HOLD - MARGIN_S, so a run it starts
+  by then is answered while the box still waits. An ask whose wait cannot
+  hold even one run (HOLD + MARGIN_S) is refused at once, `wait`, saying so.
+  An under ask whose e + dl is past its last start is refused at once,
+  `busy`, no strike, with the count ahead of it: nothing was pushed. An
+  over ask has no bound; it is admitted only when its last start is at
+  least one run (HOLD) away whenever its lane is full, so it never gives up
+  before the run ahead of it can end. An under ask past its dl is logged
+  "SC3 bound broken" and still granted in its turn. No ask is granted past
+  its last start: an over ask is then refused `share`, and an under ask
+  (possible only past its dl: a break, or an exception) `busy`, truthfully.
+  A slot left idle by disk short of a push or by an orphaned slot lock is
+  an EXCEPTION to the bound (C3), logged as such.
 
 THE SLOT LIVES WITH THE PUSH. A granted floor takes
 <state>/pushes/.slots/<slot> (flock) and passes the fd to push-recv.sh,
@@ -75,10 +92,15 @@ lease holds it AND a LOCK_NB probe succeeds; one held with no lease is an
 orphan, busy and counted against the disk, probed again every PROBE_S.
 
 THE PROTOCOL: newline JSON, lines of at most LINE_MAX, one ask a connection.
-  floor -> {"op": "want", "box": B, "wait_s": N}
+  floor -> {"op": "want", "box": B, "wait_s": N, "size": BYTES, "long": bool}
   sched -> {"op": "grant", "lease", "slot", "lane", "cap_s", "fast_s", "fast_bytes"}
          | {"op": "refuse", "gate", "reason"}
-  floor -> {"op": "done", "cut": bool, "penalize": bool}   (cut: move to long;
+  floor -> {"op": "scratch", "path": P}                     (the run's scratch,
+                                                            under the host's
+                                                            pushes/: what it
+                                                            wrote is not
+                                                            charged twice)
+         | {"op": "done", "cut": bool, "penalize": bool}   (cut: move to long;
                                                             a second grant or
                                                             refuse follows)
          | {"op": "orphan"}                                 (the slot's lock
@@ -86,7 +108,7 @@ THE PROTOCOL: newline JSON, lines of at most LINE_MAX, one ask a connection.
                                                             again elsewhere)
 The fleet is the peer's, by SO_PEERCRED at accept: a live child floor the
 front started, or the front itself; never a field. The box must be on that
-fleet's roster, and its role (fast or long only) is the roster's.
+fleet's roster.
 
 A restart refuses every waiting ask (the connections drop; each floor
 answers `host`, "push again"): the one exception to the guarantee (N9).
@@ -113,29 +135,33 @@ TIMEOUT_SLACK_S = 5
 PROBE_S = 5
 HOLD_FAST = RUN_FAST + TIMEOUT_SLACK_S + KILL_GRACE_S + PROBE_S
 HOLD_LONG = RUN_MAX + TIMEOUT_SLACK_S + KILL_GRACE_S + PROBE_S
+# The fast lane's bundle, at most: crew-push.sh's FAST_BYTES is the same
+# number (a box picks its own wait by it: HOST_PUSH_LONG_WAIT_S past it).
 FAST_BYTES = 64 * 1024 * 1024
-MARK_S = 3600
 MARGIN_S = 120
 WAIT_MIN_S, WAIT_MAX_S = 60, 7200
+# The most a box may say its bundle is (hostpush.MAX_BUNDLE refuses past its
+# own, smaller, cap; this one only keeps the number sane on the socket).
+SIZE_MAX = 1 << 40
 # A grant within a second of its bound is on time: the scheduler reads a real
 # clock between the event that frees a slot and the grant it makes (an ask
 # admitted on an idle host has a bound of 0 and is granted a moment later).
 CLOCK_SLACK_S = 1
 # How long a floor waits for the scheduler's `ok` to its last `done`.
 DONE_WAIT_S = 10
-# What a box that names no wait (an older crew-push.sh) waits.
-WAIT_DEFAULT_S = 1500
 # The active cap the share's window is sized for (HOST_MAX_PUSHERS, PR 3a
 # part 2): WIN = max(1800, RUN_FAST x C / FAST).
 ACTIVE_CAP = 12
 STRIKE_WINDOW_S = 3600
 STRIKE_USAGE_S = 300
-PUSH_ROLES = ("builder", "triage")
 FAST_DEFAULT, LONG_DEFAULT, MIN_DEFAULT = 3, 1, 1
 FAST_MAX, LONG_MAX = 16, 8
 LINE_MAX = 1024
 MAX_CONN = 64
 WANT_WAIT_S = 10
+# The scheduler's status line (pushes/.sched/status), rewritten when it
+# changes and at least this often while the scheduler runs.
+STATUS_EVERY_S = 60
 INF = float("inf")
 
 
@@ -163,14 +189,23 @@ def apportion(mins, fast):
     return g
 
 
+def hold_of(lane):
+    return HOLD_FAST if lane == "F" else HOLD_LONG
+
+
+def lane_of(size, long=False):
+    """The lane an ask starts in: by the size it says (P-A: any role)."""
+    return "L" if long or size > FAST_BYTES else "F"
+
+
 class Ask(object):
     __slots__ = ("fleet", "box", "e", "seq", "lane", "cls", "dl", "wait_s", "t_in", "state", "slot", "lease",
-                 "gate", "reason", "over_by", "exc", "granted_at")
+                 "gate", "reason", "last", "exc", "granted_at", "scratch")
 
     def __init__(self, fleet, box, wait_s, t_in):
         self.fleet, self.box, self.wait_s, self.t_in = fleet, box, wait_s, t_in
-        self.e = self.seq = self.lane = self.cls = self.dl = self.slot = self.lease = None
-        self.state, self.gate, self.reason, self.over_by, self.exc, self.granted_at = "new", "", "", None, False, None
+        self.e = self.seq = self.lane = self.cls = self.dl = self.slot = self.lease = self.scratch = None
+        self.state, self.gate, self.reason, self.last, self.exc, self.granted_at = "new", "", "", None, False, None
 
     @property
     def key(self):
@@ -183,26 +218,28 @@ class Ask(object):
 
 class Core(object):
     """The rule, with no threads and no I/O but the two it is handed: PROBE
-    (slot -> its lock is free) and DISK_OK (pushes counted -> one more fits).
-    Every method takes NOW; the caller holds the lock."""
+    (slot -> its lock is free) and DISK_OK (pushes counted, the scratches of
+    the runs under way -> one more fits). Every method takes NOW; the caller
+    holds the lock."""
 
     def __init__(self, mins=None, fast=FAST_DEFAULT, long=LONG_DEFAULT, cap=ACTIVE_CAP,
                  probe=None, disk_ok=None, log=None):
         self.fast, self.long = fast, long
-        self.gp = apportion(mins or {}, fast)
+        self.mins = {f: max(0, min(int(m), fast)) for f, m in (mins or {}).items()}
+        self.gp = apportion(self.mins, fast)
+        self.joined = set()
         self.win = max(1800, RUN_FAST * cap // max(fast, 1))
         self.slots = dict([("F%d" % i, None) for i in range(fast)] + [("L%d" % i, None) for i in range(long)])
         self.freed_by = {}
         self.orphans = set()
         self.elig = {}
         self.runs = {}
-        self.marks = {}
         self.strikes = {}
         self.alpha = {}
         self.seq = 0
         self.lease_n = 0
         self.probe = probe or (lambda slot: True)
-        self.disk_ok = disk_ok or (lambda counted: True)
+        self.disk_ok = disk_ok or (lambda counted, scratches=(): True)
         self.log = log or (lambda text: None)
         self.breaks = 0
         self.exceptions = 0
@@ -238,6 +275,25 @@ class Core(object):
         waiting."""
         return self.frun(fleet) > 0 or any(a.lane == "F" and a.fleet == fleet for a in self.elig.values())
 
+    def join(self, fleet, fleet_min, now):
+        """A fleet not in the table asks for the first time (C6, ruling
+        (ii)): it joins with FLEET_MIN and the table is apportioned again.
+        A fleet whose g' the new table lowers has its waiting asks made
+        exceptions to their bound: the table changed under them."""
+        if fleet in self.mins:
+            return
+        self.mins[fleet] = max(0, min(int(fleet_min), self.fast))
+        self.joined.add(fleet)
+        old, self.gp = self.gp, apportion(self.mins, self.fast)
+        lowered = sorted(f for f in old if self.gp.get(f, 0) < old[f])
+        for a in self.elig.values():
+            if a.fleet in lowered:
+                a.exc = True
+        self.log("push: fleet %s joined the push scheduler on its first ask (minimum %d): guarantees %s%s" % (
+            fleet, self.mins[fleet], ", ".join("%s=%d" % kv for kv in sorted(self.gp.items())),
+            "; lowered for %s (their waiting pushes are exceptions to the bound)" % ", ".join(lowered)
+            if lowered else ""))
+
     def guarantee(self, fleet, key=None):
         """THE ONE SEAM of the per-fleet guarantee (ruling (ii), the epoch):
         (G_o, P, blocked) for FLEET. G_o: the guarantees of the other fleets
@@ -254,13 +310,18 @@ class Core(object):
         p = max([a.e + a.dl for a in older] + [e])
         return go, p, bool(older)
 
+    def ahead(self, a):
+        """(K, K_f): the runs of A's lane under way and the under asks of its
+        lane ahead of it; host-wide, and A's fleet only."""
+        before = [x for x in self.elig.values() if x is not a and x.lane == a.lane and x.cls == "U" and x.key < a.key]
+        runs = self.leases(a.lane)
+        return (len(runs) + len(before),
+                sum(1 for x in runs if x.fleet == a.fleet) + sum(1 for x in before if x.fleet == a.fleet))
+
     def deadline(self, a):
-        ahead = [x for x in self.elig.values() if x is not a and x.lane == a.lane and x.cls == "U" and x.key < a.key]
+        k, kf = self.ahead(a)
         if a.lane == "L":
-            k = len(self.leases("L")) + len(ahead)
             return (k // self.long) * HOLD_LONG
-        k = len(self.leases("F")) + len(ahead)
-        kf = self.frun(a.fleet) + sum(1 for x in ahead if x.fleet == a.fleet)
         go, p, _ = self.guarantee(a.fleet, a.key)
         m = self.fast - go
         bh = (k // m) * HOLD_FAST if m > 0 else INF
@@ -275,18 +336,32 @@ class Core(object):
 
     # -- an ask joins ---------------------------------------------------------
 
-    def want(self, fleet, box, wait_s, now, push_role=True):
-        """An admitted Ask, or Refuse (busy at once: no strike)."""
+    def want(self, fleet, box, wait_s, now, size=0, long=False, fleet_min=None):
+        """An admitted Ask, or Refuse (at once: no strike). The lane is the
+        size's (P-A); FLEET_MIN: the fleet's FLEET_PUSH_FAST_MIN, for a fleet
+        not yet in the table (C6)."""
         who = (fleet, box)
         if who in self.elig or any(a.who == who for a in self.leases()):
             raise Refuse("busy", "this box has a push with the host already; wait for its answer")
+        if fleet not in self.mins:
+            self.join(fleet, MIN_DEFAULT if fleet_min is None else fleet_min, now)
         a = Ask(fleet, box, wait_s, now)
-        lane = "L" if (not push_role or self.marks.get(who, -INF) > now) else "F"
-        return self._admit(a, lane, now, wait_s)
+        return self._admit(a, lane_of(size, long), now, wait_s)
 
     def _admit(self, a, lane, now, wait_left):
+        hold = hold_of(lane)
+        if wait_left < hold + MARGIN_S:
+            a.state = "refused"
+            self.log("push: admission refused %s/%s lane %s: its wait %ds is under one run's %ds" % (
+                a.fleet, a.box, lane, wait_left, hold + MARGIN_S))
+            self.refused.append((now, a.fleet, a.box, lane))
+            raise Refuse("wait", "this push waits %ds for the host, and a %s push needs at least %ds (one run, %ds,"
+                                 " and %ds to answer); nothing was pushed: raise %s" % (
+                                     max(0, int(wait_left)), "fast" if lane == "F" else "long", hold + MARGIN_S,
+                                     hold, MARGIN_S, "CREW_PUSH_WAIT_S" if lane == "F" else "HOST_PUSH_LONG_WAIT_S"))
         self.seq += 1
         a.e, a.seq, a.lane, a.state, a.exc = now, self.seq, lane, "eligible", False
+        a.last = now + wait_left - hold - MARGIN_S
         if lane == "F" and not self.active(a.fleet):
             self.alpha[a.fleet] = a.key
         n = self.fast if lane == "F" else self.long
@@ -295,30 +370,37 @@ class Core(object):
         share = n * self.win / max(act, n)
         a.cls = "U" if self.used(a.who, now) < share else "O"
         self.elig[a.who] = a
-        hold = HOLD_FAST if lane == "F" else HOLD_LONG
         if a.cls == "U":
             a.dl = self.deadline(a)
-            if a.dl + hold + MARGIN_S > wait_left:
-                del self.elig[a.who]
-                a.state = "refused"
-                k = len(self.leases(lane)) + sum(1 for x in self.elig.values()
-                                                  if x.lane == lane and x.cls == "U" and x.key < a.key)
-                kf = sum(1 for x in self.leases(lane) if x.fleet == a.fleet) + sum(
-                    1 for x in self.elig.values() if x.lane == lane and x.fleet == a.fleet and x.cls == "U"
-                    and x.key < a.key)
-                go = self.guarantee(a.fleet, a.key)[0]
-                self.log("push: admission refused %s/%s lane %s (K %d, K_f %d, G_o %d, dl %s, wait %ds)" % (
-                    a.fleet, a.box, lane, k, kf, go, "none" if a.dl == INF else "%ds" % a.dl, wait_left))
-                self.refused.append((now, a.fleet, a.box, lane))
+            if a.e + a.dl > a.last:
+                self._refuse_admission(a, now, wait_left)
+                k, kf = self.ahead(a)
                 if lane == "F":
                     raise Refuse("busy", "%d pushes are ahead of yours (%d in your fleet); nothing was pushed;"
                                          " push again in a few minutes" % (k, kf))
-                raise Refuse("busy", "a large push cannot start in time under this load; nothing was pushed:"
-                                     " split it, or push later")
+                raise Refuse("busy", "%d long pushes are ahead of yours, each up to %ds, past what this push waits"
+                                     " (%ds); nothing was pushed: push again later, or split it" % (
+                                         k, HOLD_LONG, max(0, int(wait_left))))
         else:
             a.dl = None
-            a.over_by = now + wait_left - hold - MARGIN_S
+            # Never give up before the run ahead of it can end (I-1).
+            full = sum(1 for s in self.slots if s[0] == lane and not self._slot_free(s)) >= n
+            if full and a.last - now < hold:
+                self._refuse_admission(a, now, wait_left)
+                raise Refuse("share", "this box pushed more than its share lately, and this push waits %ds, less"
+                                      " than the run ahead of it may take and its own (%ds); nothing was pushed;"
+                                      " push again later" % (max(0, int(wait_left)), 2 * hold + MARGIN_S))
         return a
+
+    def _refuse_admission(self, a, now, wait_left):
+        del self.elig[a.who]
+        a.state = "refused"
+        k, kf = self.ahead(a)
+        go = self.guarantee(a.fleet, a.key)[0] if a.lane == "F" else 0
+        self.log("push: admission refused %s/%s lane %s class %s (K %d, K_f %d, G_o %d, dl %s, wait %ds)" % (
+            a.fleet, a.box, a.lane, a.cls, k, kf, go,
+            "none" if a.dl is None else ("inf" if a.dl == INF else "%ds" % a.dl), wait_left))
+        self.refused.append((now, a.fleet, a.box, a.lane))
 
     # -- slots ----------------------------------------------------------------
 
@@ -358,15 +440,29 @@ class Core(object):
         return min(c, key=lambda a: (self.used(a.who, now) + STRIKE_USAGE_S * self.strikes_of(a.who, now), a.key))
 
     def assign(self, now):
-        """Grant every slot that can be granted; refuse over asks past their
-        time. [(ask, "grant"|"refuse")]."""
+        """Grant every slot that can be granted; refuse what is past its last
+        start. [(ask, "grant"|"refuse")]."""
         out = []
         for a in list(self.elig.values()):
-            if a.cls == "O" and now > a.over_by:
+            if now > a.last:
                 del self.elig[a.who]
-                a.state, a.gate = "refused", "share"
-                a.reason = ("this box pushed more than its share lately and its push could not start in time;"
-                            " nothing was pushed; push again later")
+                a.state = "refused"
+                if a.cls == "O":
+                    a.gate = "share"
+                    a.reason = ("this box pushed more than its share lately and its push could not start in time;"
+                                " nothing was pushed; push again later")
+                else:
+                    a.gate = "busy"
+                    if a.exc:
+                        self.exceptions += 1
+                        why = "a slot sat idle (its lock held after its push, or the disk short of a push)"
+                    else:
+                        self.breaks += 1
+                        why = "the host fell behind its bound"
+                    self.log("push: %s/%s refused at its last start, %ds past its bound %ds: %s" % (
+                        a.fleet, a.box, now - a.e - a.dl, a.dl, "an exception" if a.exc else "SC3 bound broken"))
+                    a.reason = ("%s, so this push could not start while you wait; nothing was pushed;"
+                                " push again" % why)
                 out.append((a, "refuse"))
         counted = len(self.leases()) + len(self.orphans)
         disk = None
@@ -382,7 +478,7 @@ class Core(object):
                     self._idle(lane)
                 continue
             if disk is None:
-                disk = self.disk_ok(counted)
+                disk = self.disk_ok(counted, [x.scratch for x in self.leases()])
             if not disk:
                 self._idle(lane)
                 continue
@@ -410,13 +506,13 @@ class Core(object):
             if a.exc:
                 self.exceptions += 1
                 self.log("push: %s/%s waited %ds past its bound %ds while a slot sat idle (an orphaned slot"
-                         " lock, or the disk short of a push): an exception to the bound, not a break" % (
-                             a.fleet, a.box, waited, a.dl))
+                         " lock, or the disk short of a push) or the guarantees changed: an exception to the"
+                         " bound, not a break" % (a.fleet, a.box, waited, a.dl))
             else:
                 self.breaks += 1
                 self.log("push: SC3 bound broken: %s/%s waited %ds, bound %ds" % (a.fleet, a.box, waited, a.dl))
         self.lease_n += 1
-        a.state, a.slot, a.lease, a.granted_at = "granted", s, self.lease_n, now
+        a.state, a.slot, a.lease, a.granted_at, a.scratch = "granted", s, self.lease_n, now, None
         self.slots[s] = a
         self.runs.setdefault(a.who, []).append([now, None])
 
@@ -432,21 +528,34 @@ class Core(object):
             if not self.probe(s):
                 self.orphans.add(s)
                 self.log("push: slot %s's lock is still held after its push ended: busy until it is let go" % s)
-        a.slot = None
+        a.slot = a.scratch = None
 
     def done(self, a, now, cut=False, penalize=False):
-        """A granted run ended. CUT: before its push began (or its bundle too
-        big for the fast lane): moved to long with a new e, its box marked,
-        no penalty; the moved Ask, or Refuse. Else None."""
+        """A granted run ended; PENALIZE: a strike. CUT (a fast run, before
+        its push began, or its bundle too big for the fast lane): moved to
+        long with a new e when the long lane can still start it within the
+        box's wait (the moved Ask), else Refuse `long`: the box asks again as
+        a long push, with its long wait. Else None."""
         lane = a.lane
         self._close(a, now)
         a.state = "done"
-        if cut and lane == "F":
-            self.marks[a.who] = now + MARK_S
-            return self._admit(a, "L", now, a.wait_s - (now - a.t_in))
         if penalize:
             self.strikes.setdefault(a.who, []).append(now)
+        if cut and lane == "F":
+            try:
+                return self._admit(a, "L", now, a.wait_s - (now - a.t_in))
+            except Refuse as e:
+                self.log("push: %s/%s cut from the fast lane; the long lane cannot start it within its wait (%s):"
+                         " answered `long`" % (a.fleet, a.box, e.gate))
+                raise Refuse("long", "this push needs the long lane (past %ds of the host's checks, or past"
+                                     " %d MiB), and cannot start there within this ask's wait; nothing was pushed;"
+                                     " it is asked again as a long push" % (FAST_S, FAST_BYTES >> 20))
         return None
+
+    def scratch(self, a, path):
+        """The granted run's scratch directory, for the disk check."""
+        if a.state == "granted":
+            a.scratch = path
 
     def orphan_return(self, a, now):
         """The granted floor found the slot's lock held: the slot is an
@@ -458,7 +567,7 @@ class Core(object):
         r = self.runs.get(a.who)
         if r and r[-1][1] is None and r[-1][0] == a.granted_at:
             r.pop()
-        a.slot, a.lease, a.state = None, None, "eligible"
+        a.slot, a.lease, a.state, a.scratch = None, None, "eligible", None
         a.exc = True
         self.elig[a.who] = a
 
@@ -483,9 +592,34 @@ class Core(object):
                     "waiting": sum(1 for a in self.elig.values() if a.lane == l)}
         waits = [now - a.e for a in self.elig.values()]
         return {"fast": lane("F"), "long": lane("L"), "longest_wait_s": int(max(waits)) if waits else 0,
-                "guarantees": [{"fleet": f, "apportioned": g, "running": self.frun(f), "active": self.active(f)}
+                "guarantees": [{"fleet": f, "min": self.mins.get(f, 0), "apportioned": g, "running": self.frun(f),
+                                "active": self.active(f), "joined": f in self.joined}
                                for f, g in sorted(self.gp.items())],
                 "orphans": sorted(self.orphans), "breaks": self.breaks, "exceptions": self.exceptions}
+
+
+def _clean(text):
+    return "".join(c for c in str(text) if " " <= c <= "~")[:64]
+
+
+def status_lines(st):
+    """The scheduler's state as the operator reads it (the host's own
+    numbers and fleet ids only): one line, then one per fleet whose
+    guarantee is short of its minimum (C6)."""
+    def lane(name, d):
+        return "%s %d/%d busy, %d waiting" % (name, d["busy"], d["slots"], d["waiting"])
+    g = " ".join("%s=%d%s" % (_clean(x["fleet"]), x["apportioned"], "(%d running)" % x["running"] if x["running"]
+                              else "") for x in st["guarantees"]) or "none"
+    out = ["pushes: %s; %s; longest wait %ds; guarantees %s%s" % (
+        lane("fast", st["fast"]), lane("long", st["long"]), st["longest_wait_s"], g,
+        "; orphaned slots %s" % ",".join(st["orphans"]) if st["orphans"] else "")]
+    for x in st["guarantees"]:
+        if x["apportioned"] < x["min"]:
+            out.append("pushes: fleet %s asks for %d guaranteed fast slot(s) and gets %d%s: the minimums leave"
+                       " some fleet no shared slot; raise HOST_PUSH_FAST or lower a FLEET_PUSH_FAST_MIN" % (
+                           _clean(x["fleet"]), x["min"], x["apportioned"],
+                           " (it joined after the floor started)" if x["joined"] else ""))
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -542,17 +676,24 @@ def roster_roles(d):
     return out
 
 
+def fleet_min(d, fast):
+    """DIR's FLEET_PUSH_FAST_MIN, 0 to FAST; a bad value is the default."""
+    from floor import ghread
+    return _int_in(ghread._conf_value("FLEET_PUSH_FAST_MIN", d) or str(MIN_DEFAULT), 0, fast, MIN_DEFAULT)
+
+
 def fleet_mins(fleets, fast):
     """{fleet: FLEET_PUSH_FAST_MIN} over FLEETS [(id, dir)] with the switch
-    on and a push-role member on the roster."""
+    on and a member on the roster (every role pushes, P-A). A fleet left out
+    joins on its first ask (Core.join)."""
     from floor import ghread
     out = {}
     for fid, d in fleets:
         if not fid or ghread._conf_value("HOST_MIRROR", d) != "1":
             continue
-        if not any(r in PUSH_ROLES for r in roster_roles(d).values()):
+        if not roster_roles(d):
             continue
-        out[fid] = _int_in(ghread._conf_value("FLEET_PUSH_FAST_MIN", d) or str(MIN_DEFAULT), 0, fast, MIN_DEFAULT)
+        out[fid] = fleet_min(d, fast)
     return out
 
 
@@ -607,6 +748,46 @@ def take_slot(path):
     except OSError:
         os.close(fd)
         return None
+
+
+# The most entries written() walks in one scratch: past it, the scratch is
+# charged in full (a push's scratch is a bare clone with hardlinked packs,
+# a bundle, a fetch and the gate's two files: a few hundred entries).
+WALK_MAX = 20000
+
+
+def written(path):
+    """The bytes PATH's run has written to the disk so far: the blocks of
+    its own files (a file hardlinked from the host's copy is not new disk),
+    or None when it cannot be told (gone, or past WALK_MAX entries)."""
+    total, seen, stack = 0, 0, [path]
+    try:
+        while stack:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    seen += 1
+                    if seen > WALK_MAX:
+                        return None
+                    st = e.stat(follow_symlinks=False)
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+                    elif st.st_nlink == 1:
+                        total += st.st_blocks * 512
+    except OSError:
+        return None
+    return total
+
+
+def unwritten(push_disk, scratches, counted):
+    """What COUNTED pushes under way may still write: PUSH_DISK each, less
+    what each has written already (its scratch, when the floor said it); a
+    run with no scratch known, or an orphaned slot, is charged in full."""
+    known = [s for s in scratches if s]
+    owe = (counted - len(known)) * push_disk
+    for s in known:
+        w = written(s)
+        owe += push_disk if w is None else max(0, push_disk - w)
+    return owe
 
 
 def _send(conn, obj):
@@ -667,7 +848,7 @@ class Scheduler(object):
     """The Core behind the host's socket. PEER_FLEET(pid) -> (fleet id, its
     config dir) or None: the front's own pid, or a live child floor's."""
 
-    def __init__(self, peer_fleet, state=None, mins=None, fast=None, long=None, clock=time.time,
+    def __init__(self, peer_fleet, state=None, mins=None, fast=None, long=None, clock=time.monotonic,
                  push_disk=None, min_free=None, log=None):
         self.state = state
         self.peer_fleet = peer_fleet
@@ -688,18 +869,37 @@ class Scheduler(object):
     def _probe(self, slot):
         return probe_slot(slot_path(slot, self.state))
 
-    def _disk_ok(self, counted):
+    def _disk_ok(self, counted, scratches=()):
+        """One more push fits: the free disk, less what the COUNTED pushes
+        under way may still write (I-11: what one has written is already out
+        of the free disk), less PUSH_DISK for the new one, leaves MIN_FREE."""
         if not self.push_disk:
             return True
         try:
             free = shutil.disk_usage(os.path.dirname(sched_dir(self.state))).free
         except OSError:
             return False
-        ok = free - (counted + 1) * self.push_disk >= (self.min_free or 0)
+        owe = unwritten(self.push_disk, scratches, counted)
+        ok = free - owe - self.push_disk >= (self.min_free or 0)
         if not ok:
-            self.log("push: disk short of a push: %d MiB free, %d push(es) counted at %d MiB each" % (
-                free >> 20, counted, self.push_disk >> 20))
+            self.log("push: disk short of a push: %d MiB free, %d push(es) under way may write %d MiB more,"
+                     " a push needs %d MiB" % (free >> 20, counted, owe >> 20, self.push_disk >> 20))
         return ok
+
+    def _status(self, now):
+        """Write the status lines (pushes/.sched/status) when they change, or
+        every STATUS_EVERY_S: what `status` on the host's command line shows."""
+        text = "\n".join(status_lines(self.core.stats(now))) + "\n"
+        if text == getattr(self, "_said", None) and now - getattr(self, "_said_at", -INF) < STATUS_EVERY_S:
+            return
+        path = os.path.join(sched_dir(self.state), "status")
+        try:
+            with open(path + ".tmp", "w", encoding="ascii", errors="replace") as f:
+                f.write(text)
+            os.replace(path + ".tmp", path)
+        except OSError:
+            return
+        self._said, self._said_at = text, now
 
     def start(self):
         """Take the singleton lock, probe every slot, bind; False when another
@@ -753,7 +953,7 @@ class Scheduler(object):
         self.cv.notify_all()
 
     def _tick(self):
-        last = 0
+        last = -INF
         while not self.closing:
             time.sleep(1)
             with self.cv:
@@ -762,6 +962,7 @@ class Scheduler(object):
                     self.core.reprobe(now)
                     last = now
                 self.kick()
+                self._status(now)
 
     def _accept(self):
         while not self.closing:
@@ -820,19 +1021,25 @@ class Scheduler(object):
         msg = rd.readline(WANT_WAIT_S)
         if not msg or msg.get("op") != "want":
             return _send(conn, {"op": "refuse", "gate": "host", "reason": "the scheduler takes a want first"})
-        box, wait_s = msg.get("box"), msg.get("wait_s")
+        box, wait_s, size, long = msg.get("box"), msg.get("wait_s"), msg.get("size"), msg.get("long", False)
         if not isinstance(box, str) or not box or len(box) > 64 or not box.replace("-", "").replace(".", "") \
                 .replace("_", "").isalnum() or not box.isascii():
             return _send(conn, {"op": "refuse", "gate": "host", "reason": "not a box name"})
         if not isinstance(wait_s, int) or isinstance(wait_s, bool) or not 1 <= wait_s <= WAIT_MAX_S:
             return _send(conn, {"op": "refuse", "gate": "host", "reason": "wait_s is 1 to %d" % WAIT_MAX_S})
-        role = roster_roles(fdir).get(box)
-        if role is None:
+        if not isinstance(size, int) or isinstance(size, bool) or not 0 <= size <= SIZE_MAX or \
+                not isinstance(long, bool):
+            return _send(conn, {"op": "refuse", "gate": "host", "reason": "size is 0 to %d bytes; long is true or"
+                                                                         " false" % SIZE_MAX})
+        if box not in roster_roles(fdir):
             return _send(conn, {"op": "refuse", "gate": "host", "reason": "%s is not on fleet %s's roster" % (
                 box, fleet)})
         with self.cv:
+            known = fleet in self.core.mins
+        fmin = None if known else fleet_min(fdir, self.core.fast)
+        with self.cv:
             try:
-                a = self.core.want(fleet, box, wait_s, self.clock(), push_role=role in PUSH_ROLES)
+                a = self.core.want(fleet, box, wait_s, self.clock(), size=size, long=long, fleet_min=fmin)
             except Refuse as e:
                 return _send(conn, {"op": "refuse", "gate": e.gate, "reason": e.reason})
             self.kick()
@@ -862,7 +1069,16 @@ class Scheduler(object):
                          "slot_path": slot_path(a.slot, self.state)}
             _send(conn, grant)
             # The floor answers within the run's cap and its kill grace.
-            msg = rd.readline(cap + KILL_GRACE_S + 60)
+            end = time.monotonic() + cap + KILL_GRACE_S + 60
+            while True:
+                msg = rd.readline(max(0, end - time.monotonic()))
+                if not msg or msg.get("op") != "scratch":
+                    break
+                path = msg.get("path")
+                root = os.path.realpath(os.path.dirname(sched_dir(self.state)))
+                if isinstance(path, str) and os.path.realpath(path).startswith(root + os.sep):
+                    with self.cv:
+                        self.core.scratch(a, os.path.realpath(path))
             with self.cv:
                 now = self.clock()
                 if not msg:
@@ -895,8 +1111,9 @@ _running = None
 
 def start_host(children, home_fid, home_dir, state=None):
     """The front's scheduler: the fleets it knows now (each with the switch
-    on and a push-role member), the host's slots; the peers its own pid (the
-    home fleet) and its live children. None when another floor owns it."""
+    on and a member; any other joins on its first ask), the host's slots;
+    the peers its own pid (the home fleet) and its live children. None when
+    another floor owns it."""
     global _running
     from floor import hostpush
     from floor.fleets import list_fleets
@@ -937,7 +1154,7 @@ class Client(object):
         self.conn = None
         self.rd = None
 
-    def want(self, box, wait_s):
+    def want(self, box, wait_s, size=0, long=False):
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         conn.settimeout(10)
         try:
@@ -948,7 +1165,8 @@ class Client(object):
         conn.settimeout(None)
         self.conn, self.rd = conn, LineReader(conn)
         try:
-            _send(conn, {"op": "want", "box": box, "wait_s": int(max(1, min(WAIT_MAX_S, wait_s)))})
+            _send(conn, {"op": "want", "box": box, "wait_s": int(max(1, min(WAIT_MAX_S, wait_s))),
+                         "size": int(max(0, min(SIZE_MAX, size))), "long": bool(long)})
         except OSError:
             raise Refuse("host", "the host's push scheduler did not take the ask; nothing was pushed; push again")
 
@@ -960,7 +1178,7 @@ class Client(object):
                 raise Refuse("host", "this box stopped answering the floor; nothing was pushed; ask again")
             raise Refuse("host", "the host's push scheduler went away (restarted?); nothing was pushed; push again")
         if msg.get("op") == "refuse":
-            gate = msg.get("gate") if msg.get("gate") in ("busy", "share", "host") else "host"
+            gate = msg.get("gate") if msg.get("gate") in ("busy", "share", "host", "wait", "long") else "host"
             raise Refuse(gate, str(msg.get("reason") or "refused by the host's push scheduler")[:600])
         if msg.get("op") != "grant" or not isinstance(msg.get("slot"), str):
             raise Refuse("host", "the host's push scheduler answered nothing a floor reads")
@@ -976,6 +1194,14 @@ class Client(object):
             return
         if not cut:
             self.rd.readline(DONE_WAIT_S, stop=self.stop)
+
+    def scratch(self, path):
+        """Say the run's scratch (the disk check charges what it may still
+        write, not what it wrote)."""
+        try:
+            _send(self.conn, {"op": "scratch", "path": path})
+        except OSError:
+            pass
 
     def orphan(self):
         try:

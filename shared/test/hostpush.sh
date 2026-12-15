@@ -903,6 +903,21 @@ DUTY_DIR="$FD2" bash "$FB/crew-push.sh" -C "$BOX" feat-wait >/dev/null 2>&1
 DUTY_DIR="$FD2" CREW_PUSH_WAIT_S=99999 bash "$FB/crew-push.sh" -C "$BOX" feat-wait >/dev/null 2>&1
 DUTY_DIR="$FD2" CREW_PUSH_WAIT_S=600 bash "$FB/crew-push.sh" -C "$BOX" feat-wait >/dev/null 2>&1
 t crew-push-wait-1800 "1800 1800 600" "$(jq -r .wait_s "$FD2/posted" 2>/dev/null | paste -sd' ')"
+# P-A: the ask says its bundle's size (the lane is the host's to pick by it).
+t crew-push-says-its-size "yes no" "$(jq -r '.size' "$FD2/posted" 2>/dev/null | head -1 | grep -qE '^[0-9]+$' && echo yes || echo no) $(jq -r 'has("long")' "$FD2/posted" | sort -u | grep -q true && echo yes || echo no)"
+# The box's FAST_BYTES is the host's: a box picks its wait by it.
+t crew-push-fast-bytes-is-the-hosts "$(cd "$SHARED/../fleet-floor/server" && python3 -c 'from floor import pushsched; print(pushsched.FAST_BYTES)')" \
+  "$(bash -c "$(grep -m1 '^FAST_BYTES=' "$SHARED/bin/crew-push.sh"); echo \$FAST_BYTES")"
+# A bundle past FAST_BYTES waits the long wait: the fleet's HOST_PUSH_LONG_WAIT_S.
+mkdir -p "$FD2/conf"
+printf 'HOST_PUSH_LONG_WAIT_S=2400\n' >"$FD2/conf/fleet.conf"
+sed 's/^FAST_BYTES=.*/FAST_BYTES=10/' "$SHARED/bin/crew-push.sh" >"$FB/crew-push-tiny.sh"
+rm -f "$FD2/posted"
+DUTY_DIR="$FD2" bash "$FB/crew-push-tiny.sh" -C "$BOX" feat-wait >/dev/null 2>&1
+DUTY_DIR="$FD2" bash "$FB/crew-push.sh" -C "$BOX" feat-wait >/dev/null 2>&1
+DUTY_DIR="$FD2" CREW_PUSH_LONG_WAIT_S=99999 bash "$FB/crew-push-tiny.sh" -C "$BOX" feat-wait >/dev/null 2>&1
+t crew-push-big-waits-the-long-wait "2400 1800 3600" "$(jq -r .wait_s "$FD2/posted" 2>/dev/null | paste -sd' ')"
+rm -f "$FD2/conf/fleet.conf"
 t crew-push-answered-leaves-no-record 0 "$(find "$FD2/push/pending" -type f ! -name '*.lock' 2>/dev/null | grep -c .)"
 # A refusal at admission is said as it is: nothing was pushed.
 printf '{"outcome":"refused","gate":"busy","reason":"4 pushes are ahead of yours (1 in your fleet); nothing was pushed; push again in a few minutes"}\n' >"$FD2/fake.reply"
@@ -924,6 +939,30 @@ t crew-push-reattach-record-gone 0 "$(find "$FD2/push/pending" -type f ! -name '
 DUTY_DIR="$FD2" timeout 3 bash "$FB/crew-push.sh" -C "$BOX" feat-other >/dev/null 2>&1
 DUTY_DIR="$FD2" timeout 3 bash "$FB/crew-push.sh" -C "$BOX" feat-other2 >/dev/null 2>&1
 t crew-push-other-push-posts-its-own 3 "$(grep -c . "$FD2/posted")"
+# I-12: another intent for the same head (--force) is another push: it posts
+# its own ask, never the queued one's answer.
+DUTY_DIR="$FD2" bash "$FB/crew-push.sh" --force -C "$BOX" feat-other 2>/dev/null >/dev/null &
+forcer=$!
+sleep 2
+kill "$forcer" 2>/dev/null; wait "$forcer" 2>/dev/null
+t crew-push-force-same-head-asks-again "4 true" "$(grep -c . "$FD2/posted") $(tail -1 "$FD2/posted" | jq -r .force)"
+# A push moved out of the fast lane that the long lane could not start in
+# time is answered `long`: asked again at once as a long push, with the long
+# wait.
+cat >"$FB/crew-post.sh" <<'STUB'
+#!/usr/bin/env bash
+id="fake$RANDOM$RANDOM"; mkdir -p "$DUTY_DIR/inbox/new"
+printf '%s\n' "$3" >>"$DUTY_DIR/posted"
+n="$(grep -c . "$DUTY_DIR/posted")"
+[ ! -f "$DUTY_DIR/fake.reply.$n" ] || cp "$DUTY_DIR/fake.reply.$n" "$DUTY_DIR/inbox/new/$id.reply"
+echo "$id"
+STUB
+rm -f "$FD2/posted"
+printf '{"outcome":"refused","gate":"long","reason":"this push needs the long lane"}\n' >"$FD2/fake.reply.1"
+printf '{"outcome":"pushed","sha":"%s"}\n' "$head_now" >"$FD2/fake.reply.2"
+out="$(DUTY_DIR="$FD2" CREW_PUSH_LONG_WAIT_S=3000 bash "$FB/crew-push.sh" -C "$BOX" feat-long 2>&1)"; rc=$?
+t crew-push-long-asks-again-long "0 2 null true 1800 3000" "$rc $(grep -c . "$FD2/posted") $(jq -r .long "$FD2/posted" | paste -sd' ') $(jq -r .wait_s "$FD2/posted" | paste -sd' ')"
+t crew-push-long-said yes "$(grep -q 'asking again as a long push' <<<"$out" && echo yes || echo "no: $out")"
 # The pre-push hook: a crew:: push is the host's to gate; a push straight
 # to the member's fork goes through the host; anywhere else is refused.
 HOOK=(bash "$SHARED/bin/push-gate.sh" --hook pre-push "$TMP/nohooks")
@@ -965,5 +1004,16 @@ t hook-switch-off-checks-run yes "$(grep -q 'crew push gate' <<<"$out" && echo y
 : >"$TMP/done"
 wait "$harness"
 t e2e-harness-quiet "" "$(grep -E 'Traceback|Error' "$TMP/harness.err" | head -3)"
+# The host's status shows the push scheduler's lines (#1024 PR 3a, C6): what
+# its front wrote, printable only; stale past three minutes is said so.
+mkdir -p "$TMP/st/pushes/.sched"
+printf 'pushes: fast 1/3 busy, 0 waiting\npushes: fleet c asks for 1 guaranteed fast slot(s) and gets 0\033[2J\n' \
+  >"$TMP/st/pushes/.sched/status"
+out="$(HOST_STATE_DIR="$TMP/st" bash -c 'source "$1/cli/lib/status.sh" >/dev/null 2>&1; push_sched_report' _ "$SHARED/.." 2>&1)"
+t status-push-lines "yes yes 0" "$(grep -q '^pushes: fast 1/3 busy' <<<"$out" && echo yes || echo no) $(grep -q 'fleet c asks for 1 guaranteed fast slot(s) and gets 0' <<<"$out" && echo yes || echo no) $(LC_ALL=C grep -c $'\033' <<<"$out")"
+touch -d '10 minutes ago' "$TMP/st/pushes/.sched/status"
+out="$(HOST_STATE_DIR="$TMP/st" bash -c 'source "$1/cli/lib/status.sh" >/dev/null 2>&1; push_sched_report' _ "$SHARED/.." 2>&1)"
+t status-push-stale-said yes "$(grep -q 'last spoke 10m ago' <<<"$out" && echo yes || echo "no: $out")"
+t status-push-none-without-a-scheduler "" "$(HOST_STATE_DIR="$TMP/none" bash -c 'source "$1/cli/lib/status.sh" >/dev/null 2>&1; push_sched_report' _ "$SHARED/.." 2>&1)"
 
 suite_finish

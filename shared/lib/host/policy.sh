@@ -25,11 +25,11 @@
 #   HOST_AGING_TICKS          6      held ticks per priority step gained
 #   HOST_MIN_STAY_TICKS       2      a started box is not stopped for room sooner
 #   HOST_LIMITED_RETRY_S      3600   a LIMITED login with no known reset is tried this often
-#   HOST_PUSH_FAST            3      fast push slots, host-wide (#1024 PR 3a): a push of up to
+#   HOST_PUSH_FAST            3      fast push slots, host-wide (#1024 PR 3a): any role's push of up to
 #                                     150 s of host work and 64 MiB; 2 GiB of disk and of
 #                                     memory each while it runs
-#   HOST_PUSH_LONG            1      long push slots: a bigger push (up to 960 s); the lever
-#                                     when large pushes are refused "cannot start in time"
+#   HOST_PUSH_LONG            1      long push slots: a push past 64 MiB (up to 960 s); the lever
+#                                     when large pushes are refused "N long pushes are ahead"
 #   PLANNER_AUTONOMY             propose  the planner proposes (propose) or acts (direct)
 #   PLANNER_PLAN_HOUR            06     the planner's daily planning pass, host time
 #   TRUSTED_MINTERS           (none) logins every fleet's triage treats as its own

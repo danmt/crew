@@ -2,11 +2,15 @@
 """The host's push scheduler (#1024 PR 3a, floor/pushsched.py), offline.
 
 Covered: the apportionment of the per-fleet minimums (one slot always
-shared for every fleet, C1; ties by fleet id, C6); the bound fixed at `e`
-and admission instead of a drop (P5: refused at once, `busy`, no strike;
-each box's own wait); the lanes (a cut moves to long with a new `e` and a
-mark; marks only on cuts; non-push roles long only, N1; a large push that
-cannot start in time refused truthfully, P2); the grant order (sticky,
+shared for every fleet, C1; ties by fleet id, C6; a fleet that first asks
+later joins the table, I-3); the bound fixed at `e` and admission instead of
+a drop (P5: refused at once, `busy`, no strike; each box's own wait; a wait
+too short for one run said as such, I-8; no grant past an ask's last start,
+I-6); the lanes (by the size the ask says, from any role, P-A; a cut moves
+to long with a new `e`, or is answered `long`, and marks nothing, I-2/I-4;
+the long lane FIFO with its own bound, a large push that cannot start in
+time refused truthfully, P2, I-1; an over ask never gives up before the run
+ahead can end); the grant order (sticky,
 guarantee, shared, over); the epoch (ruling (ii): a waking fleet's guarantee
 never overtakes an ask that joined before it, by ask order, never by
 timestamp, C4); a box down (eligible only, N2); orphaned slots and a short
@@ -20,6 +24,10 @@ T-share-grid: the architect's simulation (sc3t.py, epoch mode) and the
 plan's layouts, driven against the REAL Core with a fake clock: no under ask
 waits past the bound fixed at its `e`, at its grant or still waiting at the
 end of a run (C7), and no honest push is refused within the cap.
+T-long-grid: forensics' I-1 grid for big pushes (long pushers back to back,
+a big push asking with the long wait): it is always granted, within its
+bound, and every refusal is true (the long lane's K really past the wait).
+T-late-fleet: forensics' I-3 layout (a 4th fleet pushing after the start).
 """
 
 import itertools
@@ -39,7 +47,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "server"))
 os.environ["CREW_HOST_STATE_DIR"] = TMP
 os.environ["CREW_FLEETS_DIR"] = os.path.join(TMP, "no-fleets")
 from floor import pushsched  # noqa: E402
-from floor.pushsched import Core, Refuse, apportion, HOLD_FAST, HOLD_LONG, MARGIN_S  # noqa: E402
+from floor.pushsched import Core, Refuse, apportion, HOLD_FAST, HOLD_LONG, MARGIN_S, FAST_BYTES  # noqa: E402
+
+BIG = FAST_BYTES + 1
 
 failures = []
 passed = 0
@@ -127,29 +137,38 @@ t("bound-k4-m3-fleet-g1", HOLD_FAST, y.dl)
 # B_fleet: K_f = 4 with g' = 1 is 4 holds; B_host: 4 // 3 = 1 hold.
 t("bound-min-of-the-two", min(4 // 3, 4) * HOLD_FAST, y.dl)
 
-# N1: a role that is not a push role starts long, always.
+# P-A: the lane is the size the ask says, from any role: up to FAST_BYTES
+# fast, past it (or an ask that says `long`) long.
 c = core({"a": 1})
-t("nonpush-role-long-only", "L", c.want("a", "rev", 1800, 0, push_role=False).lane)
+t("small-push-starts-fast-any-role", "F", c.want("a", "rev", 1800, 0, size=FAST_BYTES).lane)
+t("big-push-starts-long", "L", c.want("a", "big", 3600, 0, size=BIG).lane)
+t("long-said-starts-long", "L", c.want("a", "lng", 3600, 0, size=10, long=True).lane)
+t("lane-of", ("F", "L", "L"), (pushsched.lane_of(0), pushsched.lane_of(BIG), pushsched.lane_of(0, True)))
 
-# The fast lane's cut moves the ask to long with a NEW e, marks the box, no
-# strike; the box's next ask starts long; a run that landed marks nothing.
+# The fast lane's cut moves the ask to long with a NEW e, no strike, and
+# marks nothing (I-2): the box's next small ask starts fast again.
 c = core({"a": 1})
 a = c.want("a", "b1", 1800, 0)
 grants(c, 0)
 moved = c.done(a, 150, cut=True)
 t("cut-moves-long-new-e", ("L", 150, "eligible"), (moved.lane, moved.e, moved.state))
-t("cut-marks-the-box", True, c.marks[("a", "b1")] > 150)
 t("cut-no-strike", 0, c.strikes_of(("a", "b1"), 150))
-t("cut-wait-counts-what-passed", 1800, moved.wait_s)
+t("cut-wait-counts-what-passed", (1800, 150 + 1800 - 150 - HOLD_LONG - MARGIN_S), (moved.wait_s, moved.last))
 grants(c, 150)
 t("moved-granted-long", "L0", moved.slot)
 c.done(moved, 400)
-t("marked-box-next-ask-long", "L", c.want("a", "b1", 1800, 500).lane)
+t("cut-box-next-small-ask-fast", "F", c.want("a", "b1", 1800, 500).lane)
+# A bundle bigger than the ask said is the box's doing: moved, and a strike.
+c = core({"a": 1})
+a = c.want("a", "liar", 1800, 0, size=10)
+grants(c, 0)
+moved = c.done(a, 20, cut=True, penalize=True)
+t("lied-size-moved-and-struck", ("L", 1), (moved.lane, c.strikes_of(("a", "liar"), 20)))
 c = core({"a": 1})
 a = c.want("a", "b2", 1800, 0)
 grants(c, 0)
 c.done(a, 239)
-t("landed-run-marks-nothing", ("F", False), (c.want("a", "b2", 1800, 300).lane, ("a", "b2") in c.marks))
+t("landed-run-stays-fast", "F", c.want("a", "b2", 1800, 300).lane)
 c = core({"a": 1})
 a = c.want("a", "b3", 1800, 0)
 grants(c, 0)
@@ -157,20 +176,96 @@ c.done(a, 100, penalize=True)
 t("penalty-is-a-strike", 1, c.strikes_of(("a", "b3"), 101))
 t("strike-ages-out", 0, c.strikes_of(("a", "b3"), 101 + pushsched.STRIKE_WINDOW_S))
 
-# P2: a large push that cannot start in time is refused truthfully.
+# P2, I-1: the long lane queues FIFO with its own bound, floor(K_L / LONG)
+# x HOLD_LONG; a large push is admitted behind runs and asks while that
+# bound and one run fit its wait, and refused at once, truthfully, past it.
 c = core({"a": 1})
-for i in range(2):
-    m = c.want("a", "big%d" % i, 7200, 0, push_role=False)
+L0 = c.want("a", "big0", 3600, 0, size=BIG)
 grants(c, 0)
-r = refusal(c.want, "a", "big2", 1800, 1, push_role=False)
-t("long-admission-refused-split-it", ("busy", True), (r[0] if r else None, "split it" in (r or ("", ""))[1]))
-# A cut whose move cannot start in its wait is refused the same way.
+L1 = c.want("a", "big1", 3600, 1, size=BIG)
+L2 = c.want("a", "big2", 3600, 2, size=BIG)
+t("long-fifo-bound", (HOLD_LONG, 2 * HOLD_LONG), (L1.dl, L2.dl))
+r = refusal(c.want, "a", "big3", 3600, 3, size=BIG)
+t("long-admission-refused-split-it", ("busy", True, True),
+  (r[0] if r else None, "split it" in (r or ("", ""))[1], "3 long pushes are ahead" in (r or ("", ""))[1]))
+t("long-admission-refusal-is-true", True, 3 * HOLD_LONG + HOLD_LONG + MARGIN_S > 3600)
+c.done(L0, 900)
+t("long-fifo-first-come", [("a", "big1", "L0")], grants(c, 900))
+# An over ask in a full lane is admitted only when it can outlast the run
+# ahead of it (I-1: it never gives up before that run can end).
+c = core({"a": 1}, cap=12)
+c.runs[("a", "hogL")] = [[0, 1800]]
+h = c.want("a", "run", 3600, 1800, size=BIG)
+grants(c, 1800)
+t("over-refused-when-it-cannot-outlast-the-run-ahead", "share",
+  (refusal(c.want, "a", "hogL", 2 * HOLD_LONG + MARGIN_S - 1, 1800, size=BIG) or ("",))[0])
+o = c.want("a", "hogL", 2 * HOLD_LONG + MARGIN_S, 1801, size=BIG)
+t("over-admitted-outlasts-the-run-ahead", ("O", True), (o.cls, o.last - o.e >= HOLD_LONG))
+# A cut whose move cannot start within its wait is answered `long`: the box
+# asks again at once as a long push, with its long wait (I-4: never refused
+# for the wait it spent in the fast lane).
 c = core({"a": 1})
-L = c.want("a", "lhog", 7200, 0, push_role=False)
-L2 = c.want("a", "lhog2", 7200, 0, push_role=False)
+L = c.want("a", "lhog", 7200, 0, size=BIG)
+L2 = c.want("a", "lhog2", 7200, 0, size=BIG)
 f = c.want("a", "f", 1800, 0)
 grants(c, 0)
-t("cut-move-refused-when-it-cannot-start", "busy", (refusal(c.done, f, 150, cut=True) or ("",))[0])
+r = refusal(c.done, f, 150, cut=True)
+t("cut-move-answered-long-when-it-cannot-start", ("long", True),
+  (r[0] if r else None, "asked again as a long push" in (r or ("", ""))[1]))
+t("cut-answered-long-leaves-nothing", (False, None), (("a", "f") in c.elig, c.slots["F0"]))
+again = c.want("a", "f", 3600, 151, size=BIG, long=True)
+t("cut-asked-again-long-admitted", ("L", 2 * HOLD_LONG), (again.lane, again.dl))
+# I-4's case: admitted with a long dl, granted late, cut on an idle long
+# lane: moved, not refused.
+c = core({"a": 1})
+for i in range(3):
+    c.want("a", "r%d" % i, 7200, 0)
+grants(c, 0)
+x = c.want("a", "x", 1800, 1)
+for i in range(3):
+    c.done(c.slots["F%d" % i], 200)
+grants(c, 200)
+moved = c.done(x, 350, cut=True)
+t("cut-on-an-idle-long-lane-moved", ("L", "eligible"), (moved.lane, moved.state))
+# Forensics' exact I-4: granted at 700, cut at 710, its wait short of a long
+# run: answered `long` (asked again with the long wait), never `busy`.
+c = core({"a": 1})
+for i in range(3):
+    c.want("a", "r%d" % i, 7200, 0)
+grants(c, 0)
+x = c.want("a", "x", 1800, 1)
+for i in range(3):
+    c.done(c.slots["F%d" % i], 700)
+grants(c, 700)
+t("cut-late-answered-long-not-busy", "long", (refusal(c.done, x, 710, cut=True) or ("",))[0])
+
+# I-8: a wait too short for one run is refused at once, `wait`, saying so.
+c = core({"a": 1})
+for w, sz, want in ((60, 0, "wait"), (HOLD_FAST + MARGIN_S - 1, 0, "wait"), (HOLD_FAST + MARGIN_S, 0, "F"),
+                    (HOLD_LONG + MARGIN_S - 1, BIG, "wait"), (HOLD_LONG + MARGIN_S, BIG, "L")):
+    try:
+        x = c.want("a", "w%d" % w, w, 0, size=sz)
+        got = x.lane
+        c.abandon(x, 0)
+    except Refuse as e:
+        got = e.gate
+        why = e.reason
+    t("wait-too-short-%d-%s" % (w, "big" if sz else "small"), want, got)
+t("wait-too-short-said", True, "needs at least %ds" % (HOLD_LONG + MARGIN_S) in why
+  and "HOST_PUSH_LONG_WAIT_S" in why and "ahead" not in why)
+
+# I-6: nothing is granted past an ask's last start: an under ask held past
+# it by an idle slot is refused `busy` then, an exception, said truthfully.
+held = {"F0": True}
+c = core({"a": 1}, fast=1, probe=lambda s: not held.get(s))
+c.orphans.add("F0")
+a = c.want("a", "o", 1800, 0)
+grants(c, 0)
+c.reprobe(1800 - HOLD_FAST - MARGIN_S)
+t("no-grant-before-last-start-while-orphaned", [], grants(c, 1800 - HOLD_FAST - MARGIN_S))
+out = c.assign(1800 - HOLD_FAST - MARGIN_S + 1)
+t("refused-at-its-last-start", [("o", "refuse", "busy")], [(x.box, k, x.gate) for x, k in out])
+t("refused-at-last-start-is-an-exception", (1, 0, True), (c.exceptions, c.breaks, "a slot sat idle" in a.reason))
 
 # Over asks: no bound; refused `share` once they could not finish in time.
 c = core({"a": 1}, cap=12)
@@ -178,6 +273,7 @@ hog = ("a", "hog")
 c.runs[hog] = [[0, 1800]]
 o = c.want("a", "hog", 1800, 1800)
 t("over-has-no-bound", ("O", None), (o.cls, o.dl))
+t("over-last-start", 1800 + 1800 - HOLD_FAST - MARGIN_S, o.last)
 for i in range(3):
     c.want("a", "u%d" % i, 1800, 1800)
 grants(c, 1800)
@@ -266,17 +362,17 @@ c.reprobe(HOLD_FAST + 50)
 t("orphan-free-after-probe", [("a", "o", "F0")], grants(c, HOLD_FAST + 50))
 t("orphan-wait-is-an-exception", (0, 1), (c.breaks, c.exceptions))
 seen = []
-c = core({"a": 1}, disk_ok=lambda n: seen.append(n) or False)
+c = core({"a": 1}, disk_ok=lambda n, s=(): seen.append(n) or False)
 c.want("a", "d", 1800, 0)
 t("disk-short-not-granted", [], grants(c, 0))
 t("disk-counts-only-what-runs", 0, seen[0])
-c = core({"a": 1}, fast=2, disk_ok=lambda n: seen.append(n) or True)
+c = core({"a": 1}, fast=2, disk_ok=lambda n, s=(): seen.append(n) or True)
 c.orphans.add("F1")
 seen[:] = []
 c.want("a", "d", 1800, 0)
 grants(c, 0)
 t("disk-counts-an-orphaned-slot", [1], seen)
-c = core({"a": 1, "idle1": 3, "idle2": 3}, disk_ok=lambda n: seen.append(n) or True)
+c = core({"a": 1, "idle1": 3, "idle2": 3}, disk_ok=lambda n, s=(): seen.append(n) or True)
 seen[:] = []
 c.want("a", "d", 1800, 0)
 grants(c, 0)
@@ -311,6 +407,33 @@ t("orphan-return-keeps-e", (e0, "eligible", True), (a.e, a.state, s0 in c.orphan
 t("orphan-return-granted-elsewhere", True, grants(c, 1)[0][2] != s0)
 
 
+# I-3 / C6: a fleet the table did not have at the start joins on its first
+# ask, with its own minimum; when the table must shrink, a fleet whose g'
+# drops has its waiting asks made exceptions (the table changed), logged.
+c = core({"a": 1, "b": 1, "c": 1})
+for f in "abc":
+    c.want(f, f + "1", 7200, 0)
+grants(c, 0)
+w = c.want("c", "c2", 7200, 1)
+d = c.want("d", "d1", 1800, 2, fleet_min=1)
+t("late-fleet-apportioned-on-its-first-ask", {"a": 1, "b": 1, "c": 0, "d": 0}, c.gp)
+t("late-fleet-bound-finite", True, d.dl < 1800)
+t("late-fleet-lowered-asks-are-exceptions", (True, False), (w.exc, d.exc))
+t("late-fleet-said", True, any("fleet d joined" in m and "lowered for c" in m for m in c.logs))
+c = core({"a": 1})
+e = c.want("e", "e1", 1800, 0, fleet_min=2)
+t("late-fleet-fits-keeps-the-others", ({"a": 1, "e": 2}, False), (c.gp, e.exc))
+c2 = core({"a": 1})
+c2.want("e", "e1", 1800, 0)
+t("late-fleet-default-min", 1, c2.mins["e"])
+st = c.stats(0)
+t("status-lines", ["pushes: fast 0/3 busy, 1 waiting; long 0/1 busy, 0 waiting; longest wait 0s; guarantees a=1 e=2"],
+  pushsched.status_lines(st))
+c = core({"a": 2, "b": 2, "c": 1})
+lines = pushsched.status_lines(c.stats(0))
+t("status-says-a-short-guarantee-c6", True, any("fleet b asks for 2 guaranteed fast slot(s) and gets 1" in x
+                                                 for x in lines))
+
 # --- T-share-grid: the architect's simulation against the real Core ------------
 FAST_S, PUSH_S, RUN_MAX = pushsched.FAST_S, pushsched.PUSH_S, pushsched.RUN_MAX
 RUN_FAST = pushsched.RUN_FAST
@@ -336,7 +459,7 @@ def grid(fleets, strat, need, gap, hours=4, seed=0):
     c = Core({"f%d" % i: f[0] for i, f in enumerate(fleets)}, fast=3, long=1, cap=12)
     win = c.win
     H = sum(1 for b in boxes if b[0] == "h")
-    nxt, hi, plan, mark_until = {}, 0, {}, {}
+    nxt, hi, plan, mark_until, long_next = {}, 0, {}, {}, set()
     for b in boxes:
         if b[0] == "h":
             nxt[b] = (hi * win // max(H, 1)) if strat == "pulse" else 0
@@ -379,12 +502,16 @@ def grid(fleets, strat, need, gap, hours=4, seed=0):
             a = asks.pop(b)
             try:
                 moved = c.done(a, now, cut=cut)
-            except Refuse:
+            except Refuse as e:
                 moved = None
                 st["refused"] += b == "honest"
                 nxt[b] = now + 300
+                if e.gate == "long":
+                    # crew-push asks again at once, as a long push
+                    long_next.add(b)
+                    nxt[b] = now
             if cut:
-                mark_until[b] = now + pushsched.MARK_S
+                mark_until[b] = now + 3600
             if moved is not None:
                 asks[b] = moved
                 continue
@@ -394,14 +521,20 @@ def grid(fleets, strat, need, gap, hours=4, seed=0):
         for b in boxes:
             if b not in asks and nxt.get(b, INF) <= now:
                 nxt[b] = INF
+                # A box that was cut lately sends its next push big (the
+                # greedy strategies); `long` answers are asked again long.
+                big = strat in ("greedy", "pulse") and mark_until.get(b, -1) >= now
+                lng = b in long_next
+                long_next.discard(b)
                 try:
-                    a = c.want(fleet_of[b], b, 1800, now)
+                    a = c.want(fleet_of[b], b, 3600 if big or lng else 1800, now, size=BIG if big else 1000,
+                               long=lng)
                 except Refuse:
                     st["refused"] += b == "honest"
                     nxt[b] = now + 300
                     continue
                 asks[b] = a
-                if a.lane == "F" or b not in plan:
+                if not lng:
                     plan[b] = work_of(b, now)
                 if b == "honest":
                     st["asks"] += 1
@@ -480,6 +613,129 @@ for name, fleets, strats, seeds, needs in (
         t("share-grid-no-honest-refused[%s]" % name, 0, ref)
 
 
+# --- T-long-grid: forensics' I-1 grid, for big pushes (round 2) -----------------
+def long_grid(long_n, npush, dur, gap, seed, hours=6):
+    """Long pushers (big, back to back, re-asking GAP s after each run or
+    refusal) and one probe: a big push with the long wait (3600) asking every
+    60 s until admitted. (refused, refusals true, granted, waited past its
+    bound, breaks)."""
+    rng = random.Random(seed)
+    c = Core({"a": 1}, fast=3, long=long_n, cap=12)
+    nxt = {"b%d" % i: i * 7 for i in range(npush)}
+    st0 = random.Random(seed + 1000).randint(1800, hours * 3600 - 3 * 3600)
+    nxt["probe"] = st0
+    asks, running = {}, {}
+    out = dict(refused=0, false=0, granted=None, late=0)
+    for now in range(hours * 3600):
+        for b, end in list(running.items()):
+            if end <= now:
+                del running[b]
+                c.done(asks.pop(b), now)
+                if b != "probe":
+                    nxt[b] = now + gap
+        for b, at in list(nxt.items()):
+            if at is None or at > now or b in asks:
+                continue
+            nxt[b] = None
+            try:
+                asks[b] = c.want("a", b, 3600, now, size=BIG)
+            except Refuse as e:
+                if b == "probe":
+                    out["refused"] += 1
+                    # True only when K_L really puts its bound past its wait.
+                    k = len(c.leases("L")) + sum(1 for x in c.elig.values() if x.lane == "L" and x.cls == "U")
+                    if not (e.gate == "busy" and (k // long_n) * HOLD_LONG + HOLD_LONG + MARGIN_S > 3600):
+                        out["false"] += 1
+                nxt[b] = now + (60 if b == "probe" else gap)
+        for a, kind in c.assign(now):
+            if kind == "refuse":
+                asks.pop(a.box, None)
+                if a.box == "probe":
+                    out["refused"] += 1
+                nxt[a.box] = now + (60 if a.box == "probe" else gap)
+                continue
+            if a.box == "probe":
+                out["granted"] = now - st0
+                out["late"] += a.cls == "U" and now - a.e > a.dl + pushsched.CLOCK_SLACK_S
+                running[a.box] = now + 300
+            else:
+                running[a.box] = now + dur(rng)
+        if out["granted"] is not None:
+            break
+    out["breaks"] = c.breaks
+    return out
+
+
+quick_long = [(1, 1, "900s", 5), (1, 2, "900s", 5), (1, 2, "300-960s", 30), (2, 2, "900s", 5)]
+full_long = [(ln, n, d, g) for ln in (1, 2) for n in (1, 2, 3) for d in ("900s", "300-960s") for g in (5, 30)]
+DURS = {"900s": lambda r: 900, "300-960s": lambda r: r.randint(300, 960)}
+for ln, n, d, gap in (quick_long if quick else full_long):
+    worst, ref, false, never, late, brk = 0, 0, 0, 0, 0, 0
+    for seed in range(2 if quick else 4):
+        o = long_grid(ln, n, DURS[d], gap, seed)
+        ref += o["refused"]
+        false += o["false"]
+        never += o["granted"] is None
+        late += o["late"]
+        brk += o["breaks"]
+        worst = max(worst, o["granted"] or 0)
+    print("long-grid | LONG %d, %d long pushers, runs %s, re-ask %ds | probe refused %d | worst time to its"
+          " grant %ds | never %d | late %d | breaks %d" % (ln, n, d, gap, ref, worst, never, late, brk))
+    t("long-grid-no-starvation[L%d,%dp,%s,%ds]" % (ln, n, d, gap), (0, 0, 0, 0), (never, late, brk, false))
+
+
+# --- T-late-fleet: forensics' I-3 layout (C6, ruling (ii)) -------------------------
+def late_fleet(seed, hours=4):
+    """Fleets a, b and c (min 1 each, FAST 3) push back to back; fleet d,
+    not in the table at the start, asks every 60 s from 1800 s. (d's asks,
+    refused, granted, breaks, worst bound)."""
+    rng = random.Random(seed)
+    c = Core({"a": 1, "b": 1, "c": 1}, fast=3, long=1, cap=12)
+    nxt = {f + "1": random.Random(seed * 31 + ord(f)).randint(0, 60) for f in "abc"}
+    nxt["d1"] = 1800
+    asks, running = {}, {}
+    o = dict(asks=0, refused=0, granted=0, dl=0)
+    for now in range(hours * 3600):
+        for b, end in list(running.items()):
+            if end <= now:
+                del running[b]
+                c.done(asks.pop(b), now)
+                nxt[b] = now + (60 if b == "d1" else 5)
+        for b, at in list(nxt.items()):
+            if at is None or at > now or b in asks:
+                continue
+            nxt[b] = None
+            o["asks"] += b == "d1"
+            try:
+                a = asks[b] = c.want(b[0], b, 1800, now, fleet_min=1)
+                if b == "d1":
+                    o["dl"] = max(o["dl"], a.dl)
+            except Refuse:
+                o["refused"] += b == "d1"
+                nxt[b] = now + (60 if b == "d1" else 5)
+        for a, kind in c.assign(now):
+            if kind == "grant":
+                o["granted"] += a.box == "d1"
+                running[a.box] = now + (60 if a.box == "d1" else rng.randint(60, 200))
+    o["breaks"] = c.breaks + len(c.overdue(hours * 3600))
+    o["gp"] = c.gp
+    return o
+
+
+refd = askd = brk = grd = dlw = 0
+for seed in range(2 if quick else 6):
+    o = late_fleet(seed)
+    refd += o["refused"]
+    askd += o["asks"]
+    brk += o["breaks"]
+    grd += o["granted"]
+    dlw = max(dlw, o["dl"])
+print("late-fleet | d asks %d, refused %d, granted %d, worst bound %ds, breaks %d; table %s" % (
+    askd, refd, grd, dlw, brk, o["gp"]))
+t("late-fleet-joins-the-table", {"a": 1, "b": 1, "c": 0, "d": 0}, o["gp"])
+t("late-fleet-served-within-its-bound", (True, 0, True), (grd > 0, brk, dlw < 1800))
+
+
 # --- the socket ----------------------------------------------------------------
 def roster(d, lines):
     os.makedirs(d, exist_ok=True)
@@ -491,16 +747,16 @@ FA = os.path.join(TMP, "fa")
 roster(FA, "b1 claude builder\nb2 claude builder\nr1 claude reviewer\n")
 ME = os.getpid()
 peer_ok = {"on": True}
-S = pushsched.Scheduler(lambda pid: ("fa", FA) if pid == ME and peer_ok["on"] else None, state=TMP,
-                        mins={"fa": 1}, fast=1, long=1, log=lambda m: None)
+S = pushsched.Scheduler(lambda pid: peer_ok.get("fleet", ("fa", FA)) if pid == ME and peer_ok["on"] else None,
+                        state=TMP, mins={"fa": 1}, fast=1, long=1, log=lambda m: None)
 t("sched-starts", True, S.start())
 S2 = pushsched.Scheduler(lambda pid: None, state=TMP, mins={}, fast=1, long=1, log=lambda m: None)
 t("sched-singleton", False, S2.start())
 
 
-def ask(box, wait=1800):
+def ask(box, wait=1800, size=0, long=False):
     cl = pushsched.Client(path=pushsched.sock_path(TMP))
-    cl.want(box, wait)
+    cl.want(box, wait, size=size, long=long)
     return cl
 
 
@@ -547,7 +803,7 @@ cl.close()
 time.sleep(0.5)
 with S.cv:
     t("sched-slot-held-by-the-run-is-orphan", True, "L0" in S.core.orphans)
-r1 = ask("r1")
+r1 = ask("r1", 3600, size=BIG)
 t("sched-orphan-not-granted", "host", gate_of(lambda: r1.grant(3)))
 child.kill()
 child.wait()
@@ -561,9 +817,39 @@ while got is None and time.time() < deadline:
 t("sched-slot-free-once-let-go", "L0", (got or {}).get("slot"))
 r1.done()
 r1.close()
+# P-A: a reviewer's small push starts fast; a wait too short is said so.
+rv = ask("r1")
+t("sched-reviewer-small-push-fast", "F", rv.grant(5)["lane"])
+rv.done()
+rv.close()
+short = ask("b2", 100)
+t("sched-wait-too-short-said", "wait", gate_of(lambda: short.grant(5)))
+short.close()
+# I-3: a fleet the scheduler did not know joins on its first ask, with its
+# fleet.conf minimum; the status file says the table.
+FL = os.path.join(TMP, "fl")
+roster(FL, "n1 claude reviewer\n")
+with open(os.path.join(FL, "fleet.conf"), "w") as f:
+    f.write("HOST_MIRROR=1\nFLEET_PUSH_FAST_MIN=0\n")
+peer_ok["fleet"] = ("fl", FL)
+late = ask("n1")
+t("sched-late-fleet-granted", "F", late.grant(5)["lane"])
+with S.cv:
+    t("sched-late-fleet-joins-with-its-min", (0, True), (S.core.mins.get("fl"), "fl" in S.core.joined))
+late.done()
+late.close()
+peer_ok.pop("fleet")
+with S.cv:
+    S._status(S.clock())
+status = open(os.path.join(pushsched.sched_dir(TMP), "status")).read()
+# FAST 1: C1 leaves no guarantee once a second fleet is in the table, and
+# the status file says so for the fleet that asked for one (C6).
+t("sched-status-written", (True, True, True), (status.startswith("pushes: fast 0/1 busy"),
+                                               "guarantees fa=0 fl=0" in status,
+                                               "fleet fa asks for 1 guaranteed fast slot(s) and gets 0" in status))
 # N9: a restart refuses a waiting ask `host`; nothing was pushed.
-# b1 is marked (its cut above): it holds the long slot, b2 the fast one.
-hold = ask("b1")
+# b1 holds the long slot (a big push), b2 the fast one.
+hold = ask("b1", 3600, size=BIG)
 hold.grant(5)
 hold2 = ask("b2")
 hold2.grant(5)
@@ -596,8 +882,37 @@ FD = os.path.join(TMP, "fd")
 roster(FD, "b1 claude builder\n")
 with open(os.path.join(FD, "fleet.conf"), "w") as f:
     f.write("HOST_MIRROR=1\nFLEET_PUSH_FAST_MIN=x\n")
-t("fleet-mins-switch-and-push-role", {"fb": 2, "fd": 1}, pushsched.fleet_mins(
-    [("fa", FA), ("fb", FB), ("fc", FC), ("fd", FD)], 3))
+FE = os.path.join(TMP, "fe")
+os.makedirs(FE)
+with open(os.path.join(FE, "fleet.conf"), "w") as f:
+    f.write("HOST_MIRROR=1\n")
+# P-A: every role pushes, so any member counts; an empty roster joins later.
+t("fleet-mins-switch-and-a-member", {"fb": 2, "fc": 1, "fd": 1}, pushsched.fleet_mins(
+    [("fa", FA), ("fb", FB), ("fc", FC), ("fd", FD), ("fe", FE)], 3))
+
+# I-11: the disk check charges a run under way only what it may still write;
+# a file hardlinked from the host's copy is no new disk.
+DK = os.path.join(TMP, "pushes", "f1")
+scr = []
+for i in range(3):
+    d = os.path.join(DK, "push.%d" % i)
+    os.makedirs(os.path.join(d, "r.git"))
+    with open(os.path.join(d, "in.bundle"), "wb") as f:
+        f.write(os.urandom(600 * 1024))
+    scr.append(d)
+os.link(os.path.join(scr[0], "in.bundle"), os.path.join(TMP, "copy-pack"))
+w0, w1 = pushsched.written(scr[0]), pushsched.written(scr[1])
+t("written-counts-own-files-only", (0, True), (w0, 600 * 1024 <= w1 <= 700 * 1024))
+t("written-gone-is-unknown", None, pushsched.written(os.path.join(DK, "none")))
+MB = 1024 * 1024
+t("unwritten-charges-what-is-left", (MB, 2 * MB - w1, 3 * MB),
+  (pushsched.unwritten(MB, [scr[0]], 1), pushsched.unwritten(MB, [scr[1], None], 2),
+   pushsched.unwritten(MB, [], 3)))
+DS = pushsched.Scheduler(lambda pid: None, state=TMP, fast=3, long=1, push_disk=MB, min_free=0, log=lambda m: None)
+real_du = shutil.disk_usage
+shutil.disk_usage = lambda p: real_du(p)._replace(free=int(2.5 * MB))
+t("disk-fits-what-runs-wrote", (True, False), (DS._disk_ok(2, scr[1:]), DS._disk_ok(2, [])))
+shutil.disk_usage = real_du
 
 shutil.rmtree(TMP, ignore_errors=True)
 print("pushsched: passed %d, failed %d" % (passed, len(failures)))

@@ -38,24 +38,39 @@
 # HOST's to record (floor/hostpush.py record_refusal): a box can neither hide
 # it nor count it twice.
 #
-# Waits CREW_PUSH_WAIT_S (1800; at most 7200) for the host, and sends it (at least 60) as the
-# ask's wait_s: the host's push scheduler (floor/pushsched.py, #1024 PR 3a)
-# admits the push only when it can start it within that wait, and refuses it
-# at once otherwise (`busy`: nothing was pushed), so a push the host makes is
-# never reported here as one that did not happen. Past it, the outcome is
-# UNKNOWN, and said so.
+# The ask says its bundle's size: up to FAST_BYTES (64 MiB, the host's
+# pushsched.FAST_BYTES) the host starts it in a fast slot, past it in a long
+# one. It waits CREW_PUSH_WAIT_S (1800; at most 7200) for a fast push, and
+# HOST_PUSH_LONG_WAIT_S (fleet.conf, 3600; CREW_PUSH_LONG_WAIT_S overrides)
+# for a long one, and sends that wait (at least 60) as the ask's wait_s: the
+# host's push scheduler (floor/pushsched.py, #1024 PR 3a) admits the push
+# only when it can start it within that wait, and refuses it at once
+# otherwise (`busy`, `wait`: nothing was pushed), so a push the host makes
+# is never reported here as one that did not happen. Past it, the outcome is
+# UNKNOWN, and said so. A fast push the host had to move to the long lane
+# and could not start there in time is answered `long`: it is asked again
+# at once as a long push, with the long wait.
 #
 # A re-run of the same push re-attaches (N4): each ask is kept as a pending
-# record, $DUTY_DIR/push/pending/<sha256 of branch and head> = `<id> <nonce>
-# <sent> <wait>`, until its answer is read or its wait (plus 300 s) is over;
-# a run whose tool call was killed and is run again waits for the SAME
-# answer, and posts no second ask. One run of a push at a time (flock).
+# record, $DUTY_DIR/push/pending/<sha256 of branch, head, force, base and
+# repository> = `<id> <nonce> <sent> <wait>`, until its answer is read or its
+# wait (plus 300 s) is over; a run whose tool call was killed and is run
+# again waits for the SAME answer, and posts no second ask. Another intent
+# for the same head (--force, another base) is another push. One run of a
+# push at a time (flock).
 set -uo pipefail
 export LC_ALL=C
 DUTY_DIR="${DUTY_DIR:-$HOME/duty}"
 SPOOL="$DUTY_DIR/push"
 WAIT_S="${CREW_PUSH_WAIT_S:-1800}"
 [[ "$WAIT_S" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$WAIT_S" -le 7200 ] || WAIT_S=1800
+# The long wait: the environment's, else the fleet's (the box's staged conf).
+LONG_WAIT_S="${CREW_PUSH_LONG_WAIT_S:-$(bash -c 'HOST_PUSH_LONG_WAIT_S=""
+  for f in "$1/fleet.defaults.conf" "$1/fleet.conf"; do [ ! -r "$f" ] || source "$f"; done >/dev/null 2>&1
+  printf "%s" "${HOST_PUSH_LONG_WAIT_S:-}"' _ "${CONF_DIR:-$DUTY_DIR/conf}" 2>/dev/null </dev/null)}"
+[[ "$LONG_WAIT_S" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$LONG_WAIT_S" -le 7200 ] || LONG_WAIT_S=3600
+[ "$LONG_WAIT_S" -ge "$WAIT_S" ] || LONG_WAIT_S="$WAIT_S"
+FAST_BYTES=$((64 * 1024 * 1024))
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 BIN="$(dirname "$SELF")"
 
@@ -102,7 +117,7 @@ make_bundle() {
 # GATE, REASON, PUSHED; rc 0 pushed · 1 refused.
 push_one() {
   local branch="$1" sha="$2" force="$3" base="$4" remote="$5" nonce body id reply deadline tries=0 repo
-  local pend lk sent wait now rec
+  local pend lk sent wait now rec size wait_s long=false
   OUTCOME=refused GATE=box REASON="" PUSHED=""
   command -v jq >/dev/null || { REASON="jq is required"; return 1; }
   mkdir -p "$SPOOL" || { REASON="no spool directory"; return 1; }
@@ -110,10 +125,10 @@ push_one() {
   mkdir -p "$SPOOL/pending" || { REASON="no spool directory"; return 1; }
   find "$SPOOL/pending" -mindepth 1 -maxdepth 1 -mmin +130 -delete 2>/dev/null
   repo="$(git config --get crew.fork-upstream 2>/dev/null || git config --get crew.mirror-repo 2>/dev/null)" || repo="" # Decision-path empty fallback: the host takes the member's one repository.
-  pend="$SPOOL/pending/$(printf '%s\n%s\n' "$branch" "$sha" | sha256sum | cut -c1-64)"
+  pend="$SPOOL/pending/$(printf '%s\n%s\n%s\n%s\n%s\n' "$branch" "$sha" "$force" "$base" "$repo" | sha256sum | cut -c1-64)"
   # One run of this push at a time: a second waits for the first's answer.
   if command -v flock >/dev/null && exec {lk}>>"$pend.lock"; then
-    flock -w "$WAIT_S" "$lk" || { GATE=busy REASON="another run of this same push held it past ${WAIT_S}s"; exec {lk}>&-; return 1; }
+    flock -w "$LONG_WAIT_S" "$lk" || { GATE=busy REASON="another run of this same push held it past ${LONG_WAIT_S}s"; exec {lk}>&-; return 1; }
   fi
   while :; do
     tries=$((tries + 1))
@@ -123,7 +138,7 @@ push_one() {
       && [[ "$rec" =~ ^[A-Za-z0-9._-]{1,128}$ && "$nonce" =~ ^[0-9a-f]{32}$ && "$sent" =~ ^[0-9]{1,12}$ && "$wait" =~ ^[0-9]{1,5}$ ]] \
       && [ "$now" -lt $((sent + wait + 300)) ] \
       && { [ -f "$DUTY_DIR/inbox/new/$rec.reply" ] || [ -f "$SPOOL/$nonce.bundle" ]; }; then
-      id="$rec" deadline=$((sent + wait))
+      id="$rec" deadline=$((sent + wait)) wait_s="$wait"
       say "still queued with the host (asked $(( (now - sent) / 60 ))m ago): waiting for the same answer"
     fi
     if [ -z "$id" ]; then
@@ -131,22 +146,28 @@ push_one() {
       if ! make_bundle "$SPOOL/$nonce.bundle" "refs/crew-push/$nonce" "$sha" "$remote"; then
         rm -f "$SPOOL/$nonce.bundle"; REASON="git could not bundle $sha"; return 1
       fi
+      size="$(stat -c %s "$SPOOL/$nonce.bundle" 2>/dev/null)" || size=""
+      [[ "$size" =~ ^[0-9]{1,15}$ ]] || { rm -f "$SPOOL/$nonce.bundle"; REASON="git's bundle of $sha could not be sized"; return 1; }
+      # A big push waits the long lane's wait; a small one the fast lane's.
+      wait_s="$WAIT_S"
+      [ "$size" -le "$FAST_BYTES" ] && [ "$long" = false ] || wait_s="$LONG_WAIT_S"
+      [ "$wait_s" -ge 60 ] || wait_s=60
       body="$(jq -nc --arg b "$branch" --arg h "$sha" --arg base "$base" --argjson f "$force" --arg n "$nonce" --arg r "$repo" \
-        --argjson w "$(( WAIT_S < 60 ? 60 : WAIT_S ))" \
-        '{branch: $b, head: $h, force: $f, nonce: $n, wait_s: $w} + (if $base == "" then {} else {base: $base} end)
-         + (if $r == "" then {} else {repo: $r} end)')"
+        --argjson w "$wait_s" --argjson s "$size" --argjson l "$long" \
+        '{branch: $b, head: $h, force: $f, nonce: $n, wait_s: $w, size: $s} + (if $l then {long: true} else {} end)
+         + (if $base == "" then {} else {base: $base} end) + (if $r == "" then {} else {repo: $r} end)')"
       if ! id="$("$BIN/crew-post.sh" push --body "$body" </dev/null)"; then
         rm -f "$SPOOL/$nonce.bundle"; GATE=box REASON="the push could not be posted to the host"; return 1
       fi
       now="$(date +%s)"
-      deadline=$((now + WAIT_S))
-      printf '%s %s %s %s\n' "$id" "$nonce" "$now" "$WAIT_S" >"$pend.tmp" && mv -f "$pend.tmp" "$pend"
+      deadline=$((now + wait_s))
+      printf '%s %s %s %s\n' "$id" "$nonce" "$now" "$wait_s" >"$pend.tmp" && mv -f "$pend.tmp" "$pend"
     fi
     reply="$DUTY_DIR/inbox/new/$id.reply"
     while [ ! -f "$reply" ]; do
       if [ "$(date +%s)" -ge "$deadline" ]; then
         rm -f "$SPOOL/$nonce.bundle" "$pend"
-        GATE=unknown REASON="the host did not answer within ${WAIT_S}s (is the floor running?): whether the push landed is unknown. Check the fork (git fetch fork; git log fork/$branch) before pushing again"
+        GATE=unknown REASON="the host did not answer within ${wait_s}s (is the floor running?): whether the push landed is unknown. Check the fork (git fetch fork; git log fork/$branch) before pushing again"
         return 1
       fi
       sleep 0.5
@@ -165,6 +186,11 @@ push_one() {
     fi
     [ "$OUTCOME" != rejected ] || GATE=bus
     OUTCOME=refused
+    # Moved out of the fast lane and not startable there in time: once more,
+    # at once, as a long push with the long wait.
+    if [ "$GATE" = long ] && [ "$long" = false ]; then
+      long=true; say "the host needs the long lane for this push: asking again as a long push"; continue
+    fi
     # The host's copy lacks something the fork's tracking refs hold: once more, against origin alone.
     if [ "$GATE" = bundle ] && [ -n "$remote" ] && [ "$tries" -eq 1 ] && [[ "$REASON" == *"needs commits"* ]]; then
       remote=""; continue

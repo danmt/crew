@@ -60,16 +60,19 @@ WHAT THE ENGINE DOES, nothing taken on the box's word:
      store (the sentinel's push-refused), so a box cannot hide one.
 
 Turns are the host's (floor/pushsched.py): FAST fast slots and LONG long
-slots, host-wide, SC3 with a guaranteed fast slot per fleet. A fast run has
+slots, host-wide, SC3 with a guaranteed fast slot per fleet. The lane is the
+size the ask says (the box made its bundle before it asked): up to
+FAST_BYTES starts fast, from any role (P-A); past it, long. A fast run has
 FAST_S for its host work before its push to GitHub begins and RUN_FAST in
-all; one cut at FAST_S before that, or whose bundle is past FAST_BYTES, is
-moved to the long lane by the scheduler, on the same connection, with no
-penalty. A hand-over cut short is the box's own pace, its `time`, penalised
-(round 5, L4). A fast run whose push to GitHub passes the total cap is
-killed mid-push and answered `unknown`, with no penalty; the box's re-run
+all; one cut at FAST_S before that, or whose bundle is past FAST_BYTES (a
+size the ask did not say: a strike), is moved to the long lane by the
+scheduler, on the same connection, or answered `long` when the long lane
+cannot start it within the box's wait (the box asks again as a long push).
+A hand-over cut short is the box's own pace, its `time`, penalised (round
+5, L4). A fast run whose push to GitHub passes the total cap is killed
+mid-push and answered `unknown`, with no penalty; the box's re-run
 re-attaches (crew-push.sh's pending record). A push that landed is never
-penalised for its length. Every member role pushes through the host (N1);
-only builder and triage start in the fast lane.
+penalised for its length. Every member role pushes through the host (N1).
 
 DISK: each push under way holds PUSH_DISK of the host's state disk (the
 bundle, its fetch into the scratch, the fork's fetch, the gate's two
@@ -105,7 +108,7 @@ from floor import bus, ghread, pushsched
 
 TYPE = "push"
 # Every member role has a fork remote, so every role pushes through the host
-# (#1024 PR 3a, N1); the scheduler gives only builder and triage the fast lane.
+# (#1024 PR 3a, N1), and a small push from any role starts fast (P-A).
 ROLES = ghread.ROLES
 REQUIRED = ("body",)
 
@@ -150,11 +153,13 @@ GATE_DISK = _env_int("CREW_PUSH_GATE_DISK", 256 * 1024 * 1024)
 # -f` at MAX_BUNDLE: round 4, L2), the fetch from the fork, and the gate's
 # scratch. Each push under way holds that much of the disk (reserved, not
 # only checked: round 3); a push is taken only while the free disk, less
-# every reservation, still leaves MIN_FREE once it holds its own. With the
-# defaults that is 2 GiB a push, so the host's state disk needs 2.5 GiB free
-# for one push at a time and 6.5 GiB for all WORKERS at once; short of it,
-# a push is refused `host` ("short of disk … push again later"), never
-# penalised.
+# every reservation, still leaves MIN_FREE once it holds its own; a push
+# under way is charged only what it may still write (what it wrote is out of
+# the free disk already). With the defaults that is 2 GiB a push, so the
+# host's state disk needs 2.5 GiB free for one push at a time and 8.5 GiB
+# for the host's four slots (pushsched: FAST + LONG); short of it, the
+# scheduler leaves the slot idle (an exception to its bound, logged) until
+# the disk frees, never penalised.
 PUSH_DISK = 2 * MAX_BUNDLE + MAX_FETCH + 2 * GATE_DISK
 MIN_FREE = _env_int("CREW_PUSH_MIN_FREE", MAX_BUNDLE)
 MAX_OUT = 64 * 1024
@@ -166,7 +171,7 @@ WORKERS = 32
 # ran past LONG_S and was refused, is a strike for its box in the
 # scheduler's over order (round 2, M-B) — never a cut the scheduler moved
 # (round 3, M3), nor a push that landed (round 4, M1).
-LONG_S = 240
+LONG_S = pushsched.RUN_FAST
 PENALIZED = ("time", "size", "unscanned", "unknown")
 DELIVERERS = 2
 MAX_QUEUED = 4
@@ -180,7 +185,7 @@ RE_BOX = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 RE_FLEET = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 RE_GATE = re.compile(r"\A[a-z][a-z-]{0,31}\Z")
 RE_NOT_PRINTABLE = re.compile(r"[^ -~]")
-KEYS = ("branch", "head", "base", "force", "nonce", "repo", "wait_s")
+KEYS = ("branch", "head", "base", "force", "nonce", "repo", "wait_s", "size", "long")
 
 Refused = ghread.Refused
 
@@ -203,7 +208,9 @@ def hold_disk(parent, key, need=None, free=None):
     need = PUSH_DISK if need is None else need
     with _disk_lock:
         free = shutil.disk_usage(parent).free if free is None else free
-        held = sum(_disk_held.values())
+        # What each push under way may still write: what it wrote is out of
+        # the free disk already (I-11).
+        held = sum(pushsched.unwritten(v, [k], 1) for k, v in _disk_held.items())
         if free - held - need < MIN_FREE:
             bus._log("push refused: %d MiB free under %s, %d MiB held by pushes under way, under the %d MiB"
                      " a push needs and the %d MiB the host keeps" % (
@@ -253,12 +260,24 @@ def parse(msg):
     repo = req.get("repo")
     if repo is not None and not (isinstance(repo, str) and ghread.RE_REPO.match(repo)):
         raise Refused("repo must be OWNER/NAME")
-    wait_s = req.get("wait_s", pushsched.WAIT_DEFAULT_S)
+    # What the box waits for its answer, and its bundle's size: both its own
+    # to say (the lane is the size's, P-A; a size it understates is moved
+    # at the hand-over, with a strike), both required.
+    wait_s = req.get("wait_s")
     if not isinstance(wait_s, int) or isinstance(wait_s, bool) or not (
             pushsched.WAIT_MIN_S <= wait_s <= pushsched.WAIT_MAX_S):
         raise Refused("wait_s must be seconds from %d to %d" % (pushsched.WAIT_MIN_S, pushsched.WAIT_MAX_S))
+    size = req.get("size")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise Refused("size must be the bundle's bytes")
+    if size > MAX_BUNDLE:
+        raise Gated("size", "the bundle is %d MiB, past the %d MiB a push may send; nothing was pushed: split it" % (
+            size >> 20, MAX_BUNDLE >> 20))
+    long = req.get("long", False)
+    if not isinstance(long, bool):
+        raise Refused("long must be true or false")
     return {"branch": req["branch"], "head": req["head"], "base": base or "", "force": force,
-            "nonce": req["nonce"], "repo": repo, "wait_s": wait_s}
+            "nonce": req["nonce"], "repo": repo, "wait_s": wait_s, "size": size, "long": long}
 
 
 def check(msg):
@@ -725,14 +744,17 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
 
     SCHED (a pushsched.Client: the floor's own run, run_pooled): the push
     waits for the host scheduler's grant, with what is left of the box's
-    wait, and runs in the lane it is granted; a run the fast lane cuts is
-    moved by the scheduler and granted again on the same connection.
+    wait and the size it says, and runs in the lane it is granted; a run the
+    fast lane cuts is moved by the scheduler and granted again on the same
+    connection, or answered `long` (the box asks again as a long push). It
+    waits no longer than the box does: the scheduler grants nothing past
+    the ask's last start (I-6).
     Without SCHED (the suites), one run: CAP_S the most the bundle and the
     checks may take together; FAST_S the most before the push to GitHub
     begins, past which ("move", why) is answered; FAST_BYTES the most a
     bundle may be. When CAP_S stopped push-recv.sh after its push to GitHub
     began, True is appended to the list CUT (no penalty)."""
-    t_in = time.time()
+    t_in = time.monotonic()
     try:
         if not ghread.enabled(config_dir):
             raise Refused("this fleet does not push through the host (HOST_MIRROR is off)")
@@ -759,29 +781,33 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
             return ("move", res) if kind == "move" else res
         # What is left of the box's own wait, from the bus's accepting the ask.
         waited = max(0.0, t_in - (msg.get(ACCEPTED) or t_in))
-        left = int(req["wait_s"] - waited - (time.time() - t_in))
+        left = int(req["wait_s"] - waited - (time.monotonic() - t_in))
         # Nothing left of it: the box has stopped waiting. Anything left is the
         # scheduler's to admit or refuse (its bound, the hold, the margin).
         if left <= 0:
             raise Refused("the push reached the host's scheduler after the box's wait was over; nothing was"
                           " pushed: push again")
-        sched.want(box, left)
+        sched.want(box, left, size=req["size"], long=req["long"])
+        end = time.monotonic() + left
         while True:
-            g = sched.grant(left + 60)
+            g = sched.grant(max(1, end - time.monotonic()))
             fd = pushsched.take_slot(g.get("slot_path") or pushsched.slot_path(g["slot"]))
             if fd is None:
                 sched.orphan()
                 continue
             try:
                 kind, res, flags = _attempt(ctx, cap_s=g.get("cap_s") or None, fast_s=g.get("fast_s") or None,
-                                            fast_bytes=g.get("fast_bytes") or None, slot_fd=fd)
+                                            fast_bytes=g.get("fast_bytes") or None, slot_fd=fd,
+                                            on_scratch=sched.scratch)
             finally:
                 os.close(fd)
             if kind == "move":
                 bus._log("%s: push %s moved to the long lane: %s" % (box, msg_id, res))
-                sched.done(cut=True)
+                # A bundle bigger than the box said is its own doing: a strike.
+                sched.done(cut=True, penalize=flags["lied"])
                 continue
-            sched.done(penalize=not flags["cut"] and should_penalize(gate_of(res), flags["seconds"]))
+            long_s = LONG_S if g.get("lane") == "F" else pushsched.RUN_MAX
+            sched.done(penalize=not flags["cut"] and should_penalize(gate_of(res), flags["seconds"], long_s))
             return res
     except pushsched.Refuse as e:
         return _refused(msg_id, e.gate, e.reason)
@@ -791,27 +817,39 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
         return _refused(msg_id, "host", "the host could not push: %s" % type(e).__name__)
 
 
-def _attempt(ctx, cap_s=None, fast_s=None, fast_bytes=None, slot_fd=None):
+def _attempt(ctx, cap_s=None, fast_s=None, fast_bytes=None, slot_fd=None, on_scratch=None):
     """One run of a push in a slot: ("answer", result, flags) or ("move",
     why, flags) when the fast lane cut it before its push to GitHub began.
     flags: cut (the cap stopped it after its push began: no penalty),
-    seconds (the run's length)."""
+    lied (its bundle was bigger than the ask said), seconds (the run's
+    length). ON_SCRATCH(path): told the run's scratch once it is made."""
     box, msg_id, req = ctx["box"], ctx["msg_id"], ctx["req"]
     work = owner = None
     t_start = time.time()
-    flags = {"cut": False, "seconds": 0.0}
+    flags = {"cut": False, "lied": False, "seconds": 0.0}
     try:
         work, owner = own_scratch(ctx["parent"])
+        if on_scratch is not None:
+            on_scratch(work)
         hold_disk(ctx["parent"], work)
         bundle = os.path.join(work, "in.bundle")
         lim = fast_s or cap_s
         emit_s = EMIT_TIMEOUT_S if lim is None else max(5, min(EMIT_TIMEOUT_S, lim - (time.time() - t_start)))
         # A hand-over late in a slot is the box's `time`, penalised: never
         # moved, or a box that stalls it buys the long lane (round 5, L4).
-        size = take_bundle(box, req["nonce"], bundle, ctx["command"], timeout=emit_s)
+        # In the fast lane it stops past FAST_BYTES: the rest is the long
+        # lane's to take.
+        fast_cap = fast_bytes if fast_bytes and fast_bytes < MAX_BUNDLE else None
+        try:
+            size = take_bundle(box, req["nonce"], bundle, ctx["command"], timeout=emit_s, cap=fast_cap)
+        except Gated as e:
+            if fast_cap is None or e.gate != "size":
+                raise
+            size = fast_cap + 1
         if fast_bytes and size > fast_bytes:
-            return ("move", "its bundle is %d MiB, past the fast lane's %d MiB" % (
-                size >> 20, fast_bytes >> 20), flags)
+            flags["lied"] = size > req.get("size", size)
+            return ("move", "its bundle is past the fast lane's %d MiB%s" % (
+                fast_bytes >> 20, " (the ask said %d bytes)" % req["size"] if flags["lied"] else ""), flags)
         full_s = run_s = run_deadline(size)
         if cap_s is not None:
             run_s = max(5, min(run_s, int(cap_s - (time.time() - t_start))))
@@ -1075,7 +1113,7 @@ _down_lock = threading.Lock()
 
 def run_pooled(box, mid, msg, answer_fn=None, client=None):
     """One push on the pool: through the host's push scheduler."""
-    t0 = time.time()
+    t0 = time.monotonic()
 
     def stopped():
         with _down_lock:
@@ -1088,17 +1126,18 @@ def run_pooled(box, mid, msg, answer_fn=None, client=None):
         c.close()
 
 
-def should_penalize(gate, seconds):
-    """A push that ended in a cap, or that held its slot past LONG_S and
-    was refused. One that PUSHED is never struck for its length: its time is
-    charged as use already, and a strike for it let boxes that are never
-    penalised starve a long honest push (round 4, M1)."""
-    return gate in PENALIZED or (seconds > LONG_S and gate != "")
+def should_penalize(gate, seconds, long_s=LONG_S):
+    """A push that ended in a cap, or that held its slot past its lane's
+    run (LONG_S fast, pushsched.RUN_MAX long: I-10) and was refused. One that
+    PUSHED is never struck for its length: its time is charged as use
+    already, and a strike for it let boxes that are never penalised starve a
+    long honest push (round 4, M1)."""
+    return gate in PENALIZED or (seconds > long_s and gate != "")
 
 
 def on_box_down(box):
     with _down_lock:
-        _down[box] = time.time()
+        _down[box] = time.monotonic()
         if len(_down) > 4096:
             for b, _ in sorted(_down.items(), key=lambda kv: kv[1])[:2048]:
                 _down.pop(b, None)
@@ -1106,8 +1145,9 @@ def on_box_down(box):
         _pool.forget(box)
 
 
-# When the bus accepted the ask, stamped by the HOST over anything the box
-# put in its message under that key.
+# When the bus accepted the ask (time.monotonic(): this floor's own clock,
+# never stepped), stamped by the HOST over anything the box put in its
+# message under that key.
 ACCEPTED = "_crew_accepted"
 
 
@@ -1115,5 +1155,5 @@ def on_message(box, mtype, msg, msg_id=None, pushes=None):
     if mtype != TYPE or not msg_id:
         return
     msg = dict(msg) if isinstance(msg, dict) else {}
-    msg[ACCEPTED] = time.time()
+    msg[ACCEPTED] = time.monotonic()
     (pushes or pool()).submit(box, msg_id, msg)

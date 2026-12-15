@@ -1293,12 +1293,31 @@ cmd_status() {
     [ "$(restage_unreadable_ticks "$rs_name")" -lt "$RESTAGE_UNREADABLE_AFTER" ] ||
       echo "  $rs_name: its duty lock could not be read for $(restage_unreadable_ticks "$rs_name") ticks — not re-staged while a run may be going"
   done < <(read_roster 2>/dev/null)
+  push_sched_report
   # The disk (#993): the pool against its marks, the gap no instance accounts
   # for, and each member's disk, snapshots and last trim. A read: nothing
   # is written.
   echo
   disk_report "$(disk_survey_json)" 1 2>/dev/null || echo "disk — the survey could not be read"
   fleet_rules_report
+}
+
+# push_sched_report — the host's push scheduler, as it last said (#1024 PR
+# 3a: the floor's front writes pushes/.sched/status when it changes, and at
+# least every minute): its slots, waits and guarantees, and a line for each
+# fleet whose guaranteed fast slots are short of its FLEET_PUSH_FAST_MIN.
+# Nothing when no floor ever ran one; said stale past three minutes.
+push_sched_report() {
+  local f="$HOST_STATE_DIR/pushes/.sched/status" at age
+  [ -f "$f" ] || return 0
+  at="$(stat -c %Y "$f" 2>/dev/null)" || return 0
+  age=$(( $(date +%s) - at ))
+  echo
+  if [ "$age" -gt 180 ]; then
+    echo "pushes: the host's push scheduler last spoke $((age / 60))m ago: is the floor running?"
+    return 0
+  fi
+  LC_ALL=C tr -cd '\n -~' <"$f" | head -n 20
 }
 
 # The last command is the status source returns, under set -e (#1058).
