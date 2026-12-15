@@ -2407,6 +2407,12 @@ t review-sleep-an-overlong-count-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24
   CONFIG_DIR="$TMP/rs-big"; TICK_BOARD_AT=2026-10-24T12:00:00Z; mkdir -p "$CONFIG_DIR/store/in-review-seen"
   printf '2026-10-24T09:00:00Z\n2026-10-24T10:00:00Z\n' >"$CONFIG_DIR/store/in-review-seen/alpha"
   wake_review_seen alpha running 18446744073709551616 free 0 builder; paste -sd' ' "$CONFIG_DIR/store/in-review-seen/alpha")"
+# A plain 0 read with no `quiet` keeps a known `since` (R3; mutant X03 set
+# it to EVER: every director comment ever made, once more).
+t review-sleep-a-0-without-quiet-keeps-a-known-since "2026-10-24T09:00:00Z" "$(
+  CONFIG_DIR="$TMP/rs-noquiet"; TICK_BOARD_AT=2026-10-24T12:00:00Z; mkdir -p "$CONFIG_DIR/store/in-review-seen"
+  printf '2026-10-24T09:00:00Z\n' >"$CONFIG_DIR/store/in-review-seen/alpha"
+  wake_review_seen alpha running 0 free 0 builder; paste -sd' ' "$CONFIG_DIR/store/in-review-seen/alpha" | sed 's/ $//')"
 rs_seen 2026-10-24T09:00:00Z 2026-10-24T09:00:00Z; echo running >"$STATE/alpha.state"; printf '1\n' >"$STATE/alpha.idle"; capture tick --dry-run
 t review-sleep-a-dry-run-running-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T09:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
 echo stopped >"$STATE/alpha.state"
@@ -2550,6 +2556,16 @@ rs_seen "$(rs_woke_at 900)" "$(rs_woke_at 900)"; ht_board "$RS_I" "$RS_P" ''; rm
 rs_comment User alice "$(rs_woke_at 600)" 61
 rs_tick running 0; rs_tick running 0; rs_tick running 3; rs_tick stopped
 t review-sleep-back-to-back-sessions-keep-the-quiet-read 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+# A director comments as the claim takes needs-human (H1, the reviewer's
+# N1): that tick drops the record without a wake, and stamps nothing (the
+# stamp comes after the filter), so once the label lifts and it sleeps in
+# review again, the comment is still owed.
+RS_T1="$(rs_woke_at 3600)"; rs_seen "$RS_T1" "$RS_T1"; rs_asleep; ht_board "${RS_I/claimed/claimed,state:needs-human}" "$RS_P" ''
+rs_comment User alice "$(rs_woke_at 600)" 61
+capture tick
+RS_N1="$(calls 'start alpha') $(rs_has) $(paste -sd' ' "$RS_SEEN")"
+ht_board "$RS_I" "$RS_P" ''; rs_tick running 1; rs_tick running 3; RS_DOWN="$(calls 'down alpha')"; rs_tick stopped
+t review-sleep-a-comment-as-needs-human-lands-is-still-owed "0 0 $RS_T1 $RS_T1 1 1" "$RS_N1 $RS_DOWN $(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
 # A box never stamped (hire, running across the upgrade, O2) reads every
 # comment (WAKE_REVIEW_EVER): what it read before the host first saw it is
 # not known, and a read's own time could be after a comment it never read.

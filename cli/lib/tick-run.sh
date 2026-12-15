@@ -304,7 +304,7 @@ tick_run() { # DRY_RUN
   # The host's hold lifted, and owed members re-staged, under this run's lock
   # (#1028 r10 F1, fleet_repo_gate).
   [ "$1" -eq 1 ] || [ -z "$FLEET_REPO_LIFT_DUE" ] || fleet_repo_hold_lift ""
-  local dry="$1" repo rows prev name _agent roles _rest login reasons surviving why state idle idle_probe line miss WAKE_LEDGER_LIVE held_repos
+  local dry="$1" repo rows prev name _agent roles _rest login reasons surviving why state idle idle_raw idle_probe line miss WAKE_LEDGER_LIVE held_repos
   local WAKE_STATES_LIVE WAKE_STATES_LIVE_READ mem_held mem_frozen auth_dead unstaged intent loggedout nodigest _sl_since _sl_why
   local running=0 started=0 stopped=0 held=0 woke=0 vetoed=0 quiet=0 blind=0 pstate ust arc ref
   local -A ROWS=() DIGEST=()
@@ -635,10 +635,9 @@ tick_run() { # DRY_RUN
       # on an active board). A session resets the count.
       idle="$(store_py state --box "$name" --name .idle-ticks 2>/dev/null | head -1 | tr -d '\r')"
     fi
-    # When a builder last worked, for its next review sleep (#1061): the
-    # count as read and the probe beside it, never the 0 an unanswered read
-    # stands in for.
-    wake_review_seen "$name" "$state" "$idle" "$idle_probe" "$dry" "$roles"
+    # The count as read, for wake_review_seen after the filter below: never
+    # the 0 an unanswered read stands in for.
+    idle_raw="$idle"
     case "$idle" in ''|*[!0-9]*) idle=0 ;; esac
     # A held, stopped member's stored count is frozen at the restore (#763
     # round 8): it is read as idle, so only a reason that names an item
@@ -647,6 +646,11 @@ tick_run() { # DRY_RUN
       idle="$IDLE_TICKS_BEFORE_STOP"
     fi
     surviving="$(tick_passed "$name" "$surviving" "$idle" "$login" "$([ -z "$mem_frozen" ] || [ "$state" = running ] || echo frozen)" | wake_review_filter "$name" "$state" "$login" "$dry")"
+    # When a builder last worked, for its next review sleep (#1061): the
+    # count as read and the probe beside it. After the filter, so a record
+    # it dropped without a wake (the claim now needs a human) moves no stamp:
+    # a comment made before that tick is still owed (H1).
+    wake_review_seen "$name" "$state" "$idle_raw" "$idle_probe" "$dry" "$roles"
     held_repos="$(tick_held_repos "$surviving")"
     while IFS= read -r line; do
       case "$line" in veto:*) echo "  $name: veto ${line#veto:}"; vetoed=$((vetoed + 1)) ;; esac

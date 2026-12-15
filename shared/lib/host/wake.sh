@@ -572,7 +572,9 @@ wake_review_stamp_ok() {
 # nothing else is (a `0 operator` or `0 woken` is a 0 no duty session wrote).
 #   stopped, asleep in review (its record) at a count N>0: since and quiet
 #                  are this read (TICK_BOARD_AT): every comment after the
-#                  record's own since wakes it, and its sessions start later
+#                  record's own since wakes it, and its sessions start later.
+#                  Called after wake_review_filter, so a record that tick
+#                  dropped without a wake (needs-human) stamps nothing
 #   running, a plain 0, free or busy: since is quiet. quiet was a read that
 #                  saw no session at a count N>0, so this 0 was written by a
 #                  session that began after it (the probe runs before the
@@ -589,8 +591,9 @@ wake_review_stamp_ok() {
 # WAKE_REVIEW_SLACK_S of the waking read, wakes it once more; a session's 0
 # that no read saw (a no-op tick counted first) keeps since earlier; a box
 # never stamped wakes once for any director's comment on its PR or issue.
-# Premises it rests on, escalated (#1063): a duty session reads this PR's
-# threads, and the session a comment wake buys runs.
+# Two named exceptions can lose a comment (#1063, P1 and P2; superseded by
+# bus messaging, #987): a duty session that did not read this PR's threads,
+# and a comment wake whose session never runs.
 WAKE_REVIEW_EVER=2008-01-01T00:00:00Z
 wake_review_seen() {
   local sf since="" quiet=""
