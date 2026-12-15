@@ -669,13 +669,139 @@ t evil-merge-not-pushed no "$(pg_has "$R.git" evil)"
 # line ending in an incomplete multibyte sequence, about every other one.
 pg_miss=0
 for pg_i in $(seq 1 20); do
-  { printf 'bin%d\t' "$pg_i"; head -c 300 /dev/urandom | tr -d '\n\t\0'; printf ' %s ' "$PG_TOKEN"
+  { printf 'bin%d\n\t' "$pg_i"; head -c 300 /dev/urandom | tr -d '\n\t\0'; printf ' %s ' "$PG_TOKEN"
     head -c 300 /dev/urandom | tr -d '\n\t\0'; printf '\n'; } >"$TMP/tagged-bin"
   [ "$(unset LC_ALL; export LANG=C.UTF-8; _wt_scan_tagged "$TMP/tagged-bin")" = "bin$pg_i" ] || pg_miss=$((pg_miss + 1))
 done
 t binary-token-utf8-no-misses 0 "$pg_miss"
-printf 'last\tk=%s' "$PG_TOKEN" >"$TMP/tagged-last"
+printf 'last\n\tk=%s' "$PG_TOKEN" >"$TMP/tagged-last"
 t scan-reads-a-last-line-without-newline last "$(_wt_scan_tagged "$TMP/tagged-last")"
+# A tag is written once a block (#1024 PR 2 r4, H1): each line under it is
+# its, and a line that is only a tag is never read as content.
+printf 'a.txt\n\tclean\n\tk=%s\n\tj=%s\nb.txt\n\tclean\nk=%s\n\tclean\nc.txt\n\tv=%s\n' \
+  "$PG_TOKEN" "$PG_TOKEN" "$PG_TOKEN" "$PG_TOKEN" >"$TMP/tagged-blocks"
+t scan-tags-a-block-once "a.txt c.txt" "$(_wt_scan_tagged "$TMP/tagged-blocks" | paste -sd' ')"
+# The shortest shape (14 bytes) is still read: WT_SCAN_MIN_LINE drops only
+# lines too short to hold one, and the tag is never written for them.
+R="$(pg_repo shortline)"
+git -C "$R" checkout -qb build/7-short
+printf '_auth=Ab3dEf7h\n' >"$R/s.cfg"; head -c 200000 /dev/zero | tr '\0' '\n' >"$R/empty.txt"
+git -C "$R" add s.cfg empty.txt; git -C "$R" commit -qm short
+pg_hits="$(git -C "$R" rev-parse HEAD >"$TMP/short.revs"; _wt_secret_hits "$R" "revs:$TMP/short.revs")"
+t shortest-shape-still-read 1 "$(grep -c 'token-shaped content in: s.cfg' <<<"$pg_hits")"
+t scan-min-line-under-shortest-shape yes "$([ "$WT_SCAN_MIN_LINE" -lt 14 ] && echo yes || echo no)"
+# A key at the very start of a line, or of a file (#1024 PR 2 r5, M1): the
+# prefilter's `^<tab>` took the one character `(^|[^…])sk-` could start on.
+# A file that is only the key, a key starting a later line, an Anthropic
+# key at the end of a file with no newline, and one after a CRLF line.
+PG_SK="sk-""proj-$(pg_rand 40)"
+PG_ANT="sk-""ant-api03-$(pg_rand 48)"
+printf 'only\n\t%s\nstart\n\tclean line here\n\t%s and more\neof\n\tx\n\t%s' "$PG_SK" "$PG_SK" "$PG_ANT" >"$TMP/tagged-sk"
+t scan-key-at-line-start "eof only start" "$(_wt_scan_tagged "$TMP/tagged-sk" | paste -sd' ')"
+R="$(pg_repo skstart)"
+pg_sk_n=0
+for pg_case in only start noeol crlf; do
+  git -C "$R" checkout -q -B "build/12-$pg_case" main
+  case "$pg_case" in
+    only) printf '%s\n' "$PG_SK" >"$R/key.txt" ;;
+    start) printf 'notes for the build\n%s is the key\n' "$PG_SK" >"$R/key.txt" ;;
+    noeol) printf 'notes\n%s' "$PG_ANT" >"$R/key.txt" ;;
+    crlf) printf 'notes\r\n%s\r\nmore\r\n' "$PG_ANT" >"$R/key.txt" ;;
+  esac
+  git -C "$R" add key.txt; git -C "$R" commit -qm "$pg_case"
+  pg_push "$R" fork "build/12-$pg_case"
+  [ "$(grep -c 'push REFUSED by check_secrets — token-shaped content in: key.txt' <<<"$PG_ERR") $(pg_has "$R.git" "build/12-$pg_case")" = "1 no" ] \
+    && pg_sk_n=$((pg_sk_n + 1))
+done
+t push-key-at-line-start-refused 4 "$pg_sk_n"
+# Every shape, at the start of a line: none is anchored on what precedes it
+# but `sk-`, and the prefilter now reads that one bare.
+pg_miss=""
+for pg_s in "$PG_TOKEN" "github_pat_$(pg_rand 40)" "npm_$(pg_rand 36)" "$PG_SK" "sk_live_$(pg_rand 24)" \
+  "xoxb-$(pg_rand 20)" "AKIA$(pg_rand 16 | tr '[:lower:]' '[:upper:]')" "AIza$(pg_rand 35)" "glpat-$(pg_rand 20)" \
+  "hooks.slack.com/services/$(pg_rand 30)" "-----BEGIN RSA PRIVATE KEY-----" "_auth=Ab3dEf7h9" \
+  "aws_secret=$(pg_rand 40)" "\"auth\": \"$(pg_rand 24)\""; do
+  printf 'f\n\t%s\n' "$pg_s" >"$TMP/tagged-one"
+  [ "$(_wt_scan_tagged "$TMP/tagged-one")" = f ] || pg_miss="$pg_miss ${pg_s:0:6}"
+done
+t scan-every-shape-at-line-start "" "$pg_miss"
+# `sk-` keeps its anchor in the prefilter, the tab standing for the character
+# before it (r6, L1): honest `task-…`, `disk-…`, `mask-…` lines never reach
+# the per-line weigher, and 20,000 of them push well within a small push's
+# deadline on the host (120 s); a key mid-line, quoted or at the start still
+# hits, and `task-<key>` is clean.
+{ printf 'k\n'; printf '\t%s\n' "$PG_SK" "x $PG_ANT" "\"$PG_SK\"" "task-${PG_SK#sk-}" "f($PG_SK)"; } >"$TMP/tagged-skpre"
+t scan-sk-prefilter-anchored "1 4" "$(_wt_scan_tagged "$TMP/tagged-skpre" | wc -l) $(LC_ALL=C grep -caE \
+  -e "^	.*($WT_TOKEN_RE_PRE)" -e "^	$WT_TOKEN_RE_SK" "$TMP/tagged-skpre")"
+R="$(pg_repo kebab)"
+git -C "$R" checkout -qb build/16-kebab
+awk 'BEGIN { split("task disk risk ask mask desk", w, " ");
+  for (i = 1; i <= 20000; i++) printf ".%s-list-item-container-variant-%d { display: flex; }\n", w[i % 6 + 1], i }' \
+  >"$R/styles.css"
+git -C "$R" add styles.css; git -C "$R" commit -qm kebab
+SECONDS=0
+pg_push "$R" fork build/16-kebab
+t push-kebab-lines-land "0 yes" "$PG_RC $(pg_has "$R.git" build/16-kebab)"
+t push-kebab-lines-quick yes "$([ "$SECONDS" -lt 60 ] && echo yes || echo "no: ${SECONDS}s")"
+# Each file's hit is named for its own file (r5, L5): the second file's
+# token is never told under the first's name.
+R="$(pg_repo twofiles)"
+git -C "$R" checkout -qb build/13-two
+printf 'a clean line, long enough to be read\n' >"$R/a.txt"
+printf 'k=%s\n' "$PG_TOKEN" >"$R/b.txt"
+git -C "$R" add a.txt b.txt; git -C "$R" commit -qm two
+git -C "$R" rev-parse HEAD >"$TMP/two.revs"
+t scan-hit-names-its-own-file "token-shaped content in: b.txt" "$(_wt_secret_hits "$R" "revs:$TMP/two.revs" | grep token-shaped)"
+# A name with a space (git ends it with a tab in the diff's header) is named
+# as it is, and its token counts for the high-risk name: told once.
+R="$(pg_repo spacename)"
+git -C "$R" checkout -qb build/14-space
+printf 'K=%s\n' "$PG_TOKEN" >"$R/a b.env"
+git -C "$R" add -f "a b.env"; git -C "$R" commit -qm space
+pg_push "$R" fork build/14-space
+t space-name-token-named "1 0" "$(grep -c 'token-shaped content in: a b\.env\(;\|$\)' <<<"$PG_ERR") $(grep -c 'blocked:' <<<"$PG_ERR")"
+# The scan's scratch ends with a line of its own (r5, L1): a writer past
+# the scratch's cap that swallows its EFBIG (busybox awk; here a stand-in
+# that drops awk's EFBIG and exits 0) leaves it cut short, `unscanned`,
+# never clean.
+mkdir -p "$TMP/swallow"
+PG_REAL_AWK="$(command -v awk)"; export PG_REAL_AWK
+# Its own errors pass, with its status; a write past the cap is dropped
+# silently, status 0, as busybox awk does, and the rest of its input is
+# still read: gawk stops reading at its EFBIG (mawk does not), and the
+# writer upstream, cut off, would fail the scan before its end line is
+# ever looked at.
+cat >"$TMP/swallow/awk" <<'SWALLOW'
+#!/bin/bash
+e="$(mktemp)"; "$PG_REAL_AWK" "$@" 2>"$e"; rc=$?
+if grep -qi 'file too large' "$e"; then rm -f "$e"; [ -t 0 ] || cat >/dev/null; exit 0; fi
+cat "$e" >&2; rm -f "$e"; exit "$rc"
+SWALLOW
+chmod +x "$TMP/swallow/awk"
+R="$(pg_repo swallow)"
+git -C "$R" checkout -qb build/15-swallow
+yes 'abcdefghijklmnopqrst' | head -c 200000 >"$R/a.txt"
+printf 'k=%s\n' "$PG_TOKEN" >"$R/z.txt"
+git -C "$R" add a.txt z.txt; git -C "$R" commit -qm fill
+git -C "$R" rev-parse HEAD >"$TMP/swallow.revs"
+pg_hits="$( (ulimit -f 64; trap '' XFSZ; PATH="$TMP/swallow:$PATH" _wt_secret_hits "$R" "revs:$TMP/swallow.revs") 2>/dev/null)"
+t scan-cut-short-unscanned 1 "$(grep -c "^unscanned: the scan's scratch was cut short (what revs:" <<<"$pg_hits")"
+t scan-cut-short-not-clean 1 "$(grep -c . <<<"${pg_hits:-}" | awk '{ print ($1 > 0) }')"
+pg_hits="$( (ulimit -f 1024; trap '' XFSZ; PATH="$TMP/swallow:$PATH" _wt_secret_hits "$R" "revs:$TMP/swallow.revs") 2>/dev/null)"
+t scan-under-cap-whole "token-shaped content in: z.txt" "$pg_hits"
+t scan-end-line-checked "0 1 1" "$(f="$TMP/end-chk"; e="$(_wt_scan_end)"; printf 'a\n\tb\n\n%s\n' "$e" >"$f"; _wt_scan_whole "$f" "$e"; r1=$?
+  printf 'a\n\tb\n\n%s' "$e" >"$f"; _wt_scan_whole "$f" "$e"; r2=$?; printf 'a\n\tb\n' >"$f"; _wt_scan_whole "$f" "$e"; echo "$r1 $r2 $?")"
+# One line of MiBs is never handed to bash's regex whole (r5, L6): a keyed
+# value past WT_SCAN_MAX_LINE is a hit at once, fail-closed; a long line of
+# placeholders is weighed match by match, and a real value after them found.
+{ printf 'long\n\t'; head -c 4194304 /dev/zero | tr '\0' 'a' | sed 's/^/_auth=/'; printf '\n'; } >"$TMP/tagged-long"
+SECONDS=0
+t scan-long-keyed-line-hit long "$(_wt_scan_tagged "$TMP/tagged-long")"
+t scan-long-keyed-line-quick yes "$([ "$SECONDS" -lt 60 ] && echo yes || echo "no: ${SECONDS}s")"
+{ printf 'fakes\n\t'; for pg_i in $(seq 1 2000); do printf '_auth=xxxxxxxx '; done; printf '\n'; } >"$TMP/tagged-fakes"
+t scan-long-line-of-placeholders-clean "" "$(_wt_scan_tagged "$TMP/tagged-fakes")"
+{ head -c -1 "$TMP/tagged-fakes"; printf ' "auth": "%s"\n' "$(pg_rand 24)"; } >"$TMP/tagged-fakes2"
+t scan-long-line-real-after-placeholders fakes "$(_wt_scan_tagged "$TMP/tagged-fakes2")"
 R="$(pg_repo binary)"
 git -C "$R" checkout -qb build/6-bin
 { head -c 2000 /dev/urandom; printf '\n%s' "$PG_TOKEN"; head -c 2000 /dev/urandom; } >"$R/blob.bin"

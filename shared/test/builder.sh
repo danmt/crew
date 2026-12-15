@@ -4677,12 +4677,39 @@ t redraft-panel-fallback-contract fallback-owned "$r1"
 
 # The engine owns only the ready -> draft edge. Ready-for-review remains the
 # builder's judgement, and draft exclusion is shared by request and handoff.
-# One exemption, by file and by form: ready-push-check.sh NAMES the ready ->
-# draft edge (`gh pr ready … --undo`) in its refusal, for the builder to run
-# (#981). Any other mention anywhere, an --undo elsewhere included, fails.
+# One exemption, by file and by form: ready-push-check.sh, and the host's
+# push-recv.sh that relays its refusal (#1024), NAME the ready -> draft edge
+# (`gh pr ready … --undo`) for the builder to run (#981). Any other mention
+# anywhere, an --undo elsewhere included, fails; so does a line of theirs
+# with a second `gh pr ready` beside its --undo (#1024 PR 2 r5, L8). The
+# form is the flag itself: `gh pr ready`, plain words, then `--undo` that
+# ends the line or its string (a quote, `)` or a backtick). An --undo in a
+# comment, in `$(…)`, as `--undo=false` or with a flag after it fails (r6, L2).
+ready_unexempt() { # grep -n lines in; the ones the exemption does not cover out
+  awk '{ l = $0; n = gsub(/gh pr ready/, "", l) }
+    !($0 ~ /^[^:]*\/shared\/(bin\/ready-push-check|lib\/host\/push-recv)\.sh:[0-9]+:/ \
+      && n == 1 && $0 ~ /gh pr ready( +[^[:space:]|;&#=`()]+)* +--undo([[:space:]]*$|["'"'"')`])/)'
+}
 ready_marks="$(grep -Rn 'markPullRequestReadyForReview\|gh pr ready' \
-  "$SHARED/lib" "$SHARED/bin" "$ROOT/cli" \
-  | grep -Ev '^[^:]*/shared/bin/ready-push-check\.sh:[0-9]+:.*gh pr ready[^|;&]*--undo')"
+  "$SHARED/lib" "$SHARED/bin" "$ROOT/cli" | ready_unexempt)"
+# shellcheck disable=SC2016 # sample grep -n lines, never expanded
+r1="$(printf '%s\n' \
+  '/x/shared/lib/host/push-recv.sh:1:  refuse ready "(gh pr ready <n> --undo), then push."' \
+  '/x/shared/lib/host/push-recv.sh:2:gh pr ready "$pr" && echo "(undo: gh pr ready $pr --undo)"' \
+  '/x/shared/lib/host/push-recv.sh:3:gh pr ready "$pr"  # gh pr ready --undo reverts' \
+  '/x/shared/bin/ready-push-check.sh:4:gh pr ready "$pr"; x --undo' \
+  '/x/shared/lib/other.sh:5:gh pr ready "$pr" --undo' \
+  '/x/shared/lib/host/push-recv.sh:6:gh pr ready "$pr"  # never --undo here' \
+  '/x/shared/lib/host/push-recv.sh:7:gh pr ready "$pr" --undo=false' \
+  '/x/shared/bin/ready-push-check.sh:8:gh pr ready "$pr" $(: --undo)' \
+  '/x/shared/bin/ready-push-check.sh:9:gh pr ready "$pr" --undo --undo=false' \
+  '/x/shared/bin/ready-push-check.sh:10:say "  gh pr ready $num -R $repo --undo"' \
+  '/x/shared/bin/ready-push-check.sh:11:gh pr ready "$pr" --undo' \
+  '/x/shared/lib/host/push-recv.sh:12:gh pr ready "$pr"  # --undo' \
+  '/x/shared/lib/host/push-recv.sh:13:gh pr ready "$pr" | x --undo' \
+  '/x/shared/lib/host/push-recv.sh:14:gh pr ready "$pr" & x --undo' \
+  '/x/shared/lib/host/push-recv.sh:15:gh pr ready "$pr" `: --undo`' | ready_unexempt | cut -d: -f2 | paste -sd' ')"
+t redraft-exemption-by-form "2 3 4 5 6 7 8 9 12 13 14 15" "$r1"
 if ! grep -q 'convertPullRequestToDraft' "$SHARED/lib/duty-review.sh" \
   && grep -q 'convertPullRequestToDraft' "$SHARED/lib/duty-builder.sh" \
   && [ -z "$ready_marks" ]; then

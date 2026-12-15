@@ -109,6 +109,12 @@ RATE_WINDOW_S = 300.0
 # of delivery, halving every USAGE_HALF_LIFE_S): a box that asks rarely is
 # answered next however many busy boxes keep the pool full (round 3, F6).
 USAGE_HALF_LIFE_S = 120.0
+# A pool's penalties (Reads.penalize: a push that ended in a cap) count
+# against a box's turns, halving every STRIKE_HALF_LIFE_S: each one as
+# STRIKE_USAGE_S more use of the pool, never a rank of its own (a box struck
+# once is not behind every unstruck box for an hour: round 3, M3).
+STRIKE_HALF_LIFE_S = 3600.0
+STRIKE_USAGE_S = 300.0
 
 RE_REPO = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\Z")
 RE_LOGIN = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
@@ -727,7 +733,23 @@ class Reads:
     caller — never a thread per ask."""
 
     def __init__(self, run=None, deliver_fn=None, refuse=None, workers=WORKERS, deliverers=DELIVERERS,
-                 clock=time.time, start=True):
+                 clock=time.time, start=True, max_queued=None, rate_max=None, name="ghread", what="reads",
+                 reserve=0, heavy_s=None):
+        # Another bus type's pool (#1024 PR 2: pushes, writes) gives its own
+        # per-box limits; a read's are the module's.
+        self._max_queued = MAX_QUEUED if max_queued is None else max_queued
+        self._rate_max = RATE_MAX if rate_max is None else rate_max
+        self._name, self._what = name, what
+        # The last RESERVE workers go only to a box whose use of the pool
+        # (its runs lately, and the one under way) is under HEAVY_S: boxes
+        # whose runs are slow never hold every worker (#1024 PR 2, round 1).
+        self._workers, self._reserve = workers, reserve
+        self._heavy_s = heavy_s
+        self._started = {}                   # box -> when its run under way began
+        self._reserved = {}                  # box -> its run under way holds a reserved worker
+        self._penalty = {}                   # box -> heavy, whatever its use, until then
+        self._strikes = {}                   # box -> (penalties, as of when), halving every STRIKE_HALF_LIFE_S
+        self._regular_only = set()           # ids queued again: never for a reserved worker
         self._run = run or (lambda box, mid, msg: answer(box, msg))
         self._deliver = deliver_fn or (lambda box, mid, rc, out, err: deliver(box, mid, rc, out, err))
         self._refuse = refuse or reply_refusal
@@ -741,9 +763,9 @@ class Reads:
         self._clock = clock
         if start:
             for i in range(workers):
-                threading.Thread(target=self._worker, daemon=True, name="ghread-run-%d" % i).start()
+                threading.Thread(target=self._worker, daemon=True, name="%s-run-%d" % (name, i)).start()
             for i in range(deliverers):
-                threading.Thread(target=self._deliverer, daemon=True, name="ghread-deliver-%d" % i).start()
+                threading.Thread(target=self._deliverer, daemon=True, name="%s-deliver-%d" % (name, i)).start()
 
     def submit(self, box, msg_id, msg):
         """True when queued; False when refused (and the refusal is sent)."""
@@ -754,10 +776,10 @@ class Reads:
             while seen and now - seen[0] > RATE_WINDOW_S:
                 seen.popleft()
             q = self._queues.get(box)
-            if q is not None and len(q) >= MAX_QUEUED:
-                why = "this box has %d reads waiting already; read less at once" % MAX_QUEUED
-            elif len(seen) >= RATE_MAX:
-                why = "this box asked %d reads in %ds, the most it may" % (RATE_MAX, RATE_WINDOW_S)
+            if q is not None and len(q) >= self._max_queued:
+                why = "this box has %d %s waiting already; ask less at once" % (self._max_queued, self._what)
+            elif len(seen) >= self._rate_max:
+                why = "this box asked %d %s in %ds, the most it may" % (self._rate_max, self._what, RATE_WINDOW_S)
             else:
                 seen.append(now)
                 self._queues.setdefault(box, collections.deque()).append((msg_id, msg))
@@ -771,7 +793,7 @@ class Reads:
         try:
             self._refuse(box, msg_id, why)
         except Exception as e:                              # noqa: BLE001
-            bus._log("%s: gh-read %s refusal failed: %s" % (box, msg_id, e))
+            bus._log("%s: %s %s refusal failed: %s" % (box, self._name, msg_id, e))
 
     def _backlog(self, box):
         return len(self._answers.get(box, ())) + self._delivering[box]
@@ -797,7 +819,73 @@ class Reads:
         """BOXES (in turn order) sorted by use: the least used first, ties
         in turn order."""
         now = self._clock()
-        return sorted(boxes, key=lambda b: self.usage(b, now))
+        return sorted(boxes, key=lambda b: self.usage(b, now) + STRIKE_USAGE_S * self.strikes(b, now))
+
+    def load(self, box, now=None):
+        """BOX's use of the pool with its run under way counted in; the
+        caller holds _cv."""
+        now = self._clock() if now is None else now
+        if self._penalty.get(box, 0) > now:
+            return float("inf")
+        at = self._started.get(box)
+        return self.usage(box, now) + (max(0.0, now - at) if at is not None else 0.0)
+
+    def penalize(self, box, seconds):
+        """BOX is heavy for SECONDS from now, with no decay: a run that ended
+        in a cap (its time, its size) never earns the reserve back by waiting
+        out the half-life (#1024 PR 2, round 2)."""
+        with self._cv:
+            now = self._clock()
+            self._penalty[box] = max(self._penalty.get(box, 0), now + seconds)
+            for b in [b for b, until in self._penalty.items() if until <= now]:
+                del self._penalty[b]
+            self._strikes[box] = (self.strikes(box, now) + 1.0, now)
+            for b in [b for b, (n, at) in self._strikes.items() if now - at > 20 * STRIKE_HALF_LIFE_S]:
+                del self._strikes[b]
+
+    def strikes(self, box, now=None):
+        """BOX's penalties lately, halving every STRIKE_HALF_LIFE_S: each
+        counts as STRIKE_USAGE_S of use in the turn order; the caller holds
+        _cv."""
+        n, at = self._strikes.get(box, (0.0, None))
+        if at is None:
+            return 0.0
+        now = self._clock() if now is None else now
+        return n * 0.5 ** (max(0.0, now - at) / STRIKE_HALF_LIFE_S)
+
+    def requeue(self, box, msg_id, msg):
+        """MSG_ID again, first in BOX's queue (past its limits: it was taken
+        once), for a regular worker only: a run the reserved worker's cap
+        cut off (#1024 PR 2, round 3)."""
+        with self._cv:
+            self._queues.setdefault(box, collections.deque()).appendleft((msg_id, msg))
+            self._regular_only.add(msg_id)
+            self._cv.notify_all()
+
+    def on_reserve(self, box):
+        """Whether BOX's run under way holds one of the reserved workers."""
+        with self._cv:
+            return bool(self._reserved.get(box))
+
+    def _may_take(self, box):
+        """A worker for BOX: any while more than RESERVE are free; one of the
+        last RESERVE only while BOX is not heavy."""
+        if not self._reserve or self._heavy_s is None:
+            return True
+        return not self._takes_reserve() or self.load(box) < self._heavy_s
+
+    def _takes_reserve(self):
+        """Whether the next worker taken is one of the last RESERVE: every
+        regular worker is busy. A run on a reserved worker holds that one,
+        not a regular one: a regular worker that frees while it runs is
+        still a regular worker. Counted by runs alone, it was taken for the
+        reserve, so a push queued again for a regular worker waited on
+        while runs under way kept two workers busy, and never ran
+        (#1024 PR 2 r6)."""
+        if not self._reserve:
+            return False
+        held = sum(1 for r in self._reserved.values() if r)
+        return sum(self._running.values()) - held >= self._workers - self._reserve
 
     def forget(self, box):
         """BOX stopped or was removed: its waiting reads and undelivered
@@ -805,9 +893,10 @@ class Reads:
         way ends on its own deadline)."""
         with self._cv:
             ids = [mid for mid, _ in self._queues.pop(box, ())] + [mid for mid, _ in self._answers.pop(box, ())]
+            self._regular_only.difference_update(ids)
             self._cv.notify_all()
         if ids:
-            bus._log("%s: stopped; %d gh-read(s) dropped" % (box, len(ids)))
+            bus._log("%s: stopped; %d %s dropped" % (box, len(ids), self._what))
         # Each is refused (a bus reply, owed until the box reads its stream):
         # a box that was only missed for a round stops waiting at once.
         for mid in ids:
@@ -816,16 +905,28 @@ class Reads:
 
     def take(self):
         """The next (box, id, msg) to run, the least used box first, or None;
-        the caller holds _cv."""
-        for box in self._least_used(list(self._queues)):
+        the caller holds _cv. For a regular worker, a box whose next ask was
+        queued again (the reserved worker's cap cut it off) goes first: its
+        ask has waited its turn once and ran, and its deadline is near; the
+        least used of them first (#1024 PR 2, round 4, M1)."""
+        order = self._least_used(list(self._queues))
+        if self._regular_only and not self._takes_reserve():
+            again = [b for b in order if self._queues[b] and self._queues[b][0][0] in self._regular_only]
+            order = again + [b for b in order if b not in again]
+        for box in order:
             q = self._queues[box]
-            if q and self._running[box] < MAX_RUNNING and self._backlog(box) < DELIVER_BACKLOG:
+            if (q and self._running[box] < MAX_RUNNING and self._backlog(box) < DELIVER_BACKLOG
+                    and self._may_take(box)
+                    and not (q[0][0] in self._regular_only and self._takes_reserve())):
                 mid, msg = q.popleft()
+                self._regular_only.discard(mid)
                 if not q:
                     del self._queues[box]
                 else:
                     self._queues.move_to_end(box)
+                self._reserved[box] = self._takes_reserve()
                 self._running[box] += 1
+                self._started[box] = self._clock()
                 return box, mid, msg
         return None
 
@@ -849,6 +950,9 @@ class Reads:
         refuse = None
         with self._cv:
             self._running[box] -= 1
+            if self._running[box] <= 0:
+                self._started.pop(box, None)
+                self._reserved.pop(box, None)
             if result is not None and result[0] == "answer":
                 self._answers.setdefault(box, collections.deque()).append((mid, result[1:]))
             elif result is not None:
@@ -867,7 +971,8 @@ class Reads:
             with self._cv:
                 job = self.take()
                 while job is None:
-                    self._cv.wait()
+                    # A heavy box's use decays while it waits: look again.
+                    self._cv.wait(5 if self._reserve else None)
                     job = self.take()
             box, mid, msg = job
             result = None
@@ -893,7 +998,7 @@ class Reads:
             try:
                 ok = self._deliver(box, mid, rc, out, err) is not False
             except Exception as e:                          # noqa: BLE001
-                bus._log("%s: gh-read %s delivery failed: %s: %s" % (box, mid, type(e).__name__, e))
+                bus._log("%s: %s %s delivery failed: %s: %s" % (box, self._name, mid, type(e).__name__, e))
             finally:
                 self.charge(box, self._clock() - t0)
                 self.delivered(box)

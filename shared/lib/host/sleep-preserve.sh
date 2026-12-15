@@ -60,6 +60,11 @@ flock -w "${SLEEP_PRESERVE_LOCK_WAIT_S:-300}" 9 || { echo "FAILED a duty held it
 source "$DUTY_DIR/lib/common.sh" || { echo "FAILED the engine's common.sh could not be read"; exit 1; }
 # shellcheck source=shared/lib/duty-builder.sh disable=SC1091
 source "$DUTY_DIR/lib/duty-builder.sh" >/dev/null 2>&1 || true
+# A fleet that pushes through the host (#1024 PR 2) has the fork's push URL
+# `crew::<fork>`: git needs its helper, git-remote-crew, on PATH, as a duty
+# tick has it (load_conf's gh_shim_path). Every push below then goes through
+# the host's gate, as the session's do.
+[ ! -x "$DUTY_DIR/.gh-shim/git-remote-crew" ] || export PATH="$DUTY_DIR/.gh-shim:$PATH"
 for f in _wt_preserve _wt_preserve_remote _wt_secret_hits; do
   declare -F "$f" >/dev/null || { echo "FAILED this engine has no $f to preserve work with"; exit 1; }
 done

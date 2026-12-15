@@ -18,9 +18,30 @@
 # answer back into this box (`crew-gh.sh --deliver`, into $DUTY_DIR/ghread/<id>/).
 # A --jq program runs HERE, on the host's raw JSON, never on the host.
 #
-# ANYTHING ELSE — a write, auth, --web, --watch, --template, a search, an
+# WRITES it knows (#1024 PR 2) go to the host's narrow tools instead
+# (floor/ghwrite.py), each a bus type of its own, answered on the bus:
+#
+#   pr create -t … [-b …|-F …] [-B …] [-H …]   pr-create (always a draft)
+#   pr edit N [-t …] [-b …|-F …]               pr-edit
+#   pr edit N --add-label|--remove-label …     label-add / label-rm
+#   pr edit N --add-reviewer …                 review-request
+#   pr ready N [--undo]                        pr-ready / pr-draft
+#   pr comment N -b …   issue comment N -b …   comment
+#   issue edit N --add-label|--remove-label …  label-add / label-rm, or, for
+#     with --add-assignee|--remove-assignee     claim-issue.sh's edits, issue-claim
+#   api [-X POST] repos/R/issues/N/comments -f body=…            comment
+#   api [-X POST] repos/R/pulls/N/requested_reviewers -f reviewers[]=…  review-request
+#   api -X PATCH repos/R/pulls/N --input - (title, body)          pr-edit
+#
+# `issue edit --add-assignee|--remove-assignee NAME` names NAME to the host,
+# which assigns or unassigns only the member itself (`@me`, or its login).
+# Bodies keep their trailing newlines.
+#
+# ANYTHING ELSE — another write, auth, --web, --watch, --template, a search, an
 # unknown flag, any other graphql — runs the box's own gh, unchanged, until
-# #1024's PR 3 takes the box's token away and refuses it.
+# #1024's PR 3 takes the box's token away and refuses it. What was piped in
+# (`-F -`, `--input -`) is kept in a file before anything is parsed, so the
+# box's gh gets it whole.
 #
 # What gh would have read from the working directory, the shim reads: the
 # checkout's repository, and for `pr view|checks|diff` with no pull request
@@ -188,6 +209,239 @@ ghread_parse_api() {
   [ "$paginate" -eq 0 ] || REQ="$(jq -c '. + {paginate: true}' <<<"$REQ")"
 }
 
+# --- writes (#1024 PR 2) --------------------------------------------------------
+# ghwrite_parse ARGS… — a gh write this shim knows, as the host's narrow tools
+# (floor/ghwrite.py): sets WT (their bus types, in order), WB (each one's
+# body) and WOUT (what gh would have printed: url, json or nothing); returns 1
+# for anything else, which the box's own gh runs (refused from PR 3).
+
+# conf_label KEY DEFAULT — a label name from the box's conf, as the engine reads it.
+conf_label() {
+  local v
+  v="$(bash -c 'for f in "$1/fleet.defaults.conf" "$1/fleet.conf"; do [ ! -r "$f" ] || source "$f"; done >/dev/null 2>&1
+    printf "%s" "${!2:-}"' _ "${CONF_DIR:-$DUTY_DIR/conf}" "$1" 2>/dev/null </dev/null)" || v="" # Decision-path empty fallback: the shipped default name below.
+  printf '%s\n' "${v:-$2}"
+}
+
+_w() { WT+=("$1"); WB+=("$2"); }
+# STDIN: what was piped to this gh, kept whole in a file before anything is
+# parsed (stdin_keep), so a command the shim does not map gets it back,
+# byte for byte, when the box's own gh runs it (#1024 PR 2, round 1).
+STDIN_BUF=""
+stdin_keep() {
+  local a
+  for a in "$@"; do
+    case "$a" in
+      -|-F-|--body-file=-|--input=-)
+        STDIN_BUF="$(mktemp "${TMPDIR:-/tmp}/crew-gh-stdin.XXXXXX")" || return 1
+        trap 'rm -f -- "$STDIN_BUF"' EXIT
+        cat >"$STDIN_BUF" || return 1
+        return 0 ;;
+    esac
+  done
+}
+_stdin() { if [ -n "$STDIN_BUF" ]; then cat -- "$STDIN_BUF"; else cat; fi; }
+_body_file() { if [ "$1" = - ]; then _stdin; else cat -- "$1"; fi; }
+# _text VAR CMD… — CMD's output into VAR, trailing newlines and all.
+_text() { local _t; _t="$("${@:2}" && printf x)" || return 1; printf -v "$1" '%s' "${_t%x}"; }
+
+ghwrite_parse() {
+  local cmd="${1:-}" sub="${2:-}" a v repo="" num="" title="" body="" has_title=0 has_body=0 base="" head="" undo=0
+  local -a pos=() addl=() rml=() adda=() rma=() revs=()
+  WT=() WB=() WOUT=""
+  case "$cmd $sub" in
+    "pr create"|"pr edit"|"pr ready"|"pr comment"|"issue comment"|"issue edit") shift 2 ;;
+    api*) shift; ghwrite_parse_api "$@"; return ;;
+    *) return 1 ;;
+  esac
+  while [ $# -gt 0 ]; do
+    a="$1"; shift
+    case "$a" in --*=*) v="${a#*=}"; a="${a%%=*}"; set -- "$v" "$@" ;; esac
+    case "$a" in
+      -R|--repo) [ $# -gt 0 ] || return 1; repo="$1"; shift ;;
+      -t|--title) [ $# -gt 0 ] || return 1; title="$1"; has_title=1; shift ;;
+      -b|--body) [ $# -gt 0 ] || return 1; body="$1"; has_body=1; shift ;;
+      -F|--body-file) [ $# -gt 0 ] || return 1; _text body _body_file "$1" || return 1; has_body=1; shift ;;
+      -B|--base) [ "$cmd $sub" = "pr create" ] && [ $# -gt 0 ] || return 1; base="$1"; shift ;;
+      -H|--head) [ "$cmd $sub" = "pr create" ] && [ $# -gt 0 ] || return 1; head="${1##*:}"; shift ;;
+      -d|--draft) [ "$cmd $sub" = "pr create" ] || return 1 ;;
+      --undo) [ "$cmd $sub" = "pr ready" ] || return 1; undo=1 ;;
+      --add-label) [ $# -gt 0 ] || return 1; IFS=, read -ra v <<<"$1"; addl+=("${v[@]}"); shift ;;
+      --remove-label) [ $# -gt 0 ] || return 1; IFS=, read -ra v <<<"$1"; rml+=("${v[@]}"); shift ;;
+      --add-assignee) [ "$cmd" = issue ] && [ $# -gt 0 ] || return 1; adda+=("$1"); shift ;;
+      --remove-assignee) [ "$cmd" = issue ] && [ $# -gt 0 ] || return 1; rma+=("$1"); shift ;;
+      --add-reviewer) [ "$cmd $sub" = "pr edit" ] && [ $# -gt 0 ] || return 1; IFS=, read -ra v <<<"$1"; revs+=("${v[@]}"); shift ;;
+      --) pos+=("$@"); break ;;
+      -*) return 1 ;;
+      *) pos+=("$a") ;;
+    esac
+  done
+  [ ${#pos[@]} -le 1 ] || return 1
+  num="${pos[0]:-}"; num="${num#\#}"
+  repo="${repo:-$CWD_REPO}"
+  local r=(--arg repo "$repo")
+  # shellcheck disable=SC2016 # a jq program, its $repo jq's
+  local rj='(if $repo == "" then {} else {repo: $repo} end)'
+  case "$cmd $sub" in
+    "pr create")
+      [ -z "$num" ] && [ "$has_title" = 1 ] || return 1
+      head="${head:-${CWD_BRANCH##*:}}"; [ -n "$head" ] || return 1
+      _w pr-create "$(jq -nc "${r[@]}" --arg b "$head" --arg base "$base" --arg t "$title" --arg body "$body" \
+        "$rj + {branch: \$b, title: \$t, body: \$body} + (if \$base == \"\" then {} else {base: \$base} end)")"
+      WOUT=url; return 0 ;;
+  esac
+  [[ "$num" =~ ^[0-9]{1,9}$ ]] || return 1
+  local n=(--argjson n "$num")
+  case "$cmd $sub" in
+    "pr ready")
+      [ "$has_title$has_body" = 00 ] && [ ${#addl[@]} -eq 0 ] && [ ${#rml[@]} -eq 0 ] || return 1
+      _w "$([ "$undo" = 1 ] && echo pr-draft || echo pr-ready)" "$(jq -nc "${r[@]}" "${n[@]}" "$rj + {pr: \$n}")" ;;
+    "pr comment"|"issue comment")
+      [ "$has_body" = 1 ] && [ "$has_title" = 0 ] && [ ${#addl[@]} -eq 0 ] && [ ${#rml[@]} -eq 0 ] || return 1
+      _w comment "$(jq -nc "${r[@]}" "${n[@]}" --arg body "$body" "$rj + {number: \$n, body: \$body}")" ;;
+    "pr edit"|"issue edit")
+      if [ "$cmd" = issue ]; then
+        [ "$has_title$has_body" = 00 ] || return 1
+        ghwrite_issue_edit "$num" || return 1
+      elif [ "$has_title$has_body" != 00 ]; then
+        _w pr-edit "$(jq -nc "${r[@]}" "${n[@]}" --arg t "$title" --arg body "$body" --argjson ht "$has_title" --argjson hb "$has_body" \
+          "$rj + {pr: \$n} + (if \$ht == 1 then {title: \$t} else {} end) + (if \$hb == 1 then {body: \$body} else {} end)")"
+      fi
+      if [ "$cmd" = pr ]; then
+        [ ${#rml[@]} -eq 0 ] || _w label-rm "$(jq -nc "${r[@]}" "${n[@]}" '$ARGS.positional as $l | '"$rj"' + {number: $n, labels: $l}' --args "${rml[@]}")"
+        [ ${#addl[@]} -eq 0 ] || _w label-add "$(jq -nc "${r[@]}" "${n[@]}" '$ARGS.positional as $l | '"$rj"' + {number: $n, labels: $l}' --args "${addl[@]}")"
+        [ ${#revs[@]} -eq 0 ] || _w review-request "$(jq -nc "${r[@]}" "${n[@]}" '$ARGS.positional as $l | '"$rj"' + {pr: $n, reviewers: $l}' --args "${revs[@]}")"
+      fi
+      [ ${#WT[@]} -gt 0 ] || return 1 ;;
+  esac
+  WOUT=url
+}
+
+# ghwrite_issue_edit NUM — `gh issue edit`'s labels and assignees: claim-issue.sh's
+# three edits as issue-claim, any other label as label-add/label-rm. Uses
+# the caller's r, rj, n, addl, rml, adda, rma.
+ghwrite_issue_edit() {
+  local ready claimed sig x
+  ready="$(conf_label LABEL_READY ready)" claimed="$(conf_label LABEL_CLAIMED claimed)"
+  sig="a${#adda[@]}r${#rma[@]}"
+  for x in "${addl[@]}" "${rml[@]}"; do
+    if [ "$x" = "$ready" ] || [ "$x" = "$claimed" ]; then sig="$sig:claimlabels"; break; fi
+  done
+  # The assignee named goes to the host, which assigns or unassigns only the
+  # member itself (`@me`, or its own login): never another name.
+  _claim() {
+    _w issue-claim "$(jq -nc "${r[@]}" "${n[@]}" --arg a "$1" --arg who "${2:-}" \
+      "$rj + {number: \$n, action: \$a} + (if \$who == \"\" then {} else {assignee: \$who} end)")"
+  }
+  case "$sig" in
+    a1r0:claimlabels)
+      [ "${addl[*]}" = "$claimed" ] && [ "${rml[*]}" = "$ready" ] || return 1; _claim claim "${adda[0]}" ;;
+    a0r1) [ ${#addl[@]} -eq 0 ] && [ ${#rml[@]} -eq 0 ] || return 1; _claim withdraw "${rma[0]}" ;;
+    a0r0:claimlabels)
+      [ "${addl[*]}" = "$ready" ] && { [ ${#rml[@]} -eq 0 ] || [ "${rml[*]}" = "$claimed" ]; } || return 1
+      _claim restore ;;
+    a0r0)
+      [ ${#rml[@]} -eq 0 ] || _w label-rm "$(jq -nc "${r[@]}" "${n[@]}" '$ARGS.positional as $l | '"$rj"' + {number: $n, labels: $l}' --args "${rml[@]}")"
+      [ ${#addl[@]} -eq 0 ] || _w label-add "$(jq -nc "${r[@]}" "${n[@]}" '$ARGS.positional as $l | '"$rj"' + {number: $n, labels: $l}' --args "${addl[@]}")" ;;
+    *) return 1 ;;
+  esac
+  [ ${#WT[@]} -gt 0 ]
+}
+
+# ghwrite_parse_api ARGS… — the duty scripts' gh api writes: a comment
+# (post-once.sh), a review request (_request_panel, the handoff) and a PR's
+# title or body (_mirror_rounds' PATCH --input -).
+ghwrite_parse_api() {
+  local a method="" endpoint="" input="" kv k v
+  local -a fields=() revs=()
+  while [ $# -gt 0 ]; do
+    a="$1"; shift
+    case "$a" in
+      -X|--method) [ $# -gt 0 ] || return 1; method="${1^^}"; shift ;;
+      -X?*) method="${a#-X}"; method="${method^^}" ;;
+      --method=*) method="${a#--method=}"; method="${method^^}" ;;
+      -f|-F|--field|--raw-field) [ $# -gt 0 ] || return 1; fields+=("$a" "$1"); shift ;;
+      --field=*|--raw-field=*) fields+=("${a%%=*}" "${a#*=}") ;;
+      --input) [ $# -gt 0 ] || return 1; input="$1"; shift ;;
+      --input=*) input="${a#--input=}" ;;
+      -*) return 1 ;;
+      *) [ -z "$endpoint" ] || return 1; endpoint="$a" ;;
+    esac
+  done
+  endpoint="${endpoint#/}"
+  # Fields or an input without a method make gh POST.
+  if [ -z "$method" ] && { [ ${#fields[@]} -gt 0 ] || [ -n "$input" ]; }; then method=POST; fi
+  local body="" has_title=0 has_body=0 title="" i
+  for ((i = 0; i < ${#fields[@]}; i += 2)); do
+    kv="${fields[i+1]}"; [[ "$kv" == *=* ]] || return 1
+    k="${kv%%=*}" v="${kv#*=}"
+    case "${fields[i]}" in -F|--field) [[ "$v" != @* ]] || return 1 ;; esac
+    case "$k" in
+      body) body="$v"; has_body=1 ;;
+      title) title="$v"; has_title=1 ;;
+      'reviewers[]') revs+=("$v") ;;
+      *) return 1 ;;
+    esac
+  done
+  if [ -n "$input" ]; then
+    [ "$input" = - ] || return 1
+    [ ${#fields[@]} -eq 0 ] || return 1
+    _text v _stdin || return 1
+    jq -e 'type == "object" and (keys - ["title", "body"] | length == 0) and ([.[] | strings] | length) == length' >/dev/null 2>&1 <<<"$v" || return 1
+    if jq -e 'has("title")' >/dev/null <<<"$v"; then _text title jq -j .title <<<"$v" || return 1; has_title=1; fi
+    if jq -e 'has("body")' >/dev/null <<<"$v"; then _text body jq -j .body <<<"$v" || return 1; has_body=1; fi
+  fi
+  [[ "$endpoint" =~ ^repos/([A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*)/(issues|pulls)/([0-9]{1,9})(/[a-z_]+)?$ ]] || return 1
+  local repo="${BASH_REMATCH[1]}" kind="${BASH_REMATCH[2]}" num="${BASH_REMATCH[3]}" tail="${BASH_REMATCH[4]}"
+  case "$method $kind$tail" in
+    "POST issues/comments")
+      [ "$has_body" = 1 ] && [ "$has_title" = 0 ] && [ ${#revs[@]} -eq 0 ] || return 1
+      _w comment "$(jq -nc --arg repo "$repo" --argjson n "$num" --arg body "$body" '{repo: $repo, number: $n, body: $body}')" ;;
+    "POST pulls/requested_reviewers")
+      [ ${#revs[@]} -gt 0 ] && [ "$has_body$has_title" = 00 ] || return 1
+      _w review-request "$(jq -nc --arg repo "$repo" --argjson n "$num" '{repo: $repo, pr: $n, reviewers: $ARGS.positional}' --args "${revs[@]}")" ;;
+    "PATCH pulls")
+      [ "$has_body$has_title" != 00 ] && [ ${#revs[@]} -eq 0 ] || return 1
+      _w pr-edit "$(jq -nc --arg repo "$repo" --argjson n "$num" --arg t "$title" --arg body "$body" --argjson ht "$has_title" --argjson hb "$has_body" \
+        '{repo: $repo, pr: $n} + (if $ht == 1 then {title: $t} else {} end) + (if $hb == 1 then {body: $body} else {} end)')" ;;
+    *) return 1 ;;
+  esac
+  WOUT=json
+}
+
+# wait_reply ID — the host's reply to ID, into RJSON; 1 when none came in time.
+wait_reply() {
+  local reply="$DUTY_DIR/inbox/new/$1.reply" deadline=$(( $(date +%s) + WAIT_S ))
+  while [ ! -f "$reply" ]; do
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 0.2
+  done
+  RJSON="$(cat -- "$reply")"
+  mkdir -p "$DUTY_DIR/inbox/cur" && mv -f -- "$reply" "$DUTY_DIR/inbox/cur/" 2>/dev/null
+  return 0
+}
+
+# ghwrite_run — post each write in turn; the first that is not done stops the rest.
+ghwrite_run() {
+  local i id outcome url="" number=""
+  for i in "${!WT[@]}"; do
+    id="$("$BIN/crew-post.sh" "${WT[i]}" --body "${WB[i]}" </dev/null)" \
+      || { echo "crew-gh: the write could not be posted to the host" >&2; return 1; }
+    wait_reply "$id" || { echo "crew-gh: the host did not answer within ${WAIT_S}s (is the floor running?)" >&2; return 1; }
+    outcome="$(jq -r '.outcome // "failed"' <<<"$RJSON" 2>/dev/null)"
+    if [ "$outcome" != "done" ]; then
+      echo "crew-gh: the host $([ "$outcome" = failed ] && echo "could not make" || echo refused) this ${WT[i]}: $(jq -r '.reason // "no reason given"' <<<"$RJSON" 2>/dev/null)" >&2
+      return 1
+    fi
+    url="$(jq -r '.url // empty' <<<"$RJSON")" number="$(jq -r '.number // empty' <<<"$RJSON")"
+  done
+  case "$WOUT" in
+    url) [ -z "$url" ] || printf '%s\n' "$url" ;;
+    json) jq -nc --arg u "$url" --arg n "$number" '{html_url: $u} + (if $n == "" then {} else {number: ($n | tonumber)} end)' ;;
+  esac
+  return 0
+}
+
 real_gh() { # the box's own gh: the first on PATH that is not this script
   local d g
   if [ -n "${CREW_GH_REAL:-}" ]; then printf '%s\n' "$CREW_GH_REAL"; return 0; fi
@@ -224,21 +478,33 @@ case "${1:-}" in
   --deliver) deliver "${2:-}" ;;
   --parse)
     shift; command -v jq >/dev/null || exit 1
+    stdin_keep "$@" || exit 1
     ghread_cwd
-    ghread_parse "$@" || exit 1
-    printf '%s\n' "$REQ"; [ -z "$JQ" ] || printf 'jq: %s\n' "$JQ"
+    if ghread_parse "$@"; then
+      printf '%s\n' "$REQ"; [ -z "$JQ" ] || printf 'jq: %s\n' "$JQ"
+      exit 0
+    fi
+    ghwrite_parse "$@" || exit 1
+    for i in "${!WT[@]}"; do printf 'write %s %s\n' "${WT[i]}" "${WB[i]}"; done
     exit 0 ;;
 esac
 
 passthrough() {
   local g
   g="$(real_gh)" || { echo "crew-gh: no gh on PATH for '$*'" >&2; exit 127; }
+  # What was piped in and kept goes to the box's gh whole.
+  if [ -n "$STDIN_BUF" ]; then exec 0<"$STDIN_BUF"; rm -f -- "$STDIN_BUF"; fi
   exec "$g" "$@"
 }
 
 command -v jq >/dev/null || passthrough "$@"
+stdin_keep "$@" || { echo "crew-gh: what was piped in could not be kept" >&2; exit 1; }
 ghread_cwd
-ghread_parse "$@" || passthrough "$@"
+if ! ghread_parse "$@"; then
+  # A write this shim knows goes to the host's tools; any other to the box's gh.
+  if ghwrite_parse "$@"; then ghwrite_run; exit $?; fi
+  passthrough "$@"
+fi
 
 # Answers nobody read (a shim that gave up) go after an hour.
 find "$ANSWERS" -mindepth 1 -maxdepth 1 -mmin +60 -exec rm -rf {} + 2>/dev/null || true

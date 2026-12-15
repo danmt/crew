@@ -1219,6 +1219,27 @@ WT_KEYED_RES=(
   '"auth"[[:space:]]*:[[:space:]]*"([A-Za-z0-9+/=]{8,})"'
 )
 WT_TOKEN_RE_I="$(IFS='|'; printf '%s' "${WT_KEYED_RES[*]}")"
+# WT_TOKEN_RE_PRE, WT_TOKEN_RE_SK — WT_TOKEN_RE as the scan's prefilter
+# reads it, `<tab>LINE` each: every shape but `sk-` as `^<tab>.*(PRE)`, and
+# `sk-` as `^<tab>SK`, still anchored on what precedes it with the tab as
+# that character. Read as `^<tab>.*(…)`, the mid-pattern `(^|[^…])sk-` could
+# never match at the line's start, where the tab is already taken (#1024
+# PR 2 r5, M1); read bare, every `task-…`, `disk-…` or `mask-…` line was
+# weighed in bash one by one, and 20,000 of them outlasted a push's deadline
+# (r6, L1). The exact shape is still what _wt_line_secret weighs.
+WT_TOKEN_RE_PRE="${WT_TOKEN_RE/"|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}"/}"
+WT_TOKEN_RE_SK='(.*[^A-Za-z0-9_-])?sk-[A-Za-z0-9_-]{20,}'
+# WT_SCAN_MAX_LINE — the longest line the scan hands bash's own regex
+# (_wt_line_keyed_secret). A longer one is weighed through grep, each match
+# on its own, and a match longer than this is a hit: fail-closed, never a
+# regex left to run quadratic over a line of MiBs (#1024 PR 2 r5, L6).
+WT_SCAN_MAX_LINE=16384
+# The shortest line any shape above can match is 14 bytes (`_auth=` and an
+# 8-byte value): an added line shorter than WT_SCAN_MIN_LINE holds no token,
+# and the scan never writes it out (#1024 PR 2 r4, H1: a file of empty lines
+# is not copied, line for line, into the gate's scratch). A new, shorter
+# shape lowers this with it.
+WT_SCAN_MIN_LINE=12
 
 # WT_SCAN_GIT — how every scan runs git (#1006 r4). A repository's own
 # config is the session's to write, and some of it changes what log and diff
@@ -1239,11 +1260,12 @@ WT_SCAN_GIT=(env GIT_NO_REPLACE_OBJECTS=1 git
   -c i18n.logOutputEncoding=UTF-8 -c advice.graftFileDeprecated=false)
 
 # _wt_tag_commits GIT… — stdin is commit ids, one per line; prints each
-# commit object as git stores it, its lines tagged for _wt_scan_tagged: the
-# author and committer idents, every other header (an extra header, a
-# signature, the encoding), and the message, whatever encoding the object
-# claims (#1006 r5). One `cat-file --batch` pass for them all (#1006 r6):
-# each object is `<id> <type> <size>`, then size bytes, then a newline.
+# commit object as git stores it, its lines tagged for _wt_scan_tagged (a tag
+# line, then the lines under it): the author and committer idents, every
+# other header (an extra header, a signature, the encoding), and the
+# message, whatever encoding the object claims (#1006 r5). One `cat-file
+# --batch` pass for them all (#1006 r6): each object is `<id> <type>
+# <size>`, then size bytes, then a newline.
 # rc 0 only when cat-file exited 0 AND every id asked for came back whole
 # (#1006 r7): a batch that dies part-way, or an object it calls missing,
 # fails the read, and the caller says so instead of passing what it missed.
@@ -1251,18 +1273,22 @@ _wt_tag_commits() {
   local ids n
   ids="$(grep -E '^[0-9a-f]{40,64}$')"
   [ -n "$ids" ] || return 0
-  n="$(grep -c . <<<"$ids")"
-  { "$@" cat-file --batch 2>/dev/null <<<"$ids"; printf '\ncrew-batch-rc %s\n' "$?"; } | LC_ALL=C awk -v want="$n" '
+  # Through pipes, never a here-string's temporary file: the host's gate
+  # holds its disk for two scratch files, not three (round 5, L3).
+  n="$(printf '%s\n' "$ids" | grep -c .)"
+  { printf '%s\n' "$ids" | "$@" cat-file --batch 2>/dev/null; printf '\ncrew-batch-rc %s\n' "$?"; } | LC_ALL=C awk -v want="$n" '
     need <= 0 && /^crew-batch-rc [0-9]+$/ { done = 1; rc = $2 + 0; next }
     need <= 0 && NF == 3 && $1 ~ /^[0-9a-f]+$/ && $3 ~ /^[0-9]+$/ {
-      got++; s = substr($1, 1, 12); need = $3 + 0; h = 0; isc = ($2 == "commit"); next }
+      got++; s = substr($1, 1, 12); need = $3 + 0; h = 0; isc = ($2 == "commit"); last = ""; next }
     need <= 0 { next }
     { need -= length($0) + 1
       if (!isc) next
       if (h == 0 && $0 == "") { h = 1; next }
-      if (h) print "commit message " s "\t" $0
-      else if ($0 ~ /^(author|committer) /) print "author or committer " s "\t" $0
-      else print "commit header " s "\t" $0 }
+      if (h) tg = "commit message " s
+      else if ($0 ~ /^(author|committer) /) tg = "author or committer " s
+      else tg = "commit header " s
+      if (tg != last) { print tg; last = tg }
+      print "\t" $0 }
     END { exit (!done || rc != 0 || need > 0 || got != want + 0) ? 3 : 0 }'
 }
 
@@ -1292,6 +1318,8 @@ _wt_placeholder_word() {
 _wt_token_fake() {
   local v="$1"
   case "$v" in *PRIVATE\ KEY*) return 1 ;; esac
+  # Past what a line may hand bash whole, never weighed: real (r5, L6).
+  [ "${#v}" -le "$WT_SCAN_MAX_LINE" ] || return 1
   # AWS's documented example keys (AKIA…EXAMPLE), and only those (#993 r5).
   [[ "$1" =~ AKIA[0-9A-Z]{9}EXAMPLE ]] && return 0
   v="$(printf '%s' "$v" | sed -E 's/^[^A-Za-z0-9]+//; s/^(gh[pousr]_|github_pat_|npm_|sk-ant-(api[0-9]+-)?|sk-|[sr]k_(live|test)_|xox[baprs]-|glpat-|AKIA|AIza|hooks\.slack\.com\/services\/)//')"
@@ -1319,7 +1347,7 @@ _wt_line_secret() {
   while IFS= read -r m; do
     [ -n "$m" ] || continue
     _wt_token_fake "$m" || return 0
-  done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$1")
+  done < <(printf '%s\n' "$1" | LC_ALL=C grep -oaE -- "$WT_TOKEN_RE")
   _wt_line_keyed_secret "$1"
 }
 
@@ -1328,12 +1356,37 @@ _wt_line_secret() {
 # placeholder. With `name` (a ref or file name), the value must also look
 # like a secret: 8 or more characters with a digit, an upper- and a
 # lower-case letter, so `user_password=reset-flow` is a branch (#1006 r5).
+#
+# A line longer than WT_SCAN_MAX_LINE is never matched whole by bash's regex
+# (#1024 PR 2 r5, L6: one keyed line of 10 MiB ran for hours): grep finds
+# each match (linear), and each is weighed on its own as below; a match
+# itself past WT_SCAN_MAX_LINE is a hit, unweighed. The `"auths": {…}`
+# shape is left to the `"auth"` one there: every value it names is one of
+# `"auth"`'s, and its `.*` would make the match the whole line.
 _wt_line_keyed_secret() {
-  local line="$1" mode="${2:-}" m rest re matched
+  local line="$1" mode="${2:-}" m rest re matched long=0 keyed_hit
   local had_nocase=0
+  [ "${#line}" -le "$WT_SCAN_MAX_LINE" ] || long=1
   shopt -q nocasematch && had_nocase=1
   shopt -s nocasematch
   for re in "${WT_KEYED_RES[@]}"; do
+    if [ "$long" -eq 1 ]; then
+      case "$re" in '"auths"'*) continue ;; esac
+      while IFS= read -r keyed_hit; do
+        if [ "$keyed_hit" = $'\001long' ]; then
+          [ "$had_nocase" -eq 1 ] || shopt -u nocasematch
+          return 0
+        fi
+        [[ "$keyed_hit" =~ $re ]] || continue
+        case "$re" in aws*) m="${BASH_REMATCH[1]}" ;; *) m="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}" ;; esac
+        if ! _wt_value_fake "$m" && { [ "$mode" != name ] || _wt_name_value_real "$m"; }; then
+          [ "$had_nocase" -eq 1 ] || shopt -u nocasematch
+          return 0
+        fi
+      done < <(printf '%s\n' "$line" | LC_ALL=C grep -oaiE -- "$re" \
+        | LC_ALL=C awk -v max="$WT_SCAN_MAX_LINE" 'length($0) > max + 0 { print "\001long"; exit } !seen[$0]++')
+      continue
+    fi
     rest="$line"
     while [[ "$rest" =~ $re ]]; do
       # The value group is the last one that matched something; the AWS
@@ -1351,21 +1404,62 @@ _wt_line_keyed_secret() {
   return 1
 }
 
-# _wt_scan_tagged FILE — FILE holds `TAG<tab>LINE` lines; prints each TAG
-# with a line that holds a real token, once. The lines are read byte for byte
+# _wt_scan_tagged FILE — FILE holds blocks: a TAG line (never starting with
+# a tab), then the lines under it, each `<tab>LINE`; prints each TAG with a
+# line under it that holds a real token, once. A tag is written once per
+# block, never once per line (#1024 PR 2 r4, H1: a path thousands of bytes
+# long, repeated on every line of a file of empty lines, filled the host's
+# disk from a bundle of a few KiB). The lines are read byte for byte
 # (LC_ALL=C, in the loop's own subshell): under a UTF-8 locale bash's `read`
 # drops a line that ends in an incomplete multibyte sequence, which is about
 # every other line of a binary file (#1006 r3). A last line with no newline
-# is read too.
+# is read too. Nothing is written to disk: the lines a shape matches and the
+# tag lines are merged in FILE's order (each grep's -n output is sorted).
 _wt_scan_tagged() {
-  local f line
-  { LC_ALL=C grep -aE -- "	.*($WT_TOKEN_RE)" "$1"; LC_ALL=C grep -aiE -- "	.*($WT_TOKEN_RE_I)" "$1"; } 2>/dev/null \
-    | LC_ALL=C sort -u | {
+  local line
+  LC_ALL=C sort -m -u -t: -k1,1n \
+    <(LC_ALL=C grep -naE -e "^	.*($WT_TOKEN_RE_PRE)" -e "^	$WT_TOKEN_RE_SK" "$1" 2>/dev/null) \
+    <(LC_ALL=C grep -naiE -- "^	.*($WT_TOKEN_RE_I)" "$1" 2>/dev/null) \
+    <(LC_ALL=C grep -nav -- "^	" "$1" 2>/dev/null) \
+    | {
         LC_ALL=C
-        while IFS=$'\t' read -r f line || [ -n "$f$line" ]; do
-          _wt_line_secret "$line" && printf '%s\n' "$f"
+        local tag="" said="" n=0
+        local -A seen=()
+        while IFS= read -r line || [ -n "$line" ]; do
+          line="${line#*:}"
+          if [ "${line:0:1}" != $'\t' ]; then
+            tag="$line"; seen=(); n=0; continue
+          fi
+          # Once per tag and block; the same line twice is weighed once
+          # (at most 4096 remembered a block).
+          [ "$tag" != "$said" ] || continue
+          [ -z "${seen[$line]:-}" ] || continue
+          [ "$n" -ge 4096 ] || { seen[$line]=1; n=$((n + 1)); }
+          if _wt_line_secret "${line:1}"; then
+            printf '%s\n' "$tag"; said="$tag"
+          fi
         done
       } | LC_ALL=C sort -u
+}
+
+# _wt_scan_end — a line to end a scan's scratch with, new each call: the
+# scratch is read as whole only when its last line is this one. A writer
+# past the scratch's cap (`ulimit -f`, on the host) that swallows its
+# EFBIG, as busybox awk does, leaves a file cut short and a clean exit; the
+# end line, written after it, is then missing, and the scan is `unscanned`
+# whatever the writer said (#1024 PR 2 r5, L1). It never starts with a tab
+# (no content line is ever it), and no tag can be it but by a guess of 128
+# random bits.
+_wt_scan_end() {
+  printf 'crew-scan-end %s\n' "$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+}
+
+# _wt_scan_whole FILE END — 0 when FILE ends with the line END, written
+# (`printf '\n%s\n'`) after the scratch's last write: every write before it
+# landed whole. The newline before it ends a last line that had none.
+_wt_scan_whole() {
+  [ "${#2}" -gt 40 ] || return 1
+  printf '\n%s\n' "$2" | cmp -s -- - <(tail -c "$((${#2} + 2))" -- "$1" 2>/dev/null)
 }
 
 # _wt_secret_hits PATH SPEC… — what a push from PATH would publish, read for
@@ -1378,7 +1472,7 @@ _wt_scan_tagged() {
 # prints "unscanned …" and counts as a hit when git could not answer.
 # rc 0 hits (said) · 1 clean.
 _wt_secret_hits() {
-  local path="$1" spec hits="" names f line m tagged revin; shift
+  local path="$1" spec hits="" names f line m tagged revin end; shift
   # The box's own attributes and textconv never decide what is read.
   local -a g=("${WT_SCAN_GIT[@]}" -C "$path")
   for spec in "$@"; do
@@ -1401,18 +1495,24 @@ _wt_secret_hits() {
       [ -n "$f" ] || continue
       ! _wt_secret_path "$f" || hits="${hits}secret-shaped path: $f"$'\n'
     done <<<"$names"
-    # Every added line, tagged with its file. A `+++ ` line is a file header
-    # only inside a file's header block (from `diff --git` to its first
-    # `@@`), so an added line that itself starts with "++ " is still read.
+    # Every added line, under its file's name (once a file, never once a
+    # line: #1024 PR 2 r4, H1), less the lines too short to hold a token
+    # (WT_SCAN_MIN_LINE). A `+++ ` line is a file header only inside a
+    # file's header block (from `diff --git` to its first `@@`), so an added
+    # line that itself starts with "++ " is still read. The name is what
+    # precedes a tab (git ends a name holding a space with one).
     tagged="$(mktemp "${TMPDIR:-/tmp}/wt-secret.XXXXXX")" || { hits="${hits}unscanned: no scratch file"$'\n'; continue; }
     if ! (set -o pipefail; "${g[@]}" "${range[@]}" -p --text --no-textconv --no-color --no-ext-diff 2>/dev/null <"$revin" \
-      | LC_ALL=C awk '/^diff --git /{ h = 1; next }
-             h && /^\+\+\+ /{ f = substr($0, 5); sub(/^b\//, "", f); next }
+      | LC_ALL=C awk -v min="$WT_SCAN_MIN_LINE" '/^diff --git /{ h = 1; f = ""; shown = 0; next }
+             h && /^\+\+\+ /{ f = substr($0, 5); sub(/^b\//, "", f); sub(/\t.*/, "", f); next }
              h && /^@@/{ h = 0; next }
              h { next }
-             /^\+/{ print f "\t" substr($0, 2) }' >"$tagged"); then
+             /^\+/ && length($0) > min { if (!shown) { print f; shown = 1 }; print "\t" substr($0, 2) }' >"$tagged"); then
       rm -f "$tagged"; hits="${hits}unscanned: git could not read what $spec adds"$'\n'; continue
     fi
+    end="$(_wt_scan_end)"
+    printf '\n%s\n' "$end" >>"$tagged"
+    _wt_scan_whole "$tagged" "$end" || hits="${hits}unscanned: the scan's scratch was cut short (what $spec adds)"$'\n'
     while IFS= read -r f; do
       [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
     done < <(_wt_scan_tagged "$tagged")
@@ -1423,6 +1523,9 @@ _wt_secret_hits() {
       if ! "${g[@]}" "${msgs[@]}" 2>/dev/null <"$revin" | _wt_tag_commits "${g[@]}" >"$tagged"; then
         hits="${hits}unscanned: git could not read every commit $spec publishes"$'\n'
       fi
+      end="$(_wt_scan_end)"
+      printf '\n%s\n' "$end" >>"$tagged"
+      _wt_scan_whole "$tagged" "$end" || hits="${hits}unscanned: the scan's scratch was cut short (the commits $spec publishes)"$'\n'
       while IFS= read -r f; do
         [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
       done < <(_wt_scan_tagged "$tagged")
@@ -1653,7 +1756,7 @@ _wt_gate_sweep() {
 }
 
 _wt_push_gate_hits() {
-  local path="$1" url="$2" lref lsha rref up sha typ revs raw hits="" tagged f p ns_t ns_u="" shown shallow obj graft enc n
+  local path="$1" url="$2" lref lsha rref up sha typ revs raw hits="" tagged f p ns_t ns_u="" shown shallow obj graft enc n end
   local -a pushed=() refnames=() nonc=()
   local -a g=("${WT_SCAN_GIT[@]}" -C "$path" -c gc.auto=0 -c maintenance.auto=false)
   shown="$(_wt_shown_url "$url")"
@@ -1734,13 +1837,17 @@ _wt_push_gate_hits() {
     if ! "${g[@]}" rev-list --stdin <"$revs" 2>/dev/null | _wt_tag_commits "${g[@]}" >"$tagged"; then
       hits="${hits:+$hits$'\n'}unknown: git could not read every commit this push sends"
     fi
+    end="$(_wt_scan_end)"
+    printf '\n%s\n' "$end" >>"$tagged"
+    _wt_scan_whole "$tagged" "$end" || hits="${hits:+$hits$'\n'}unscanned: the scan's scratch was cut short (every commit's encoding)"
     while IFS=$'\t' read -r sha enc; do
       case "${enc,,}" in
         ""|utf-8|utf8) ;;
         *) hits="${hits:+$hits$'\n'}encoding: commit $sha declares its message in ${enc//[^A-Za-z0-9_.:-]/?}, not UTF-8" ;;
       esac
-    done < <(LC_ALL=C awk -F'\t' '$1 ~ /^commit header / && $2 ~ /^encoding / {
-          sub(/^commit header /, "", $1); sub(/^encoding /, "", $2); print $1 "\t" $2 }' "$tagged")
+    done < <(LC_ALL=C awk '!/^\t/ { tg = $0; next }
+          tg ~ /^commit header / && /^\tencoding / {
+          s = tg; sub(/^commit header /, "", s); e = substr($0, 11); sub(/\t.*/, "", e); print s "\t" e }' "$tagged")
     : >"$tagged"
     # A tag, annotated or not, may name a blob or a tree rather than a
     # commit. What it publishes is read by the same rules (#1006 r6): every
@@ -1762,7 +1869,7 @@ _wt_push_gate_hits() {
           # The label goes through the environment: awk -v would read a
           # backslash in a name as an escape.
           "${g[@]}" cat-file blob "$obj" 2>/dev/null \
-            | WT_T="tagged object $(_wt_shown_path "${p:-${obj:0:12}}")" LC_ALL=C awk '{ print ENVIRON["WT_T"] "\t" $0 }' >>"$tagged"
+            | WT_T="tagged object $(_wt_shown_path "${p:-${obj:0:12}}")" LC_ALL=C awk 'NR == 1 { print ENVIRON["WT_T"] } { print "\t" $0 }' >>"$tagged"
         fi
         [ "$typ" = tree ] || continue
         # A new tree publishes every name in it, whether or not the remote
@@ -1783,12 +1890,15 @@ _wt_push_gate_hits() {
     for sha in "${pushed[@]}"; do
       obj="$sha"
       while typ="$("${g[@]}" cat-file -t "$obj" 2>/dev/null)" && [ "$typ" = tag ]; do
-        "${g[@]}" cat-file tag "$obj" 2>/dev/null | sed "s/^/tag ${obj:0:12}	/" >>"$tagged"
+        { printf 'tag %s\n' "${obj:0:12}"; "${g[@]}" cat-file tag "$obj" 2>/dev/null | sed 's/^/	/'; } >>"$tagged"
         obj="$("${g[@]}" cat-file tag "$obj" 2>/dev/null | sed -n '1s/^object //p')"
         [ -n "$obj" ] || break
       done
       [ -n "$typ" ] || hits="${hits:+$hits$'\n'}unknown: $sha is not in this repository"
     done
+    end="$(_wt_scan_end)"
+    printf '\n%s\n' "$end" >>"$tagged"
+    _wt_scan_whole "$tagged" "$end" || hits="${hits:+$hits$'\n'}unscanned: the scan's scratch was cut short (tags and the objects they name)"
     while IFS= read -r f; do
       [ -n "$f" ] && hits="${hits:+$hits$'\n'}token-shaped content in: $f"
     done < <(_wt_scan_tagged "$tagged")

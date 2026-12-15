@@ -230,6 +230,63 @@ stop() {
 
 [ -z "${LIB_BROKEN:-}" ] || stop "PUSH BLOCKED" gate "the engine's common.sh could not be read" "Tell the operator."
 
+# --- through the host (#1024 PR 2) -----------------------------------------------
+# With HOST_MIRROR=1 a push leaves the box only through the host, which runs
+# every check below itself, on exactly what the fork lacks
+# (shared/lib/host/push-recv.sh). A push to the fork's `crew::` URL is that
+# push: git hands it to git-remote-crew next, so nothing is checked here. A
+# push straight to GitHub is REDIRECTED: to the member's own fork, each
+# branch goes through crew-push.sh and git's own send is stopped; anywhere
+# else is refused. The switch is read from the box's conf, as the allow list is.
+# A BUILDER's pushes only (the host takes pushes from builders alone until
+# #1024's PR 3): a member of another role pushes from the box, through the
+# checks below, as before. Its roles are the box's instance.conf's.
+HOST_PUSH="$(bash -c 'HOST_MIRROR="" roles="${BOT_ROLES:-}"
+  for f in "$1/fleet.defaults.conf" "$1/fleet.conf"; do [ ! -r "$f" ] || source "$f"; done >/dev/null 2>&1
+  if [ -r "$1/instance.conf" ]; then BOT_ROLES=""; source "$1/instance.conf" >/dev/null 2>&1; roles="${BOT_ROLES:-}"; fi
+  case " $roles " in *" builder "*) printf "%s" "${HOST_MIRROR:-}" ;; esac' _ "${CONF_DIR:-$DUTY_DIR/conf}" 2>/dev/null </dev/null)" || HOST_PUSH="" # Decision-path empty fallback: an unreadable conf is the switch off, and the checks below still run.
+if [ "$HOST_PUSH" = 1 ]; then
+  case "$URL" in
+    crew::*) restore_locale; chain "$@" <"$IN"; exit $? ;;
+  esac
+  fork="$(git config --get crew.fork-repository 2>/dev/null)" || fork="" # Decision-path empty fallback: no fork known refuses the push below.
+  target="$(sed -E 's#^[A-Za-z][A-Za-z0-9+.-]*://[^/]*/##; s#^[^@/]*@[^:/]*:##; s#\.git/?$##; s#/$##' <<<"$URL")"
+  if [ -z "$fork" ] || [ "${target,,}" != "${fork,,}" ]; then
+    stop "PUSH BLOCKED" host "this fleet pushes through the host, and only to your fork" \
+      "Push with: git push fork <branch> (the fork's push URL is the host's)."
+  fi
+  pushed=() failed=""
+  while read -r _ lsha rref rsha; do
+    [ -n "${rref:-}" ] || continue
+    case "$rref" in refs/heads/*) ;; *) failed="the host pushes branches only, not $rref"; break ;; esac
+    [[ "$lsha" =~ ^0+$ ]] && { failed="deleting a branch through the host is not supported"; break; }
+    force=()
+    if ! [[ "$rsha" =~ ^0+$ ]] && ! git merge-base --is-ancestor "$rsha" "$lsha" 2>/dev/null; then force=(--force); fi
+    if out="$(bash "$(dirname "$SELF")/crew-push.sh" "${force[@]}" -- "${rref#refs/heads/}" "$lsha" </dev/null)"; then
+      pushed+=("${rref#refs/heads/}")
+    else
+      failed="$(tail -1 <<<"$out")"; break
+    fi
+  done <"$IN"
+  [ -z "$failed" ] || [ "${#pushed[@]}" -gt 0 ] || stop "PUSH BLOCKED" host "$failed" "Push with: git push fork <branch> (the fork's push URL is the host's)."
+  if [ -n "$failed" ]; then
+    # Some branches landed before one was refused: say exactly that.
+    printf '%s PUSH BLOCKED check=host remote=%s url=%s refs=%s: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+      "$(shown "${REMOTE:-?}")" "$(shown "${URL:-?}")" "$(shown_refs)" "$failed" >>"$DUTY_DIR/duty.log" 2>/dev/null || true
+    {
+      echo "crew push gate: pushed through the host: ${pushed[*]}. Then refused: $failed"
+      echo "  The branches named first landed; the refused one and any after it were not pushed. git's own send to GitHub is stopped, so git reports a failure."
+      echo "  Push with: git push fork <branch> (the fork's push URL is the host's)."
+    } >&2
+    exit 1
+  fi
+  {
+    echo "crew push gate: pushed through the host: ${pushed[*]:-nothing}. git's own send to GitHub is stopped, so git reports a failure: the push itself landed."
+    echo "  Next time push with: git push fork <branch> (the fork's push URL is the host's)."
+  } >&2
+  exit 1
+fi
+
 # --- the checks ------------------------------------------------------------------
 # THE CONTRACT. A check is a function given the hook's arguments, with git's
 # pre-push lines on stdin, run in a subshell of its own (an `exit` in it ends

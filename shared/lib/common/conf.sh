@@ -44,8 +44,11 @@ load_conf() {
 }
 
 # gh_shim_path — a fleet that reads through the host (HOST_MIRROR=1, #1024)
-# has `gh` first on PATH as crew-gh.sh: the reads it knows go to the engine
-# as typed operations, the rest to the box's own gh.
+# has `gh` first on PATH as crew-gh.sh: the reads and writes it knows go to
+# the engine as typed operations and tools, the rest to the box's own gh.
+# Beside it, git-remote-crew (crew-push.sh, #1024 PR 2): the remote helper
+# the fork's `crew::` push URL names, so `git push fork <branch>` is a push
+# through the host.
 # Off, the shim directory is gone and PATH is as it was.
 gh_shim_path() {
   local shim="$DUTY_DIR/.gh-shim"
@@ -55,6 +58,8 @@ gh_shim_path() {
   fi
   [ -x "$BIN_DIR/crew-gh.sh" ] || { warn "HOST_MIRROR=1 but $BIN_DIR/crew-gh.sh is missing — gh reads GitHub directly"; return 0; }
   mkdir -p "$shim" && ln -sfn "$BIN_DIR/crew-gh.sh" "$shim/gh" || return 0
+  [ ! -x "$BIN_DIR/crew-push.sh" ] || ln -sfn "$BIN_DIR/crew-push.sh" "$shim/git-remote-crew" \
+    || warn "HOST_MIRROR=1 but git-remote-crew could not be linked — pushes to the fork fail until it is"
   case ":$PATH:" in *":$shim:"*) ;; *) export PATH="$shim:$PATH" ;; esac
 }
 
