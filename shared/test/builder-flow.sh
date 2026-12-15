@@ -991,10 +991,9 @@ esac
 GH
 chmod +x "$ATT_GH/gh"
 printf '%s\n' "$ATT_REG" >"$TMP/attention-repos.txt"
-# shellcheck disable=SC2030  # the stub PATH is this subshell's alone
-att_rows() { (export ATT_GH_LOG="$TMP/attention-gh.log" PATH="$ATT_GH:$PATH"; : >"$ATT_GH_LOG"
+att_rows() { (export ATT_GH_LOG="$TMP/attention-gh.log"; : >"$ATT_GH_LOG"
   for kv in "$@"; do export "${kv?}"; done
-  ME=bot LABEL_ATTENTION=attention REPOS_FILE="$TMP/attention-repos.txt" _attention_rows_by_repo; echo "rc=$?"); }
+  PATH="$ATT_GH:$PATH" ME=bot LABEL_ATTENTION=attention REPOS_FILE="$TMP/attention-repos.txt" _attention_rows_by_repo; echo "rc=$?"); }
 t attention-mirror-rows-per-repo "heavy-duty/ceremony 12 T1|rc=0" "$(att_rows | awk NF | paste -sd'|' -)"
 t attention-mirror-never-filter-assigned 0 "$(grep -c 'filter=assigned' "$TMP/attention-gh.log")"
 t attention-mirror-failed-read-fails "rc=1" "$(att_rows ATT_GH_FAIL=1 | tail -1)"
