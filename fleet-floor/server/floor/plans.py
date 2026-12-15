@@ -850,15 +850,15 @@ def _held(conn, pid):
                               ("P-%d:%%" % pid,)):
         try:
             seqs = json.loads(pl or "{}").get("held")
-        except ValueError:
+        except (ValueError, AttributeError):
             continue
-        gone.update(x for x in seqs or [] if isinstance(x, int))
+        gone.update(x for x in (seqs if isinstance(seqs, list) else []) if isinstance(x, int))
     out = []
     for seq, pl in conn.execute("SELECT seq, payload FROM events WHERE kind='planner-followup' AND verdict='held'"
                                 " AND msg_id LIKE ? ORDER BY seq", ("P-%d:%%" % pid,)):
         try:
             k = json.loads(pl or "{}").get("key")
-        except ValueError:
+        except (ValueError, AttributeError):
             continue
         if isinstance(k, str) and seq not in gone:
             out.append((seq, k))

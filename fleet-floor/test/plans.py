@@ -1473,6 +1473,10 @@ try:
     t("standing-no: ...one its author edited before the dismissal, hidden since, does not", (False, 1),
       said_gq(24, [cmt("dev", "MEMBER", created=old_, updated=store.now_iso(), edited="2026-01-02T00:00:00Z",
                        editor="dev")]))
+    t("standing-no: ...a writer's old comment unchanged since: no GraphQL read", (False, 0),
+      said_gq(24, [cmt("dev", "COLLABORATOR", created=old_, updated=old_)]))
+    t("standing-no: ...one its author edited in the very second of the dismissal, hidden since, does not", (False, 1),
+      said_gq(24, [cmt("dev", "MEMBER", created=old_, updated=store.now_iso(), edited=hour_ago, editor="dev")]))
     t("standing-no: ...a stranger's old comment edited since by its author, or by a collaborator: no GraphQL read",
       [(False, 0)] * 2, [said_gq(24, [cmt("rando", "NONE", created=old_, updated=store.now_iso(),
                                           edited=store.now_iso(), editor=e_)]) for e_ in ("rando", "dev")])
@@ -1657,6 +1661,9 @@ try:
                 c.execute("INSERT INTO events(%s, msg_id, payload) VALUES(%s)" % (",".join(ecols), ",".join(
                     "?" * (len(ecols) + 2))), tuple(rrow) + ("P-%d:r%d" % (pid_, i_), json.dumps({"held": [seq_]})))
             many.append(pid_)
+        for j_, bad_ in enumerate(("[1]", '{"held": 5}', "not json")):  # a release record that does not read: skipped
+            c.execute("INSERT INTO events(%s, msg_id, payload) VALUES(%s)" % (",".join(ecols), ",".join(
+                "?" * (len(ecols) + 2))), tuple(rrow) + ("P-%d:bad%d" % (many[0], j_), bad_))
     n_ev = c.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     c.close()
     unm = []
