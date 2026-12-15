@@ -331,7 +331,7 @@
           "event": "pull_request",
           "actor": "octocat",
           "lane": "untrusted",
-          "lane_why": "started by pull_request at open pull request #7's head: code that has not landed",
+          "lane_why": "started by pull_request, which someone who cannot write to the repository can cause",
           "deploy": false,
           "pr": 7,
           "head_sha": "abc",
@@ -516,6 +516,7 @@
       {
         "fleet": "alpha",
         "repo": "acme/site",
+        "default_branch": "main",
         "source": "app",
         "error": "",
         "at": "2026-12-01T12:02:00Z",
@@ -529,7 +530,7 @@
             "event": "pull_request",
             "actor": "octocat",
             "lane": "untrusted",
-            "lane_why": "started by pull_request at open pull request #7's head: code that has not landed",
+            "lane_why": "started by pull_request, which someone who cannot write to the repository can cause",
             "deploy": false,
             "pr": 7,
             "head_sha": "abc",
@@ -553,7 +554,7 @@
             "event": "push",
             "actor": "maint",
             "lane": "deploy",
-            "lane_why": "its workflow is named for a deploy",
+            "lane_why": "a deploy workflow started by a push to the default branch (main)",
             "deploy": true,
             "pr": null,
             "head_sha": "zzz",
@@ -607,7 +608,7 @@
             "event": "push",
             "actor": "maint",
             "lane": "deploy",
-            "lane_why": "its workflow is named for a deploy",
+            "lane_why": "a deploy workflow started by a push to the default branch (main)",
             "deploy": true,
             "pr": null,
             "head_sha": "zzz",
@@ -638,11 +639,16 @@
             "at": "2026-12-01T12:02:00Z",
             "status": 200,
             "error": ""
+          },
+          "repo": {
+            "at": "2026-12-01T12:02:00Z",
+            "status": 200,
+            "error": ""
           }
         },
         "budget": {
           "per_hour": 150,
-          "used": 3,
+          "used": 4,
           "held": 0
         },
         "interval": 60

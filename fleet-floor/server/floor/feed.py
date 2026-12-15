@@ -1259,7 +1259,10 @@ def diff_traffic(fid, was, snap):
     """(events, now) for a fleet's traffic against WAS."""
     if not isinstance(snap, dict) or snap.get("source") not in ("app",) or not snap.get("at"):
         return [], was
-    now = {"runs": {str(r["id"]): [r["state"], r.get("conclusion")] for r in snap.get("runs") or []},
+    # A run's lane is in its key: a lane that changes once the open pull
+    # requests or the default branch are read re-emits the run, so the last
+    # `ci` event a client saw carries its final lane.
+    now = {"runs": {str(r["id"]): [r["state"], r.get("conclusion"), r.get("lane")] for r in snap.get("runs") or []},
            "prs": {str(p["number"]): [p["head"], p["state"]] for p in snap.get("prs") or []},
            "releases": {str(r["id"]): [r["draft"], r.get("published")] for r in snap.get("releases") or []}}
     if was is None:

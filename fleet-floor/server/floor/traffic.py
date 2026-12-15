@@ -16,7 +16,8 @@ list is a 304, which costs no rate limit):
 
   - `/repos/<repo>/actions/runs?per_page=30`  the newest runs;
   - `/repos/<repo>/pulls?state=open…&per_page=100`  the open pull requests;
-  - `/repos/<repo>/releases?per_page=10`  every RELEASES_EVERY-th round.
+  - `/repos/<repo>/releases?per_page=10`  every RELEASES_EVERY-th round;
+  - `/repos/<repo>`  its default branch, every RELEASES_EVERY-th round.
 
 THE BUDGET. Every answer that is not a 304 is counted; past READS_PER_HOUR
 counted reads in the last hour a list is not read again until the hour frees
@@ -26,63 +27,44 @@ case is READS_PER_HOUR (default 150) per repository per hour, beside the
 from this cache.
 
 THE LANE of a run is crew's classification of its trust, from the run's own
-facts (its workflow file, its name, the event that started it, whether its
-head lives in a fork, whether it ran), first match wins. Untrusted means a
-fork's code or a pull request's: a run a fork started, or one that runs what
-has not landed, or one nobody vouched for.
+facts (its workflow file, its name, the event that started it, its branch,
+whether its head lives in a fork) and the open pull requests' heads, first
+match wins. It is display only: nothing gates on it. Trust is by the event
+alone, an allowlist: a run started by an event only someone who can write to
+the repository can cause may be trusted; every other event, one an outsider
+can cause or one not known here, is untrusted, with no read of who caused it.
 
-  untrusted  its head is in a fork, or a pull request it names is a fork's;
-             or its head repository is not known and it was started by a
-             pull request event, `issue_comment` or `workflow_run` (a deleted
-             fork); or `pull_request_target`, `pull_request_review…` (a fork
-             starts them on the base's own head);
-  untrusted  started by `pull_request`, `workflow_run`, `deployment` or
-             `deployment_status` at the head of a pull request still open
-             (code that has not landed: a preview, a PR's own CI); a
-             `pull_request` run too while the open pull requests are not read;
-  deploy     a deploy workflow started by `pull_request` on the repository's
-             own head (the deploy on merge: a merged PR's head is no longer
-             an open one's) that finished having run (a conclusion other than
-             skipped, cancelled, neutral, action_required, stale,
-             startup_failure);
-  deploy     a deploy workflow an outsider can start (ACTOR_EVENTS: a comment,
-             an issue, a discussion, a fork, a star) that ran, and whose
-             `triggering_actor` can write to the repository (admin, maintain
-             or write, read from GitHub, WRITER_TTL_S cached): a maintainer's
-             ChatOps `/deploy`. Not known, not read, or not a writer: untrusted
-             (a step-level gate that fails, or passes, an outsider's comment
-             is not the workflow vouching for it);
-  untrusted  any other run started by `pull_request` or `issue_comment`: an
-             outsider's comment the gate skipped, a comment's ok-to-test, a
-             run not finished yet (a comment can run a pull request's code);
+  untrusted  its head is in a fork, or a pull request it lists into this
+             repository has a fork's head;
+  untrusted  started by an event not in TRUSTED_EVENTS (OUTSIDER_EVENTS names
+             the ones an outsider can cause: a pull request, a comment, an
+             issue, a star, a `workflow_run` or `repository_dispatch` another
+             run sent, a check or a status; anything else not known is too).
+             So a ChatOps `/deploy` or a `workflow_run`-chained deploy is
+             untrusted: the run cannot show who caused it;
   hosted     a GitHub-run dynamic workflow (its path is `dynamic/…`: Pages,
-             CodeQL default setup, Dependabot), not a file of the repository;
-  deploy     a deploy workflow (see DEPLOY below);
+             CodeQL default setup, Dependabot), started by `dynamic` or a
+             trusted event;
+  untrusted  started by `deployment` at the head of a pull request still
+             open (a preview: code that has not landed), or while the open
+             pull requests are not read;
+  deploy     a deploy workflow (see DEPLOY below) started by `deployment`,
+             `workflow_dispatch`, `release`, `schedule`, `merge_group`, or by
+             `push` to the default branch;
   release    the event is `release`, or a word of the file name or name
              starts with `release`, or its head branch is a tag-like
              `v1.2.3` / `1.2.3`;
   trusted    anything else: a push, a schedule, a dispatch, a merge group,
-             on the repository's own refs.
+             a deploy workflow's push to another branch than the default.
 
 DEPLOY, a run's own key beside its lane, says the run is a deploy workflow's,
 whatever its trust: the event is `deployment`, or a word of the workflow's
 file name or name starts with `deploy`. A `deployment_status` run is never
 one: it watches a deploy (e2e tests against a preview, a notice), it does
-not make one. `deploys` lists only the runs that are a deploy workflow's, are
-not untrusted, and ran or are running: never a skipped, cancelled, neutral,
-action_required, stale or startup_failure one. A comment's run looks the
-same whoever commented and whatever pull request it was on (GitHub runs it
-on the default branch): only its `triggering_actor` tells a maintainer's
-`/deploy` from an outsider's, so that is what is asked of GitHub.
-
-THE WRITER READ. `GET /repos/<repo>/collaborators/<login>/permission`, with
-the same token, only for a deploy workflow's run an ACTOR_EVENTS event
-started that ran (what lane() asks), once per (repository, login) per
-WRITER_TTL_S (an hour; a failed read is retried after WRITER_RETRY_S),
-counted against the same budget. Its App permission is `metadata: read`,
-which every App holds and the board token asks for. Any failure (refused,
-not found, unreachable, held by the budget) leaves the login not known:
-untrusted.
+not make one. So `deploy: true` with lane `untrusted` reads "a deploy
+workflow, an untrusted trigger". `deploys` lists only the runs whose lane is
+`deploy` and that ran or are running: never a skipped, cancelled, neutral,
+action_required, stale or startup_failure one.
 
 `lane_why` says which fact decided. The runs list carries no runner labels
 (those are one read per run), so a self-hosted runner is not a lane here.
@@ -94,7 +76,6 @@ import os
 import re
 import threading
 import time
-import urllib.parse
 from collections import deque
 
 from floor import engine
@@ -107,32 +88,24 @@ TIMEOUT_S = 15
 RUNS = "/repos/%s/actions/runs?per_page=" + str(RUNS_PAGE)
 PULLS = "/repos/%s/pulls?state=open&sort=updated&direction=desc&per_page=100"
 RELEASES = "/repos/%s/releases?per_page=10"
-PERMISSION = "/repos/%s/collaborators/%s/permission"
-WRITER_TTL_S = 3600
-WRITER_RETRY_S = 600
-WRITER_ROLES = ("admin", "maintain", "write")
+REPO = "/repos/%s"
 LANES = ("untrusted", "trusted", "release", "deploy", "hosted")
-PR_EVENTS = ("pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment")
-# A comment starts these on a pull request's thread (the ok-to-test pattern
-# checks out its head): the run may hold code that has not landed.
-COMMENT_EVENTS = ("issue_comment",)
-# A fork's pull request starts these on the base repository's own head, so
-# the head says nothing of where they came from: never anything but untrusted.
-FORK_ON_BASE_EVENTS = ("pull_request_target", "pull_request_review", "pull_request_review_comment")
-# A deploy workflow started by these on the repository's own head is a
-# deploy only once it ran: the deploy on merge (`pull_request` closed),
-# whose gate let it through. Until then, or when the gate skipped it,
-# untrusted.
-DEPLOY_BY_EVENTS = ("pull_request", "issue_comment")
-# Anyone can start these on the base's own head (a comment, an issue, a
-# discussion, a fork, a star): a deploy workflow's run of them is a deploy
-# only when its triggering actor can write to the repository. A dispatch
-# (`workflow_dispatch`, `repository_dispatch`) needs write to be started at
-# all, a push or a schedule is the repository's own: no read for those.
-ACTOR_EVENTS = ("issue_comment", "issues", "discussion", "discussion_comment", "fork", "watch")
-# These run at a commit that may be an open pull request's head (a
-# deployment GitHub or a preview service made for it): untrusted when it is.
-HEAD_EVENTS = ("pull_request", "workflow_run", "deployment", "deployment_status")
+# Only someone who can write to the repository causes these (a push needs
+# write, a dispatch needs write, a release, a schedule and a merge queue are
+# the repository's own; a `deployment` needs write unless it is a preview at
+# an open pull request's head, which lane() checks). The allowlist: every
+# other event is untrusted.
+TRUSTED_EVENTS = ("push", "workflow_dispatch", "release", "schedule", "merge_group", "deployment")
+# An outsider can cause these (or another run sends them, so the run cannot
+# show who caused it). Named for the docs and the tests: lane() needs only
+# TRUSTED_EVENTS, so an event in neither list is untrusted too.
+OUTSIDER_EVENTS = ("issue_comment", "issues", "discussion", "discussion_comment", "fork", "watch", "gollum",
+                   "pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment",
+                   "check_run", "check_suite", "status", "workflow_run", "repository_dispatch",
+                   "deployment_status")
+# GitHub starts a dynamic workflow (Pages, CodeQL default setup, Dependabot)
+# with this event; its path says it.
+HOSTED_EVENT = "dynamic"
 OK_CONCLUSIONS = ("success", "neutral", "skipped")
 # A finished run with one of these did not do its work: never a deploy.
 NOT_RAN = ("skipped", "cancelled", "neutral", "action_required", "stale", "startup_failure")
@@ -173,91 +146,95 @@ def actor(run):
     return ""
 
 
-def lane(run, writer=None, open_heads=None):
+def lane(run, open_heads=None, default_branch=""):
     """(lane, why) for one workflow run as GitHub lists it: its trust.
-    WRITER(login) is True when LOGIN can write to the repository, False when
-    it cannot, None when that is not known (no WRITER: never known).
     OPEN_HEADS maps the open pull requests' head shas to their numbers (None:
-    not read)."""
+    not read); DEFAULT_BRANCH is the repository's ("": not known)."""
     run = run if isinstance(run, dict) else {}
     path = str(run.get("path") or "")
     name = str(run.get("name") or "")
     event = str(run.get("event") or "")
+    branch = str(run.get("head_branch") or "")
     head_repo = ((run.get("head_repository") or {}).get("full_name") or "").lower()
     repo = ((run.get("repository") or {}).get("full_name") or "").lower()
     words = _words(os.path.basename(path).rsplit(".", 1)[0], name)
     deploy = is_deploy(run)
-    # A fork's code, or a pull request's, is untrusted before anything else,
-    # a GitHub-run dynamic workflow on a fork's pull request too.
+    # A fork's code is untrusted before anything else, a GitHub-run dynamic
+    # workflow on a fork's pull request too.
     if head_repo and repo and head_repo != repo:
         return "untrusted", "its head is in a fork (%s)" % head_repo
     fork_pr = _fork_pr(run)
     if fork_pr:
         return "untrusted", "it is for a fork's pull request (%s)" % fork_pr
-    if event in PR_EVENTS + COMMENT_EVENTS + ("workflow_run",) and not (head_repo and repo):
-        return "untrusted", "%s whose head repository is not known (a deleted fork)" % event
-    if event in FORK_ON_BASE_EVENTS:
-        return "untrusted", "started by %s, which a fork's pull request starts too" % event
-    if event in HEAD_EVENTS:
-        sha = str(run.get("head_sha") or "")
-        if open_heads is None and event == "pull_request" and deploy:
-            return "untrusted", "started by pull_request while the open pull requests are not read"
-        if sha and open_heads and sha in open_heads:
-            return "untrusted", "started by %s at open pull request #%s's head: code that has not landed" % (
-                event, open_heads[sha])
-    if deploy and event in ACTOR_EVENTS and ran(run):
-        login = actor(run)
-        can = writer(login) if (writer and login) else None
-        if can is True:
-            return "deploy", "a deploy workflow started by %s by %s, who can write to the repository, that ran" % (
-                event, login)
-        return "untrusted", "a deploy workflow started by %s by %s, %s" % (
-            event, login or "an actor not named",
-            "who cannot write to the repository" if can is False else "whose access is not known")
-    if event in DEPLOY_BY_EVENTS:
-        if deploy and ran(run) and event not in ACTOR_EVENTS:
-            return "deploy", "a deploy workflow started by %s on the repository's own head that ran" % event
-        if deploy:
-            return "untrusted", "a deploy workflow started by %s that has not run (%s)" % (
-                event, run.get("conclusion") or run.get("status") or "not finished")
-        if event in COMMENT_EVENTS:
-            return "untrusted", "started by %s: a comment can run it on a pull request's code" % event
-        return "untrusted", "started by %s" % event
-    if path.startswith("dynamic/"):
+    hosted = path.startswith("dynamic/")
+    if event not in TRUSTED_EVENTS and not (hosted and event == HOSTED_EVENT):
+        if event in OUTSIDER_EVENTS:
+            return "untrusted", "started by %s, which someone who cannot write to the repository can cause" % event
+        return "untrusted", "started by %s, not an event only the repository's writers cause" % (
+            event or "an event not named")
+    if hosted:
         return "hosted", "a GitHub-run dynamic workflow (%s)" % path
     if event == "deployment":
+        sha = str(run.get("head_sha") or "")
+        if open_heads is None:
+            return "untrusted", "started by deployment while the open pull requests are not read"
+        if sha and sha in open_heads:
+            return "untrusted", "started by deployment at open pull request #%s's head: code that has not landed" % (
+                open_heads[sha])
         return "deploy", "started by deployment"
-    if deploy and event in ACTOR_EVENTS:
-        return "untrusted", "a deploy workflow started by %s that has not run (%s)" % (
-            event, run.get("conclusion") or run.get("status") or "not finished")
-    if deploy:
-        return "deploy", "its workflow is named for a deploy"
+    if deploy and event != "push":
+        return "deploy", "a deploy workflow started by %s" % event
+    if deploy and default_branch and branch == default_branch:
+        return "deploy", "a deploy workflow started by a push to the default branch (%s)" % branch
     if event == "release":
         return "release", "started by release"
     if any(w.startswith("release") for w in words):
         return "release", "its workflow is named for a release"
-    if RE_TAG.match(str(run.get("head_branch") or "")):
+    if RE_TAG.match(branch):
         return "release", "its head is a version tag"
+    if deploy:
+        return "trusted", "a deploy workflow's push to %s, %s" % (
+            branch or "a branch not named",
+            "not the default branch (%s)" % default_branch if default_branch else "the default branch not known")
     return "trusted", "%s on the repository's own refs" % (event or "a run")
 
 
 def in_deploys(rec):
-    """Whether a run record belongs in `deploys`: a deploy workflow's, not
-    untrusted, and running, queued, or finished having run."""
-    if not rec.get("deploy") or rec.get("lane") == "untrusted":
+    """Whether a run record belongs in `deploys`: lane `deploy` (a deploy
+    workflow's, a trusted event), and running, queued, or finished having
+    run."""
+    if not rec.get("deploy") or rec.get("lane") != "deploy":
         return False
     return rec.get("status") != "completed" or rec.get("conclusion") not in NOT_RAN + (None,)
 
 
+def _own(b, own):
+    """Whether B, a pull request's base repository as a run lists it, is OWN,
+    the run's repository (by id, else by API url or full name)."""
+    if b.get("id") is not None and own.get("id") is not None:
+        return b.get("id") == own.get("id")
+    bu = str(b.get("url") or "").lower()
+    if bu and str(own.get("url") or ""):
+        return bu == str(own.get("url")).lower()
+    full = str(own.get("full_name") or "").lower()
+    return bool(bu and full) and bu.rsplit("/repos/", 1)[-1] == full
+
+
 def _fork_pr(run):
-    """The head repository of a pull request RUN lists whose head is not its
-    base's (a fork's), or "". GitHub seldom lists a fork's pull request on a
-    run, but one it lists is a fact."""
+    """The head repository of a pull request into RUN's own repository whose
+    head is a fork's, or "". GitHub lists on a run the open pull requests
+    whose head is its branch in any repository: a fork's "sync upstream" one
+    (its head this repository, its base the fork) is not this repository's
+    and says nothing of the run, so only those whose base is this
+    repository count."""
+    own = run.get("repository") if isinstance(run.get("repository"), dict) else {}
     for p in run.get("pull_requests") or []:
         if not isinstance(p, dict):
             continue
         h = ((p.get("head") or {}).get("repo") or {}) if isinstance(p.get("head"), dict) else {}
         b = ((p.get("base") or {}).get("repo") or {}) if isinstance(p.get("base"), dict) else {}
+        if not isinstance(h, dict) or not isinstance(b, dict) or not _own(b, own):
+            continue
         if h.get("id") is not None and b.get("id") is not None and h.get("id") != b.get("id"):
             return str(h.get("url") or h.get("name") or h.get("id")).rsplit("/repos/", 1)[-1]
         hu, bu = str(h.get("url") or "").lower(), str(b.get("url") or "").lower()
@@ -274,8 +251,8 @@ def _state(status):
     return "queued"
 
 
-def run_record(run, fleet, repo, pr_by_head=None, writer=None):
-    ln, why = lane(run, writer, pr_by_head)
+def run_record(run, fleet, repo, pr_by_head=None, default_branch=""):
+    ln, why = lane(run, pr_by_head, default_branch)
     status = str(run.get("status") or "")
     conclusion = run.get("conclusion")
     done = status == "completed"
@@ -338,7 +315,6 @@ class Traffic:
         self._rounds = 0
         self._reads = deque()           # epochs of counted (non-304) reads, the last hour
         self._lists = {}                # (repo, what) -> {"data", "etag", "at", "status", "error"}
-        self._writers = {}              # (repo, login), lower -> {"at", "write": bool or None, "error"}
         self._repo, self._source, self._error, self._held = "", "off", "", 0
 
     # -- the budget ------------------------------------------------------------
@@ -406,77 +382,14 @@ class Traffic:
         self._rounds += 1
         with self.lock:
             self._source, self._error = "app", ""
-            want_releases = (self._rounds % self.releases_every == 1 or self.releases_every == 1
-                             or (repo.lower(), "releases") not in self._lists)
+            due = self._rounds % self.releases_every == 1 or self.releases_every == 1
+            want = [w for w in ("repo", "releases") if due or (repo.lower(), w) not in self._lists]
         self._read(repo, "runs", RUNS, tok)
         self._read(repo, "pulls", PULLS, tok)
-        if want_releases:
+        if "repo" in want:
+            self._read(repo, "repo", REPO, tok)
+        if "releases" in want:
             self._read(repo, "releases", RELEASES, tok)
-        self._read_writers(repo, tok)
-
-    # -- who may deploy --------------------------------------------------------------
-    @staticmethod
-    def _fresh(w, now):
-        """Whether a cached read W is still to be used: an answer for
-        WRITER_TTL_S, a failure (not known) for WRITER_RETRY_S."""
-        return bool(w) and now - w["at"] < (WRITER_TTL_S if w.get("write") is not None else WRITER_RETRY_S)
-
-    def _writer_fn(self, repo, writers, now):
-        """WRITER for lane(): a login's cached answer while fresh, else None."""
-        k = repo.lower()
-
-        def writer(login):
-            w = writers.get((k, login.lower()))
-            return w.get("write") if self._fresh(w, now) else None
-        return writer
-
-    def _read_writers(self, repo, tok):
-        """Read whether each login a run's lane asks about can write to REPO,
-        once per WRITER_TTL_S: only a deploy workflow's run an ACTOR_EVENTS
-        event started that ran asks, so a quiet repository reads nothing."""
-        k = repo.lower()
-        with self.lock:
-            runs_js = (self._lists.get((k, "runs")) or {}).get("data") or {}
-            pulls_js = (self._lists.get((k, "pulls")) or {}).get("data")
-            writers = dict(self._writers)
-        heads = _open_heads(pulls_js)
-        now = self._clock()
-        fresh = self._writer_fn(repo, writers, now)
-        asked = []
-
-        def ask(login):
-            if not self._fresh(writers.get((k, login.lower())), now) and login.lower() not in asked:
-                asked.append(login.lower())
-            return fresh(login)
-        for r in (runs_js.get("workflow_runs") or [] if isinstance(runs_js, dict) else []):
-            if isinstance(r, dict):
-                lane(r, ask, heads)
-        for login in asked:
-            w = (k, login)
-            with self.lock:
-                if not self._room():
-                    self._held += 1
-                    continue
-            path = PERMISSION % (repo, urllib.parse.quote(login, safe=""))
-            try:
-                st, js, _etag = self._get(path, tok, None, TIMEOUT_S)
-            except engine.EngineError as e:
-                st, js, err = None, None, str(e)
-            else:
-                err = ""
-            at = self._clock()
-            write = None
-            if st == 200 and isinstance(js, dict):
-                role = str(js.get("role_name") or "").lower()
-                perm = str(js.get("permission") or "").lower()
-                write = role in WRITER_ROLES or perm in ("admin", "write")
-            elif not err:
-                msg = (js or {}).get("message") if isinstance(js, dict) else ""
-                err = "GitHub answered %s%s" % (st, (": " + msg) if msg else "")
-            with self.lock:
-                if st is not None:
-                    self._reads.append(at)
-                self._writers[w] = {"at": at, "write": write, "error": err}
 
     def snapshot(self):
         with self.lock:
@@ -486,7 +399,7 @@ class Traffic:
             pulls_js = (self._lists.get((k, "pulls")) or {}).get("data") or []
             rel_js = (self._lists.get((k, "releases")) or {}).get("data") or []
             reads = {}
-            for what in ("runs", "pulls", "releases"):
+            for what in ("runs", "pulls", "releases", "repo"):
                 r = self._lists.get((k, what)) or {}
                 reads[what] = {"at": _iso(r["at"]) if r.get("at") else "", "status": r.get("status"),
                                "error": r.get("error", "")}
@@ -494,17 +407,18 @@ class Traffic:
             budget = {"per_hour": self.per_hour, "used": len(self._reads), "held": self._held}
             source, error = self._source, self._error
             pulls_read = isinstance((self._lists.get((k, "pulls")) or {}).get("data"), list)
-            writer = self._writer_fn(repo, dict(self._writers), self._clock())
+            repo_js = (self._lists.get((k, "repo")) or {}).get("data")
+        default = str(repo_js.get("default_branch") or "") if isinstance(repo_js, dict) else ""
         prs = [pr_record(p, self.fleet, repo) for p in pulls_js
                if isinstance(p, dict) and isinstance(p.get("number"), int)]
         by_head = _open_heads(pulls_js) if pulls_read else None
-        runs = [run_record(r, self.fleet, repo, by_head, writer)
+        runs = [run_record(r, self.fleet, repo, by_head, default)
                 for r in (runs_js.get("workflow_runs") or [] if isinstance(runs_js, dict) else [])
                 if isinstance(r, dict) and r.get("id") is not None]
         releases = [release_record(r, self.fleet, repo) for r in rel_js
                     if isinstance(r, dict) and r.get("id") is not None]
         ats = [v["at"] for v in reads.values() if v["at"]]
-        return {"fleet": self.fleet, "repo": repo, "source": source, "error": error,
+        return {"fleet": self.fleet, "repo": repo, "default_branch": default, "source": source, "error": error,
                 "at": max(ats) if ats else "", "runs": runs, "prs": prs, "releases": releases,
                 "deploys": [r for r in runs if in_deploys(r)],
                 "reads": reads, "budget": budget, "interval": TRAFFIC_S}
@@ -554,7 +468,7 @@ def start(fleet_id):
 
 def snapshot():
     if TRAFFIC is None:
-        return {"fleet": "", "repo": "", "source": "off", "error": "traffic is not read by this floor",
+        return {"fleet": "", "repo": "", "default_branch": "", "source": "off", "error": "traffic is not read by this floor",
                 "at": "", "runs": [], "prs": [], "releases": [], "deploys": [], "reads": {},
                 "budget": {"per_hour": READS_PER_HOUR, "used": 0, "held": 0}, "interval": TRAFFIC_S}
     snap = TRAFFIC.snapshot()
