@@ -725,6 +725,24 @@ for pg_s in "$PG_TOKEN" "github_pat_$(pg_rand 40)" "npm_$(pg_rand 36)" "$PG_SK" 
   [ "$(_wt_scan_tagged "$TMP/tagged-one")" = f ] || pg_miss="$pg_miss ${pg_s:0:6}"
 done
 t scan-every-shape-at-line-start "" "$pg_miss"
+# `sk-` keeps its anchor in the prefilter, the tab standing for the character
+# before it (r6, L1): honest `task-…`, `disk-…`, `mask-…` lines never reach
+# the per-line weigher, and 20,000 of them push well within a small push's
+# deadline on the host (120 s); a key mid-line, quoted or at the start still
+# hits, and `task-<key>` is clean.
+{ printf 'k\n'; printf '\t%s\n' "$PG_SK" "x $PG_ANT" "\"$PG_SK\"" "task-${PG_SK#sk-}" "f($PG_SK)"; } >"$TMP/tagged-skpre"
+t scan-sk-prefilter-anchored "1 4" "$(_wt_scan_tagged "$TMP/tagged-skpre" | wc -l) $(LC_ALL=C grep -caE \
+  -e "^	.*($WT_TOKEN_RE_PRE)" -e "^	$WT_TOKEN_RE_SK" "$TMP/tagged-skpre")"
+R="$(pg_repo kebab)"
+git -C "$R" checkout -qb build/16-kebab
+awk 'BEGIN { split("task disk risk ask mask desk", w, " ");
+  for (i = 1; i <= 20000; i++) printf ".%s-list-item-container-variant-%d { display: flex; }\n", w[i % 6 + 1], i }' \
+  >"$R/styles.css"
+git -C "$R" add styles.css; git -C "$R" commit -qm kebab
+SECONDS=0
+pg_push "$R" fork build/16-kebab
+t push-kebab-lines-land "0 yes" "$PG_RC $(pg_has "$R.git" build/16-kebab)"
+t push-kebab-lines-quick yes "$([ "$SECONDS" -lt 60 ] && echo yes || echo "no: ${SECONDS}s")"
 # Each file's hit is named for its own file (r5, L5): the second file's
 # token is never told under the first's name.
 R="$(pg_repo twofiles)"

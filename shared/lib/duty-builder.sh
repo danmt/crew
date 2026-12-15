@@ -1219,13 +1219,16 @@ WT_KEYED_RES=(
   '"auth"[[:space:]]*:[[:space:]]*"([A-Za-z0-9+/=]{8,})"'
 )
 WT_TOKEN_RE_I="$(IFS='|'; printf '%s' "${WT_KEYED_RES[*]}")"
-# WT_TOKEN_RE_PRE — WT_TOKEN_RE as the scan's prefilter reads it: a
-# superset, with no shape anchored on what precedes it. The prefilter reads
-# `<tab>LINE` with `^<tab>.*(…)`, so an anchor mid-pattern (`(^|[^…])sk-`)
-# could never match at the line's start, where the tab is already taken: a
-# line that began with a key was never weighed (#1024 PR 2 r5, M1). The
-# exact shape is still what _wt_line_secret weighs, on the bare line.
-WT_TOKEN_RE_PRE="${WT_TOKEN_RE/"(^|[^A-Za-z0-9_-])sk-"/sk-}"
+# WT_TOKEN_RE_PRE, WT_TOKEN_RE_SK — WT_TOKEN_RE as the scan's prefilter
+# reads it, `<tab>LINE` each: every shape but `sk-` as `^<tab>.*(PRE)`, and
+# `sk-` as `^<tab>SK`, still anchored on what precedes it with the tab as
+# that character. Read as `^<tab>.*(…)`, the mid-pattern `(^|[^…])sk-` could
+# never match at the line's start, where the tab is already taken (#1024
+# PR 2 r5, M1); read bare, every `task-…`, `disk-…` or `mask-…` line was
+# weighed in bash one by one, and 20,000 of them outlasted a push's deadline
+# (r6, L1). The exact shape is still what _wt_line_secret weighs.
+WT_TOKEN_RE_PRE="${WT_TOKEN_RE/"|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}"/}"
+WT_TOKEN_RE_SK='(.*[^A-Za-z0-9_-])?sk-[A-Za-z0-9_-]{20,}'
 # WT_SCAN_MAX_LINE — the longest line the scan hands bash's own regex
 # (_wt_line_keyed_secret). A longer one is weighed through grep, each match
 # on its own, and a match longer than this is a hit: fail-closed, never a
@@ -1415,7 +1418,7 @@ _wt_line_keyed_secret() {
 _wt_scan_tagged() {
   local line
   LC_ALL=C sort -m -u -t: -k1,1n \
-    <(LC_ALL=C grep -naE -- "^	.*($WT_TOKEN_RE_PRE)" "$1" 2>/dev/null) \
+    <(LC_ALL=C grep -naE -e "^	.*($WT_TOKEN_RE_PRE)" -e "^	$WT_TOKEN_RE_SK" "$1" 2>/dev/null) \
     <(LC_ALL=C grep -naiE -- "^	.*($WT_TOKEN_RE_I)" "$1" 2>/dev/null) \
     <(LC_ALL=C grep -nav -- "^	" "$1" 2>/dev/null) \
     | {
