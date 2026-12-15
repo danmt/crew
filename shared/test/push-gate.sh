@@ -767,11 +767,14 @@ t space-name-token-named "1 0" "$(grep -c 'token-shaped content in: a b\.env\(;\
 mkdir -p "$TMP/swallow"
 PG_REAL_AWK="$(command -v awk)"; export PG_REAL_AWK
 # Its own errors pass, with its status; a write past the cap is dropped
-# silently, status 0, as busybox awk does.
+# silently, status 0, as busybox awk does, and the rest of its input is
+# still read: gawk stops reading at its EFBIG (mawk does not), and the
+# writer upstream, cut off, would fail the scan before its end line is
+# ever looked at.
 cat >"$TMP/swallow/awk" <<'SWALLOW'
 #!/bin/bash
 e="$(mktemp)"; "$PG_REAL_AWK" "$@" 2>"$e"; rc=$?
-if grep -qi 'file too large' "$e"; then rm -f "$e"; exit 0; fi
+if grep -qi 'file too large' "$e"; then rm -f "$e"; [ -t 0 ] || cat >/dev/null; exit 0; fi
 cat "$e" >&2; rm -f "$e"; exit "$rc"
 SWALLOW
 chmod +x "$TMP/swallow/awk"
