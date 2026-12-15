@@ -787,6 +787,7 @@ t parse-notification-read-delete pass "$(parse api -X DELETE notifications/threa
 t parse-notifications-read '{"op":"notifications"}' "$(parse api notifications --paginate)"
 t parse-notifications-query pass "$(parse api 'notifications?all=true')"
 t parse-notifications-field pass "$(parse api notifications -f all=true)"
+t parse-notifications-get-field pass "$(parse api -X GET notifications -f all=true)"
 t parse-api-url-prefix '{"query":{},"op":"api_get","path":"repos/acme/app/issues/3"}' \
   "$(parse api https://api.github.com/repos/acme/app/issues/3)"
 t parse-api-url-other-host pass "$(parse api https://api.github.com.evil.example/repos/acme/app/issues/3)"
