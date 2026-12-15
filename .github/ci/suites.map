@@ -64,7 +64,7 @@ shared/prompts/sentinel.txt	host-sched,builder,triage
 shared/prompts/mechanic.txt	host-sched,builder,triage
 shared/prompts/mechanic-service.txt	services,builder,mechanic-service
 shared/prompts/sentinel-service.txt	sentinel-service,mechanic-service
-shared/prompts/planner-service.txt	planner-service
+shared/prompts/planner-service.txt	planner-service,builder
 shared/prompts/plan.txt	host-sched,builder
 shared/prompts/fragment-escalate.txt	triage,host-sched,builder
 shared/prompts/fragment-ask.txt	triage,host-sched,builder

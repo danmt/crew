@@ -26,6 +26,10 @@ t plan-a-test-file-with-no-suite-id-runs-everything 1 "$(full_of "$out")"
 out="$(plan shared/docs/host-maintenance.md)"
 t plan-docs-need-no-suite "" "$(suites_of "$out")"
 t plan-docs-are-not-full 0 "$(full_of "$out")"
+# A role's prompt runs the suite that classifies every prompt's doctrine
+# references (builder's doctrine-builder-occurrences, #1042).
+out="$(plan shared/prompts/planner-service.txt)"
+t plan-a-service-prompt-runs-the-doctrine-guard "builder,planner-service" "$(suites_of "$out")"
 # A cut (#926): the version bump runs the suites that read VERSION, and the
 # drill record runs nothing.
 out="$(plan VERSION drills/0.1.4-rc29.md)"
