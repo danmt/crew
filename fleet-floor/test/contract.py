@@ -53,7 +53,7 @@ SERVER = os.path.join(ROOT, "fleet-floor", "server")
 FLOOR = os.path.join(SERVER, "floor")
 sys.path.insert(0, SERVER)
 
-from floor.contract import kinds, messages, roles  # noqa: E402
+from floor.contract import kinds, messages, roles, strategy  # noqa: E402
 from floor import enginedb, feed, pressure, store  # noqa: E402
 
 CHECKS = []
@@ -1248,6 +1248,33 @@ def e1b_no_file():
     after = files_under(TMP)
     same(before, after, "files under the scratch state after areas.load()")
     need(not os.path.exists(os.environ["CREW_ENGINE_DB"]), "the engine database was created")
+
+
+# ==== the review strategy (ST1) ====
+
+# Frame §7.2's caps, as its reader sees them.
+SPLIT_FINAL_CAPS = {"plan_rounds": 2, "fix_rounds": 3, "final_passes": 1, "final_extra_rounds": 1,
+                    "same_finding_back": 2, "dispute_exchanges": 1, "lows_block": False, "unproven_blocks": False,
+                    "inspector_final_pass": True}
+
+
+@check("ST1", "one default strategy, split-final v1, with frame §7.2's caps; next() is L4's and raises")
+def st1_strategy():
+    same(("split-final", 1), strategy.DEFAULT, "the default")
+    s = strategy.default()
+    same(("split-final", 1), (s.name, s.version), "default()")
+    same(SPLIT_FINAL_CAPS, s.caps, "split-final's caps")
+    need("AUTO_MERGE" not in s.caps and "auto_merge" not in s.caps, "AUTO_MERGE is fleet.conf's (D3), not a param")
+    same(("frame", "plan", "signoff", "build", "pr", "ci", "inspect", "verify", "fix", "final-inspect", "gate",
+          "merge-card", "auto-merge"), s.stages, "split-final's stages")
+    for key, st in strategy.STRATEGIES.items():
+        same(key, (st.name, st.version), "STRATEGIES key")
+        try:
+            st.next({})
+        except NotImplementedError:
+            pass
+        else:
+            raise Fail("%s v%d: next() acts in L0" % key)
 
 
 # ==== package purity (E1c) ====
