@@ -973,16 +973,31 @@ t("reserve-cap-after-push-began", ("unknown", [], []), (hostpush.gate_of(got), f
 got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
                       script=slow, cap_s=None)
 t("uncapped-run-own-deadline-unknown", "unknown", hostpush.gate_of(got))
-# push-recv.sh is told the run's deadline, the reserve's cap included: its
-# secrets gate's time is what is left of it (#1070 r3, C3).
-open(slow, "w").write('echo "refused host: deadline=$CREW_PUSH_DEADLINE_S"\n')
+# push-recv.sh is told the run's own deadline, never the reserve's cap: its
+# secrets gate's time is what is left of it (#1070 r3, C3), so the cap never
+# makes the gate refuse a push it would have read (#1070 r4, N1); under the
+# cap it is told so (CREW_PUSH_CAPPED), and only then.
+open(slow, "w").write('echo "refused host: deadline=$CREW_PUSH_DEADLINE_S capped=${CREW_PUSH_CAPPED:-}"\n')
 said = []
-for cap in (None, 5):
+for cap in (None, 5, 10 ** 6):
     got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
                           script=slow, cap_s=cap)
     said.append(json.loads(got[2].decode("utf-8")).get("reason", ""))
-t("recv-told-its-deadline", ["deadline=%d" % hostpush.run_deadline(0), True],
-  [said[0], said[1] == "deadline=5"])
+full = hostpush.run_deadline(0)
+t("recv-told-its-deadline", ["deadline=%d capped=" % full, "deadline=%d capped=1" % full,
+                             "deadline=%d capped=" % full], said)
+# push-recv.sh's own `refused time` (its gate out of time under the cap) is
+# the cap's: requeued with no penalty, never answered. Not under a cap (a
+# regular worker, or a cap the run's own deadline is within), it is the
+# box's `time`, answered and penalised.
+open(slow, "w").write("echo 'refused time: the reserved worker ran out'\n")
+for name, cap, want in (("reserve", 5, ("", ["m1"], [])),
+                        ("regular", None, ("time", [], [("b1", hostpush.PENALTY_S)])),
+                        ("cap-past-deadline", 10 ** 6, ("time", [], [("b1", hostpush.PENALTY_S)]))):
+    fp = FakePool3(cap is not None)
+    got = hostpush.settle(fp, "b1", "m1", push_msg(), hostpush.answer(
+        "b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1", script=slow, cap_s=cap), 1)
+    t("recv-own-time-%s" % name, want, (hostpush.gate_of(got), [m for _, m, _ in fp.requeued], fp.penalized))
 # Requeued with no penalty is the reserve's cap alone (round 4): on a
 # regular worker, or on the reserve when its cap is not what stopped it, a
 # hand-over or a run cut off by its own deadline is the box's `time`,

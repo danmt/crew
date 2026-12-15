@@ -61,7 +61,8 @@ for a box that has not used the pool for HEAVY_S lately, so two boxes that
 keep their pushes slow never hold every worker and a third box's push runs.
 A push the reserved worker's cap (RESERVE_RUN_S) cuts off in the host's own
 work (push-recv.sh), before its push to GitHub began, is no fault of its
-box: it is queued again, for a regular worker only and ahead of other boxes'
+box (push-recv.sh's gate is given the run's own deadline, and its gate out
+of time under the cap is the cap's: #1070 r4, N1): it is queued again, for a regular worker only and ahead of other boxes'
 asks, with no penalty (round 3, M3; round 4, M1). A hand-over the cap cuts
 off is the box's own pace, and its `time`, penalised: a box that stalls its
 hand-over never buys that place in the queue (round 5, L4). A push that
@@ -759,19 +760,25 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
         full_s = run_s = run_deadline(size)
         if cap_s is not None:
             run_s = max(5, min(run_s, int(cap_s - (time.time() - t_start))))
-        # push-recv.sh gives its secrets gate what is left of this, less the
-        # steps after it: a scan too slow is its refusal, never this deadline.
-        env["CREW_PUSH_DEADLINE_S"] = str(run_s)
+        # push-recv.sh gives its secrets gate what is left of the run's own
+        # deadline, never the reserve's cap (#1070 r4, N1), less the steps
+        # after it: a scan too slow is its refusal, never this deadline.
+        # Under the cap it is told so (CREW_PUSH_CAPPED), and its gate out of
+        # time there is `refused time`: the cap's, as the kill below is.
+        env["CREW_PUSH_DEADLINE_S"] = str(full_s)
+        if run_s < full_s:
+            env["CREW_PUSH_CAPPED"] = "1"
         fired = []
         outcome, what, reason = run_recv(prefix + argv, env, run_s, fired=fired)
-        # The reserve's cap, and only when it is what fired (never the run's
-        # own deadline, never push-recv.sh's own `refused unknown`: round 4,
-        # L1): queued again before the push to GitHub began; after, answered
-        # `unknown` with no penalty.
-        if fired and run_s < full_s:
+        # The reserve's cap, and only when it is what stopped the run (never
+        # the run's own deadline, never push-recv.sh's own `refused unknown`:
+        # round 4, L1): queued again before the push to GitHub began, whether
+        # its kill fired or the gate ran out of time under it (push-recv.sh
+        # says `time` only then); after, answered `unknown` with no penalty.
+        if run_s < full_s:
             if what == "time":
                 return ("requeue", "the reserved worker's %ds ran out before the push to GitHub began" % cap_s)
-            if cut is not None:
+            if fired and cut is not None:
                 cut.append(True)
         bus._log("%s: push %s %s:%s %s %s (%d bytes, %.1fs)" % (
             box, msg_id, fork, req["branch"], outcome, what, size, time.time() - t0))

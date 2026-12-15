@@ -1274,8 +1274,8 @@ done
 # body's first 64 (#1070 r3, the C8 regression): a kind's own `proj-` or
 # `ant-api03-` is kebab, and a lower-case kind key after an escape is a key;
 # `\bsk-admin-tools-for-windows-x` has no such run, and is a name.
-WT_SK_ESC_BODY+="|${WT_SK_KINDS}[A-Za-z0-9_-]{0,63}[A-Za-z0-9_]{20}[A-Za-z0-9_-]*"
-WT_SK_ESCAPED="${WT_SK_ESC}sk-($WT_SK_ESC_BODY)"
+WT_SK_ESC_KIND="${WT_SK_KINDS}[A-Za-z0-9_-]{0,63}[A-Za-z0-9_]{20}[A-Za-z0-9_-]*"
+WT_SK_ESCAPED="${WT_SK_ESC}sk-($WT_SK_ESC_BODY|$WT_SK_ESC_KIND)"
 # The bare body's rule spelt in ERE: a case switch at offset i (i before it,
 # 2 in it) and the body at least WT_SK_GLUED_MIN long, one alternative an
 # offset up to where the switch alone reaches the floor, then any offset
@@ -1287,7 +1287,21 @@ done
 WT_SK_BARE+="|[A-Za-z0-9]{$((WT_SK_GLUED_MIN - 2)),62}([a-z][A-Z]|[A-Z][a-z])[A-Za-z0-9]*"
 unset _wt_i
 WT_SK_GLUED="sk-(${WT_SK_KINDS}[a-z0-9_-]{0,63}[A-Z][A-Za-z0-9_-]{$((WT_SK_GLUED_MIN - 1)),}|or-v[0-9]-[0-9a-f]{64}|$WT_SK_BARE)"
-WT_TOKEN_RE='gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{36}|'"$WT_SK_ANCHORED|$WT_SK_ESCAPED|$WT_SK_GLUED"'|[sr]k_(live|test)_[0-9A-Za-z]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
+_wt_i='gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{36}|'"$WT_SK_ANCHORED|"
+_wt_j="|$WT_SK_GLUED"'|[sr]k_(live|test)_[0-9A-Za-z]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
+WT_TOKEN_RE="$_wt_i$WT_SK_ESCAPED$_wt_j"
+# The scan's `grep -o` reads WT_TOKEN_RE as two (#1070 r4, N2): the escaped
+# kind rule on its own (WT_TOKEN_RE_KIND), and everything else
+# (WT_TOKEN_RE_SCAN). Together, in one regex, the matcher that finds each
+# match's bounds kept a state for each mix of the kind's 64 offsets and the
+# capital's 20 it met, for as long as its grep ran: 1,900 real-shape kind
+# keys after escapes took 537 MiB, 20,000 took 3.7 GiB and two minutes.
+# Apart, each grep holds what it did before the rule (115 MiB, 3 s, for the
+# 20,000). A kind key the two both match is one match, said twice: the
+# scan weighs it once.
+WT_TOKEN_RE_SCAN="$_wt_i${WT_SK_ESC}sk-($WT_SK_ESC_BODY)$_wt_j"
+WT_TOKEN_RE_KIND="${WT_SK_ESC}sk-$WT_SK_ESC_KIND"
+unset _wt_i _wt_j
 # The shapes keyed by a name, read case-insensitively. Each is `name, then the
 # value`, and the value is always the LAST parenthesised group: that group is
 # what the placeholder test weighs, whole — never a cut inside it (#993 r4).
@@ -1572,8 +1586,10 @@ _wt_scan_tagged() {
   {
     LC_ALL=C sort -m -t: -k1,1n \
       <(LC_ALL=C grep -nav -- "^	" "$1"; printf '%s:tags %s\n' "$((WT_SCAN_RC_KEY + 1))" "$?") \
-      <(LC_ALL=C grep -noaE -- "$WT_TOKEN_RE" "$1" | LC_ALL=C sed 's/^\([0-9]*\):/\1.5:/'
+      <(LC_ALL=C grep -noaE -- "$WT_TOKEN_RE_SCAN" "$1" | LC_ALL=C sed 's/^\([0-9]*\):/\1.5:/'
         printf '%s:matches %s %s\n' "$((WT_SCAN_RC_KEY + 2))" "${PIPESTATUS[0]}" "${PIPESTATUS[1]}") \
+      <(LC_ALL=C grep -noaE -- "$WT_TOKEN_RE_KIND" "$1" | LC_ALL=C sed 's/^\([0-9]*\):/\1.5:/'
+        printf '%s:kinds %s %s\n' "$((WT_SCAN_RC_KEY + 6))" "${PIPESTATUS[0]}" "${PIPESTATUS[1]}") \
       <(LC_ALL=C grep -naiE -- "^	.*($WT_TOKEN_RE_I)" "$1"; printf '%s:keyed %s\n' "$((WT_SCAN_RC_KEY + 3))" "$?")
     printf '%s:merge 1 %s\n' "$((WT_SCAN_RC_KEY + 4))" "$?"
   } | {
@@ -1631,6 +1647,7 @@ _wt_scan_tagged() {
         done
         _wt_read_ok "the secrets gate's tag grep" "${got[tags]:-}" || fail="${fail:+$fail; }tags"
         _wt_read_ok "the secrets gate's token grep, sed" "${got[matches]:-}" || fail="${fail:+$fail; }matches"
+        _wt_read_ok "the secrets gate's kind-key grep, sed" "${got[kinds]:-}" || fail="${fail:+$fail; }kinds"
         _wt_read_ok "the secrets gate's keyed grep" "${got[keyed]:-}" || fail="${fail:+$fail; }keyed"
         # The merge has no grep: its `1` stands for one.
         _wt_read_ok "the secrets gate's merge (sort)" "${got[merge]:-}" || fail="${fail:+$fail; }merge"

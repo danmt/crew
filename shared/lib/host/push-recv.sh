@@ -60,7 +60,9 @@
 #      1 GiB; past it, or a step of it failing, `refused unscanned`). The
 #      gate's time is what is left of the run's deadline (the floor's
 #      CREW_PUSH_DEADLINE_S) less CREW_PUSH_GATE_TAIL_S (30) for the steps
-#      after it; past it, `refused unscanned` as too large or slow to scan.
+#      after it; past it, `refused unscanned` as too large or slow to scan,
+#      or `refused time` under the reserve's cap (CREW_PUSH_CAPPED: the
+#      floor queues it again, #1070 r4).
 #      Only the gate's "clean" passes: a gate that died, or could not
 #      finish, refuses (#1070 r3);
 #   6. the ready-PR rule, #981's ready-push-check.sh, reading GitHub as the
@@ -94,6 +96,11 @@ GATE_DISK="$(cap CREW_PUSH_GATE_DISK 268435456)"
 # The run's deadline, the floor's (hostpush.run_deadline): the gate's time
 # is what is left of it less GATE_TAIL_S (step 5).
 DEADLINE_S="$(cap CREW_PUSH_DEADLINE_S 600)"
+# A run the floor's reserved worker caps (it kills it sooner than DEADLINE_S):
+# a gate out of time there is the cap's, `refused time`, which the floor
+# queues again for a regular worker, never the box's `unscanned` (#1070 r4, N1).
+CAPPED=0
+[ "${CREW_PUSH_CAPPED:-}" != 1 ] || CAPPED=1
 GATE_TAIL_S="$(cap CREW_PUSH_GATE_TAIL_S 30)"
 FETCH_BYTES="$(cap CREW_PUSH_MAX_FETCH 536870912)"
 BUNDLE_BYTES="$(cap CREW_PUSH_MAX_BYTES 536870912)"
@@ -333,8 +340,13 @@ mkdir "$WORK/gate.tmp" || refuse host "the host could not make its gate's scratc
 # whole process group (timeout, without --foreground), and the push is
 # `refused unscanned`, said as what it is: too large or slow to scan. The
 # floor's deadline never fires on a scan.
+# Under the reserve's cap, a gate out of time is the cap's (`time`, requeued).
+out_of_time() {
+  [ "$CAPPED" -eq 0 ] || refuse time "the reserved worker's time ran out before the secrets gate finished: the host queues this push again"
+  refuse unscanned "$1"
+}
 gate_s=$((DEADLINE_S - SECONDS - GATE_TAIL_S))
-[ "$gate_s" -ge 5 ] || refuse unscanned "no time was left to read this push for secrets (the host's ${DEADLINE_S} s): push again, with fewer or smaller changes"
+[ "$gate_s" -ge 5 ] || out_of_time "no time was left to read this push for secrets (the host's ${DEADLINE_S} s): push again, with fewer or smaller changes"
 gate_t0=$SECONDS
 # shellcheck disable=SC2016 # the script expands in its own bash
 hits="$(GATE_DISK="$GATE_DISK" MEM_MB="$MEM_MB" WORK="$WORK" LIB="$LIB" \
@@ -364,7 +376,7 @@ if grep -qi 'file too large' "$WORK/gate.err" 2>/dev/null \
 fi
 # Its time ran out (timeout's TERM, or the KILL after it): never clean.
 if { [ "$gate_rc" -eq 124 ] || [ "$gate_rc" -eq 137 ]; } && [ "$gate_took" -ge "$gate_s" ]; then
-  refuse unscanned "the secrets gate could not read this push within the host's ${gate_s} s: it is too large or slow to scan. Split it: push fewer commits, or smaller files, at once"
+  out_of_time "the secrets gate could not read this push within the host's ${gate_s} s: it is too large or slow to scan. Split it: push fewer commits, or smaller files, at once"
 fi
 case $gate_rc in
   0) ;;

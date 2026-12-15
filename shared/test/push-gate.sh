@@ -815,6 +815,25 @@ done >"$TMP/tagged-esckebab"
 # kebab, and a run of 20 with no `-` in its body's first 64 makes it a
 # key (ka, kp, kl); a name of words (kn, kr) has none.
 t scan-sk-escaped-kebab-is-a-name "c0 c19 d20 ka kl kp" "$(_wt_scan_tagged "$TMP/tagged-esckebab" | paste -sd' ')"
+# The kind rule is its own grep (r4, N2): in one regex with the rest, the
+# matcher that bounds each match held 537 MiB for 1,900 real-shape kind
+# keys after escapes, 3.7 GiB for 20,000. 2,000 of them, each its own file,
+# are all refused, in 256 MiB of address space and well inside a minute.
+python3 - "$TMP/tagged-kindmem" <<'PY'
+import random, sys
+r = random.Random(7)
+B = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+ctx = ["\\n", "\\t", "%22", "\\x22", "\\u001b[32m", "\x1b[0m", "%3D", "\\r"]
+with open(sys.argv[1], "w") as f:
+    for i in range(2000):
+        k = r.choice(["sk-proj-" + "".join(r.choice(B) for _ in range(156)),
+                      "sk-ant-api03-" + "".join(r.choice(B) for _ in range(93)) + "AA",
+                      "sk-svcacct-" + "".join(r.choice(B) for _ in range(156))])
+        f.write("k%d\n\t%s%s\n" % (i, ctx[i % len(ctx)], k))
+PY
+pg_t0=$SECONDS
+pg_out="$( (ulimit -v 262144 && _wt_scan_tagged "$TMP/tagged-kindmem" | wc -l; echo "rc${PIPESTATUS[0]}") 2>&1 | paste -sd' ')"
+t scan-kind-keys-bounded "2000 rc0 1" "$pg_out $((SECONDS - pg_t0 < 60))"
 
 # The scan fails closed (r2, C1): a reader that dies, a grep that runs out
 # of memory (exit 2), the merge, the stage after it, a reader's subshell
@@ -847,8 +866,10 @@ printf 'a.txt\n\tclean line one\n\t_password=%s %s\nz.txt\n\tOPENAI_API_KEY=%s\n
 t scan-c1-whole "a.txt z.txt rc0" "$(_wt_scan_tagged "$TMP/tagged-c1" | paste -sd' ') rc$?"
 pg_n=0
 pg_bad=""
+# `((*` is the kind rule's own grep alone (r4, N2): its pattern starts with
+# the escapes' group.
 for pg_c in "grep -nav 2" "grep -noaE 2" "grep -naiE 2" "sed *.5:* 4" "sort -m 2" "awk *!bad* 2" "grep -noaE kill" "grep -oaiE 2" \
-  "sed *.5:* after4" "sort -m after2" "awk *split* 2" "awk *split* kill" "awk *split* after2"; do
+  "sed *.5:* after4" "sort -m after2" "awk *split* 2" "awk *split* kill" "awk *split* after2" "grep ((* 2" "grep ((* kill"; do
   read -r pg_tool pg_arg pg_rc <<<"$pg_c"
   pg_out="$(PATH="$TMP/failbin:$PATH" PG_FAIL_TOOL="$pg_tool" PG_FAIL_ARG="$pg_arg" PG_FAIL_RC="$pg_rc" _wt_scan_tagged "$TMP/tagged-c1" 2>"$TMP/c1.err")"
   pg_r=$?
@@ -859,7 +880,7 @@ for pg_c in "grep -nav 2" "grep -noaE 2" "grep -naiE 2" "sed *.5:* 4" "sort -m 2
     pg_bad="$pg_bad $pg_tool$pg_arg($pg_r:$pg_out)"
   fi
 done
-t scan-c1-every-reader-fails-closed "13" "$pg_n$pg_bad"
+t scan-c1-every-reader-fails-closed "15" "$pg_n$pg_bad"
 # A block's repeats are dropped before bash reads them (r3, C3), a block at
 # a time: the same real key in two files is each file's hit, and a match on
 # a tag's own line (a file named with the key) is not what drops the

@@ -603,7 +603,62 @@ t recv-gate-past-its-time-refused "refused unscanned none 1" \
   "$(cut -d: -f1 <<<"$out") $(fork_sha c1-sort) $([[ "$out" == *"too large or slow to scan"* || "$out" == *"no time was left"* ]] && echo 1)"
 t recv-gate-killed-in-its-time 1 "$((hp_took < 90))"
 t recv-gate-no-time-left "refused unscanned: no time was left" "$(CREW_PUSH_DEADLINE_S=33 recv c1-sort "$ks" | cut -d' ' -f1-6)"
+# Under the reserve's cap (CREW_PUSH_CAPPED, #1070 r4 N1) a gate out of
+# time is the cap's: `refused time`, which the floor queues again for a
+# regular worker; never `unscanned`, never "split it".
+out="$(PATH="$TMP/slowbin:$PATH" CREW_PUSH_CAPPED=1 CREW_PUSH_DEADLINE_S=12 CREW_PUSH_GATE_TAIL_S=1 recv c1-sort "$ks")"
+t recv-capped-gate-past-its-time-is-time "refused time none 0" \
+  "$(cut -d: -f1 <<<"$out") $(fork_sha c1-sort) $(grep -c 'Split' <<<"$out")"
+t recv-capped-no-time-left-is-time "refused time" "$(CREW_PUSH_CAPPED=1 CREW_PUSH_DEADLINE_S=33 recv c1-sort "$ks" | cut -d: -f1)"
 git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD c1-sort
+# The floor's reserved worker over the real push-recv.sh (round 4's
+# forensics, N1): its gate is given the run's own deadline, never the cap's,
+# so a reserve with 34 s left still pushes an ordinary change; and a gate out
+# of time under the cap is requeued for a regular worker, never penalised.
+git -C "$BOX" checkout -qb reserve-late fix-1
+rl="$(commit r.txt "an ordinary change")"
+bundle "$rl"
+mkdir -p "$TMP/rconf/credentials/entries/gh--bot-one"
+printf 'b1 claude builder creds=gh:bot-one\n' >"$TMP/rconf/fleet.roster"
+printf 'HOST_MIRROR=1\nFLEET_REPO=acme/app\n' >"$TMP/rconf/fleet.conf"
+printf 'ghp_MEMBER' >"$TMP/rconf/credentials/entries/gh--bot-one/secret"
+printf 'svc=gh\nlogin=bot-one\n' >"$TMP/rconf/credentials/entries/gh--bot-one/meta"
+reserve() { # SCENARIO [PATH-FIRST] — the reserved worker's verdict on $TMP/in.bundle
+  CREW_CONFIG_DIR="$TMP/rconf" CREW_FLOOR_STORE="$TMP/rfleet.sqlite" CREW_PUSH_MEM_SCOPE=0 CREW_PUSH_GITHUB="$GH" \
+    CREW_PUSH_PATH="${2:+$2:}$TMP/ghbin:/usr/local/bin:/usr/bin:/bin" CREW_PUSH_READY_RECHECK_S=0 \
+    PYTHONPATH="$ROOT/fleet-floor/server" python3 - "$1" "$TMP/in.bundle" "$STATE" "$rl" 2>/dev/null <<'PY'
+import json, sys
+from floor import hostpush
+sc, bundle, state, head = sys.argv[1:5]
+FORK = {"fork": True, "full_name": "bot-one/app", "default_branch": "main", "owner": {"login": "bot-one"},
+        "parent": {"full_name": "acme/app"}}
+def gh(args, token, *a, **k):
+    if " ".join(args).startswith("api --method=GET -- repos/bot-one/app"):
+        return 0, json.dumps(FORK).encode(), b""
+    return 1, b"", b"HTTP 404: Not Found\n"
+class Pool:
+    def __init__(self): self.penalized, self.requeued = [], []
+    def on_reserve(self, box): return True
+    def penalize(self, box, s): self.penalized.append(s)
+    def requeue(self, box, mid, msg): self.requeued.append(mid)
+if sc == "late":       # the reserve's 150 s after a 116 s hand-over
+    hostpush.RESERVE_RUN_S = 34
+else:                  # a gate out of its own time (about 9 s) inside the cap
+    hostpush.RUN_BASE_S, hostpush.RESERVE_RUN_S = 40, 30
+msg = {"type": "push", "body": json.dumps({"branch": "reserve-late", "head": head, "force": False,
+                                           "nonce": "0123456789abcdef0123456789abcdef"})}
+p = Pool()
+res = hostpush.run_pooled("b1", "m1", msg, pushes=p, answer_fn=lambda *a, **k: hostpush.answer(
+    *a, gh=gh, command=lambda b, n: ["cat", bundle], mirror_base=state, fleet="f1", **k))
+body = json.loads(res[2].decode()) if res else {}
+print("verdict", body.get("outcome", "none"), body.get("gate", "-"), p.requeued, p.penalized, "Split" in body.get("reason", ""))
+PY
+} # the floor logs to stdout: only its verdict line
+verdict() { sed -n 's/^verdict //p'; }
+t reserve-34s-left-pushes "pushed - [] [] False $rl" "$(reserve late | verdict) $(fork_sha reserve-late)"
+git --git-dir="$GH/bot-one/app.git" update-ref -d refs/heads/reserve-late
+t reserve-gate-out-of-time-requeued "none - ['m1'] [] False none" "$(reserve slowgate "$TMP/slowbin" | verdict) $(fork_sha reserve-late)"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD reserve-late
 # The budget counts what the gate reads: both sides of a change (a big file
 # taken out), and nothing the fork already holds (round 3).
 git -C "$BOX" checkout -qb bigbase "$c1"
