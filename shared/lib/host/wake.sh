@@ -576,10 +576,16 @@ wake_review_stamp_ok() {
 #   running, N>0   quiet: this read; since kept, or this read when it has
 #                  none (a box never seen stopped: hire, `crew start`)
 # Any other state (`?`, a `box info` that failed; frozen), an idle count not
-# read, a dry run or another role: nothing is written. A value that is not a
-# board read (wake_review_stamp_ok) is read as none. A comment made while a
-# session that began before the last quiet read still ran, and that it did
-# not read, is not answered (#1061, an accepted limit).
+# read — a duty run holding the box's lock reads as not read (tick_run probes
+# it in the same call): the count is the one from before that run began, so
+# neither stamp moves while a session works and a reply made during it, after
+# it read the thread, is after `since` — a dry run or another role: nothing
+# is written. A value that is not a board read (wake_review_stamp_ok) is read
+# as none. Accepted limits (#1061), each a wake too many, never a comment
+# lost: the comment that woke it, made within WAKE_REVIEW_SLACK_S of the
+# waking read, wakes it once more at its next sleep; and a build whose every
+# lock-free read saw it acted (idle 0) keeps `since` at its wake, so a comment
+# its sessions read wakes it once more.
 wake_review_seen() {
   local sf since="" quiet=""
   [ "${4:-0}" != 1 ] && [ -n "${TICK_BOARD_AT:-}" ] || return 0
