@@ -423,7 +423,9 @@ t "message: the running session holds its marker: pid, boot, start, started, dea
 t "message: the marker's deadline is its timeout and ten minutes on" 1 "$(awk '{ print ($5 - $4) }' "$BS_TMP/message.mark" 2>/dev/null | grep -cx 2400)"
 t "message: the marker is gone once the session ends" 0 "$(find "$BS_M/duty" -name '.operator-session.*' | wc -l | tr -d ' ')"
 wait "$BS_DUTY_TICK" 2>/dev/null
-t "message: the idle count restarts when it ends" 0 "$(cat "$BS_M/duty/.idle-ticks")"
+# Tagged: a conversation is no duty session, so it moves no review-sleep
+# stamp (wake.sh wake_review_seen).
+t "message: the idle count restarts when it ends, tagged as the operator's" "0 operator" "$(cat "$BS_M/duty/.idle-ticks")"
 
 # An operator session must show up in the console's history like any other, so
 # the markers it writes have to survive the collector's own parser.

@@ -354,6 +354,12 @@ t duty-idle-ticks-count-up 2 "$(cat "$TMP/idle-out")"
 t duty-a-session-resets-the-count 0 "$(cat "$TMP/idle-out")"
 ( DUTY_DIR="$W759_HOME"; rm -f "$DUTY_DIR/.tick-acted"; printf 'junk\n' >"$DUTY_DIR/.idle-ticks"; idle_ticks_account; cat "$DUTY_DIR/.idle-ticks" ) >"$TMP/idle-out"
 t duty-a-corrupt-count-restarts-at-one 1 "$(cat "$TMP/idle-out")"
+# A 0 no duty session wrote (#1061: the operator's session ends `0 operator`,
+# the host's reset of a woken sleeper `0 woken`) is counted on from, not
+# kept: the next idle tick is 1, and a session's is a plain 0.
+( DUTY_DIR="$W759_HOME"; rm -f "$DUTY_DIR/.tick-acted"; printf '0 operator\n' >"$DUTY_DIR/.idle-ticks"; idle_ticks_account; cat "$DUTY_DIR/.idle-ticks"
+  printf '0 woken\n' >"$DUTY_DIR/.idle-ticks"; : >"$DUTY_DIR/.tick-acted"; idle_ticks_account; cat "$DUTY_DIR/.idle-ticks" ) >"$TMP/idle-out"
+t duty-1061-a-tagged-0-counts-on "1 0" "$(paste -sd' ' "$TMP/idle-out")"
 # #981: a tick the CI gate held only to wait for CI is not idle — the count
 # stays where it was, so the host never stops a box that owes a request the
 # moment CI settles — and duty.sh clears the mark every tick.

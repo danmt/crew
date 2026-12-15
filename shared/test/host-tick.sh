@@ -333,6 +333,14 @@ t board-1061-no-panel-said-is-every-fleet-login "-" \
   "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["builder-b"]' $'labels=x')"
 t board-1061-a-commented-out-panel-line-is-no-panel "changes_requested@2026-10-24T12:00:00Z!" \
   "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["builder-b"]' $'# panel=builder-b\npanel=panel-a')"
+# ...nor another author's line that carries `panel=` past its start (Z16):
+# only a line that starts `panel[<author>]=` or `panel=` is read.
+rs_n=0
+for rs_l in 'panel[other]=builder-b  # not the panel= line' 'panel[other]=builder-b,panel=y'; do
+  rs_n=$((rs_n + 1))
+  t "board-1061-a-panel-word-inside-another-line-is-no-panel-$rs_n" "changes_requested@2026-10-24T12:00:00Z!" \
+    "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["builder-b"]' "$rs_l"$'\npanel=panel-a')"
+done
 # A fleet login's review is judged as the fleet's, on the panel or off it
 # (Z18): held while a request to the panel is open, whatever its standing.
 t board-1061-an-off-panel-fleet-review-is-held-in-a-partial-round "-" \
@@ -469,15 +477,25 @@ case "$cmd" in
       *'.release-due-*'*) echo "states $name" >>"$HT_STATE/calls"; cat "$HT_STATE/$name.live" 2>/dev/null; exit 0 ;;
       # A woken review sleeper's dwell restarts (#1061).
       # <box>.reset-fail: the reset does not land.
-      # Made under the duty's lock: `idle-reset-locked` beside it (L2).
-      *'printf "0\n" >.idle-ticks'*) echo "idle-reset $name" >>"$HT_STATE/calls"
+      # Made under the duty's lock: `idle-reset-locked` beside it (L2), and
+      # tagged `0 woken`, the 0 no duty session wrote.
+      *'printf "0 woken\n" >.idle-ticks'*) echo "idle-reset $name" >>"$HT_STATE/calls"
         case "$script" in *'flock -w '*' 9 || exit 1'*'.duty.lock'*|*'.duty.lock'*'flock -w '*' 9 || exit 1'*) echo "idle-reset-locked $name" >>"$HT_STATE/calls" ;; esac
-        [ ! -e "$HT_STATE/$name.reset-fail" ] || exit 1; echo 0 >"$HT_STATE/$name.idle" ;;
-      # <box>.idle-fail: the count does not answer. A read that probes the
-      # duty's lock beside it (#1061) is answered `busy` while <box>.lock
-      # names a held lock.
+        [ ! -e "$HT_STATE/$name.reset-fail" ] || exit 1; echo '0 woken' >"$HT_STATE/$name.idle" ;;
+      # <box>.idle-fail: the count does not answer; <box>.idle-cut: the answer
+      # is cut after the count. The running read (#1061, wake_review_idle_sh)
+      # answers its probe on a line of its own: `busy` while <box>.lock names
+      # a held lock or <box>.operator an operator's session, else `free`. The
+      # box script itself is run for real in a fake HOME further down.
       *'.idle-ticks'*) [ ! -e "$HT_STATE/$name.idle-fail" ] || exit 1; cat "$HT_STATE/$name.idle" 2>/dev/null || echo 0
-        case "$script" in *'flock -n ~/duty/.duty.lock true'*'echo busy'*) [ ! -s "$HT_STATE/$name.lock" ] || echo busy ;; esac ;;
+        [ ! -e "$HT_STATE/$name.idle-cut" ] || exit 0
+        case "$script" in *'printf "%s\n%s\n" "$i" "$s"'*) ;; *) exit 0 ;; esac
+        case "$script" in
+          *'.operator-session.'*'flock -n ~/duty/.duty.lock true'*'|| s=busy'*)
+            if [ -s "$HT_STATE/$name.lock" ] || [ -e "$HT_STATE/$name.operator" ]; then echo busy; else echo free; fi ;;
+          *'flock -n ~/duty/.duty.lock true'*'|| s=busy'*) if [ -s "$HT_STATE/$name.lock" ]; then echo busy; else echo free; fi ;;
+          *) echo free ;;
+        esac ;;
       # The live ledger read a running box answers (#763 round 4).
       *'.seen-'*) echo "ledger $name" >>"$HT_STATE/calls"; cat "$HT_STATE/$name.ledger" 2>/dev/null ;;
       # The busy probe the stop path makes: `<box>.lock` names a held lock.
@@ -1938,6 +1956,39 @@ t operator-the-old-pid-only-marker-is-stale "idle gone" "$(op_probe) $(op_kept)"
 kill "$OP_PID" 2>/dev/null; wait "$OP_PID" 2>/dev/null
 op_mark "$OP_PID" "$OP_BOOT" "$OP_START" "$OP_NOW" $((OP_NOW + 600))
 t operator-a-dead-session-is-stale "idle gone" "$(op_probe) $(op_kept)"
+# The running read's box script (#1061, wake_review_idle_sh), run for real in
+# a fake HOME (G4): the count, then `free` or `busy` on a line of its own.
+# Busy is a run holding the duty's lock or a live operator's session; both
+# are probed before the count is read. A box without flock reads free.
+IR="$TMP/idlehome"; mkdir -p "$IR/duty" "$IR/bin" "$IR/noflock"
+ir_read() { HOME="$IR" PATH="${1:-$PATH}" bash -c "$(wake_review_idle_sh)" | paste -sd' ' -; }
+for c in bash head sed cut cat date rm; do ln -sf "$(command -v "$c")" "$IR/noflock/$c"; done
+printf '3\n' >"$IR/duty/.idle-ticks"
+t idle-read-free "3 free" "$(ir_read)"
+# The holder is the sleep itself (exec), so killing it lets go of the lock.
+( exec 9>>"$IR/duty/.duty.lock"; flock -n 9 && exec sleep 30 ) & IR_HOLD=$!
+# shellcheck disable=SC2016  # expanded by the inner bash
+timeout 10 bash -c 'until ! flock -n "$1" true 2>/dev/null; do sleep 0.05; done' _ "$IR/duty/.duty.lock"
+t idle-read-a-held-lock-is-busy "3 busy" "$(ir_read)"
+t idle-read-no-flock-reads-free "3 free" "$(ir_read "$IR/noflock")"
+kill "$IR_HOLD" 2>/dev/null; wait "$IR_HOLD" 2>/dev/null
+sleep 120 & IR_OP=$!
+printf '%s %s %s %s %s\n' "$IR_OP" "$OP_BOOT" "$(sed 's/.*) //' "/proc/$IR_OP/stat" | cut -d' ' -f20)" "$(date +%s)" $(($(date +%s) + 600)) >"$IR/duty/.operator-session.t1"
+t idle-read-an-operators-session-is-busy "3 busy" "$(ir_read)"
+t idle-read-an-operators-session-is-busy-without-flock "3 busy" "$(ir_read "$IR/noflock")"
+kill "$IR_OP" 2>/dev/null; wait "$IR_OP" 2>/dev/null
+t idle-read-a-stale-marker-is-free-and-gone "3 free 0" "$(ir_read) $(find "$IR/duty" -name '.operator-session.*' | wc -l | tr -d ' ')"
+printf '0 operator\n' >"$IR/duty/.idle-ticks"
+t idle-read-a-tagged-0-is-read-as-it-is "0 operator free" "$(ir_read)"
+rm -f "$IR/duty/.idle-ticks"
+t idle-read-no-count-is-an-empty-line " free" "$(ir_read)"
+# The probe before the count (G3): a session that ends between them (this
+# flock writes its 0 as it answers) is read with its 0, never as the count
+# from before it.
+# shellcheck disable=SC2016  # expanded by the fake flock, in the box's HOME
+printf '#!/bin/sh\nprintf "0\\n" >"$HOME/duty/.idle-ticks"\nexit 0\n' >"$IR/bin/flock"; chmod +x "$IR/bin/flock"
+printf '5\n' >"$IR/duty/.idle-ticks"
+t idle-read-the-lock-is-probed-before-the-count "0 free" "$(ir_read "$IR/bin:$PATH")"
 
 # A sleeper's comments, as GitHub's REST answers them, through the read's own
 # jq: the newer of created and updated, so an edit since the sleep wakes it.
@@ -2308,16 +2359,27 @@ rs_asleep 'x/gone#61'; ht_board "$RS_I" "$RS_P" ''
 capture tick
 t review-sleep-a-repository-gone-takes-the-record 0 "$(rs_has)"
 # When it last worked (N1, O1, O2): `in-review-seen` holds `since` and
-# `quiet` (wake_review_seen). A tick that sees it stopped stamps both with its
-# board read (a dry run stamps nothing); the next sleep is read from `since`.
+# `quiet` (wake_review_seen; the state table is in the PR body). A tick that
+# sees it asleep in review stamps both with its board read (a dry run stamps
+# nothing); the next sleep is read from `since`.
 RS_SEEN="$CONF/store/in-review-seen/alpha"
-rm -f "$RS_SEEN"; echo stopped >"$STATE/alpha.state"; capture tick --dry-run
+rs_asleep; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_SEEN"; capture tick --dry-run
 t review-sleep-a-dry-run-stamps-nothing 0 "$([ -e "$RS_SEEN" ] && echo 1 || echo 0)"
 rs_before="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; capture tick
 t review-sleep-stopped-is-stamped 2 "$(grep -cE '^[0-9-]{10}T[0-9:]{8}Z$' "$RS_SEEN" 2>/dev/null)"
 t review-sleep-the-stamp-is-this-ticks 1 "$([[ ! "$(head -1 "$RS_SEEN" 2>/dev/null)" < "$rs_before" ]] && echo 1 || echo 0)"
 rs_woke_at() { date -u -d "$1 sec ago" +%Y-%m-%dT%H:%M:%SZ; }
 rs_seen() { printf '%s\n' "$@" >"$RS_SEEN"; } # SINCE [QUIET]
+# A box stopped any other way — a plain sleep, `crew stop`, a drain — is not
+# stamped (R2): the count it stopped with may be a 0 its last session wrote,
+# and a quiet read now would then carry `since` past that session's read. So
+# too a record whose box stopped at a 0 (started, worked, stopped between two
+# ticks).
+rm -f "$RS_FILE"; rs_seen 2026-10-24T09:00:00Z 2026-10-24T10:00:00Z; capture tick
+t review-sleep-a-plain-stopped-box-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T10:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
+rs_asleep; ht_record alpha dan-claude-bot '' 0; rs_seen 2026-10-24T09:00:00Z 2026-10-24T10:00:00Z; capture tick
+t review-sleep-stopped-at-a-0-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T10:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
+rm -f "$RS_FILE"
 rs_since() { awk '{print $2}' "$RS_FILE" 2>/dev/null; }
 # rs_tick STATE [IDLE] — one tick of alpha on the board as it stands: a
 # running box has seen it already (it idles), a stopped one reads it anew.
@@ -2335,6 +2397,10 @@ for rs_s in '?' frozen; do
 done
 rs_seen 2026-10-24T09:00:00Z 2026-10-24T10:00:00Z; : >"$STATE/alpha.idle-fail"; rs_tick running 3; rm -f "$STATE/alpha.idle-fail"
 t review-sleep-an-unread-idle-count-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T10:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
+# ...nor one whose answer was cut after the count: no `free` line is no free
+# read (G4).
+: >"$STATE/alpha.idle-cut"; rs_tick running 1; rm -f "$STATE/alpha.idle-cut"
+t review-sleep-a-cut-answer-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T10:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
 rs_seen 2026-10-24T09:00:00Z 2026-10-24T09:00:00Z; echo running >"$STATE/alpha.state"; printf '1\n' >"$STATE/alpha.idle"; capture tick --dry-run
 t review-sleep-a-dry-run-running-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T09:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
 echo stopped >"$STATE/alpha.state"
@@ -2401,6 +2467,52 @@ RS_DOWN="$(calls 'down alpha')"; RS_SINCE="$(rs_since)"
 rs_tick stopped
 t review-sleep-a-busy-read-moves-no-stamp "1 $RS_T1 $RS_T1" "$RS_W1 $RS_SEEN2"
 t review-sleep-a-reply-during-the-woken-session-wakes-it "1 1" "$RS_DOWN $(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+# An operator's session from the floor (G1, the reviewer's RV12) runs outside
+# the duty's lock: the read finds its marker and is busy, so no stamp moves
+# while it works, and a comment made during it is after `since` even when a
+# duty session's 0 follows.
+RS_T1="$(rs_woke_at 900)"; rs_seen "$RS_T1" "$RS_T1"; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE" "$STATE"/board.comments*
+: >"$STATE/alpha.operator"; rs_comment User alice "$(rs_woke_at 600)" 61
+rs_tick running 1; rs_tick running 2; RS_SEEN2="$(paste -sd' ' "$RS_SEEN")"
+rm -f "$STATE/alpha.operator"
+rs_tick running 0; rs_tick running 1; rs_tick running 3
+RS_DOWN="$(calls 'down alpha')"; rs_tick stopped
+t review-sleep-an-operator-session-moves-no-stamp "$RS_T1 $RS_T1" "$RS_SEEN2"
+t review-sleep-a-comment-during-an-operator-session-wakes-it "1 1" "$RS_DOWN $(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+# A 0 no duty session wrote moves nothing (rows 6 and 7): the operator's
+# session ends with `0 operator` (a conversation is no read of the thread),
+# the woken sleeper's reset with `0 woken`. Read as a session's 0, either
+# would carry `since` to a quiet read after a comment no session read.
+RS_T1="$(rs_woke_at 1500)"; rs_seen "$RS_T1" "$(rs_woke_at 300)"; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE" "$STATE"/board.comments*
+rs_comment User alice "$(rs_woke_at 600)" 61
+rs_tick running '0 operator'; RS_SEEN2="$(head -1 "$RS_SEEN")"; rs_tick running 1; rs_tick running 3
+RS_DOWN="$(calls 'down alpha')"; rs_tick stopped
+t review-sleep-an-operators-0-moves-nothing "$RS_T1 1 1" "$RS_SEEN2 $RS_DOWN $(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+RS_T1="$(rs_woke_at 1200)"; rs_asleep; ht_board "$RS_I" "$RS_P" ''; rs_seen "$RS_T1" "$(rs_woke_at 900)"
+rs_comment User alice "$(rs_woke_at 1050)" 61
+echo running >"$STATE/alpha.state"; printf '3\n' >"$STATE/alpha.idle"; : >"$STATE/calls"; capture tick
+RS_SEEN2="$(head -1 "$RS_SEEN")"; RS_RESET="$(calls 'idle-reset alpha') $(rs_has)"
+rs_tick running 1; rs_tick running 3; RS_DOWN="$(calls 'down alpha')"; rs_tick stopped
+t review-sleep-the-reset-0-moves-nothing "1 0 $RS_T1 1 1" "$RS_RESET $RS_SEEN2 $RS_DOWN $(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+# The box's own no-op duty tick holds the lock on the host's grid (G2, the
+# reviewer's RV11): a busy read of a session's plain 0 still sets `since` to
+# the quiet read before it (that session began after it), so a build whose
+# one 0 collided with it does not wake for a comment it read.
+ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE" "$STATE"/board.comments*
+rs_comment User alice "$(rs_woke_at 172800)" 60; rs_seen "$(rs_woke_at 259200)" "$(rs_woke_at 259200)"
+rs_tick running 1; printf 'held 40\n' >"$STATE/alpha.lock"; rs_tick running 0; : >"$STATE/alpha.lock"
+rs_tick running 1; rs_tick running 3; RS_SINCE="$(rs_since)"; rs_tick stopped
+t review-sleep-a-busy-read-of-a-0-moves-since "0 1" "$(calls 'start alpha') $([ "$RS_SINCE" \> "$(rs_woke_at 3600)" ] && echo 1 || echo 0)"
+# ...but a busy read of N>0 moves nothing, and that box is not stopped under
+# the run or the operator's session (G4).
+for rs_b in lock operator; do
+  rs_seen 2026-10-24T09:00:00Z 2026-10-24T10:00:00Z; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE"
+  if [ "$rs_b" = lock ]; then printf 'held 40\n' >"$STATE/alpha.lock"; else : >"$STATE/alpha.operator"; fi
+  rs_tick running 3
+  t "review-sleep-busy-by-$rs_b-is-not-stopped-mid-session" "1 0 2026-10-24T09:00:00Z 2026-10-24T10:00:00Z" \
+    "$(grep -c 'alpha: idle 3 ticks, but a duty holds its lock (busy) — not stopped mid-session' <<<"$OUT") $(calls 'down alpha') $(paste -sd' ' "$RS_SEEN")"
+  : >"$STATE/alpha.lock"; rm -f "$STATE/alpha.operator"
+done
 # A long build (O1, round 3's RV3): seen stopped 3 days ago, it worked for
 # days; a collaborator's comment 2 days ago was read by the build's sessions.
 # The sleep after it reads from the last read that saw it idle before its
@@ -2414,10 +2526,11 @@ rs_build() { # IDLE-COUNTS SEEN-FILE-LINES... — the build's ticks, then the st
 }
 rs_build '1 0 3' "$(rs_woke_at 259200)" "$(rs_woke_at 259200)"
 t review-sleep-a-comment-the-build-read-wakes-nothing "0 1" "$(calls 'start alpha') $([ "$RS_SINCE" \> "$(rs_woke_at 3600)" ] && echo 1 || echo 0)"
-# ...and so for a stamp with no `quiet` line, or none worth reading: the
-# session that acted began no earlier than a tick before.
+# A stamp with no `quiet` line, or none worth reading, keeps `since` at a 0:
+# when the session that acted began is not known, and a read's own time
+# could be after it (row 17). Its cost is that comment, once more.
 rs_build '0 3' "$(rs_woke_at 259200)"
-t review-sleep-a-stamp-without-quiet-still-moves 0 "$(calls 'start alpha')"
+t review-sleep-a-stamp-without-quiet-keeps-since 1 "$(calls 'start alpha')"
 # A reply made after the last quiet read — to an answer the session that
 # began after it gave — is after `since`, though the host saw the session's
 # work only later: it wakes it.
@@ -2431,11 +2544,13 @@ rs_seen "$(rs_woke_at 900)" "$(rs_woke_at 900)"; ht_board "$RS_I" "$RS_P" ''; rm
 rs_comment User alice "$(rs_woke_at 600)" 61
 rs_tick running 0; rs_tick running 0; rs_tick running 3; rs_tick stopped
 t review-sleep-back-to-back-sessions-keep-the-quiet-read 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
-# A box the host never saw stopped (hire, `crew start`, running across the
-# upgrade, O2): the first read that sees it is stamped, so a reply in its
-# dwell (5 min before the stop, past the slack) is answered.
+# A box never stamped (hire, running across the upgrade, O2) reads every
+# comment (WAKE_REVIEW_EVER): what it read before the host first saw it is
+# not known, and a read's own time could be after a comment it never read.
+# So a reply in its dwell (5 min before the stop, past the slack) is
+# answered; the cost is one wake for an old comment, once.
 rm -f "$RS_SEEN"; rs_idle_stop "$RS_I" "$RS_P"
-t review-sleep-never-seen-stopped-is-a-tick-before-its-work 1 "$(rs_since | awk -v lo="$(rs_woke_at 400)" -v hi="$(rs_woke_at 200)" '$0 >= lo && $0 <= hi { print 1 }')"
+t review-sleep-never-stamped-reads-every-comment "$WAKE_REVIEW_EVER" "$(rs_since)"
 rm -f "$RS_SEEN"; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE" "$STATE"/board.comments*
 rs_tick running 0; rs_comment User alice "$(rs_woke_at 300)" 61
 t review-sleep-no-stamp-yet-is-said-nowhere 0 "$(grep -c 'in-review-seen' <<<"$OUT")"
@@ -2444,18 +2559,18 @@ rs_tick stopped
 t review-sleep-never-seen-stopped-a-dwell-reply-wakes-it 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
 rm -f "$RS_SEEN"; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE" "$STATE"/board.comments*
 rs_before="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; rs_tick running 1
-t review-sleep-first-seen-idle-is-stamped 1 "$([[ ! "$(head -1 "$RS_SEEN" 2>/dev/null)" < "$rs_before" ]] && echo 1 || echo 0)"
-# A stamp that is no board read — torn, garbled, in the future — is none
-# (X05): read as no stamp at all, a tick before the work it saw.
+t review-sleep-first-seen-idle-is-stamped "$WAKE_REVIEW_EVER 1" "$(head -1 "$RS_SEEN" 2>/dev/null) $([[ ! "$(sed -n 2p "$RS_SEEN" 2>/dev/null)" < "$rs_before" ]] && echo 1 || echo 0)"
+# A stamp that is no board read — torn, garbled, in the future (a clock set
+# back) — is none (X05): read as no stamp at all, every comment.
 for rs_g in garbage 2026-99-99T00:00:00Z 2099-01-01T00:00:00Z; do
   rs_seen "$rs_g" "$rs_g"; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE"
   rs_tick running 0; rs_tick running 3
-  t "review-sleep-a-stamp-${rs_g}-is-none" 1 "$(rs_since | awk -v lo="$(rs_woke_at 400)" -v hi="$(rs_woke_at 200)" '$0 >= lo && $0 <= hi { print 1 }')"
+  t "review-sleep-a-stamp-${rs_g}-is-none" "$WAKE_REVIEW_EVER" "$(rs_since)"
 done
 # ...and a time `date` reads that is no board read is none either: `since`
 # rides in the comment read's query string.
 t review-sleep-a-stamp-is-a-board-read "0 1 1 1 1 1 1" "$(for v in 2026-10-24T09:00:00Z garbage 2026-13-01T00:00:00Z 2099-01-01T00:00:00Z '' yesterday '2026-10-24 09:00'; do wake_review_stamp_ok "$v"; printf '%s ' "$?"; done | sed 's/ $//')"
-t review-sleep-the-note-reads-no-garbled-stamp 2026-10-24T12:00:00Z "$(
+t review-sleep-the-note-reads-no-garbled-stamp "$WAKE_REVIEW_EVER" "$(
   CONFIG_DIR="$TMP/rs-note"; TICK_BOARD_AT=2026-10-24T12:00:00Z; mkdir -p "$CONFIG_DIR/store/in-review-seen"
   printf 'garbage\n' >"$CONFIG_DIR/store/in-review-seen/alpha"
   wake_review_pr() { echo 'o/r#61 60 ok/ok/-'; }
