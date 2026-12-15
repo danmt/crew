@@ -331,6 +331,12 @@ t board-1061-the-authors-panel-line-wins "changes_requested@2026-10-24T12:00:00Z
   "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["panel-c"]' $'panel=panel-a,panel-c\npanel[other]=panel-a\npanel[AU]=panel-a')"
 t board-1061-no-panel-said-is-every-fleet-login "-" \
   "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["builder-b"]' $'labels=x')"
+t board-1061-a-commented-out-panel-line-is-no-panel "changes_requested@2026-10-24T12:00:00Z!" \
+  "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["builder-b"]' $'# panel=builder-b\npanel=panel-a')"
+# A fleet login's review is judged as the fleet's, on the panel or off it
+# (Z18): held while a request to the panel is open, whatever its standing.
+t board-1061-an-off-panel-fleet-review-is-held-in-a-partial-round "-" \
+  "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="panel-a" WAKE_IGNORE=" " ht1061_rv "[$(ht1061_r COMMENTED builder-b 2026-10-24T12:00:00Z User COLLABORATOR)]" '[]' 40 '["panel-a"]')"
 t board-1061-the-read-asks-for-labels-conf 2 "$(grep -c "wake_review_conf_field)\"'" "$ROOT/shared/lib/host/wake.sh")"
 t board-1061-the-read-asks-for-standing-and-requests 1 "$(grep -c 'authorAssociation author{__typename login}}} latestOpinionatedReviews(first:100){nodes{state authorAssociation author{__typename login} commit{oid}}} reviewRequests(' "$ROOT/shared/lib/host/wake.sh")"
 # A PR the GraphQL read did not cover keeps `?` (never asleep in review).
@@ -467,8 +473,11 @@ case "$cmd" in
       *'printf "0\n" >.idle-ticks'*) echo "idle-reset $name" >>"$HT_STATE/calls"
         case "$script" in *'flock -w '*' 9 || exit 1'*'.duty.lock'*|*'.duty.lock'*'flock -w '*' 9 || exit 1'*) echo "idle-reset-locked $name" >>"$HT_STATE/calls" ;; esac
         [ ! -e "$HT_STATE/$name.reset-fail" ] || exit 1; echo 0 >"$HT_STATE/$name.idle" ;;
-      # <box>.idle-fail: the count does not answer.
-      *'.idle-ticks'*) [ ! -e "$HT_STATE/$name.idle-fail" ] || exit 1; cat "$HT_STATE/$name.idle" 2>/dev/null || echo 0 ;;
+      # <box>.idle-fail: the count does not answer. A read that probes the
+      # duty's lock beside it (#1061) is answered `busy` while <box>.lock
+      # names a held lock.
+      *'.idle-ticks'*) [ ! -e "$HT_STATE/$name.idle-fail" ] || exit 1; cat "$HT_STATE/$name.idle" 2>/dev/null || echo 0
+        case "$script" in *'flock -n ~/duty/.duty.lock true'*'echo busy'*) [ ! -s "$HT_STATE/$name.lock" ] || echo busy ;; esac ;;
       # The live ledger read a running box answers (#763 round 4).
       *'.seen-'*) echo "ledger $name" >>"$HT_STATE/calls"; cat "$HT_STATE/$name.ledger" 2>/dev/null ;;
       # The busy probe the stop path makes: `<box>.lock` names a held lock.
@@ -2226,8 +2235,8 @@ t review-sleep-an-unread-board-is-no-merge "0 0" "$(grep -c 'closed#o/r#61' <<<"
 # A read cut at WAKE_PR_LIMIT may have left it out: its PR is read directly —
 # open and unmoved is nothing, a person's comment still wakes it, a merge or
 # a moved context too. Unreadable, nothing is assumed.
-rs_direct() { # STATE [CONCLUSION] [MERGEABLE] [HOUSEKEEPING-CONCLUSION] [REVIEWS-JSON] [REQUESTED-LOGINS-JSON]
-  jq -cn --arg s "$1" --arg c "${2:-SUCCESS}" --arg m "${3:-MERGEABLE}" --arg hk "${4:-}" --argjson rv "${5:-[]}" --argjson rq "${6:-[]}" '{data:{repository:{pullRequest:{number:61,state:$s,
+rs_direct() { # STATE [CONCLUSION] [MERGEABLE] [HOUSEKEEPING-CONCLUSION] [REVIEWS-JSON] [REQUESTED-LOGINS-JSON] [LABELS-CONF]
+  jq -cn --arg s "$1" --arg c "${2:-SUCCESS}" --arg m "${3:-MERGEABLE}" --arg hk "${4:-}" --argjson rv "${5:-[]}" --argjson rq "${6:-[]}" --arg conf "${7:-}" '{data:{repository:{object:(if $conf == "" then null else {text:$conf} end),pullRequest:{number:61,state:$s,
     updatedAt:"2026-10-24T10:00:00Z",isDraft:false,mergeable:$m,author:{login:"dan-claude-bot"},headRefOid:"h1",
     reviews:{nodes:$rv},latestOpinionatedReviews:{nodes:[]},
     reviewRequests:{nodes:[$rq[] | {requestedReviewer:{__typename:"User",login:.}}]},
@@ -2268,6 +2277,15 @@ t review-sleep-a-truncated-board-wakes-for-a-whole-round 1 "$(grep -c 'alpha: st
 rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''; rs_direct OPEN SUCCESS MERGEABLE '' "$RS_PRV" '["codex-bot"]'
 WAKE_PR_LIMIT=1 capture tick
 t review-sleep-an-off-bench-request-holds-nothing 1 "$(grep -c 'alpha: starting why=comment#o/r#61' <<<"$OUT")"
+# With no bench, the panel there is the repository's labels.conf, read in the
+# same query (Z06): a request open to a fleet login off its `panel=` line
+# holds nothing, as on the board.
+sed -i '/^FLEET_BENCH="panelist"$/d' "$CONF/fleet.conf"
+rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''
+rs_direct OPEN SUCCESS MERGEABLE '' "[$(ht1061_r COMMENTED triage-bot 2026-10-24T12:00:00Z User NONE)]" '["codex-bot"]' 'panel=triage-bot'
+WAKE_PR_LIMIT=1 capture tick
+t review-sleep-a-truncated-board-reads-the-repos-panel 1 "$(grep -c 'alpha: starting why=comment#o/r#61' <<<"$OUT")"
+printf 'FLEET_BENCH="panelist"\n' >>"$CONF/fleet.conf"
 # Housekeeping is outside the gate there too, as on the board (V17).
 rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''; rs_direct OPEN SUCCESS MERGEABLE FAILURE
 WAKE_PR_LIMIT=1 capture tick
@@ -2342,8 +2360,8 @@ t review-sleep-a-comment-from-before-it-woke-does-not 0 "$(calls 'start alpha')"
 # The whole cycle (round 3's RV1): asleep, a collaborator's Q1 wakes it, the
 # woken tick's reset and the session it bought, the dwell, the stop; Q2, made
 # after it woke (in the dwell), wakes it again; with no Q2 nothing does.
-rs_cycle() { # dwell | none
-  rm -f "$RS_SEEN"; rs_asleep; ht_board "$RS_I" "$RS_P" ''
+rs_cycle() { # dwell | none [SEEN-STAMP, else none]
+  rm -f "$RS_SEEN"; [ -z "${2:-}" ] || rs_seen "$2" "$2"; rs_asleep; ht_board "$RS_I" "$RS_P" ''
   rs_comment User alice "$(rs_woke_at 600)" 61
   capture tick
   RS_W1="$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"; RS_SEEN1="$(head -1 "$RS_SEEN" 2>/dev/null)"
@@ -2361,6 +2379,28 @@ t review-sleep-cycle-it-sleeps-in-review-again "1 $RS_SEEN1" "$RS_DOWN $RS_SINCE
 t review-sleep-cycle-a-reply-in-the-dwell-wakes-it 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
 rs_cycle none
 t review-sleep-cycle-no-reply-no-wake 0 "$(calls 'start alpha')"
+# ...and so from a stamp older than Q1 (Z24): the tick that wakes it stamps
+# both lines, so the woken tick's `since` is the wake, never the old quiet.
+rs_cycle none "$(rs_woke_at 1200)"
+t review-sleep-cycle-an-old-stamp-no-reply-no-wake 0 "$(calls 'start alpha')"
+# A reply made while the session Q1 bought still works (F1, the reviewer's
+# RV8): it holds the duty's lock, so its reset fails and the box's count is
+# still the one it slept with. That read moves neither stamp; the session
+# acts and ends, the box dwells and sleeps from the wake: the reply wakes it.
+rm -f "$RS_SEEN"; rs_asleep; ht_board "$RS_I" "$RS_P" ''
+rs_comment User alice "$(rs_woke_at 1200)" 61
+capture tick
+RS_W1="$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+RS_T1="$(rs_woke_at 900)"; rs_seen "$RS_T1" "$RS_T1"; rs_comment User alice "$(rs_woke_at 600)" 61
+printf 'held 40\n' >"$STATE/alpha.lock"; : >"$STATE/alpha.reset-fail"
+rm -f "$CONF/store/wake"/alpha.*; rs_tick running 3
+RS_SEEN2="$(paste -sd' ' "$RS_SEEN")"
+rm -f "$STATE/alpha.reset-fail"; : >"$STATE/alpha.lock"
+rs_tick running 0; rs_tick running 1; rs_tick running 3
+RS_DOWN="$(calls 'down alpha')"; RS_SINCE="$(rs_since)"
+rs_tick stopped
+t review-sleep-a-busy-read-moves-no-stamp "1 $RS_T1 $RS_T1" "$RS_W1 $RS_SEEN2"
+t review-sleep-a-reply-during-the-woken-session-wakes-it "1 1" "$RS_DOWN $(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
 # A long build (O1, round 3's RV3): seen stopped 3 days ago, it worked for
 # days; a collaborator's comment 2 days ago was read by the build's sessions.
 # The sleep after it reads from the last read that saw it idle before its
@@ -2385,6 +2425,12 @@ rs_seen "$(rs_woke_at 900)" "$(rs_woke_at 600)"; ht_board "$RS_I" "$RS_P" ''; rm
 rs_comment User alice "$(rs_woke_at 300)" 61
 rs_tick running 0; rs_tick running 3; RS_SINCE="$(rs_since)"; rs_tick stopped
 t review-sleep-a-reply-after-the-quiet-read-wakes-it "1 1" "$([ "$RS_SINCE" \< "$(rs_woke_at 500)" ] && echo 1 || echo 0) $(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+# ...and so across back-to-back sessions (Z12): a read that saw it acted is
+# no quiet read, so a second one keeps `since` before the reply.
+rs_seen "$(rs_woke_at 900)" "$(rs_woke_at 900)"; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE" "$STATE"/board.comments*
+rs_comment User alice "$(rs_woke_at 600)" 61
+rs_tick running 0; rs_tick running 0; rs_tick running 3; rs_tick stopped
+t review-sleep-back-to-back-sessions-keep-the-quiet-read 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
 # A box the host never saw stopped (hire, `crew start`, running across the
 # upgrade, O2): the first read that sees it is stamped, so a reply in its
 # dwell (5 min before the stop, past the slack) is answered.
