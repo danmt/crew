@@ -1583,19 +1583,25 @@ try:
     fl_junk, dup_junk = undone24(real_st() + [("x", junk_)])
     fl_bare, dup_bare = undone24(real_st() + [("x", bare_)])
     conf_ = os.path.join(FLEETS, "beta-unread")
-    os.makedirs(os.path.join(conf_, "fleet.conf"))            # a fleet.conf that exists and cannot be read
+    os.makedirs(conf_)
     with open(os.path.join(conf_, "fleet.roster"), "w") as f:
         f.write("b1 claude builder\n")
     try:
+        fl_miss, dup_miss = undone24(real_st())               # a roster-only fleet: no fleet.conf names no one
+        os.mkdir(os.path.join(conf_, "fleet.conf"))           # a fleet.conf that exists and cannot be read
         fl_conf, dup_conf = undone24(real_st())
     finally:
-        os.rmdir(os.path.join(conf_, "fleet.conf"))
+        if os.path.isdir(os.path.join(conf_, "fleet.conf")):
+            os.rmdir(os.path.join(conf_, "fleet.conf"))
         os.remove(os.path.join(conf_, "fleet.roster"))
         os.rmdir(conf_)
     t("standing-no: the fleets' logins unread (a store of garbage, a store without them, a fleet.conf unread): None,"
       " and a MEMBER's comment then never lifts the no; read, it does",
       (True, None, None, True, None, True, None, True),
       (isinstance(fl_ok, set), dup_ok, fl_junk, dup_junk == p24c, fl_bare, dup_bare == p24c, fl_conf, dup_conf == p24c))
+    t("standing-no: ...a fleet with a roster and no fleet.conf: its logins still read (a set, the boxes' own in it),"
+      " and the MEMBER's comment lifts the no",
+      (True, True, None), (isinstance(fl_miss, set), FLEET_LOGIN in (fl_miss or ()), dup_miss))
 
     # N2: a follow-up never rewrites an approved route's words; held, it is put before the planner once the apply ends.
     def handed4():
