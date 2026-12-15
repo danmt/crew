@@ -304,7 +304,7 @@ tick_run() { # DRY_RUN
   # The host's hold lifted, and owed members re-staged, under this run's lock
   # (#1028 r10 F1, fleet_repo_gate).
   [ "$1" -eq 1 ] || [ -z "$FLEET_REPO_LIFT_DUE" ] || fleet_repo_hold_lift ""
-  local dry="$1" repo rows prev name _agent roles _rest login reasons surviving why state idle idle_busy line miss WAKE_LEDGER_LIVE held_repos
+  local dry="$1" repo rows prev name _agent roles _rest login reasons surviving why state idle idle_probe line miss WAKE_LEDGER_LIVE held_repos
   local WAKE_STATES_LIVE WAKE_STATES_LIVE_READ mem_held mem_frozen auth_dead unstaged intent loggedout nodigest _sl_since _sl_why
   local running=0 started=0 stopped=0 held=0 woke=0 vetoed=0 quiet=0 blind=0 pstate ust arc ref
   local -A ROWS=() DIGEST=()
@@ -620,13 +620,13 @@ tick_run() { # DRY_RUN
     [ "$state" != running ] || [ -z "$reasons" ] \
       || WAKE_LEDGER_LIVE="$(bxn "$name" 'cat ~/duty/.seen-* 2>/dev/null' 2>/dev/null | tr -d '\r')"
     surviving="$(tick_veto "$name" "$roles" "$reasons" "$state")"
-    idle=0; idle_busy=""
+    idle=0; idle_probe=-
     if [ "$state" = running ]; then
-      # With the duty's lock probed in the same call (#1061): a run holding it
-      # has not counted yet, so its count is the one from before it began.
-      # shellcheck disable=SC2016  # expanded in the box, not here
-      idle="$(bxn "$name" 'i="$(head -n1 ~/duty/.idle-ticks 2>/dev/null)"; printf "%s\n" "$i"; ! command -v flock >/dev/null 2>&1 || flock -n ~/duty/.duty.lock true 2>/dev/null || echo busy' 2>/dev/null | tr -d '\r')"
-      [ "$(sed -n 2p <<<"$idle")" != busy ] || idle_busy=1
+      # Probed in the same call (#1061, wake_review_idle_sh): `free`, or
+      # `busy` while an operator's session or a run holding the duty's lock
+      # works (that run has not counted yet); nothing when the answer is cut.
+      idle="$(bxn "$name" "$(wake_review_idle_sh)" 2>/dev/null | tr -d '\r')"
+      idle_probe="$(sed -n 2p <<<"$idle")"
       idle="$(head -1 <<<"$idle")"
     else
       # The count the box carried when it was drained and stopped: a box
@@ -636,9 +636,9 @@ tick_run() { # DRY_RUN
       idle="$(store_py state --box "$name" --name .idle-ticks 2>/dev/null | head -1 | tr -d '\r')"
     fi
     # When a builder last worked, for its next review sleep (#1061): the
-    # count as read, never the 0 an unanswered read stands in for, nor one a
-    # duty run still holding the lock has yet to replace (read as unread).
-    wake_review_seen "$name" "$state" "$([ "$state" != running ] || [ -n "$idle_busy" ] || printf '%s' "$idle")" "$dry" "$roles"
+    # count as read and the probe beside it, never the 0 an unanswered read
+    # stands in for.
+    wake_review_seen "$name" "$state" "$idle" "$idle_probe" "$dry" "$roles"
     case "$idle" in ''|*[!0-9]*) idle=0 ;; esac
     # A held, stopped member's stored count is frozen at the restore (#763
     # round 8): it is read as idle, so only a reason that names an item

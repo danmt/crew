@@ -214,7 +214,9 @@ printf '%s SESSION START kind=operator key=floor timeout=%ss log=%s\n' "$ts" "$o
 # killed session left behind is stale, never a box held up for good. When it
 # ends, the idle count restarts under the duty's lock (a duty tick reading the
 # count meanwhile cannot write it back), so the box stays up a full dwell for
-# a reply.
+# a reply. It is written `0 operator`: a conversation is no duty session, so
+# it moves no review-sleep stamp (wake.sh wake_review_seen), and the next
+# duty tick counts on from it (idle_ticks_account: 1).
 nohup setsid bash -c '
   DUTY_DIR="'"$DUTY_DIR"'"; slog="'"$slog"'"; conf="'"$conf"'"; operator_timeout="'"$operator_timeout"'"
   mark="$DUTY_DIR/.operator-session.'"$tok"'"; now_s="$(date +%s)"
@@ -255,7 +257,7 @@ nohup setsid bash -c '
   log_bytes="$(stat -c %s -- "$slog" 2>/dev/null)" || log_bytes=unknown
   case "$log_bytes" in ""|*[!0-9]*) log_bytes=unknown;; esac
   exec 9>>"$DUTY_DIR/.duty.lock"; command -v flock >/dev/null 2>&1 && flock -w 300 9
-  printf "0\n" >"$DUTY_DIR/.idle-ticks"; exec 9>&-; rm -f "$mark"
+  printf "0 operator\n" >"$DUTY_DIR/.idle-ticks"; exec 9>&-; rm -f "$mark"
   printf "%s SESSION END kind=operator key=floor rc=%s dur=%ss outcome=%s acted=%s reply_tail=%s log=%s left=%s\n" \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$rc" "$dur" "$v" "$acted" "$reply_tail" "$log_bytes" "$left" >>"$DUTY_DIR/duty.log"
 ' _ "$prompt" </dev/null >/dev/null 2>&1 &

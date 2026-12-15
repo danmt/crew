@@ -560,62 +560,84 @@ wake_review_stamp_ok() {
   [ "$at" -le "$(date -u +%s)" ]
 }
 
-# wake_review_seen BOX STATE IDLE DRY ROLES — once a tick, after the box's
-# idle count is read (cli/crew tick_run; IDLE as read, empty when the box did
-# not answer), a builder's `in-review-seen` (wake_review_seen_file): when it
-# last worked, which the next review sleep's `since` is read from.
-#   stopped        since and quiet: this tick's board read (TICK_BOARD_AT) —
-#                  a wake is later than it
-#   running, 0     a session acted in its last duty tick (or the woken
-#                  sleeper's reset): since is quiet, the last read that saw
-#                  it not working, so the build's sessions, which read the
-#                  threads, read every comment before it (none wakes it
-#                  again) and a reply to them is after it; quiet unknown
-#                  (never seen idle), one tick interval (300 s, the cron both
-#                  sides keep) before this read
-#   running, N>0   quiet: this read; since kept, or this read when it has
-#                  none (a box never seen stopped: hire, `crew start`)
-# Any other state (`?`, a `box info` that failed; frozen), an idle count not
-# read — a duty run holding the box's lock reads as not read (tick_run probes
-# it in the same call): the count is the one from before that run began, so
-# neither stamp moves while a session works and a reply made during it, after
-# it read the thread, is after `since` — a dry run or another role: nothing
-# is written. A value that is not a board read (wake_review_stamp_ok) is read
-# as none. Accepted limits (#1061), each a wake too many, never a comment
-# lost: the comment that woke it, made within WAKE_REVIEW_SLACK_S of the
-# waking read, wakes it once more at its next sleep; and a build whose every
-# lock-free read saw it acted (idle 0) keeps `since` at its wake, so a comment
-# its sessions read wakes it once more.
+# wake_review_seen BOX STATE COUNT PROBE DRY ROLES — once a tick, after the
+# box's idle count is read (cli/crew tick_run), a builder's `in-review-seen`
+# (wake_review_seen_file): `since`, from which its next review sleep reads
+# comments, and `quiet`, the last read that saw it not working. COUNT is the
+# count as read (a running box's, from wake_review_idle_sh; a stopped box's,
+# the store's), PROBE that read's `free` or `busy`. The invariant (#1061): a
+# director's comment made after the box last read the thread is never lost,
+# and one it read wakes it at most once more. The host sees work, not reads:
+# a duty session — the plain `0` idle_ticks_account writes — is a read;
+# nothing else is (a `0 operator` or `0 woken` is a 0 no duty session wrote).
+#   stopped, asleep in review (its record) at a count N>0: since and quiet
+#                  are this read (TICK_BOARD_AT): every comment after the
+#                  record's own since wakes it, and its sessions start later
+#   running, a plain 0, free or busy: since is quiet. quiet was a read that
+#                  saw no session at a count N>0, so this 0 was written by a
+#                  session that began after it (the probe runs before the
+#                  count is read). With no quiet, since is kept.
+#   running, free, N>0: quiet is this read; since is kept
+# Anything else writes nothing: a stopped box not asleep in review (the
+# count it stopped with may be a stale 0, from before the stop), a busy read
+# of N>0 (the run holding the lock has not counted: moving quiet into it
+# would put a reply made during it before since), a tagged 0, a count or
+# probe not read, `?`, frozen, a dry run, another role. A since never
+# stamped (hire, this upgrade, a garbled file: wake_review_stamp_ok) is
+# WAKE_REVIEW_EVER, never a read's own time. Accepted limits, each a wake
+# too many and never a comment lost: the comment that woke it, made within
+# WAKE_REVIEW_SLACK_S of the waking read, wakes it once more; a session's 0
+# that no read saw (a no-op tick counted first) keeps since earlier; a box
+# never stamped wakes once for any director's comment on its PR or issue.
+# Premises it rests on, escalated (#1063): a duty session reads this PR's
+# threads, and the session a comment wake buys runs.
+WAKE_REVIEW_EVER=2008-01-01T00:00:00Z
 wake_review_seen() {
   local sf since="" quiet=""
-  [ "${4:-0}" != 1 ] && [ -n "${TICK_BOARD_AT:-}" ] || return 0
-  case " $5 " in *" builder "*) ;; *) return 0 ;; esac
+  [ "${5:-0}" != 1 ] && [ -n "${TICK_BOARD_AT:-}" ] || return 0
+  case " $6 " in *" builder "*) ;; *) return 0 ;; esac
+  case "$3" in ''|*[!0-9]*) return 0 ;; esac
+  [ "${#3}" -le 9 ] || return 0
   sf="$(wake_review_seen_file "$1")"
   { { read -r since; read -r quiet; } <"$sf"; } 2>/dev/null || :
   wake_review_stamp_ok "$since" || since=""
   wake_review_stamp_ok "$quiet" || quiet=""
-  case "$2:$3" in
-    stopped:*) since="$TICK_BOARD_AT"; quiet="$TICK_BOARD_AT" ;;
-    running:0) since="${quiet:-$(date -u -d "$TICK_BOARD_AT - 300 sec" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)}" ;;
-    running: | running:*[!0-9]*) return 0 ;;
-    running:*) quiet="$TICK_BOARD_AT"; since="${since:-$TICK_BOARD_AT}" ;;
+  case "$2:$4:$((10#$3))" in
+    stopped:*:0) return 0 ;;
+    stopped:*) [ -f "$(wake_review_file "$1")" ] || return 0
+      since="$TICK_BOARD_AT"; quiet="$TICK_BOARD_AT" ;;
+    running:free:0|running:busy:0) since="${quiet:-${since:-$WAKE_REVIEW_EVER}}" ;;
+    running:free:*) quiet="$TICK_BOARD_AT"; since="${since:-$WAKE_REVIEW_EVER}" ;;
     *) return 0 ;;
   esac
   { mkdir -p "${sf%/*}" && printf '%s\n%s\n' "$since" "$quiet" >"$sf"; } 2>/dev/null || :
 }
 
+# wake_review_idle_sh — the shell a running box answers its idle count with,
+# once a tick (cli/crew tick_run): `<count>\n<free|busy>`, in one printf, so
+# a cut answer has no state line and is read as unread. Busy is an operator's
+# session from the floor (wake_operator_probe_sh, as drain_probe reads it) or
+# a run holding the duty's lock. Both are probed BEFORE the count is read: a
+# session that ends between the probe and the read began after the probe, so
+# a free read's count never predates a session that was running. A box
+# without flock runs no duty at all (tick.sh), and reads free.
+wake_review_idle_sh() {
+  # shellcheck disable=SC2016  # expanded in the box, not here
+  printf '%s' 's=free; if ( '"$(wake_operator_probe_sh)"'; exit 1 ) >/dev/null 2>&1; then s=busy; fi; [ "$s" = busy ] || ! command -v flock >/dev/null 2>&1 || flock -n ~/duty/.duty.lock true 2>/dev/null || s=busy; i="$(head -n1 ~/duty/.idle-ticks 2>/dev/null)"; printf "%s\n%s\n" "$i" "$s"'
+}
+
 # wake_review_note BOX LOGIN ROLES — at the idle stop: the record written when
 # a builder's PR qualifies (wake_review_pr), removed otherwise. Its `since` is
 # when the box last worked (wake_review_seen: the last read that saw it not
-# working before its last session acted, or the read that saw it stopped
-# before it woke), not the stop: nothing answers a comment on a ready PR while
-# the box idles awake — only the resume session a `comment#` buys does — so a
-# comment made since then (a reply in the dwell to the answer that wake gave)
-# wakes it again, and one the build's sessions read does not. A box with no
-# stamp falls back to the board read the stop rests on (TICK_BOARD_AT, taken
-# before the tick read its boards), never the stop's own clock. A comment it
-# slept through in a plain sleep, before it woke, is not read (#1061, an
-# accepted limit: no lane answered it before either).
+# working before its last session acted, or the read that saw it asleep in
+# review before it woke), not the stop: nothing answers a comment on a ready
+# PR while the box idles awake — only the resume session a `comment#` buys
+# does — so a comment made since then (a reply in the dwell to the answer
+# that wake gave) wakes it again, and one the build's sessions read does not.
+# A box with no stamp reads every comment (WAKE_REVIEW_EVER): a wake too
+# many, never one lost. A comment it slept through in a plain sleep, before
+# it woke, is not read (#1061, an accepted limit: no lane answered it before
+# either).
 wake_review_note() {
   local f pr="" ref issue ctx since=""
   f="$(wake_review_file "$1")"
@@ -623,7 +645,7 @@ wake_review_note() {
   if [ -z "$pr" ]; then rm -f "$f"; return 0; fi
   read -r ref issue ctx <<<"$pr"
   { read -r since <"$(wake_review_seen_file "$1")"; } 2>/dev/null || :
-  wake_review_stamp_ok "$since" || since="${TICK_BOARD_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+  wake_review_stamp_ok "$since" || since="$WAKE_REVIEW_EVER"
   mkdir -p "${f%/*}" && printf '%s %s %s %s\n' "$ref" "$since" "$issue" "$ctx" >"$f"
 }
 
@@ -768,10 +790,12 @@ wake_review_closed() {
 # dwell: its idle count to 0 under the duty's lock (a duty tick between its
 # read and write of the count would put N+1 back over it), waiting a little;
 # a lock still held fails it, and the host tries again next tick. A box
-# without flock writes it as it can.
+# without flock writes it as it can. The 0 is tagged `0 woken`: no duty
+# session wrote it, so it moves no review-sleep stamp (wake_review_seen),
+# and the box's next tick counts on from it (idle_ticks_account: 1).
 wake_review_reset_sh() {
   # shellcheck disable=SC2016  # expanded in the box, not here
-  printf '%s' 'cd ~/duty || exit 1; if command -v flock >/dev/null 2>&1; then exec 9>>.duty.lock && flock -w 10 9 || exit 1; fi; printf "0\n" >.idle-ticks'
+  printf '%s' 'cd ~/duty || exit 1; if command -v flock >/dev/null 2>&1; then exec 9>>.duty.lock && flock -w 10 9 || exit 1; fi; printf "0 woken\n" >.idle-ticks'
 }
 
 # wake_review_filter BOX STATE LOGIN DRY — stdin's surviving reasons, with the
@@ -795,9 +819,10 @@ wake_review_filter() {
   [ "${4:-0}" = 1 ] || [ -z "${ROWS[${ref%#*}]+x}" ] || ! wake_review_needs_human "$3" "${ref%#*}" "$issue" || rm -f "$f"
 }
 
-# wake_operator_probe_sh — the shell drain_probe runs first in the box: an
-# operator's session from the floor (floor/actions.py MESSAGE_SH) runs outside
-# the duty's lock and holds `~/duty/.operator-session.<tok>` while it runs:
+# wake_operator_probe_sh — the shell drain_probe and wake_review_idle_sh run
+# first in the box: an operator's session from the floor (floor/actions.py
+# MESSAGE_SH) runs outside the duty's lock and holds
+# `~/duty/.operator-session.<tok>` while it runs:
 # `<pid> <boot id> <pid's start time> <started, epoch s> <deadline, epoch s>`.
 # It reads busy, aged from its start (so --force-after applies), only while
 # that very process lives — the same boot, the pid's own start time (field 22
