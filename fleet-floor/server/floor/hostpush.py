@@ -72,10 +72,15 @@ bundle, its fetch into the scratch, the fork's fetch, the gate's two
 scratch files): 2 GiB with the default caps. A push is taken only while
 MIN_FREE (512 MiB) is left beside every hold, so one push needs 2.5 GiB
 free and WORKERS at once 6.5 GiB; short of it the push is refused `host`
-("push again later"), with no penalty. Each push's scratch is
+("push again later"), with no penalty. The secrets gate's scratch caps
+what one push may add: about 250 MiB of new text; an honest push past it is
+refused `size` (penalised as any cap) and is split, or the operator raises
+CREW_PUSH_GATE_DISK (r6, L5). Each push's scratch is
 <state>/pushes/<fleet>/push.*, locked by its floor for its life
 (work/.owner, flock): a floor's start removes only the scratches no live
-floor holds (round 5, L2).
+floor holds (round 5, L2). Both take the fleet's sweep lock
+(pushes/<fleet>/.sweep.lock) for at most SWEEP_LOCK_WAIT_S: a push past it
+is refused `busy`, with no penalty (r6, L4).
 
 The bus keeps no payload for this type: the event log says a member pushed.
 Disabled with the switch: a fleet without HOST_MIRROR=1 refuses every push.
@@ -141,7 +146,10 @@ MAX_FETCH = _env_int("CREW_PUSH_MAX_FETCH", MAX_BUNDLE)
 # of its own scratch may hold (`ulimit -f`; past it, `refused size`: round 4,
 # H1). The gate writes out each added line once (none too short to hold a
 # token) and each file's name once, so a push of up to about 250 MiB of new
-# text passes; past it, `refused size`. Its scratch is at most two such
+# text passes; past it, `refused size`, penalised as any cap is (r6, L5): an
+# honest push that large is split, or the operator raises
+# CREW_PUSH_GATE_DISK in the floor's environment (PUSH_DISK grows by twice
+# the raise). Its scratch is at most two such
 # files at once: what it reads out of the commits, and its stderr (the
 # upstream's fetch goes to the copy; no line goes through a temporary file:
 # round 5, L3).
@@ -848,18 +856,36 @@ OWNER = ".owner"
 SWEEP_LOCK = ".sweep.lock"
 
 
-def _lock_parent(parent):
-    """PARENT's sweep lock, held (an fd to close), or None."""
+# How long a push, or a floor's sweep, waits for PARENT's sweep lock. A
+# second floor stopped (or stuck) while it holds it never holds every push
+# worker with it: past this, the push is refused `busy` ("push again
+# later"), with no penalty, and the sweep is left for the next start (r6, L4).
+SWEEP_LOCK_WAIT_S = 30
+LOCK_BUSY = -1
+
+
+def _lock_parent(parent, wait_s=None):
+    """PARENT's sweep lock, held (an fd to close); LOCK_BUSY when another
+    holder kept it past WAIT_S (SWEEP_LOCK_WAIT_S); None when it could not
+    be taken at all."""
+    wait_s = SWEEP_LOCK_WAIT_S if wait_s is None else wait_s
     try:
         fd = os.open(os.path.join(parent, SWEEP_LOCK), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     except OSError:
         return None
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-    except OSError:
-        os.close(fd)
-        return None
-    return fd
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return LOCK_BUSY
+            time.sleep(0.05)
+        except OSError:
+            os.close(fd)
+            return None
 
 
 def own_scratch(parent):
@@ -870,6 +896,9 @@ def own_scratch(parent):
     inherited (O_CLOEXEC): a floor that dies lets its lock go, though its
     push-recv.sh lives on."""
     plock = _lock_parent(parent)
+    if plock == LOCK_BUSY:
+        bus._log("push refused: the sweep lock under %s was held past %ds" % (parent, SWEEP_LOCK_WAIT_S))
+        raise Gated("busy", "another floor of this fleet holds the host's push scratch just now; push again later")
     if plock is None:
         raise Gated("host", "the host could not lock its push scratch; push again later")
     work = fd = None
@@ -924,6 +953,10 @@ def sweep(parent=None):
     if not dirs:
         return 0
     plock = _lock_parent(parent)
+    if plock == LOCK_BUSY:
+        bus._log("push: the sweep lock under %s was held past %ds; its scratches are left for the next start" % (
+            parent, SWEEP_LOCK_WAIT_S))
+        return 0
     if plock is None:
         return 0
     held = {}

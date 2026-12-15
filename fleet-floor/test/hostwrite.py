@@ -540,6 +540,7 @@ t("all-ran-in-the-end", ["hog1", "hog2", "hog3", "light"], sorted(ran))
 
 # --- review round 2 ------------------------------------------------------------------
 import struct  # noqa: E402
+import fcntl  # noqa: E402
 import subprocess  # noqa: E402
 import hashlib  # noqa: E402
 import zlib  # noqa: E402
@@ -1177,6 +1178,108 @@ hostpush.state_dir, hostpush.fleet_of = keep_sd, keep_fo
 t("second-floor-start-live-push-lands", ("pushed", False), (reply_of(box.get("r"))["outcome"],
                                                            os.path.exists(os.path.join(lp, "push.deadfloor"))))
 t("second-floor-start-nothing-left", [], [d for d in os.listdir(lp) if d.startswith("push.")])
+
+# r6, L3: each push's .owner fd is closed when its answer ends; one leaked a
+# push leaves every push refused `host` once the floor is out of fds. A kept
+# scratch's lock is let go too (a sweep can take it).
+fast = os.path.join(TMP, "fast-recv.sh")
+open(fast, "w").write("printf 'pushed %s\\n' " + SHA + "\n")
+
+
+def fast_push(**k):
+    return hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
+                           script=fast, **k)
+
+
+def open_fds():
+    return len(os.listdir("/proc/self/fd"))
+
+
+fast_push()
+fds0 = open_fds()
+outs = [reply_of(fast_push())["outcome"] for _ in range(30)]
+t("push-owner-fd-closed", (["pushed"] * 30, True), (outs, open_fds() - fds0 < 10))
+before = set(os.listdir(lp))
+t("kept-scratch-pushed", "pushed", reply_of(fast_push(keep=True))["outcome"])
+kept = [os.path.join(lp, d) for d in set(os.listdir(lp)) - before if d.startswith("push.")]
+kfd = os.open(os.path.join(kept[0], hostpush.OWNER), os.O_RDWR) if len(kept) == 1 else None
+try:
+    if kfd is not None:
+        fcntl.flock(kfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    let_go = kfd is not None
+except OSError:
+    let_go = False
+finally:
+    if kfd is not None:
+        os.close(kfd)
+t("kept-scratch-owner-let-go", (1, True), (len(kept), let_go))
+for d in kept:
+    shutil.rmtree(d, ignore_errors=True)
+
+# r6, L4: the sweep lock, on both sides. A sweep that runs while a push is
+# between making its scratch and locking .owner waits for it: the new scratch
+# is never taken for a dead floor's (l2-own-no-parent-lock).
+SL = os.path.join(TMP, "sweeplock", "pushes", "f1")
+os.makedirs(SL)
+race = {}
+real_mkdtemp = hostpush.tempfile.mkdtemp
+
+
+def mkdtemp_then_sweep(*a, **k):
+    d = real_mkdtemp(*a, **k)
+    race["th"] = threading.Thread(target=lambda: race.setdefault("swept", hostpush.sweep(SL)))
+    race["th"].start()
+    time.sleep(0.5)
+    return d
+
+
+hostpush.tempfile.mkdtemp = mkdtemp_then_sweep
+try:
+    try:
+        rw, rfd = hostpush.own_scratch(SL)
+    except hostpush.Refused as e:
+        rw, rfd = None, str(e)
+finally:
+    hostpush.tempfile.mkdtemp = real_mkdtemp
+race["th"].join(10)
+t("sweep-waits-for-a-scratch-being-made", (True, True, 0),
+  (isinstance(rfd, int), bool(rw) and os.path.isdir(rw), race.get("swept")))
+if isinstance(rfd, int):
+    os.close(rfd)
+if rw:
+    shutil.rmtree(rw, ignore_errors=True)
+# ...and a sweep never reads the scratches while another holds the lock
+# (l2-sweep-no-parent-lock): it waits, then sweeps.
+gone = os.path.join(SL, "push.deadL4")
+os.makedirs(gone)
+hold = hostpush._lock_parent(SL)
+res = {}
+th = threading.Thread(target=lambda: res.setdefault("n", hostpush.sweep(SL)))
+th.start()
+time.sleep(0.5)
+waited = (os.path.isdir(gone), "n" not in res)
+os.close(hold)
+th.join(10)
+t("sweep-waits-for-the-sweep-lock", ((True, True), 1, False), (waited, res.get("n"), os.path.isdir(gone)))
+# A stuck holder never holds a push worker past SWEEP_LOCK_WAIT_S: the push
+# is refused `busy`, not penalised; the sweep leaves its scratches be.
+keep_wait = hostpush.SWEEP_LOCK_WAIT_S
+hostpush.SWEEP_LOCK_WAIT_S = 1
+os.makedirs(gone)
+hold, lhold = hostpush._lock_parent(SL), hostpush._lock_parent(lp)
+t0 = time.time()
+busy = fast_push()
+busy_s = time.time() - t0
+t0 = time.time()
+swept_busy = hostpush.sweep(SL)
+sweep_s = time.time() - t0
+os.close(hold)
+os.close(lhold)
+hostpush.SWEEP_LOCK_WAIT_S = keep_wait
+t("stuck-sweep-lock-push-busy", ("busy", False, True),
+  (hostpush.gate_of(busy), hostpush.should_penalize("busy", busy_s), 0.9 < busy_s < 5))
+t("stuck-sweep-lock-sweep-gives-up", (0, True, True), (swept_busy, os.path.isdir(gone), 0.9 < sweep_s < 5))
+t("sweep-lock-free-again", 1, hostpush.sweep(SL))
 
 
 # Round 4, M1: boxes that are NEVER penalised (a regular run held up to
