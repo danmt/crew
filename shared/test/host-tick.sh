@@ -2385,7 +2385,9 @@ t review-sleep-a-reply-after-the-quiet-read-wakes-it "1 1" "$([ "$RS_SINCE" \< "
 rm -f "$RS_SEEN"; rs_idle_stop "$RS_I" "$RS_P"
 t review-sleep-never-seen-stopped-is-a-tick-before-its-work 1 "$(rs_since | awk -v lo="$(rs_woke_at 400)" -v hi="$(rs_woke_at 200)" '$0 >= lo && $0 <= hi { print 1 }')"
 rm -f "$RS_SEEN"; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE" "$STATE"/board.comments*
-rs_tick running 0; rs_comment User alice "$(rs_woke_at 300)" 61; rs_tick running 3
+rs_tick running 0; rs_comment User alice "$(rs_woke_at 300)" 61
+t review-sleep-no-stamp-yet-is-said-nowhere 0 "$(grep -c 'in-review-seen' <<<"$OUT")"
+rs_tick running 3
 rs_tick stopped
 t review-sleep-never-seen-stopped-a-dwell-reply-wakes-it 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
 rm -f "$RS_SEEN"; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE" "$STATE"/board.comments*
@@ -2398,7 +2400,9 @@ for rs_g in garbage 2026-99-99T00:00:00Z 2099-01-01T00:00:00Z; do
   rs_tick running 0; rs_tick running 3
   t "review-sleep-a-stamp-${rs_g}-is-none" 1 "$(rs_since | awk -v lo="$(rs_woke_at 400)" -v hi="$(rs_woke_at 200)" '$0 >= lo && $0 <= hi { print 1 }')"
 done
-t review-sleep-a-stamp-is-a-board-read "0 1 1 1 1" "$(for v in 2026-10-24T09:00:00Z garbage 2026-13-01T00:00:00Z 2099-01-01T00:00:00Z ''; do wake_review_stamp_ok "$v"; printf '%s ' "$?"; done | sed 's/ $//')"
+# ...and a time `date` reads that is no board read is none either: `since`
+# rides in the comment read's query string.
+t review-sleep-a-stamp-is-a-board-read "0 1 1 1 1 1 1" "$(for v in 2026-10-24T09:00:00Z garbage 2026-13-01T00:00:00Z 2099-01-01T00:00:00Z '' yesterday '2026-10-24 09:00'; do wake_review_stamp_ok "$v"; printf '%s ' "$?"; done | sed 's/ $//')"
 t review-sleep-the-note-reads-no-garbled-stamp 2026-10-24T12:00:00Z "$(
   CONFIG_DIR="$TMP/rs-note"; TICK_BOARD_AT=2026-10-24T12:00:00Z; mkdir -p "$CONFIG_DIR/store/in-review-seen"
   printf 'garbage\n' >"$CONFIG_DIR/store/in-review-seen/alpha"

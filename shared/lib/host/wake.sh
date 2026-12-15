@@ -585,7 +585,7 @@ wake_review_seen() {
   [ "${4:-0}" != 1 ] && [ -n "${TICK_BOARD_AT:-}" ] || return 0
   case " $5 " in *" builder "*) ;; *) return 0 ;; esac
   sf="$(wake_review_seen_file "$1")"
-  { read -r since; read -r quiet; } <"$sf" 2>/dev/null || :
+  { { read -r since; read -r quiet; } <"$sf"; } 2>/dev/null || :
   wake_review_stamp_ok "$since" || since=""
   wake_review_stamp_ok "$quiet" || quiet=""
   case "$2:$3" in
