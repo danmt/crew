@@ -673,7 +673,8 @@ def review_submit(req, repo, login, token, roles, gh, box, now=None):
       3. HEAD is its live head (read now);
       4. the event is APPROVE, REQUEST_CHANGES or COMMENT;
       5. the member is a requested reviewer now, or has already reviewed it
-         (an APPROVED, CHANGES_REQUESTED or DISMISSED review of its own);
+         (an APPROVED or CHANGES_REQUESTED review of its own; a DISMISSED one
+         gives no standing: the operator's ruling on r1, I8);
       6. the round rule (submit-verdict.sh's round_decision, on the host): an
          APPROVE or REQUEST_CHANGES when one of the member's already sits at
          HEAD only if a review request naming it is newer than that one.
@@ -694,7 +695,7 @@ def review_submit(req, repo, login, token, roles, gh, box, now=None):
     mine = [r for r in _pages(gh, token, "repos/%s/pulls/%d/reviews" % (repo, n), "reviews of %s#%d" % (repo, n))
             if str((r.get("user") or {}).get("login", "")).lower() == me]
     requested = me in [str(r.get("login", "")).lower() for r in pr.get("requested_reviewers") or [] if isinstance(r, dict)]
-    if not requested and not [r for r in mine if r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")]:
+    if not requested and not [r for r in mine if r.get("state") in ("APPROVED", "CHANGES_REQUESTED")]:
         raise Refused("%s is not a requested reviewer of %s#%d and has not reviewed it" % (login, repo, n))
     if req["event"] != "COMMENT":
         at_head = [str(r.get("submitted_at") or "") for r in mine

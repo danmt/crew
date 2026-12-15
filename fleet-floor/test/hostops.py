@@ -367,6 +367,11 @@ ghwrite._reviewed.clear()
 r = review(gh=rgh(pr=dict(PR, requested_reviewers=[]), reviews=[mine("APPROVED", "2026-01-01T00:00:00Z", SHA2,
                                                                        who="other")]))
 t("review-another-s-review-no-standing", "refused", r["outcome"])
+# r1, I8 (operator ruling): a review the operator dismissed gives no standing.
+gh = rgh(pr=dict(PR, requested_reviewers=[]), reviews=[mine("DISMISSED", "2026-01-01T00:00:00Z", SHA2)])
+r = review(gh=gh)
+t("review-dismissed-only-refused", ("refused", True, []),
+  (r["outcome"], "has not reviewed it" in r.get("reason", ""), gh.argvs(["api", "--method=POST"])))
 # The round rule: a second verdict at this head needs a newer request.
 gh = rgh(reviews=[mine("APPROVED", "2026-01-02T00:00:00Z")], events=[asked("2026-01-01T00:00:00Z")])
 r = review(gh=gh)
