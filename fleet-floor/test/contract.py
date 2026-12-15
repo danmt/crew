@@ -14,10 +14,13 @@ seeded drift before it was green (the PR's mutation table).
 Runs in the floor's collector part (suite floor-no-browser)."""
 
 import ast
+import hashlib
+import multiprocessing
 import os
 import re
 import resource
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -49,6 +52,7 @@ FLOOR = os.path.join(SERVER, "floor")
 sys.path.insert(0, SERVER)
 
 from floor.contract import roles  # noqa: E402
+from floor import enginedb, feed, pressure, store  # noqa: E402
 
 CHECKS = []
 
@@ -72,6 +76,13 @@ def need(cond, why):
 def same(want, got, what):
     if want != got:
         raise Fail("%s: want %r, got %r" % (what, want, got))
+
+
+expect = need
+
+
+def scratch(name):
+    return tempfile.mkdtemp(prefix=name + "-", dir=TMP)
 
 
 # ==== roles (R1, R2) ====
@@ -112,6 +123,701 @@ def r2_confs():
     need(names, "no role profiles found")
     stray = [n for n in names if n not in roles.ROLES and n not in roles.LEGACY]
     need(not stray, "hireable but not in the registry: %s" % stray)
+
+
+# ==== engine database (S1–S9, E2) ====
+
+def fresh_engine(name="engine"):
+    path = os.path.join(scratch(name), "db", "engine.sqlite")
+    return enginedb.connect(path), path
+
+
+def _norm(sql):
+    return re.sub(r"\s+", " ", sql or "").strip()
+
+
+def _where(sql):
+    m = re.search(r"\bWHERE\b(.*)$", _norm(sql), re.I)
+    return m.group(1).strip() if m else None
+
+
+def xinfo(conn, table):
+    return [tuple(r)[1:] for r in conn.execute("PRAGMA table_xinfo(%s)" % table)]
+
+
+def keys_of(conn, table):
+    """Every key on TABLE: (origin, unique, partial, cols, where) per index,
+    PRIMARY KEY and UNIQUE included (a rowid PRIMARY KEY has no index)."""
+    out = []
+    for r in conn.execute("PRAGMA index_list(%s)" % table):
+        name, unique, origin, partial = r[1], r[2], r[3], r[4]
+        cols = tuple(c[2] for c in conn.execute("PRAGMA index_info(%s)" % name))
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()
+        out.append((name, origin, unique, partial, cols, _where(sql[0]) if sql and sql[0] else None))
+    return out
+
+
+def _col(c):
+    """One xinfo tuple as `name TYPE [NN] [PKn] [=default] [HIDDENn]`."""
+    name, typ, nn, dflt, pk, hidden = c
+    return name + (" " + typ if typ else "") + (" NN" if nn else "") + (" PK%d" % pk if pk else "") + (
+        " =%s" % dflt if dflt is not None else "") + (" HIDDEN%d" % hidden if hidden else "")
+
+
+def describe(conn):
+    """The whole shape: tables (their xinfo, one string), keys (each table's
+    PRIMARY KEY and UNIQUE autoindexes), views (columns), indexes (table,
+    cols, unique, where) and triggers (table)."""
+    d = {"tables": {}, "keys": {}, "views": {}, "indexes": {}, "triggers": {}}
+    for typ, name, tbl, sql in conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name"):
+        if name.startswith("sqlite_"):
+            continue
+        if typ == "table":
+            d["tables"][name] = ", ".join(_col(c) for c in xinfo(conn, name))
+            d["keys"][name] = sorted("%s%s(%s)" % (k[1], " unique" if k[2] else "", ", ".join(k[4]))
+                                     for k in keys_of(conn, name) if k[0].startswith("sqlite_autoindex"))
+        elif typ == "view":
+            d["views"][name] = [c[0] for c in xinfo(conn, name)]
+        elif typ == "index":
+            cols = tuple(c[2] for c in conn.execute("PRAGMA index_info(%s)" % name))
+            d["indexes"][name] = (tbl, cols, "UNIQUE" in _norm(sql).upper().split(" INDEX")[0],
+                                  _where(sql))
+        elif typ == "trigger":
+            d["triggers"][name] = tbl
+    return d
+
+
+# --- S1's pin: written by hand from the frame's §3 and the plan's §2.5, never
+# read back from enginedb. A table is its columns as `_col` prints them.
+PINNED = {
+    "tables": {
+        'board_items': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, goal_id TEXT, parent_id TEXT, title TEXT NN, '
+            'body TEXT, acceptance TEXT, out_of_scope TEXT, state TEXT NN, priority TEXT NN, '
+            'ord INTEGER, frame_id TEXT, created_by TEXT NN, created_at TEXT NN, '
+            'updated_at TEXT, closed_at TEXT, close_reason TEXT, mirror_issue INTEGER, '
+            'event_seq INTEGER'
+        ),
+        'boxes': (
+            'fleet_uid TEXT NN PK1, name TEXT PK2, agent TEXT, roles TEXT, pool TEXT, '
+            'engine TEXT, integrity TEXT, last_seen TEXT, last_pull_ok TEXT, source_state TEXT, '
+            'log_lines INTEGER NN =0'
+        ),
+        'bus_replies': (
+            'fleet_uid TEXT NN PK1, box TEXT NN PK2, name TEXT NN PK3, body TEXT NN, '
+            'created_at TEXT NN, delivered_at TEXT'
+        ),
+        'capacity': (
+            'set_at TEXT PK1, fleet_uid TEXT, active_slots INTEGER, reserve INTEGER, '
+            'set_by TEXT NN, event_seq INTEGER'
+        ),
+        'counters': (
+            'fleet_uid TEXT NN PK1, prefix TEXT NN PK2, n INTEGER NN =0'
+        ),
+        'duty_log': (
+            'fleet_uid TEXT NN, box TEXT NN, ts TEXT NN, line TEXT NN, n INTEGER'
+        ),
+        'escalations': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, subject_kind TEXT NN, subject_id TEXT NN, '
+            'reason TEXT NN, level TEXT NN, state TEXT NN, positions_json TEXT, '
+            'opened_by TEXT NN, opened_at TEXT NN, event_seq INTEGER'
+        ),
+        'events': (
+            'fleet_uid TEXT NN, seq INTEGER PK1, at TEXT NN, kind TEXT NN, box TEXT, roles TEXT, '
+            'msg_id TEXT, type TEXT, verdict TEXT, reason TEXT, payload TEXT'
+        ),
+        'feed_events': (
+            "id INTEGER PK1, at TEXT NN, at_epoch REAL NN, kind TEXT NN, fleet TEXT NN ='', "
+            "box TEXT NN ='', sev TEXT NN ='info', subject TEXT, repeat TEXT NN ='', "
+            'payload TEXT'
+        ),
+        'feed_meta': (
+            'key TEXT PK1, value TEXT'
+        ),
+        'feed_seen': (
+            'name TEXT PK1, value TEXT'
+        ),
+        'findings': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, job_id TEXT NN, round_id TEXT, pass TEXT NN, '
+            'n INTEGER NN, angle TEXT, severity TEXT, path TEXT, line INTEGER, scenario TEXT, '
+            'rule_id TEXT, state TEXT NN, back_count INTEGER NN =0, created_at TEXT NN, '
+            'event_seq INTEGER'
+        ),
+        'fleet_strategy': (
+            'fleet_uid TEXT NN PK1, set_at TEXT NN PK2, strategy_id TEXT NN, '
+            'overrides_json TEXT, set_by TEXT NN, event_seq INTEGER'
+        ),
+        'fleets': (
+            'fleet_uid TEXT NN PK1, name TEXT NN, config_dir TEXT NN, created_at TEXT NN, '
+            'retired_at TEXT'
+        ),
+        'frames': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, item_id TEXT NN, version INTEGER NN, '
+            'body_json TEXT NN, created_by TEXT NN, created_at TEXT NN, event_seq INTEGER'
+        ),
+        'goals': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, title TEXT NN, body TEXT, state TEXT NN, '
+            'priority TEXT, placed_in TEXT, created_by TEXT NN, created_at TEXT NN, '
+            'closed_at TEXT, event_seq INTEGER'
+        ),
+        'job_rounds': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, job_id TEXT NN, kind TEXT NN, n INTEGER NN, '
+            'head TEXT, opened_at TEXT NN, closed_at TEXT, result TEXT, event_seq INTEGER'
+        ),
+        'job_stages': (
+            'fleet_uid TEXT NN PK1, job_id TEXT NN PK2, seq INTEGER NN PK3, stage TEXT NN, '
+            'started_at TEXT NN, ended_at TEXT, outcome TEXT'
+        ),
+        'jobs': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, item_id TEXT NN, lease_id TEXT, '
+            'strategy_json TEXT NN, stage TEXT NN, branch TEXT, head TEXT, pr_repo TEXT, '
+            'mirror_pr INTEGER, opened_at TEXT NN, closed_at TEXT, outcome TEXT, '
+            'event_seq INTEGER'
+        ),
+        'leases': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, subject_kind TEXT NN, subject_id TEXT NN, '
+            'holder TEXT NN, mode TEXT NN, granted_at TEXT NN, expires_at TEXT, renewed_at TEXT, '
+            'released_at TEXT, release_reason TEXT, event_seq INTEGER'
+        ),
+        'ledger': (
+            'fleet_uid TEXT NN PK1, box TEXT NN PK2, name TEXT NN PK3, id TEXT NN PK4, '
+            'ts TEXT NN, rest TEXT'
+        ),
+        'limit_events': (
+            'fleet_uid TEXT NN, box TEXT NN, ts TEXT, line TEXT NN'
+        ),
+        'master_plans': (
+            'id TEXT NN PK1, version INTEGER NN PK2, body TEXT NN, created_by TEXT NN, '
+            'created_at TEXT NN, event_seq INTEGER'
+        ),
+        'memory_entries': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, version INTEGER NN PK3, kind TEXT NN, '
+            'title TEXT NN, body TEXT NN, summary TEXT, source_kind TEXT, source_ref TEXT, '
+            'state TEXT NN, created_by TEXT NN, verified_at TEXT, verified_head TEXT, '
+            'event_seq INTEGER'
+        ),
+        'memory_refs': (
+            'fleet_uid TEXT NN PK1, entry_id TEXT NN PK2, version INTEGER NN PK3, '
+            'path TEXT NN PK4, blob TEXT'
+        ),
+        'meta': (
+            'key TEXT PK1, value TEXT'
+        ),
+        'proposals': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, target_kind TEXT NN, target TEXT, diff TEXT, '
+            'evidence TEXT, cases_json TEXT, state TEXT NN, proposed_by TEXT NN, '
+            'proposed_at TEXT NN, decided_by TEXT, decided_at TEXT, reason TEXT, '
+            'event_seq INTEGER'
+        ),
+        'pulls': (
+            'fleet_uid TEXT NN, box TEXT NN, at TEXT NN, ok INTEGER NN, note TEXT'
+        ),
+        'rates': (
+            'vendor TEXT NN PK1, model TEXT NN PK2, in_rate REAL, out_rate REAL, '
+            'cache_write_rate REAL, cache_read_rate REAL'
+        ),
+        'rulings': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, escalation_id TEXT NN, decision TEXT NN, '
+            'why TEXT NN, by TEXT NN, at TEXT NN, memory_entry_id TEXT, event_seq INTEGER'
+        ),
+        'sched_boots': (
+            'at INTEGER, box TEXT, seconds INTEGER'
+        ),
+        'sched_holds': (
+            'at INTEGER, box TEXT, fleet TEXT, login TEXT, cause TEXT, class INTEGER, '
+            'dt INTEGER'
+        ),
+        'sched_passes': (
+            'at INTEGER PK1, dt INTEGER NN, awake_bytes INTEGER, budget_bytes INTEGER, '
+            'idle_bytes INTEGER, cpu_awake INTEGER, cpu_budget INTEGER, awake INTEGER, '
+            'held INTEGER, admitted INTEGER, evicted INTEGER, longest_wait INTEGER'
+        ),
+        'sched_wakes': (
+            'at INTEGER, box TEXT, fleet TEXT, class INTEGER, wait_s INTEGER'
+        ),
+        'sessions': (
+            'fleet_uid TEXT NN, box TEXT NN, ts_end TEXT NN, kind TEXT NN, key TEXT NN, '
+            'rc INTEGER, dur_s INTEGER, outcome TEXT, acted TEXT, reply_tail TEXT, tier TEXT, '
+            'peak_rss_kib INTEGER, oom INTEGER, log_bytes INTEGER, left INTEGER, started TEXT, '
+            'sid TEXT, why TEXT, input_tokens INTEGER, output_tokens INTEGER, '
+            'cache_creation_input_tokens INTEGER, cache_read_input_tokens INTEGER, model TEXT, '
+            'pool TEXT, extra_json TEXT'
+        ),
+        'state_files': (
+            'fleet_uid TEXT NN PK1, box TEXT NN PK2, name TEXT NN PK3, content TEXT NN'
+        ),
+        'status_log': (
+            'fleet_uid TEXT NN, box TEXT NN, ts INTEGER NN, status TEXT NN'
+        ),
+        'strategies': (
+            'id TEXT PK1, name TEXT NN, version INTEGER NN, params_json TEXT NN, '
+            'created_at TEXT NN'
+        ),
+        'ticks': (
+            'fleet_uid TEXT NN, box TEXT NN, ts TEXT NN, event TEXT NN, line TEXT NN'
+        ),
+        'verdicts': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, finding_id TEXT NN, round_id TEXT NN, '
+            'holder TEXT NN, head TEXT, outcome TEXT NN, severity TEXT, evidence TEXT, '
+            'evidence_ref TEXT, at TEXT NN, event_seq INTEGER'
+        ),
+        'vitals': (
+            'fleet_uid TEXT NN, box TEXT NN, ts TEXT NN, fields_json TEXT NN'
+        ),
+        'work_orders': (
+            'fleet_uid TEXT NN PK1, id TEXT NN PK2, role TEXT NN, kind TEXT NN, item_id TEXT, '
+            'job_id TEXT, lease_id TEXT, holder TEXT, pack_sha256 TEXT, pack_bytes INTEGER, '
+            'issued_at TEXT NN, delivered_at TEXT, done_at TEXT, event_seq INTEGER'
+        ),
+    },
+    "keys": {
+        'board_items': ['pk unique(fleet_uid, id)'],
+        'boxes': ['pk unique(fleet_uid, name)'],
+        'bus_replies': ['pk unique(fleet_uid, box, name)'],
+        'capacity': ['pk unique(set_at)'],
+        'counters': ['pk unique(fleet_uid, prefix)'],
+        'duty_log': ['u unique(fleet_uid, box, ts, line)'],
+        'escalations': ['pk unique(fleet_uid, id)'],
+        'events': ['u unique(fleet_uid, kind, box, msg_id)'],
+        'feed_events': [],
+        'feed_meta': ['pk unique(key)'],
+        'feed_seen': ['pk unique(name)'],
+        'findings': ['pk unique(fleet_uid, id)', 'u unique(fleet_uid, job_id, pass, n)'],
+        'fleet_strategy': ['pk unique(fleet_uid, set_at)'],
+        'fleets': ['pk unique(fleet_uid)'],
+        'frames': ['pk unique(fleet_uid, id)', 'u unique(fleet_uid, item_id, version)'],
+        'goals': ['pk unique(fleet_uid, id)'],
+        'job_rounds': ['pk unique(fleet_uid, id)', 'u unique(fleet_uid, job_id, kind, n)'],
+        'job_stages': ['pk unique(fleet_uid, job_id, seq)'],
+        'jobs': ['pk unique(fleet_uid, id)'],
+        'leases': ['pk unique(fleet_uid, id)'],
+        'ledger': ['pk unique(fleet_uid, box, name, id)'],
+        'limit_events': ['u unique(fleet_uid, box, line)'],
+        'master_plans': ['pk unique(id, version)'],
+        'memory_entries': ['pk unique(fleet_uid, id, version)'],
+        'memory_refs': ['pk unique(fleet_uid, entry_id, version, path)'],
+        'meta': ['pk unique(key)'],
+        'proposals': ['pk unique(fleet_uid, id)'],
+        'pulls': [],
+        'rates': ['pk unique(vendor, model)'],
+        'rulings': ['pk unique(fleet_uid, id)'],
+        'sched_boots': [],
+        'sched_holds': [],
+        'sched_passes': [],
+        'sched_wakes': [],
+        'sessions': ['u unique(fleet_uid, box, ts_end, kind, key)'],
+        'state_files': ['pk unique(fleet_uid, box, name)'],
+        'status_log': [],
+        'strategies': ['pk unique(id)', 'u unique(name, version)'],
+        'ticks': ['u unique(fleet_uid, box, ts, line)'],
+        'verdicts': ['pk unique(fleet_uid, id)', 'u unique(fleet_uid, finding_id, round_id)'],
+        'vitals': ['u unique(fleet_uid, box, ts)'],
+        'work_orders': ['pk unique(fleet_uid, id)'],
+    },
+    "views": {
+        'session_costs': ['fleet_uid', 'session_rowid', 'box', 'ts_end', 'kind', 'key', 'pool', 'model', 'vendor', 'dur_s', 'cost_usd'],
+    },
+    "indexes": {
+        'board_items_by_state': ('board_items', ('fleet_uid', 'state', 'priority', 'ord'), False, None),
+        'duty_log_by_box': ('duty_log', ('fleet_uid', 'box', 'n'), False, None),
+        'escalations_by_state': ('escalations', ('fleet_uid', 'state'), False, None),
+        'events_by_kind': ('events', ('fleet_uid', 'kind', 'seq'), False, None),
+        'feed_events_by_at': ('feed_events', ('at_epoch',), False, None),
+        'findings_by_job': ('findings', ('fleet_uid', 'job_id', 'state'), False, None),
+        'fleets_live_config_dir': ('fleets', ('config_dir',), True, "retired_at IS NULL AND fleet_uid <> 'host'"),
+        'fleets_live_name': ('fleets', ('name',), True, "retired_at IS NULL AND fleet_uid <> 'host'"),
+        'leases_live_by_holder': ('leases', ('fleet_uid', 'holder'), False, 'released_at IS NULL'),
+        'leases_one_live': ('leases', ('fleet_uid', 'subject_kind', 'subject_id'), True, 'released_at IS NULL'),
+        'memory_refs_by_path': ('memory_refs', ('fleet_uid', 'path'), False, None),
+        'pulls_by_box': ('pulls', ('fleet_uid', 'box', 'at'), False, None),
+        'sched_holds_at': ('sched_holds', ('at',), False, None),
+        'sched_wakes_at': ('sched_wakes', ('at',), False, None),
+        'sessions_by_end': ('sessions', ('fleet_uid', 'ts_end'), False, None),
+        'status_log_by_box': ('status_log', ('fleet_uid', 'box', 'ts'), False, None),
+    },
+    "triggers": {
+        'events_append_only_delete': 'events',
+        'events_append_only_update': 'events',
+        'rulings_keep_decision': 'rulings',
+        'rulings_never_deleted': 'rulings',
+    },
+}
+
+
+@check("S1", "a fresh engine database has exactly the pinned tables, columns, view, indexes and triggers")
+def s1():
+    conn, _ = fresh_engine()
+    got = describe(conn)
+    for part in ("tables", "keys", "views", "indexes", "triggers"):
+        want = PINNED[part]
+        have = got[part]
+        expect(set(have) == set(want), "%s: extra %s, missing %s" % (
+            part, sorted(set(have) - set(want)), sorted(set(want) - set(have))))
+        for k in want:
+            expect(have[k] == want[k], "%s %s: %r != pinned %r" % (part, k, have[k], want[k]))
+
+
+# The host tables (K2), pinned here apart from enginedb.HOST_TABLES.
+K2_PINNED = {"meta", "fleets", "rates", "strategies", "master_plans", "capacity",
+             "feed_events", "feed_meta", "feed_seen",
+             "sched_passes", "sched_holds", "sched_wakes", "sched_boots"}
+
+
+@check("S2", "K1: every per-fleet table leads every key with fleet_uid NOT NULL REFERENCES fleets; K2 is exactly the host set")
+def s2():
+    conn, _ = fresh_engine()
+    expect(set(enginedb.HOST_TABLES) == K2_PINNED, "HOST_TABLES %s != %s" % (
+        sorted(enginedb.HOST_TABLES), sorted(K2_PINNED)))
+    tables = [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+    for t in tables:
+        cols = {c[0]: c for c in xinfo(conn, t)}
+        keys = keys_of(conn, t)
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (t,)).fetchone()[0]
+        if t in K2_PINNED:
+            # A host table is not scoped by fleet: no key leads with
+            # fleet_uid, except the registry's own primary key.
+            for k in keys if t != "fleets" else ():
+                expect(k[4][0] != "fleet_uid", "host table %s keyed by fleet_uid (%s)" % (t, k[0]))
+            continue
+        fu = cols.get("fleet_uid")
+        expect(fu is not None and fu[1] == "TEXT" and fu[2] == 1, "%s: no fleet_uid TEXT NOT NULL" % t)
+        fks = [(r[2], r[3], r[4]) for r in conn.execute("PRAGMA foreign_key_list(%s)" % t)]
+        expect(("fleets", "fleet_uid", "fleet_uid") in fks, "%s: fleet_uid is not an FK to fleets" % t)
+        pk = [c[0] for c in sorted((c for c in cols.values() if c[4]), key=lambda c: c[4])]
+        autoinc = len(pk) == 1 and cols[pk[0]][1] == "INTEGER" and "AUTOINCREMENT" in sql.upper()
+        expect(not pk or autoinc or pk[0] == "fleet_uid", "%s: PRIMARY KEY %s does not lead with fleet_uid" % (t, pk))
+        for k in keys:
+            expect(k[4][0] == "fleet_uid", "%s: key %s %s does not lead with fleet_uid" % (t, k[0], k[4]))
+
+
+def _ins_fleet(conn, uid, name, cdir, retired=None):
+    conn.execute("INSERT INTO fleets VALUES (?, ?, ?, '2026-12-15T00:00:00Z', ?)", (uid, name, cdir, retired))
+
+
+def _refused(fn, exc=sqlite3.IntegrityError):
+    try:
+        fn()
+    except exc:
+        return True
+    return False
+
+
+@check("S3", "the fleet registry: the reserved host row, the uid CHECK, one live name and config dir (host row excluded)")
+def s3():
+    conn, _ = fresh_engine()
+    rows = [tuple(r) for r in conn.execute("SELECT fleet_uid, name, config_dir, retired_at FROM fleets")]
+    expect(rows == [("host", "", "", None)], "fleets rows %r" % rows)
+    expect(_refused(lambda: _ins_fleet(conn, "x-1", "x", "/c/x")), "uid x-1 accepted")
+    expect(_refused(lambda: _ins_fleet(conn, "fl-3x", "x", "/c/x")), "uid fl-3x accepted")
+    _ins_fleet(conn, "fl-3", "site", "/c/site")
+    expect(_refused(lambda: _ins_fleet(conn, "fl-4", "site", "/c/site2")), "a second live 'site' accepted")
+    expect(_refused(lambda: _ins_fleet(conn, "fl-4", "other", "/c/site")), "a second live config dir accepted")
+    conn.execute("UPDATE fleets SET retired_at='2026-12-15T01:00:00Z' WHERE fleet_uid='fl-3'")
+    _ins_fleet(conn, "fl-4", "site", "/c/site")
+    # C2: a home fleet (name '') registers beside the host row; a second
+    # live home fleet does not.
+    _ins_fleet(conn, "fl-5", "", "/c/home")
+    expect(_refused(lambda: _ins_fleet(conn, "fl-6", "", "/c/home2")), "a second live home fleet accepted")
+
+
+def _snapshot(path):
+    c = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+    try:
+        master = c.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name").fetchall()
+        meta = c.execute("SELECT * FROM meta ORDER BY 1").fetchall() if any(
+            m[1] == "meta" for m in master) else None
+    finally:
+        c.close()
+    with open(path, "rb") as fh:
+        digest = hashlib.sha256(fh.read()).hexdigest()
+    return master, meta, digest
+
+
+def _foreign_files(d):
+    """A real fleet.sqlite, a real feed events.sqlite, a one-table file."""
+    fleet = os.path.join(d, "fleet.sqlite")
+    store.connect(fleet).close()
+    events = os.path.join(d, "events.sqlite")
+    feed.Log(path=events).close()
+    one = os.path.join(d, "one.sqlite")
+    c = sqlite3.connect(one)
+    c.execute("CREATE TABLE t (a)")
+    c.commit()
+    c.close()
+    return {"fleet.sqlite": fleet, "events.sqlite": events, "one-table": one}
+
+
+@check("S4", "the writer and the reader refuse a newer version and a foreign file; the reader refuses a missing db row and a missing file, which it never creates")
+def s4():
+    d = scratch("s4")
+    conn, newer = fresh_engine("s4-newer")
+    conn.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
+    conn.close()
+    for ro in (False, True):
+        expect(_refused(lambda: enginedb.connect(newer, readonly=ro), enginedb.Refused),
+               "a version-2 database opened (readonly=%s)" % ro)
+    fleet = os.path.join(d, "fleet.sqlite")
+    store.connect(fleet).close()
+    for ro in (False, True):
+        expect(_refused(lambda: enginedb.connect(fleet, readonly=ro), enginedb.Refused),
+               "a fleet.sqlite opened as the engine database (readonly=%s)" % ro)
+    # A v1 fleet.sqlite (store.py's own version 1) has a schema_version that
+    # would pass: only the db row tells it apart.
+    old1 = os.path.join(d, "fleet-v1.sqlite")
+    c = store.connect(old1)
+    c.execute("UPDATE meta SET value='1' WHERE key='schema_version'")
+    c.close()
+    for ro in (False, True):
+        expect(_refused(lambda: enginedb.connect(old1, readonly=ro), enginedb.Refused),
+               "a version-1 fleet.sqlite opened as the engine database (readonly=%s)" % ro)
+    conn, nodb = fresh_engine("s4-nodb")
+    conn.execute("DELETE FROM meta WHERE key='db'")
+    conn.close()
+    expect(_refused(lambda: enginedb.connect(nodb, readonly=True), enginedb.Refused),
+           "the reader opened a database with no db row")
+    missing = os.path.join(d, "nowhere", "engine.sqlite")
+    expect(_refused(lambda: enginedb.connect(missing, readonly=True), enginedb.Refused),
+           "the reader opened a missing file")
+    expect(not os.path.exists(os.path.dirname(missing)), "the reader created a directory")
+    okp = os.path.join(scratch("s4-ok"), "e.sqlite")
+    enginedb.connect(okp).close()
+    r = enginedb.connect(okp, readonly=True)
+    expect(_refused(lambda: r.execute("INSERT INTO meta VALUES ('x', 'y')"), sqlite3.OperationalError),
+           "the reader could write")
+    r.close()
+
+
+@check("S4b", "a refused writer leaves a foreign file untouched: sqlite_master, meta and bytes (C1)")
+def s4b():
+    for label, path in _foreign_files(scratch("s4b")).items():
+        before = _snapshot(path)
+        expect(_refused(lambda: enginedb.connect(path), enginedb.Refused), "%s was opened" % label)
+        after = _snapshot(path)
+        expect(before == after, "%s changed under a refused writer" % label)
+
+
+@check("S5", "one live lease per subject per fleet; events and rulings refuse what they must; foreign keys hold")
+def s5():
+    conn, _ = fresh_engine()
+    _ins_fleet(conn, "fl-1", "a", "/c/a")
+    _ins_fleet(conn, "fl-2", "b", "/c/b")
+    lease = ("INSERT INTO leases(fleet_uid, id, subject_kind, subject_id, holder, mode, granted_at)"
+             " VALUES (?, ?, 'item', 'i-1', 'a-build', 'ttl', 't')")
+    conn.execute(lease, ("fl-1", "l-1"))
+    expect(_refused(lambda: conn.execute(lease, ("fl-1", "l-2"))), "two live leases on one subject")
+    conn.execute(lease, ("fl-2", "l-1"))
+    conn.execute("UPDATE leases SET released_at='t2' WHERE fleet_uid='fl-1' AND id='l-1'")
+    conn.execute(lease, ("fl-1", "l-2"))
+    expect(_refused(lambda: conn.execute(
+        "INSERT INTO leases(fleet_uid, id, subject_kind, subject_id, holder, mode, granted_at)"
+        " VALUES ('fl-1', 'l-3', 'item', 'i-9', 'h', 'forever', 't')")), "a lease mode outside (ttl, pr)")
+    expect(_refused(lambda: conn.execute(lease, ("fl-9", "l-1"))), "a row for an unregistered fleet")
+    expect(_refused(lambda: conn.execute(
+        "INSERT INTO verdicts(fleet_uid, id, finding_id, round_id, holder, outcome, at)"
+        " VALUES ('fl-1', 'v-1', 'f-1', 'r-1', 'h', 'maybe', 't')")), "a verdict outcome outside the closed set")
+    conn.execute("INSERT INTO events(fleet_uid, at, kind, box, msg_id) VALUES ('fl-1', 't', 'lease', 'a', 'm-1')")
+    expect(_refused(lambda: conn.execute("UPDATE events SET kind='x'")), "an events UPDATE")
+    expect(_refused(lambda: conn.execute("DELETE FROM events")), "an events DELETE")
+    conn.execute("INSERT INTO rulings(fleet_uid, id, escalation_id, decision, why, by, at)"
+                 " VALUES ('fl-1', 'u-1', 'e-1', 'keep', 'because', 'op:x', 't')")
+    expect(_refused(lambda: conn.execute("UPDATE rulings SET decision='drop'")), "a rulings decision UPDATE")
+    expect(_refused(lambda: conn.execute("UPDATE rulings SET why='no'")), "a rulings why UPDATE")
+    expect(_refused(lambda: conn.execute("DELETE FROM rulings")), "a rulings DELETE")
+    conn.execute("UPDATE rulings SET memory_entry_id='m-1'")
+
+
+# --- S6's port table (C3a): every object of every source schema, mapped to
+# its engine twin, or excluded with the reason. Read both ways: a source
+# object missing here, or a key here the source no longer has, is red.
+SOURCES = {"store": lambda: store.SCHEMA, "feed": lambda: feed.SCHEMA, "pressure": lambda: pressure.SCHEMA}
+PORTS = {
+    "store": {
+        "meta": None,                     # the engine's own meta (db, schema_version)
+        "boxes": "boxes", "sessions": "sessions", "ticks": "ticks", "vitals": "vitals",
+        "limit_events": "limit_events", "duty_log": "duty_log", "ledger": "ledger",
+        "state_files": "state_files", "pulls": "pulls", "status_log": "status_log",
+        "events": "events", "bus_replies": "bus_replies",
+        "rates": "rates",                 # host: one prices conf for every fleet
+        "status_log_by_box": "status_log_by_box", "sessions_by_end": "sessions_by_end",
+        "duty_log_by_box": "duty_log_by_box", "pulls_by_box": "pulls_by_box",
+        "events_append_only_update": "events_append_only_update",
+        "events_append_only_delete": "events_append_only_delete",
+        "session_costs": "session_costs",
+    },
+    "feed": {                             # renamed: feed's meta collides with the engine's
+        "feed": "feed_events", "feed_by_at": "feed_events_by_at",
+        "meta": "feed_meta", "seen": "feed_seen",
+    },
+    "pressure": {
+        "passes": "sched_passes", "holds": "sched_holds", "holds_at": "sched_holds_at",
+        "wakes": "sched_wakes", "wakes_at": "sched_wakes_at", "boots": "sched_boots",
+    },
+}
+# Per-fleet ports gain fleet_uid; host ports (rates, feed_*, sched_*) do not.
+K2_PORTS = {"rates", "feed_events", "feed_meta", "feed_seen",
+            "sched_passes", "sched_holds", "sched_wakes", "sched_boots"}
+# Keys the engine adds on a ported table beyond its source's (pinned index).
+ENGINE_KEYS_ON_PORTS = {"events_by_kind"}
+# The engine's own objects, no source.
+ENGINE_ONLY = {
+    "meta", "fleets", "fleets_live_name", "fleets_live_config_dir",
+    "strategies", "master_plans", "capacity",
+    "counters", "goals", "board_items", "board_items_by_state", "frames", "leases",
+    "leases_live_by_holder", "leases_one_live", "work_orders", "fleet_strategy", "jobs",
+    "job_stages", "job_rounds", "findings", "findings_by_job", "verdicts", "proposals",
+    "memory_entries", "memory_refs", "memory_refs_by_path", "escalations",
+    "escalations_by_state", "rulings", "rulings_keep_decision", "rulings_never_deleted",
+    "events_by_kind",
+}
+
+
+def _objects(conn):
+    return {r[1]: (r[0], r[2], r[3]) for r in conn.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master") if not r[1].startswith("sqlite_")}
+
+
+def _rowid_pk(conn, table):
+    pk = [c for c in xinfo(conn, table) if c[4]]
+    return len(pk) == 1 and pk[0][1] == "INTEGER"
+
+
+@check("S6", "port drift (C3): every source object maps 1:1 onto its port; xinfo tuples, keys and triggers match both ways")
+def s6():
+    eng, _ = fresh_engine()
+    eobj = _objects(eng)
+    targets = set()
+    for src, schema in SOURCES.items():
+        s = sqlite3.connect(":memory:")
+        s.executescript(schema())
+        sobj = _objects(s)
+        ports = PORTS[src]
+        # (a) the object sets, both ways
+        expect(set(sobj) == set(ports), "%s: unmapped %s, stale map %s" % (
+            src, sorted(set(sobj) - set(ports)), sorted(set(ports) - set(sobj))))
+        tmap = {k: v for k, v in ports.items() if sobj[k][0] == "table"}
+        for name, eng_name in ports.items():
+            if eng_name is None:
+                continue
+            targets.add(eng_name)
+            styp, stbl, ssql = sobj[name]
+            expect(eng_name in eobj and eobj[eng_name][0] == styp,
+                   "%s.%s: no engine %s %s" % (src, name, styp, eng_name))
+            k1 = (styp in ("table", "view") and eng_name not in K2_PORTS) or (
+                styp in ("index", "trigger") and tmap.get(stbl) not in K2_PORTS)
+            if styp in ("table", "view"):
+                # (b) xinfo tuples, fleet_uid inserted first for K1
+                want = xinfo(s, name)
+                if k1:
+                    if styp == "view":
+                        want = [("fleet_uid", "TEXT", 0, None, 0, 0)] + want
+                    else:
+                        rowid = _rowid_pk(s, name)
+                        haspk = any(c[4] for c in want)
+                        want = [("fleet_uid", "TEXT", 1, None, 1 if haspk and not rowid else 0, 0)] + [
+                            c[:4] + ((c[4] + 1) if c[4] and not rowid else c[4],) + c[5:] for c in want]
+                got = xinfo(eng, eng_name)
+                expect(got == want, "%s.%s -> %s columns: %r != %r" % (src, name, eng_name, got, want))
+            if styp == "table":
+                # (c) every key has its twin, and the port has no other key
+                def shape(k, lead):
+                    return (k[1], k[2], k[3], (("fleet_uid",) if lead else ()) + k[4], k[5])
+                want = sorted(shape(k, k1) for k in keys_of(s, name))
+                got = sorted(shape(k, False) for k in keys_of(eng, eng_name) if k[0] not in ENGINE_KEYS_ON_PORTS)
+                expect(got == want, "%s.%s -> %s keys: %r != %r" % (src, name, eng_name, got, want))
+            if styp == "trigger":
+                # (d) bodies equal, the table name aside
+                a = _norm(ssql).replace(" ON %s " % stbl, " ON @ ").replace(name, "@T")
+                b = _norm(eobj[eng_name][2]).replace(" ON %s " % eobj[eng_name][1], " ON @ ").replace(eng_name, "@T")
+                expect(a == b, "%s trigger %s body drifted: %s != %s" % (src, name, a, b))
+        s.close()
+    rest = set(eobj) - targets
+    expect(rest == ENGINE_ONLY, "engine objects with no source and not engine-only: %s; listed but absent: %s" % (
+        sorted(rest - ENGINE_ONLY), sorted(ENGINE_ONLY - rest)))
+
+
+@check("S7", "the writer creates the directory 0700 and the file 0600 whatever the umask")
+def s7():
+    old = os.umask(0o022)
+    try:
+        path = os.path.join(scratch("s7"), "db", "engine.sqlite")
+        enginedb.connect(path).close()
+    finally:
+        os.umask(old)
+    dm, fm = os.stat(os.path.dirname(path)).st_mode & 0o777, os.stat(path).st_mode & 0o777
+    expect((dm, fm) == (0o700, 0o600), "modes dir %o file %o" % (dm, fm))
+
+
+def _race_writer(path, barrier, q):
+    try:
+        barrier.wait(10)
+        enginedb.connect(path).close()
+        q.put("ok")
+    except BaseException as e:  # noqa: BLE001 — the result is the report
+        q.put("%s: %s" % (type(e).__name__, e))
+
+
+S8_ROUNDS = 8
+
+
+@check("S8", "two first writers at once both succeed and stamp one schema_version")
+def s8():
+    ctx = multiprocessing.get_context("fork")
+    for i in range(S8_ROUNDS):
+        path = os.path.join(scratch("s8"), "db", "engine.sqlite")
+        barrier, q = ctx.Barrier(2), ctx.Queue()
+        ps = [ctx.Process(target=_race_writer, args=(path, barrier, q)) for _ in range(2)]
+        for p in ps:
+            p.start()
+        for p in ps:
+            p.join(60)
+        res = sorted(q.get(timeout=5) for _ in ps)
+        expect(res == ["ok", "ok"], "round %d: %r" % (i, res))
+        c = enginedb.connect(path, readonly=True)
+        n = c.execute("SELECT count(*) FROM meta WHERE key='schema_version'").fetchone()[0]
+        c.close()
+        expect(n == 1, "round %d: %d schema_version rows" % (i, n))
+
+
+@check("S9", "I1/I2: MIRROR_COLUMNS is every mirror column; no other day-one column names a GitHub issue, PR, login, label or URL")
+def s9():
+    conn, _ = fresh_engine()
+    tables = [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+    cols = {(t, c[0]) for t in tables for c in xinfo(conn, t)}
+    want = {(t, c) for t, c in cols if c.startswith("mirror_")} | {
+        ("jobs", "pr_repo"), ("jobs", "head"), ("jobs", "branch")}
+    expect(set(enginedb.MIRROR_COLUMNS) == want, "MIRROR_COLUMNS %s != %s" % (
+        sorted(enginedb.MIRROR_COLUMNS), sorted(want)))
+    ported = {v for m in PORTS.values() for v in m.values() if v}
+    # Ports keep their source's columns (S6); sched_holds.login is a label of
+    # history there, not a key.
+    bad = sorted((t, c) for t, c in cols - want if t not in ported and (
+        "pr_number" in c or set(c.split("_")) & {"issue", "login", "label", "url"}))
+    expect(not bad, "GitHub-named columns outside the mirror allowlist: %s" % bad)
+
+
+@check("E2", "the enginedb registry and id stubs raise NotImplementedError (no behaviour in L0)")
+def e2():
+    for fn, args in ((enginedb.register_fleet, (None, "a", "/c")), (enginedb.fleet_uid, (None, "a")),
+                     (enginedb.retire_fleet, (None, "fl-1", "t")), (enginedb.next_id, (None, "fl-1", "i"))):
+        expect(_refused(lambda: fn(*args), NotImplementedError), "%s did not raise" % fn.__name__)
+
+
+ENGINE_MAX_BYTES = 512 * 1024
+ENGINE_MAX_S = 2.0
+
+
+@check("B1", "bounds: the empty v1 engine database is small and quick to create")
+def b1():
+    path = os.path.join(scratch("b1"), "db", "engine.sqlite")
+    t = time.time()
+    enginedb.connect(path).close()
+    dt = time.time() - t
+    size = os.path.getsize(path)
+    print("  engine db: %d bytes, created in %.0f ms" % (size, dt * 1000))
+    expect(size <= ENGINE_MAX_BYTES and dt <= ENGINE_MAX_S, "%d bytes in %.2f s" % (size, dt))
 
 
 # ==== package purity (E1c) ====

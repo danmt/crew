@@ -139,6 +139,10 @@ t plan-the-pause-shell-plans-its-callers "cli-lifecycle,cli-reset,floor-no-brows
 for p in fleet-floor/test/lib.sh fleet-floor/test/parts/collector.sh fleet-floor/test/parts/page-live.sh; do
   t "plan-the-floor-test-parts-run-their-suites[$p]" "common,floor-no-browser" "$(suites_of "$(plan "$p")")"
 done
+# The engine database (L0, #1085) sits on server.py's import path once a
+# lane wires it: its row covers server.py's suites (C12).
+out="$(plan fleet-floor/server/floor/enginedb.py)"
+t plan-the-engine-database-plans-the-servers-suites "cli-config,cli-host,floor-no-browser,maintain" "$(suites_of "$out")"
 out="$(plan fleet-floor/server/floor/inflight.py)"
 t plan-the-rest-of-the-floor-is-the-floors "floor-no-browser" "$(suites_of "$out")"
 # The day-one contract (#1085, L0) sits on server.py's import path: its row

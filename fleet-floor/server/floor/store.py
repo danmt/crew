@@ -96,34 +96,11 @@ SCHEMA (version 1):
   VIEW session_costs(session_rowid, box, ts_end, kind, key, pool, model,
                      vendor, dur_s, cost_usd)
 
-0.1.5 BESIDE THESE. The primitives and typed edges the next window writes
-are designed to sit next to the evidence above, not inside it, and this is
-their shape so nothing here has to move:
-
-  claims(box, repo, number, head, claimed_at, released_at, by_sid,
-         PRIMARY KEY(box, repo, number, claimed_at))
-      — a claim is a box holding a head on a thread; the SESSION END row
-        that took or released it is reachable through `by_sid` = sessions.sid.
-  rounds(repo, number, round_no, opened_at, closed_at, opened_by_sid,
-         PRIMARY KEY(repo, number, round_no))
-  verdicts(repo, number, round_no, box, verdict, at, by_sid,
-           PRIMARY KEY(repo, number, round_no, box, at))
-  states(repo, number, state, since, by_sid, PRIMARY KEY(repo, number, since))
-      — the board state machine as the fleet observed it, one row per
-        transition.
-  handoffs(from_box, to_box, repo, number, at, by_sid,
-           PRIMARY KEY(from_box, to_box, repo, number, at))
-  edges(src_kind, src_id, rel, dst_kind, dst_id, at,
-        PRIMARY KEY(src_kind, src_id, rel, dst_kind, dst_id))
-      — the typed graph over all of the above: `src_kind`/`dst_kind` name a
-        table here (session, claim, round, verdict, state, handoff, box),
-        `rel` is the edge type (took, released, judged, moved, handed,
-        ran-on), and every edge carries the time it was observed.
-
-Each of those keys back to a `sessions.sid`, which 0.1.3 made self-attributing
-on every SESSION END line, so a primitive always names the session that
-produced it and the session always names the box, tier and pool it ran under.
-Nothing writes these tables yet; `SCHEMA_VERSION` moves when they land.
+WHERE THIS GOES. The one-database ruling (#1085) replaces the per-fleet file
+with the engine database (floor/enginedb.py): every table above is ported
+there with `fleet_uid` leading its keys, and fleet-floor/test/contract.py
+holds the two shapes together (S6). Until lane L2c's cutover moves this
+module onto it, this file and its SCHEMA are what the floor reads and writes.
 
 Stdlib only (sqlite3, Python 3.11+): the crew CLI is bash and the host is not
 guaranteed a package manager.

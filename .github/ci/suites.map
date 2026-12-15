@@ -166,6 +166,7 @@ fleet-floor/test/parts/*	floor-no-browser,common
 # The day-one contract (#1085, L0): on server.py's import path through
 # floor/areas.py, so its suites and the bus's; the floor guards read it.
 fleet-floor/server/floor/contract/*	floor-no-browser,maintain,cli-host,cli-config,bus
+fleet-floor/server/floor/enginedb.py	floor-no-browser,maintain,cli-host,cli-config
 fleet-floor/test/contract.py	floor-no-browser
 fleet-floor/*	floor-no-browser
 examples/*	cli-config,conf,cli-lifecycle,cli-reset,cli-host,cli-fleets
