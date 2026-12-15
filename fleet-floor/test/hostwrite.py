@@ -973,6 +973,16 @@ t("reserve-cap-after-push-began", ("unknown", [], []), (hostpush.gate_of(got), f
 got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
                       script=slow, cap_s=None)
 t("uncapped-run-own-deadline-unknown", "unknown", hostpush.gate_of(got))
+# push-recv.sh is told the run's deadline, the reserve's cap included: its
+# secrets gate's time is what is left of it (#1070 r3, C3).
+open(slow, "w").write('echo "refused host: deadline=$CREW_PUSH_DEADLINE_S"\n')
+said = []
+for cap in (None, 5):
+    got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
+                          script=slow, cap_s=cap)
+    said.append(json.loads(got[2].decode("utf-8")).get("reason", ""))
+t("recv-told-its-deadline", ["deadline=%d" % hostpush.run_deadline(0), True],
+  [said[0], said[1] == "deadline=5"])
 # Requeued with no penalty is the reserve's cap alone (round 4): on a
 # regular worker, or on the reserve when its cap is not what stopped it, a
 # hand-over or a run cut off by its own deadline is the box's `time`,

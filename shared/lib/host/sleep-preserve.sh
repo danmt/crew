@@ -79,11 +79,14 @@ fail() { echo "FAILED $*"; failed=$((failed + 1)); }
 # push_commit DIR SHA REF WHAT — push SHA (and what it needs) to REF on the
 # preserve remote, never forced, once the secrets gate passed.
 push_commit() {
-  local dir="$1" sha="$2" ref="$3" what="$4" remote url hits
+  local dir="$1" sha="$2" ref="$3" what="$4" remote url hits hrc
   if ! remote="$(_wt_preserve_remote "$dir")"; then
     fail "$dir: $what and no remote to push it to"; return
   fi
-  if hits="$(_wt_secret_hits "$dir" "log:$sha")"; then
+  # Only "clean" (rc 1) pushes: a gate that died is never a pass (#1070 r3).
+  hits="$(_wt_secret_hits "$dir" "log:$sha")"; hrc=$?
+  if [ "$hrc" -ne 1 ]; then
+    [ "$hrc" -eq 0 ] || hits="${hits:+$hits$'\n'}unscanned: the secrets gate did not finish (rc $hrc)"
     fail "$dir: $what, but it holds secret-shaped content ($(paste -sd';' - <<<"$hits")) — NOT pushed ($ref)"; return
   fi
   url="$(git -C "$dir" remote get-url "$remote" 2>/dev/null || echo '?')"

@@ -759,6 +759,9 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
         full_s = run_s = run_deadline(size)
         if cap_s is not None:
             run_s = max(5, min(run_s, int(cap_s - (time.time() - t_start))))
+        # push-recv.sh gives its secrets gate what is left of this, less the
+        # steps after it: a scan too slow is its refusal, never this deadline.
+        env["CREW_PUSH_DEADLINE_S"] = str(run_s)
         fired = []
         outcome, what, reason = run_recv(prefix + argv, env, run_s, fired=fired)
         # The reserve's cap, and only when it is what fired (never the run's

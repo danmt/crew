@@ -1229,7 +1229,11 @@ _wt_commit() { # $1=path $2=tree $3=parent $4=message -> commit sha
 #     lower-case kebab (r2, C8): no `-` in them, or a capital, so a Windows
 #     path's `\tsk-forensics-toolkit` or `\nsk-deployment-runner-2024` is a
 #     name; a 32-hex key has no `-`, and a 22-character url-safe one a
-#     capital or no `-` but for odds of 3e-6;
+#     capital or no `-` but for odds of 3e-6. Or a kind (WT_SK_KINDS),
+#     whose own `proj-` is kebab, then a run of 20 with no `-` starting in
+#     its first 64 (r3): `\bsk-admin-tools-for-windows-x` is a name, a
+#     lower-case kind key a key (a random 95 of [a-z0-9_-] has no such run
+#     at odds of 4e-3, and a real one has capitals, WT_SK_GLUED's);
 #   - WT_SK_GLUED: `sk-` after anything at all (`KEYsk-`), read by the
 #     key's own structure, at least WT_SK_GLUED_MIN characters that no word
 #     or hash has:
@@ -1266,6 +1270,11 @@ WT_SK_ESC_BODY='[A-Za-z0-9_]{20}[A-Za-z0-9_-]*'
 for ((_wt_i = 0; _wt_i < 20; _wt_i++)); do
   WT_SK_ESC_BODY+="|[A-Za-z0-9_-]{$_wt_i}[A-Z][A-Za-z0-9_-]{$((19 - _wt_i)),}"
 done
+# Or a kind (WT_SK_KINDS), then a run of 20 with no `-` starting within the
+# body's first 64 (#1070 r3, the C8 regression): a kind's own `proj-` or
+# `ant-api03-` is kebab, and a lower-case kind key after an escape is a key;
+# `\bsk-admin-tools-for-windows-x` has no such run, and is a name.
+WT_SK_ESC_BODY+="|${WT_SK_KINDS}[A-Za-z0-9_-]{0,63}[A-Za-z0-9_]{20}[A-Za-z0-9_-]*"
 WT_SK_ESCAPED="${WT_SK_ESC}sk-($WT_SK_ESC_BODY)"
 # The bare body's rule spelt in ERE: a case switch at offset i (i before it,
 # 2 in it) and the body at least WT_SK_GLUED_MIN long, one alternative an
@@ -1539,10 +1548,15 @@ _wt_line_keyed_secret() {
 # once each, by line number: the tags (`-v ^<tab>`), every token match on
 # every line (`-o`, its numbers made `N.5` so a line's matches sort after
 # a tag on the same line, which are dropped), and the lines a keyed shape
-# may be on. They are merged in FILE's order, and each distinct match in a
-# block is weighed in bash with no fork (_wt_token_fake); a keyed line by
+# may be on. They are merged in FILE's order, a block's repeats dropped by
+# awk (r3: bash's `read` a line cost 22 s for 8 MiB of one placeholder
+# line, 1 s with them dropped), and each distinct match in a block is
+# weighed in bash with no fork (_wt_token_fake); a keyed line by
 # _wt_line_keyed_secret. A grep a weighed line cost about 9 ms, and 26,000
 # distinct placeholder lines held a host's push worker past its 600 s.
+# What bash still reads a line at a time (a push of many distinct
+# placeholders, or many small blocks) is bounded on the host by the gate's
+# own time (push-recv.sh, step 5), never by the run's deadline.
 #
 # FAIL-CLOSED (#1070 r2, C1). Each reader's exit status comes down the same
 # stream, as a last line no FILE line can be (a line number of 19 digits),
@@ -1553,6 +1567,7 @@ _wt_line_keyed_secret() {
 # caller refuses the push as unscanned, never clean (a prefilter grep that
 # ran out of memory used to drop every later line silently). rc 0 read whole.
 WT_SCAN_RC_KEY=1000000000000000000 # 19 digits, and bash's arithmetic holds it
+WT_SCAN_DEDUPE=65536
 _wt_scan_tagged() {
   {
     LC_ALL=C sort -m -t: -k1,1n \
@@ -1561,6 +1576,24 @@ _wt_scan_tagged() {
         printf '%s:matches %s %s\n' "$((WT_SCAN_RC_KEY + 2))" "${PIPESTATUS[0]}" "${PIPESTATUS[1]}") \
       <(LC_ALL=C grep -naiE -- "^	.*($WT_TOKEN_RE_I)" "$1"; printf '%s:keyed %s\n' "$((WT_SCAN_RC_KEY + 3))" "$?")
     printf '%s:merge 1 %s\n' "$((WT_SCAN_RC_KEY + 4))" "$?"
+  } | {
+    # The same match, or keyed line, twice in a block is dropped here, before
+    # bash reads it (#1070 r3, C3): bash's `read` costs about as much a line
+    # as awk does a MiB, and a file of one placeholder line repeated is all
+    # repeats. As the weigher's own `seen`, a block at a time (a hit is its
+    # tag's), and the matches on a tag's own line are not counted (the
+    # weigher skips them); at most WT_SCAN_DEDUPE remembered a block, each
+    # at most 1 KiB. Its status follows, as a reader's.
+    LC_ALL=C awk -v cap="$WT_SCAN_DEDUPE" '
+      { i = index($0, ":"); k = substr($0, 1, i - 1) }
+      length(k) == 19 { print; next }
+      k ~ /\.5$/ { if (substr(k, 1, length(k) - 2) == tn) next; key = "m" substr($0, i + 1) }
+      k !~ /\.5$/ { if (substr($0, i + 1, 1) != "\t") { tn = k; split("", seen); n = 0; print; next }
+                    key = "l" substr($0, i + 1) }
+      key in seen { next }
+      n < cap + 0 && length(key) <= 1024 { seen[key] = 1; n++ }
+      { print }'
+    printf '%s:dedupe 1 %s\n' "$((WT_SCAN_RC_KEY + 5))" "$?"
   } | {
         LC_ALL=C
         local line k rest key tag="" tn="" said="" n=0 krc fail=""
@@ -1601,6 +1634,7 @@ _wt_scan_tagged() {
         _wt_read_ok "the secrets gate's keyed grep" "${got[keyed]:-}" || fail="${fail:+$fail; }keyed"
         # The merge has no grep: its `1` stands for one.
         _wt_read_ok "the secrets gate's merge (sort)" "${got[merge]:-}" || fail="${fail:+$fail; }merge"
+        _wt_read_ok "the secrets gate's repeat filter (awk)" "${got[dedupe]:-}" || fail="${fail:+$fail; }dedupe"
         if [ -n "$fail" ]; then printf 'F%s\n' "$fail"; else printf 'K\n'; fi
       } | LC_ALL=C sort -u | LC_ALL=C awk '
         /^T/ { print substr($0, 2); next }
@@ -1637,7 +1671,8 @@ _wt_scan_whole() {
 # `git rev-list --stdin` reads them: the push gate's `SHA` and `^SHA` lines,
 # #1006). Prints one line per hit, naming the path and never the content;
 # prints "unscanned …" and counts as a hit when git could not answer.
-# rc 0 hits (said) · 1 clean.
+# rc 0 hits (said) · 1 clean. Only rc 1 is clean (#1070 r3, C1): a caller
+# refuses on any other status, a scan killed or run out of memory included.
 _wt_secret_hits() {
   local path="$1" spec hits="" names f line m tagged revin end scanned; shift
   # The box's own attributes and textconv never decide what is read.
@@ -1705,7 +1740,10 @@ _wt_secret_hits() {
     rm -f "$tagged"
   done
   [ -n "$hits" ] || return 1
-  printf '%s' "$hits" | sort -u
+  # The last stage fails closed too (#1070 r3, C1): a sort that could not
+  # start or died took the hits with it, so the push is said unscanned.
+  printf '%s' "$hits" | LC_ALL=C sort -u \
+    || echo "unscanned: the secrets gate could not finish (sorting what it found failed)"
   return 0
 }
 
@@ -1760,7 +1798,9 @@ _wt_secret_hits() {
 # hit, never the secret: a secret hit (`token-shaped …`), or `blocked: …` (a
 # high-risk file with no token in it), `unknown: …` (what the remote holds
 # could not be established) or `lfs: …`. rc 0 hits (said) · 1 clean, or
-# nothing pushed.
+# nothing pushed · 2 the gate could not finish (an `unscanned: …` line
+# says so; #1070 r3, C1). Only rc 1 is clean: a caller refuses on any
+# other status, a gate killed or run out of memory included.
 _wt_shown_url() { sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#' <<<"$1"; }
 
 # _wt_name_value_mixed VALUE — 0 when VALUE has 8 or more characters, with
@@ -1982,7 +2022,12 @@ _wt_push_gate_hits() {
     fi
   fi
   if [ -z "$hits" ]; then
-    raw="$(_wt_secret_hits "$path" "revs:$revs")"
+    raw="$(_wt_secret_hits "$path" "revs:$revs")"; nrc=$?
+    # Only its "clean" (rc 1) is clean (#1070 r3, C1): a scan that died, or
+    # said nothing with a hit's rc, has not read the push.
+    if [ "$nrc" -ne 1 ] && { [ "$nrc" -ne 0 ] || [ -z "$raw" ]; }; then
+      hits="${hits:+$hits$'\n'}unscanned: the secrets gate did not finish reading what this push adds (rc $nrc)"
+    fi
     # A secret-shaped path is weighed by its content (read just above), not
     # by its name: _wt_secret_hits' own path lines are dropped.
     while IFS= read -r f; do
@@ -1993,12 +2038,19 @@ _wt_push_gate_hits() {
     done <<<"$raw"
     # Every name the pushed commits add, as git stores it (-z: no quoting):
     # one that is a secret by convention, with no token found in it, is
-    # asked about.
+    # asked about. git's status comes last, after a line no name can be
+    # (#1070 r3: a log that failed blocked nothing).
+    end="$(_wt_scan_end)"; nrc=""
     while IFS= read -r -d '' p; do
+      case "$p" in "$end "*) nrc="${p#"$end "}"; continue ;; esac
       if [ -z "$p" ] || ! _wt_high_risk_name "$p" || _wt_gate_allowed "$p"; then continue; fi
       grep -qxF -- "token-shaped content in: $p" <<<"$raw" && continue
       hits="${hits:+$hits$'\n'}blocked: a file that is a secret by its name, with no token in it: $(_wt_shown_path "$p")"
-    done < <("${g[@]}" log --stdin --no-renames --diff-merges=combined --diff-filter=A --format= --name-only -z <"$revs" 2>/dev/null)
+    done < <("${g[@]}" log --stdin --no-renames --diff-merges=combined --diff-filter=A --format= --name-only -z <"$revs" 2>/dev/null
+      printf '%s %s\0' "$end" "$?")
+    # `0` stands for the grep this read has none of.
+    _wt_read_ok "the secrets gate's added-name read (git log)" "0 ${nrc:-none}" \
+      || hits="${hits:+$hits$'\n'}unscanned: the secrets gate could not read every name this push adds (its stderr says why)"
     # The names a push publishes: its refs, every name a commit touches.
     for f in "${refnames[@]}"; do
       _wt_name_secret "$f"
@@ -2132,8 +2184,11 @@ _wt_push_gate_hits() {
       0) printf '%s\n' "${f%%:*}: (redacted: a token-shaped name)" ;;
       *) printf '%s\n' "${f%%:*}: (redacted: the gate could not weigh it)" ;;
     esac
-  done <<<"$hits" | sort -u
-  return 0
+  done <<<"$hits" | LC_ALL=C sort -u && return 0
+  # The gate's last stage fails closed (#1070 r3, C1): a sort that could
+  # not start or died took every hit with it. rc 2, said on stdout.
+  echo "unscanned: the secrets gate could not finish (sorting what it found failed)"
+  return 2
 }
 
 # _wt_preserve PATH BRANCH — capture PATH's uncommitted content and push it as
@@ -2175,8 +2230,10 @@ _wt_preserve() {
   # commits under them no remote has are what this push would carry. A hit
   # fails the preservation — no push, so no force — and goes to stderr, path
   # only. rc 3 says "refused for a secret" to a caller that tells them apart.
-  local secret_hits
-  if secret_hits="$(_wt_secret_hits "$path" "$head_tree..$tree" "$head_tree..$idx_tree" "log:$head")"; then
+  local secret_hits shrc
+  secret_hits="$(_wt_secret_hits "$path" "$head_tree..$tree" "$head_tree..$idx_tree" "log:$head")"; shrc=$?
+  if [ "$shrc" -ne 1 ]; then
+    [ "$shrc" -eq 0 ] || secret_hits="${secret_hits:+$secret_hits$'\n'}unscanned: the secrets gate did not finish (rc $shrc)"
     printf 'secret: %s\n' "${secret_hits//$'\n'/; }" >&2
     return 3
   fi

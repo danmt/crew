@@ -57,7 +57,12 @@
 #      word, and the gate reads it (round 3, M1). First, a budget of the
 #      bytes the gate would read: each commit, and both sides of every file
 #      and directory it changes, as git diffs them (CREW_PUSH_GATE_BYTES,
-#      1 GiB; past it, or a step of it failing, `refused unscanned`);
+#      1 GiB; past it, or a step of it failing, `refused unscanned`). The
+#      gate's time is what is left of the run's deadline (the floor's
+#      CREW_PUSH_DEADLINE_S) less CREW_PUSH_GATE_TAIL_S (30) for the steps
+#      after it; past it, `refused unscanned` as too large or slow to scan.
+#      Only the gate's "clean" passes: a gate that died, or could not
+#      finish, refuses (#1070 r3);
 #   6. the ready-PR rule, #981's ready-push-check.sh, reading GitHub as the
 #      member;
 #   7. the push, with a lease on the fork's branch as step 2 read it; WORK/
@@ -86,6 +91,10 @@ MAX_OBJECTS="$(cap CREW_PUSH_MAX_OBJECTS 1000000)"
 MEM_MB="$(cap CREW_PUSH_MEM_MB 2048)"
 GATE_BYTES="$(cap CREW_PUSH_GATE_BYTES 1073741824)"
 GATE_DISK="$(cap CREW_PUSH_GATE_DISK 268435456)"
+# The run's deadline, the floor's (hostpush.run_deadline): the gate's time
+# is what is left of it less GATE_TAIL_S (step 5).
+DEADLINE_S="$(cap CREW_PUSH_DEADLINE_S 600)"
+GATE_TAIL_S="$(cap CREW_PUSH_GATE_TAIL_S 30)"
 FETCH_BYTES="$(cap CREW_PUSH_MAX_FETCH 536870912)"
 BUNDLE_BYTES="$(cap CREW_PUSH_MAX_BYTES 536870912)"
 SCAN="$LIB/host/bundle-scan.py"
@@ -318,22 +327,33 @@ fi
 # ever handed to grep through a temporary file): the floor holds two of them
 # of the disk for every push (hostpush.PUSH_DISK).
 mkdir "$WORK/gate.tmp" || refuse host "the host could not make its gate's scratch"
-hits="$(
-  memcap || exit 2
+# The gate's own time (#1070 r3, C3): what is left of the run's deadline
+# (CREW_PUSH_DEADLINE_S, the floor's; this script's clock started with it)
+# less GATE_TAIL_S for the steps after it. Past it the gate is killed, its
+# whole process group (timeout, without --foreground), and the push is
+# `refused unscanned`, said as what it is: too large or slow to scan. The
+# floor's deadline never fires on a scan.
+gate_s=$((DEADLINE_S - SECONDS - GATE_TAIL_S))
+[ "$gate_s" -ge 5 ] || refuse unscanned "no time was left to read this push for secrets (the host's ${DEADLINE_S} s): push again, with fewer or smaller changes"
+gate_t0=$SECONDS
+# shellcheck disable=SC2016 # the script expands in its own bash
+hits="$(GATE_DISK="$GATE_DISK" MEM_MB="$MEM_MB" WORK="$WORK" LIB="$LIB" \
+  timeout -k 5 "$gate_s" bash -c '
+  set -uo pipefail
+  ulimit -v $((MEM_MB * 1024)) 2>/dev/null || [ "$(ulimit -v)" != unlimited ] || exit 2
   ulimit -f $(( (GATE_DISK + 1023) / 1024 )) 2>/dev/null || [ "$(ulimit -f)" != unlimited ] || exit 2
-  trap '' XFSZ
+  trap "" XFSZ
   exec 2>"$WORK/gate.err"
   export TMPDIR="$WORK/gate.tmp" DUTY_DIR="$WORK/duty"
   mkdir -p "$DUTY_DIR"
-  # shellcheck source=shared/lib/common.sh
   source "$LIB/common.sh" >/dev/null 2>&1 || exit 2
-  # shellcheck source=shared/lib/duty-builder.sh
   source "$LIB/duty-builder.sh" >/dev/null 2>&1 || exit 2
   declare -F _wt_push_gate_hits >/dev/null || exit 2
   if declare -F _wt_gate_allow_globs >/dev/null && ! _wt_gate_allow_globs >/dev/null; then PUSH_GATE_ALLOW_NAMES=""; fi
-  printf '%s %s %s %s\n' "$Q" "$HEAD" "refs/heads/$BRANCH" "${old:-$ZERO}" | _wt_push_gate_hits "$R" "$V"
-)"
+  printf "%s %s %s %s\n" "$1" "$2" "refs/heads/$3" "$4" | _wt_push_gate_hits "$5" "$6"
+' _ "$Q" "$HEAD" "$BRANCH" "${old:-$ZERO}" "$R" "$V" </dev/null)"
 gate_rc=$?
+gate_took=$((SECONDS - gate_t0))
 head -c 65536 "$WORK/gate.err" >&2 2>/dev/null
 # Past its scratch's cap, whatever the gate said (a write that failed there
 # fails the read it was part of, and then the push, closed: never clean).
@@ -342,10 +362,16 @@ if grep -qi 'file too large' "$WORK/gate.err" 2>/dev/null \
   if [ "$GATE_DISK" -ge 1048576 ]; then cap_said="$((GATE_DISK >> 20)) MiB"; else cap_said="$((GATE_DISK >> 10)) KiB"; fi
   refuse size "the secrets gate would write more than $cap_said a file on the host for this push: push fewer or smaller changes at once"
 fi
+# Its time ran out (timeout's TERM, or the KILL after it): never clean.
+if { [ "$gate_rc" -eq 124 ] || [ "$gate_rc" -eq 137 ]; } && [ "$gate_took" -ge "$gate_s" ]; then
+  refuse unscanned "the secrets gate could not read this push within the host's ${gate_s} s: it is too large or slow to scan. Split it: push fewer commits, or smaller files, at once"
+fi
 case $gate_rc in
   0) ;;
   1) hits="" ;;
-  *) refuse host "the host's secrets gate could not run" ;;
+  # The gate could not finish, and said so (an `unscanned: …` line).
+  2) grep -q '^unscanned: ' <<<"$hits" || refuse host "the host's secrets gate could not run" ;;
+  *) refuse host "the host's secrets gate could not run (rc $gate_rc)" ;;
 esac
 if [ -n "$hits" ]; then
   said="$(paste -sd';' - <<<"$hits" | sed 's/;/; /g')"

@@ -481,7 +481,8 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
   encoding (`\nsk-` in a JSON string, `%22sk-`, `%2522sk-`, `=3Dsk-`,
   `\012sk-`, an ANSI colour or erase-line code) is read as after a space,
   20 characters on, unless its first 20 are lower-case kebab (a Windows
-  path's `\tsk-toolkit-…`). One glued to a word (`KEYsk-`)
+  path's `\tsk-toolkit-…`), or it is a kind (`proj-`, `ant-api03-`)
+  with a 20-character run free of `-` in its first 64. One glued to a word (`KEYsk-`)
   is read by the key's own shape: a kind a real key names (`proj`,
   `ant-api03`, …) with a capital and 40 characters from it on,
   OpenRouter's `or-v1-` and 64 hex digits, or 40 mixed-case letters and
@@ -489,7 +490,10 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
   (`disk-<sha256>`) has none of them (#1070). A scan that cannot finish
   (a grep out of memory, a reader killed) refuses the push as
   `unscanned`, and says why on the gate's stderr; it is never read as
-  clean.
+  clean, and a gate that dies or cannot finish is never a pass. On the
+  host the gate has its own time, what is left of the push's deadline
+  less 30 s for the steps after it: past it the push is `refused
+  unscanned` as too large or slow to scan (split it).
 - **What counts as already published.** The target's branches and tags, and
   the upstream's (`crew.fork-upstream`, fetched from
   `https://github.com/<owner>/<name>`, which a session's own

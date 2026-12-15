@@ -805,10 +805,16 @@ for pg_c in 'w1 C:\work\tsk-forensics-toolkit-build\out.txt' 'w2 C:\Users\nsk-de
   'w3 C:\Users\bsk-admin-tools-for-windows-x\y' 'w4 {"a": "x\nsk-learn-compatibility-pin-extra"}' \
   'w5 %2Fsk-learn-compatibility-pin-extra' $'w6 \e[32msk-learn-compatibility-pin-extra' \
   "k19 \\nsk-$(pg_lc 19)-$(pg_lc 10)" "c20 \\nsk-$(pg_lc 19)-Q$(pg_lc 5)" "f19 \\nsk-Q$(pg_lc 18)" \
-  "d20 \\nsk-$(pg_lc 20)" "c19 \\nsk-$(pg_lc 9)-$(pg_lc 9)Q-$(pg_lc 3)" "c0 \\nsk-Q$(pg_lc 9)-$(pg_lc 9)"; do
+  "d20 \\nsk-$(pg_lc 20)" "c19 \\nsk-$(pg_lc 9)-$(pg_lc 9)Q-$(pg_lc 3)" "c0 \\nsk-Q$(pg_lc 9)-$(pg_lc 9)" \
+  "ka \\nsk-ant-api03-$(pg_lc 30)-$(pg_lc 40)_$(pg_lc 20)" "kp %22sk-proj-$(pg_lc 20)-$(pg_lc 20)-$(pg_lc 40)" \
+  "kl \\tsk-proj-$(pg_lc 60)-$(pg_lc 24)" "kn \\nsk-proj-setup-scripts-for-the-windows-build-agents" \
+  "kr \\bsk-admin-$(pg_lc 8)-$(pg_lc 9)-$(pg_lc 7)-$(pg_lc 12)-$(pg_lc 10)-$(pg_lc 19)"; do
   printf '%s\n\t%s\n' "${pg_c%% *}" "${pg_c#* }"
 done >"$TMP/tagged-esckebab"
-t scan-sk-escaped-kebab-is-a-name "c0 c19 d20" "$(_wt_scan_tagged "$TMP/tagged-esckebab" | paste -sd' ')"
+# A kind after an escape (r3, the C8 regression): its own `proj-` is
+# kebab, and a run of 20 with no `-` in its body's first 64 makes it a
+# key (ka, kp, kl); a name of words (kn, kr) has none.
+t scan-sk-escaped-kebab-is-a-name "c0 c19 d20 ka kl kp" "$(_wt_scan_tagged "$TMP/tagged-esckebab" | paste -sd' ')"
 
 # The scan fails closed (r2, C1): a reader that dies, a grep that runs out
 # of memory (exit 2), the merge, the stage after it, a reader's subshell
@@ -842,7 +848,7 @@ t scan-c1-whole "a.txt z.txt rc0" "$(_wt_scan_tagged "$TMP/tagged-c1" | paste -s
 pg_n=0
 pg_bad=""
 for pg_c in "grep -nav 2" "grep -noaE 2" "grep -naiE 2" "sed *.5:* 4" "sort -m 2" "awk *!bad* 2" "grep -noaE kill" "grep -oaiE 2" \
-  "sed *.5:* after4" "sort -m after2"; do
+  "sed *.5:* after4" "sort -m after2" "awk *split* 2" "awk *split* kill" "awk *split* after2"; do
   read -r pg_tool pg_arg pg_rc <<<"$pg_c"
   pg_out="$(PATH="$TMP/failbin:$PATH" PG_FAIL_TOOL="$pg_tool" PG_FAIL_ARG="$pg_arg" PG_FAIL_RC="$pg_rc" _wt_scan_tagged "$TMP/tagged-c1" 2>"$TMP/c1.err")"
   pg_r=$?
@@ -853,7 +859,18 @@ for pg_c in "grep -nav 2" "grep -noaE 2" "grep -naiE 2" "sed *.5:* 4" "sort -m 2
     pg_bad="$pg_bad $pg_tool$pg_arg($pg_r:$pg_out)"
   fi
 done
-t scan-c1-every-reader-fails-closed "10" "$pg_n$pg_bad"
+t scan-c1-every-reader-fails-closed "13" "$pg_n$pg_bad"
+# A block's repeats are dropped before bash reads them (r3, C3), a block at
+# a time: the same real key in two files is each file's hit, and a match on
+# a tag's own line (a file named with the key) is not what drops the
+# file's own line that holds it.
+printf 'a.txt\n\t %s\n\t %s\nb.txt\n\t %s\nc %s\n\t %s\n' "$PG_SK_LONG" "$PG_SK_LONG" "$PG_SK_LONG" "$PG_SK_LONG" "$PG_SK_LONG" >"$TMP/tagged-dedupe"
+t scan-repeats-dropped-a-block-at-a-time "a.txt b.txt c $PG_SK_LONG" "$(_wt_scan_tagged "$TMP/tagged-dedupe" | paste -sd' ')"
+# ... and they cost no bash read: 4 MiB of one placeholder line, repeated.
+{ echo d.txt; yes $'\tsk-aaaaaaaaaaaaaaaaaaaa' | head -c 4194304; echo; } >"$TMP/tagged-dense"
+pg_t0=$SECONDS
+t scan-dense-repeats-clean "rc0" "$(_wt_scan_tagged "$TMP/tagged-dense")rc$?"
+t scan-dense-repeats-fast 1 "$((SECONDS - pg_t0 < 8))"
 pg_r="$(PATH="$TMP/failbin:$PATH" PG_FAIL_TOOL=grep PG_FAIL_ARG=-oaE _wt_line_secret "x $PG_ZERO" 2>/dev/null; echo $?)"
 t line-secret-grep-fails-closed 2 "$pg_r"
 pg_r="$(PATH="$TMP/failbin:$PATH" PG_FAIL_TOOL=grep PG_FAIL_ARG=-oaE _wt_name_secret "docs/readme.md" 2>/dev/null; echo $?)"
@@ -886,6 +903,74 @@ for pg_c in "-noaE unscanned: the secrets gate could not finish reading what" "-
   fi
 done
 t push-scan-reader-dies-refused 3 "$pg_n$pg_bad"
+# The gate's last stage fails closed too (r3, C1): with every `sort -u`
+# failing (the scan's, _wt_secret_hits', the gate's own), no hit is left
+# to say, and the gate is still rc 2 and says unscanned; never rc 1. The
+# box's hook refuses it (only rc 1 is clean), and nothing lands.
+R="$(pg_repo c1r3)"
+git -C "$R" checkout -q -B build/c1sort main
+pg_commit "$R" z.txt "OPENAI_API_KEY=$PG_SK_LONG"
+pg_head="$(git -C "$R" rev-parse HEAD)"
+PG_HITS="$(printf 'refs/heads/c1sort %s refs/heads/c1sort %040d\n' "$pg_head" 0 \
+  | PATH="$TMP/failbin:$PATH" PG_FAIL_TOOL=sort PG_FAIL_ARG=-u _wt_push_gate_hits "$R" "$R.git" 2>/dev/null)"; rc=$?
+t gate-last-sort-fails-closed "2 1" "$rc $(grep -c '^unscanned: the secrets gate could not finish (sorting' <<<"$PG_HITS")"
+pg_r="$(PATH="$TMP/failbin:$PATH" PG_FAIL_TOOL=sort PG_FAIL_ARG=-u _wt_secret_hits "$R" "log:$pg_head" 2>/dev/null; echo "rc=$?")"
+t secret-hits-last-sort-fails-closed "rc=0 1" "$(tail -1 <<<"$pg_r") $(grep -c '^unscanned: the secrets gate could not finish (sorting' <<<"$pg_r")"
+# The gate reads its scan's status: one that died is unscanned, never clean.
+PG_HITS="$(printf 'refs/heads/c1sort %s refs/heads/c1sort %040d\n' "$pg_head" 0 \
+  | { _wt_secret_hits() { return 137; }; _wt_push_gate_hits "$R" "$R.git" 2>/dev/null; })"; rc=$?
+t gate-scan-that-dies-unscanned "0 1" "$rc $(grep -c '^unscanned: the secrets gate did not finish reading what this push adds (rc 137)' <<<"$PG_HITS")"
+PATH="$TMP/failbin:$PATH" PG_FAIL_TOOL=sort PG_FAIL_ARG=-u pg_push "$R" fork build/c1sort
+t hook-gate-not-finished-refused "1 1 no" "$((PG_RC != 0)) $(grep -c 'push BLOCKED by check_secrets — unscanned: the secrets gate could not finish' <<<"$PG_ERR") $(pg_has "$R.git" build/c1sort)"
+# A name weigh that fails (its grep, on the one name that holds a mark) is
+# unscanned wherever a name is weighed (r3): in a tree a tag names, and a
+# ref name the hook's record shows, which is redacted, never shown.
+mkdir -p "$TMP/markbin"
+cat >"$TMP/markbin/grep" <<SHIM
+#!/usr/bin/env bash
+case " \$* " in *" -oaE "*)
+  in="\$(cat; echo x)"; in="\${in%x}"
+  if [[ "\$in" == *"\$PG_FAIL_MARK"* ]]; then echo "grep: memory exhausted" >&2; exit 2; fi
+  printf '%s' "\$in" | $(command -v grep) "\$@"; exit ;;
+esac
+exec $(command -v grep) "\$@"
+SHIM
+chmod +x "$TMP/markbin/grep"
+pg_tree3="$(printf '100644 blob %s\tzq-mark.txt\n' "$(printf 'plain\n' | git -C "$R" hash-object -w --stdin)" | git -C "$R" mktree)"
+PG_HITS="$(printf 'refs/tags/tq %s refs/tags/tq %040d\n' "$pg_tree3" 0 \
+  | PATH="$TMP/markbin:$PATH" PG_FAIL_MARK=zq-mark _wt_push_gate_hits "$R" "$R.git" 2>/dev/null)"; rc=$?
+t tag-to-tree-name-weigh-fails-closed "0 1" "$rc $(grep -c '^unscanned: the secrets gate could not weigh a file name' <<<"$PG_HITS")"
+git -C "$R" checkout -q -B build/zq-mark-ref main
+pg_commit "$R" ok.txt fine
+PATH="$TMP/markbin:$PATH" PG_FAIL_MARK=zq-mark pg_push "$R" fork build/zq-mark-ref
+t ref-name-weigh-fails-redacted "1 1 0 no" "$((PG_RC != 0)) $(grep -c 'PUSH BLOCKED check=check_secrets .*refs=(redacted): unscanned: the secrets gate could not weigh a ref name' "$DUTY_DIR/duty.log") $(grep -c 'refs=[^:]*zq-mark' "$DUTY_DIR/duty.log") $(pg_has "$R.git" build/zq-mark-ref)"
+# git's status is read on both name lists (r3): the file names the
+# commits touch (`log -z --name-only`), and the names they add (`log -z
+# --diff-filter=A`, the high-risk block). A git that fails either, with
+# nothing written, or is killed with its reader before any status is said,
+# is unscanned; never a clean list.
+mkdir -p "$TMP/gitnames"
+cat >"$TMP/gitnames/git" <<'SHIM'
+#!/usr/bin/env bash
+case " $* " in *" --name-only "*)
+  case " $* " in *" -z "*)
+    case " $* " in *" --diff-filter=A "*) w=added ;; *) w=names ;; esac
+    [ "$w" != "${PG_GITFAIL:-}" ] || { echo "fatal: simulated" >&2; exit 128; }
+    # Killed with the reader that runs it: no status line at all.
+    [ "$w-kill" != "${PG_GITFAIL:-}" ] || kill -KILL "$PPID" ;;
+  esac ;;
+esac
+exec "$PG_REAL_GIT" "$@"
+SHIM
+chmod +x "$TMP/gitnames/git"
+pg_head="$(git -C "$R" rev-parse HEAD)"
+pg_r=""
+for pg_w in names added names-kill added-kill; do
+  PG_HITS="$(printf 'refs/heads/b %s refs/heads/b %040d\n' "$pg_head" 0 \
+    | PATH="$TMP/gitnames:$PATH" PG_GITFAIL="$pg_w" _wt_push_gate_hits "$R" "$R.git" 2>/dev/null)"
+  pg_r="$pg_r $pg_w:$(grep -c '^unscanned: the secrets gate could not read every \(file name this push sends\|name this push adds\)' <<<"$PG_HITS")"
+done
+t gate-name-lists-git-fails-closed " names:1 added:1 names-kill:1 added-kill:1" "$pg_r"
 # The weighers fork nothing (r2, C3): with no command on PATH, a match and
 # a keyed value are still weighed, placeholder and real alike.
 pg_r=""

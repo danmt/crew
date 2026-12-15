@@ -218,7 +218,7 @@ _task_pr() {
 # push the session did not finish is never finished for it, so no branch is
 # left half-pushed. Prints one line; rc 1 when the commits stay in the box.
 _task_save_commits() {
-  local path="$1" branch="$2" remote url head rsha hits ref="wip/$2"
+  local path="$1" branch="$2" remote url head rsha hits hrc ref="wip/$2"
   remote="$(_wt_preserve_remote "$path")" || { echo "unsaved $branch: its worktree has no remote — the work stays in the box at $path"; return 1; }
   url="$(git -C "$path" remote get-url "$remote" 2>/dev/null)" || { echo "unsaved $branch: its remote is unreadable — the work stays in the box at $path"; return 1; }
   head="$(git -C "$path" rev-parse HEAD 2>/dev/null)" || { echo "unsaved $branch: its HEAD is unreadable — the work stays in the box at $path"; return 1; }
@@ -226,8 +226,11 @@ _task_save_commits() {
   if [ "$rsha" = "$head" ] || { [ -n "$rsha" ] && git -C "$path" merge-base --is-ancestor "$head" "$rsha" 2>/dev/null; }; then
     echo "clean $branch"; return 0
   fi
-  if hits="$(printf 'refs/heads/%s %s refs/heads/%s %s\n' "$ref" "$head" "$ref" 0000000000000000000000000000000000000000 \
-      | _wt_push_gate_hits "$path" "$url")"; then
+  hits="$(printf 'refs/heads/%s %s refs/heads/%s %s\n' "$ref" "$head" "$ref" 0000000000000000000000000000000000000000 \
+    | _wt_push_gate_hits "$path" "$url")"; hrc=$?
+  # Only "clean" (rc 1) pushes: a gate that died is never a pass (#1070 r3).
+  if [ "$hrc" -ne 1 ]; then
+    [ "$hrc" -eq 0 ] || hits="${hits:+$hits$'\n'}unscanned: the secrets gate did not finish (rc $hrc)"
     echo "unsaved $branch: the secrets gate refused its unpushed commits ($(printf '%s' "$hits" | paste -sd';' -)) — they stay in the box at $path"
     return 1
   fi

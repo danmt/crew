@@ -564,6 +564,46 @@ for a in -noaE -zaiE; do
 done
 t recv-scan-reader-dies-refused 2 "$hp_c1"
 git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD c1-noaE c1-zaiE
+# The gate's last stage fails closed on the host too (r3, C1): with every
+# `sort -u` in the gate failing (only there: its TMPDIR is gate.tmp), the
+# key's hit is lost with it, and the push is still refused unscanned,
+# never pushed.
+mkdir -p "$TMP/sortbin"
+cat >"$TMP/sortbin/sort" <<SHIM
+#!/usr/bin/env bash
+case "\${TMPDIR:-}" in */gate.tmp)
+  for a; do [ "\$a" != -u ] || { echo "sort: memory exhausted" >&2; exit 2; }; done ;;
+esac
+exec $(command -v sort) "\$@"
+SHIM
+chmod +x "$TMP/sortbin/sort"
+git -C "$BOX" checkout -qB c1-sort fix-1
+printf 'OPENAI_API_KEY=%s\n' "$HP_SK_LONG" >"$BOX/z.txt"
+git -C "$BOX" add z.txt; git -C "$BOX" commit -qm "c1 sort"
+ks="$(git -C "$BOX" rev-parse HEAD)"
+bundle "$ks"
+out="$(PATH="$TMP/sortbin:$PATH" recv c1-sort "$ks")"
+t recv-gate-last-sort-refused "refused unscanned none" "$(cut -d: -f1 <<<"$out") $(fork_sha c1-sort)"
+# The gate's own time (r3, C3): what is left of the run's deadline less
+# the steps after it. A gate past it (a grep in it that hangs) is killed,
+# its whole group, and the push is refused unscanned as too large or slow
+# to scan, well before the floor's deadline; never pushed. A deadline with
+# no time left for a gate (33 s, less the 30 s tail) refuses before it starts.
+mkdir -p "$TMP/slowbin"
+cat >"$TMP/slowbin/grep" <<SHIM
+#!/usr/bin/env bash
+case "\${TMPDIR:-}" in */gate.tmp) sleep 300 ;; esac
+exec $(command -v grep) "\$@"
+SHIM
+chmod +x "$TMP/slowbin/grep"
+hp_t0=$SECONDS
+out="$(PATH="$TMP/slowbin:$PATH" CREW_PUSH_DEADLINE_S=40 CREW_PUSH_GATE_TAIL_S=1 recv c1-sort "$ks")"
+hp_took=$((SECONDS - hp_t0))
+t recv-gate-past-its-time-refused "refused unscanned none 1" \
+  "$(cut -d: -f1 <<<"$out") $(fork_sha c1-sort) $([[ "$out" == *"too large or slow to scan"* || "$out" == *"no time was left"* ]] && echo 1)"
+t recv-gate-killed-in-its-time 1 "$((hp_took < 90))"
+t recv-gate-no-time-left "refused unscanned: no time was left" "$(CREW_PUSH_DEADLINE_S=33 recv c1-sort "$ks" | cut -d' ' -f1-6)"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD c1-sort
 # The budget counts what the gate reads: both sides of a change (a big file
 # taken out), and nothing the fork already holds (round 3).
 git -C "$BOX" checkout -qb bigbase "$c1"

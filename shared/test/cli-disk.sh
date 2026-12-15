@@ -1564,6 +1564,19 @@ t sleep-preserve-tree-untouched "changed wip" "$(cat "$SPT/build-1/seed") $(cat 
 # build/2's commits are on a remote ref now, so it holds nothing to push.
 t sleep-preserve-again-is-a-no-op "preserved 2" "$(sp_run | tail -1)"
 t sleep-preserve-again-pushes-no-new-ref 3 "$(git -C "$SPD/remote.git" for-each-ref refs/heads/wip | grep -c .)"
+# A secrets gate that dies (rc 137: killed, out of memory) is never a pass
+# (#1070 r3, C1): an engine whose gate does, new commits stay unpushed.
+mkdir -p "$SPD/lib-dies"
+for f in "$ROOT"/shared/lib/*; do ln -s "$f" "$SPD/lib-dies/"; done
+rm "$SPD/lib-dies/duty-builder.sh"
+{ cat "$ROOT/shared/lib/duty-builder.sh"; echo '_wt_secret_hits() { return 137; }'; } >"$SPD/lib-dies/duty-builder.sh"
+ln -sfn "$SPD/lib-dies" "$SPD/home/duty/lib"
+printf 'three\n' >"$SPT/build-2/three"; git -C "$SPT/build-2" add three; git -C "$SPT/build-2" -c user.email=f@x -c user.name=f commit -qm three
+SP_OUT="$(sp_run)"
+ln -sfn "$ROOT/shared/lib" "$SPD/home/duty/lib"
+t sleep-preserve-gate-that-dies-pushes-nothing "1 3" \
+  "$(grep -c "^FAILED $SPT/build-2: .*unscanned: the secrets gate did not finish (rc 137).* NOT pushed" <<<"$SP_OUT") $(git -C "$SPD/remote.git" for-each-ref refs/heads/wip | grep -c .)"
+git -C "$SPT/build-2" reset -q --hard HEAD~1
 SP_GITDIR="$(git -C "$SPT/build-4" rev-parse --absolute-git-dir)"
 printf '%s\n' "$(git -C "$SPT/build-4" rev-parse HEAD)" >"$SP_GITDIR/MERGE_HEAD"
 SP_OUT="$(sp_run)"; SP_RC=$?

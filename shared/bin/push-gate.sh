@@ -320,9 +320,20 @@ check_own_refs() {
 # check_secrets — nothing secret-shaped in what the push would publish. The
 # one check that refuses as a SECRET (rc 3); see the contract above.
 check_secrets() {
-  local hits secret
+  local hits secret rc
   declare -F _wt_push_gate_hits >/dev/null || { echo "this engine has no push gate"; echo "Tell the operator."; return 1; }
-  hits="$(_wt_push_gate_hits . "$URL")" || return 0
+  hits="$(_wt_push_gate_hits . "$URL")"; rc=$?
+  # Only "clean" (rc 1) lets the push go (#1070 r3, C1): a gate that could
+  # not finish (rc 2), died or ran out of memory has not read the push.
+  case "$rc" in
+    0) ;;
+    1) return 0 ;;
+    *) # rc 2 said why; any other status is said here.
+      [ -n "$hits" ] && [ "$rc" -eq 2 ] || hits="${hits:+$hits$'\n'}unscanned: the secrets gate did not finish (rc $rc)"
+      paste -sd';' - <<<"$hits" | sed 's/;/; /g'
+      echo "Nothing was read for secrets, so nothing was sent: push again; if it keeps failing, push fewer commits at once, or tell the operator."
+      return 1 ;;
+  esac
   secret="$(grep -vE '^(unknown|unscanned|lfs|blocked|encoding):' <<<"$hits")"
   paste -sd';' - <<<"$hits" | sed 's/;/; /g'
   if [ -n "$secret" ]; then

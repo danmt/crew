@@ -3687,6 +3687,13 @@ case "$(git -C "$P_BARE" ls-tree -r --name-only refs/heads/wip/build/dirty)" in
   *second.txt*) r1=carried ;; *) r1=DROPPED ;;
 esac
 t p168-new-dirt-carries-the-new-file carried "$r1"
+# A gate that dies (rc not 0 or 1: killed, out of memory) is never a pass
+# (#1070 r3, C1): the preservation is refused, rc 3, and nothing is pushed.
+_p168_fixture gate-dies
+printf 'rescue me\n' >"$P_WT/untracked.txt"
+r1="$( _wt_secret_hits() { return 137; }; _wt_preserve "$P_WT" build/gate-dies 2>&1 >/dev/null; echo "rc=$?")"
+t p168-gate-that-dies-refuses "rc=3 1" "$(tail -1 <<<"$r1") $(grep -c 'unscanned: the secrets gate did not finish (rc 137)' <<<"$r1")"
+t p168-gate-that-dies-pushes-nothing 0 "$(_p168_wip_refs "$P_BARE")"
 
 # The capture's own refusal, reached directly. `_wt_preserve` refuses when what
 # it captured is HEAD's own tree — nothing was at risk — and that path is
@@ -7402,6 +7409,12 @@ t t1013-a-refusal-is-rc-1 1 "$(grep -c '^rc=1$' <<<"$T1013_OUT")"
 t t1013-and-pushes-nothing "$(git -C "$T1013G/wt" rev-parse HEAD~1)" "$(git -C "$T1013G/remote.git" rev-parse refs/heads/wip/build/5-x)"
 git -C "$T1013G/wt" reset -q --hard HEAD~1
 git -C "$T1013G/wt" push -q origin build/5-x 2>/dev/null
+# A gate that dies is never a pass (#1070 r3, C1): unsaved, nothing pushed.
+echo four >>"$T1013G/wt/a.txt"; git -C "$T1013G/wt" -c user.name=t -c user.email=t@t commit -qam four
+T1013_OUT="$( _wt_push_gate_hits() { return 137; }; _task_save_commits "$T1013G/wt" build/5-x; echo "rc=$?")"
+t t1013-a-gate-that-dies-saves-nothing "1 1 $(git -C "$T1013G/wt" rev-parse HEAD~1)" \
+  "$(grep -c '^unsaved build/5-x: .*the secrets gate did not finish (rc 137)' <<<"$T1013_OUT") $(grep -c '^rc=1$' <<<"$T1013_OUT") $(git -C "$T1013G/remote.git" rev-parse refs/heads/wip/build/5-x)"
+git -C "$T1013G/wt" reset -q --hard HEAD~1
 t t1013-a-pushed-branch-is-clean "clean build/5-x" "$(_task_save_commits "$T1013G/wt" build/5-x)"
 
 # The board half (task-order.sh's functions), against a gh stub.
