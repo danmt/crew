@@ -133,6 +133,10 @@ tmp="$(mktemp)"; GITHUB_OUTPUT="$tmp" "$PLAN" --all >/dev/null; t plan-writes-gi
 # through the CLI, not the floor's alone (#763 round 5).
 out="$(plan fleet-floor/server/floor/store.py)"
 t plan-the-store-plans-its-cli-suites "bus,cli-disk,cli-lifecycle,cli-reset,cli-store,floor-no-browser,host-sched,host-tick" "$(suites_of "$out")"
+# The secrets gate moved out of duty-builder.sh (#1085) and plans exactly the
+# suites duty-builder.sh plans: the file that sources it, and their readers.
+t plan-the-secrets-gate-plans-as-duty-builder "$(suites_of "$(plan shared/lib/duty-builder.sh)")" "$(suites_of "$(plan shared/lib/secrets-gate.sh)")"
+t plan-the-secrets-gate-is-not-full 0 "$(full_of "$(plan shared/lib/secrets-gate.sh)")"
 out="$(plan shared/lib/host/pause.sh)"
 t plan-the-pause-shell-plans-its-callers "cli-lifecycle,cli-reset,floor-no-browser,host-tick" "$(suites_of "$out")"
 # run.sh's parts (#1066) sit above the floor's catch-all, so first match reaches them.

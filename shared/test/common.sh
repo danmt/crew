@@ -73,6 +73,7 @@ for inherited in \
     "$ROOT/drill/rehearsal-attention.sh" \
     "$ROOT/drill/install-payload.sh" \
     "$SHARED/lib/duty-builder.sh" \
+    "$SHARED/lib/secrets-gate.sh" \
     "$SHARED/lib/duty-review.sh" \
     "$SHARED/lib/duty-attention.sh"; do
   case "$pipefail_population" in
