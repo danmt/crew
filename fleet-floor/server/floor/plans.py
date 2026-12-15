@@ -924,11 +924,17 @@ def _release(path, pid, unmark=None):
         return False
 
 
-# Who may lift the operator's no (_said_since): a comment's author with
-# write access to its repository (as GitHub says it with the comment, at no
-# extra read), or the fleet's human (FLEET_HUMAN). An issue's events carry no
-# such word, and its author may rename, close and reopen it without any
-# access: no event lifts it.
+# Who may lift the operator's no (_said_since): a comment by the repo's
+# owner, org members and collaborators (its author_association, as GitHub
+# says it with the comment, at no extra read), or by the fleet's human
+# (FLEET_HUMAN); never the App, a bot, or a fleet's own login (a member box,
+# FLEET_BENCH, FLEET_TRIAGE), whatever GitHub calls them. Only their word
+# counts: a comment written after the dismissal, or one edited after it BY
+# ITS AUTHOR (GraphQL lastEditedAt, editor == author). Hiding a comment, a
+# reaction, or someone else's edit is never their word (a hide and another's
+# edit move updated_at too). An issue's events carry no such word, and its
+# author may rename, close and reopen it without any access: no event
+# lifts it.
 WRITERS = ("OWNER", "MEMBER", "COLLABORATOR")
 
 
@@ -992,10 +998,11 @@ def fleet_humans():
 
 def _writer(c, app, fleet, humans):
     """C (an issue comment) is by someone who may lift the operator's no: a
-    GitHub User, neither the App nor one of the fleets' own logins (FLEET),
-    who is a fleet's human (HUMANS) or has write access (its
-    author_association: WRITERS). Never a bot, nor a stranger, nor a
-    contributor without access."""
+    GitHub User, neither the App nor one of the fleets' own logins (FLEET:
+    these never lift it, even as a MEMBER, even when also a fleet's human),
+    who is a fleet's human (HUMANS) or the repo's owner, an org member or a
+    collaborator (its author_association: WRITERS). Never a bot, nor a
+    stranger, nor a contributor."""
     user = c.get("user")
     if not isinstance(user, dict) or user.get("type") != "User":
         return False
@@ -1005,27 +1012,62 @@ def _writer(c, app, fleet, humans):
     return login in humans or c.get("author_association") in WRITERS
 
 
+EDITS_Q = ("query($ids:[ID!]!){nodes(ids:$ids){... on IssueComment{id lastEditedAt"
+           " author{login} editor{login}}}}")
+
+
+def _edited_by_author(gh, token, cands, t0):
+    """True when one of CANDS ([(node id, author login)]: comments written
+    before T0 whose updated_at moved since) was last edited after T0 by its
+    own author (GraphQL: lastEditedAt, editor); False when none was (a hide,
+    or another's edit: lastEditedAt null, or before T0, or another editor);
+    None when that cannot be told. At most MAX_PAGES reads of 100."""
+    for i in range(0, len(cands), 100):
+        part = dict(cands[i:i + 100])
+        st, js = gh("POST", "/graphql", token, {"query": EDITS_Q, "variables": {"ids": list(part)}})
+        if st != 200 or not isinstance(js, dict) or js.get("errors") or \
+                not isinstance(js.get("data"), dict) or not isinstance(js["data"].get("nodes"), list):
+            return None
+        for nd in js["data"]["nodes"]:
+            if not isinstance(nd, dict) or nd.get("id") not in part:
+                continue
+            who = part[nd["id"]]
+            ed, au = nd.get("editor"), nd.get("author")
+            if isinstance(ed, dict) and isinstance(au, dict) and \
+                    (ed.get("login") or "").lower() == who == (au.get("login") or "").lower() and \
+                    _epoch(nd.get("lastEditedAt") or "") > t0:
+                return True
+    return False
+
+
 def _said_since(gh, repo, n, token, since, app, fleet, humans=()):
-    """True when someone who may lift the operator's no (_writer) commented
-    on REPO#N after SINCE (an ISO time): a comment written, or edited, since.
-    False when none did; None when that cannot be told (unread, or more than
-    MAX_PAGES of comments since): their no stands. One read: the comments
-    since SINCE, each with its author's association."""
+    """True when someone who may lift the operator's no (_writer) said more
+    on REPO#N after SINCE (an ISO time): a comment written since, or one
+    written before and edited since by its own author (_edited_by_author;
+    never a hide, nor another's edit, which move updated_at too). False
+    when none did; None when that cannot be told (unread, or more than
+    MAX_PAGES of comments since): their no stands. Reads: the comments
+    since SINCE, each with its author's association; and only when a
+    writer's older comment changed since, one GraphQL read of its edit."""
     t0 = _epoch(since)
     if not t0:
         return None
     humans = {h.lower() for h in humans}
+    cands = []
     q = "per_page=100&since=%s" % urllib.parse.quote(since, safe="")
     for page in range(1, MAX_PAGES + 1):
         st, js = gh("GET", "/repos/%s/issues/%s/comments?%s&page=%d" % (repo, n, q, page), token)
         if st != 200 or not isinstance(js, list):
             return None
         for c in js:
-            if isinstance(c, dict) and _writer(c, app, fleet, humans) and \
-                    _epoch(c.get("updated_at") or c.get("created_at")) > t0:
+            if not isinstance(c, dict) or not _writer(c, app, fleet, humans):
+                continue
+            if _epoch(c.get("created_at") or "") > t0:
                 return True
+            if _epoch(c.get("updated_at") or "") > t0 and isinstance(c.get("node_id"), str) and c["node_id"]:
+                cands.append((c["node_id"], c["user"]["login"].lower()))
         if len(js) < 100:
-            return False
+            return _edited_by_author(gh, token, cands, t0) if cands else False
     return None
 
 
@@ -1037,11 +1079,12 @@ def _undone(ask, path=None, gh=None, token_of=None, prefix=None, fleet=None, hum
     a card, never applied over them, whatever its class's level.
 
     DUPLICATE OF (a proposal id, or None): the operator's standing no, the
-    same change they dismissed, until someone with write access to its
-    repository, or a fleet's human (HUMANS), comments on its issue after that
-    dismissal (_said_since: never the App, a bot or a fleet's own login,
-    FLEET; never a stranger; never an issue event, nor its updated_at alone,
-    which the App and the fleets move all day): their word stands, at any
+    same change they dismissed, until the repo's owner, an org member or a
+    collaborator, or a fleet's human (HUMANS), comments on its issue after
+    that dismissal, or edits their own comment since (_said_since: never the
+    App, a bot or a fleet's own login, FLEET; never a stranger; never a hide,
+    a reaction or another's edit; never an issue event, nor its updated_at
+    alone, which the App and the fleets move all day): their word stands, at any
     age, until one who may overrule it has said more. Or a priority applied
     once that its issue still holds. Unread, or no token: a duplicate of the
     last such row, never a card per wake nor an apply over the operator.
@@ -1156,7 +1199,8 @@ def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None, undo
                     else:
                         res = _res("proposed", "P-%d (%s) waits for the operator in Needs you%s"
                                    % (pid, ask["class"], " (a card: the operator dismissed P-%d, exactly this, before;"
-                                      " one with write access has commented on its issue since)" % refused[0] if refused else ""),
+                                      " the repo's owner, an org member, a collaborator or the fleet's human has"
+                                      " said more on its issue since)" % refused[0] if refused else ""),
                                    proposal="P-%d" % pid)
                 rec.update({"class": ask["class"], "target": ask["target"], "level": lv,
                             "proposal": "P-%d" % (pid or dup)})
@@ -1900,9 +1944,7 @@ def recover(asks=None, handler=None, path=None, now=None, applier=None):
     conn = _connect(path)
     try:
         stuck = [r[0] for r in conn.execute("SELECT id FROM proposals WHERE state='approved' ORDER BY id")]
-        ended = [r[0] for r in conn.execute(
-            "SELECT DISTINCT p.id FROM proposals p JOIN events e ON e.kind='planner-followup' AND e.verdict='held'"
-            " AND e.msg_id LIKE 'P-' || p.id || ':%' WHERE p.state IN ('applied','failed') ORDER BY p.id")]
+        ended = _unreleased(conn)
     finally:
         conn.close()
     for pid in stuck:
@@ -1915,6 +1957,35 @@ def recover(asks=None, handler=None, path=None, now=None, applier=None):
     for pid in ended:
         _release(path, pid)
     return queued
+
+
+def _unreleased(conn):
+    """[P-id]: the applied or failed rows with a follow-up held on them and
+    not released since (_held, for every row at once): reads linear in the
+    events, so a start with thousands of settled rows releases (and writes)
+    nothing, at once."""
+    gone = set()
+    for (pl,) in conn.execute("SELECT payload FROM events WHERE kind='planner-followup-released'"):
+        try:
+            seqs = json.loads(pl or "{}").get("held")
+        except (ValueError, AttributeError):
+            continue
+        gone.update(x for x in (seqs if isinstance(seqs, list) else []) if isinstance(x, int))
+    pids = set()
+    for seq, mid in conn.execute("SELECT seq, msg_id FROM events WHERE kind='planner-followup' AND verdict='held'"):
+        m = HELD_ID_RE.match(mid or "")
+        if m and seq not in gone:
+            pids.add(int(m.group(1)))
+    ids = sorted(pids)
+    out = []
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        out += [r[0] for r in conn.execute("SELECT id FROM proposals WHERE state IN ('applied','failed') AND id IN (%s)"
+                                           % ",".join("?" * len(part)), part)]
+    return sorted(out)
+
+
+HELD_ID_RE = re.compile(r"\AP-([0-9]+):")
 
 
 def _apply_job(pid, applier=None, path=None):

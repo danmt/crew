@@ -502,11 +502,17 @@ SU_RESULT=signal SU_STATUS=15 capture tick
 t "host: a wake runs, request:8 handed to it" "present request:8" \
   "$([ -f "$SVC/wake.run" ] && echo present || echo absent) $(paste -sd' ' "$SVC/handing" 2>/dev/null)"
 printf '0\n' >"$SVC/last-wake.rc"; touch -d '-10 min' "$SVC/last-wake.rc"
+# The run started two minutes before the restart (review r6, F5): the mark
+# names the run's start, never the restart's clock.
+read -r _w _u _m _at _r <"$SVC/wake.run"
+printf '%s %s %s %s %s\n' "$_w" "$_u" "$_m" "$((_at - 120))" "$_r" >"$SVC/wake.run"
 reset
 SU_SHOW_FAIL=1 CREW_SVC_SETTLE_GRACE_S=60 capture planner service restart
 t "host: restart of a wake its box does not answer keeps its ledger" "0 1 present request:8" \
   "$RC $(grep -c 'its last wake could not be settled (its box did not answer), so its ledger is kept' <<<"$OUT") $([ -f "$SVC/wake.run" ] && echo present || echo absent) $(paste -sd' ' "$SVC/handing" 2>/dev/null)"
-t "host: ...and marks that run the restart's" present "$([ -f "$SVC/restarted" ] && echo present || echo absent)"
+read -r _t _rb _ru _rat <"$SVC/restarted" 2>/dev/null || _rat=none
+t "host: ...and marks that run the restart's, by its start" "present $((_at - 120))" \
+  "$([ -f "$SVC/restarted" ] && echo present || echo absent) $_rat"
 # The box answering again (review r4, L1): the next tick settles that run,
 # which left request:8 unanswered, and never counts it a failed wake — no
 # backoff after a restart: request:8 is staged again at once.

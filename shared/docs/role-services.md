@@ -916,13 +916,17 @@ as for the mechanic. What differs:
   again, under `direct` too, however long ago it was applied); a comment
   or a block for 7 days. A change the operator rejected stays rejected:
   the same again is a `duplicate` until someone who may overrule them
-  comments on its issue after the rejection (a comment written or edited
-  since, by a GitHub user whose `author_association` is `OWNER`, `MEMBER`
-  or `COLLABORATOR`, or who is a fleet's `FLEET_HUMAN`; never the App,
-  another bot or a fleet's own login: a box's identity, `FLEET_BENCH`,
-  `FLEET_TRIAGE`). A stranger's comment never lifts it, nor any issue
-  event: a label, a rename, a close or a reopen (an issue's author may
-  rename, close and reopen it without any access). Even then it is a card
+  says more on its issue after the rejection: a comment written since, or
+  one its own author edited since (GraphQL `lastEditedAt` after the
+  rejection, and `editor` is the author), by the repo's owner, org members
+  and collaborators (`author_association` `OWNER`, `MEMBER` or
+  `COLLABORATOR`), or by a fleet's `FLEET_HUMAN`; never the App, another
+  bot or a fleet's own login (a box's identity, `FLEET_BENCH`,
+  `FLEET_TRIAGE`), even as a `MEMBER`, even when also `FLEET_HUMAN`. A
+  stranger's comment never lifts it; nor hiding a comment, a reaction, or
+  an edit by anyone but the comment's author; nor any issue event: a
+  label, a rename, a close or a reopen (an issue's author may rename,
+  close and reopen it without any access). Even then it is a card
   again, never applied directly (for a route, until the escalation's key
   moves).
   A route re-proposed after a person's follow-up while its card still

@@ -158,6 +158,8 @@ class GH:
         self.calls.append((method, path, body))
         for (m, frag), st in list(self.fail.items()):
             if m == method and frag in path:
+                if st == "raise":
+                    raise OSError("reset")
                 return st if isinstance(st, tuple) else (st, None)
         p = path.split("?")[0]
         parts = p.split("/")
@@ -167,6 +169,13 @@ class GH:
             self.__call__(method, path, token, body)
             self.calls.pop()
             return 0, None
+        if method == "POST" and p == "/graphql":
+            ids = (body or {}).get("variables", {}).get("ids") or []
+            byid = {c_.get("node_id"): c_ for cs_ in self.comments.values() for c_ in cs_ if c_.get("node_id")}
+            return 200, {"data": {"nodes": [
+                {"id": i, "lastEditedAt": byid[i].get("_edited"), "author": {"login": byid[i]["user"]["login"]},
+                 "editor": {"login": byid[i]["_editor"]} if byid[i].get("_editor") else None}
+                if i in byid else None for i in ids]}}
         if method == "GET" and p in self.lists:
             return 200, self.lists[p]
         if len(parts) < 6:
@@ -199,7 +208,7 @@ class GH:
         return 404, None
 
     def writes(self):
-        return [c for c in self.calls if c[0] != "GET"]
+        return [c for c in self.calls if c[0] != "GET" and c[1] != "/graphql"]
 
 
 def token(_repo):
@@ -1428,10 +1437,20 @@ try:
         return plans._said_since(g_, "acme/a", n_, "t", hour_ago, APP, {FLEET_LOGIN}, humans), \
             len([x for x in g_.calls if "/comments" in x[1]])
 
-    def cmt(login, assoc, created=None, updated=None, typ="User"):
+    def cmt(login, assoc, created=None, updated=None, typ="User", edited=None, editor=None, node="IC_50"):
         now_ = store.now_iso()
-        return {"id": 50, "body": "p0, really", "user": {"login": login, "type": typ}, "author_association": assoc,
-                "created_at": created or now_, "updated_at": updated or created or now_}
+        return {"id": 50, "node_id": node, "body": "p0, really", "user": {"login": login, "type": typ},
+                "author_association": assoc, "created_at": created or now_, "updated_at": updated or created or now_,
+                "_edited": edited, "_editor": editor}
+
+    def said_gq(n_, cs, humans=(), fail=None, fleet=(FLEET_LOGIN,)):
+        g_ = GH(fail=fail)
+        g_.comments["acme/a#%d" % n_] = cs
+        try:
+            r_ = plans._said_since(g_, "acme/a", n_, "t", hour_ago, APP, set(fleet), humans)
+        except OSError:
+            r_ = "raised"
+        return r_, len([x for x in g_.calls if x[1] == "/graphql"])
     t("standing-no: an owner's, a member's or a collaborator's comment since the dismissal lifts it, in any case",
       [(True, 1)] * 3, [said(23, [cmt("Dev", a_)]) for a_ in ("OWNER", "MEMBER", "COLLABORATOR")])
     t("standing-no: ...never a stranger's, a contributor's, a first-timer's, or none's (FIRST_TIMER, MANNEQUIN)",
@@ -1441,8 +1460,35 @@ try:
       (True, 1), said(23, [cmt("Danmt", "NONE")], humans=("DanMT",)))
     t("standing-no: ...one from before it does not", (False, 1),
       said(24, [cmt("dev", "COLLABORATOR", created="2026-01-01T00:00:00Z")]))
-    t("standing-no: ...one from before it, edited since by a collaborator, does: they said more", (True, 1),
-      said(24, [cmt("dev", "COLLABORATOR", created="2026-01-01T00:00:00Z", updated=store.now_iso())]))
+    old_ = "2026-01-01T00:00:00Z"
+    t("standing-no: ...one from before it, edited since by its own author, a collaborator, does: they said more",
+      (True, 1), said_gq(24, [cmt("dev", "COLLABORATOR", created=old_, updated=store.now_iso(),
+                                  edited=store.now_iso(), editor="Dev")]))
+    # F2 (round 6): what moves updated_at without its author saying more never lifts it.
+    t("standing-no: ...one from before it, hidden since (updated_at moved, never edited), does not", (False, 1),
+      said_gq(24, [cmt("dev", "COLLABORATOR", created=old_, updated=store.now_iso())]))
+    t("standing-no: ...one from before it, edited since by another login (a member box, a maintainer), does not",
+      [(False, 1)] * 2, [said_gq(24, [cmt("dev", "COLLABORATOR", created=old_, updated=store.now_iso(),
+                                          edited=store.now_iso(), editor=e_)]) for e_ in (FLEET_LOGIN, "maint")])
+    t("standing-no: ...one its author edited before the dismissal, hidden since, does not", (False, 1),
+      said_gq(24, [cmt("dev", "MEMBER", created=old_, updated=store.now_iso(), edited="2026-01-02T00:00:00Z",
+                       editor="dev")]))
+    t("standing-no: ...a stranger's old comment edited since by its author, or by a collaborator: no GraphQL read",
+      [(False, 0)] * 2, [said_gq(24, [cmt("rando", "NONE", created=old_, updated=store.now_iso(),
+                                          edited=store.now_iso(), editor=e_)]) for e_ in ("rando", "dev")])
+    t("standing-no: ...its edit unread (an error status, GraphQL errors, a read raising): the no stands",
+      [(None, 1), (None, 1), ("raised", 1)],
+      [said_gq(24, [cmt("dev", "OWNER", created=old_, updated=store.now_iso(), edited=store.now_iso(), editor="dev")],
+               fail={("POST", "/graphql"): f_}) for f_ in (502, (200, {"errors": [{"message": "x"}], "data": {"nodes": [
+                   {"id": "IC_50", "lastEditedAt": store.now_iso(), "author": {"login": "dev"},
+                    "editor": {"login": "dev"}}]}}))]
+      + [said_gq(24, [cmt("dev", "OWNER", created=old_, updated=store.now_iso(), edited=store.now_iso(),
+                          editor="dev")], fail={("POST", "/graphql"): "raise"})])
+    t("standing-no: ...a fleet's login never lifts it, even as a MEMBER, even when also the fleet's human",
+      [(False, 0)] * 2, [said_gq(23, [cmt(FLEET_LOGIN, "MEMBER")]),
+                         said_gq(23, [cmt("dan", "MEMBER")], humans=("dan",), fleet=(FLEET_LOGIN, "dan"))])
+    t("standing-no: ...an owner's, an org member's or a collaborator's new comment needs no GraphQL read",
+      [(True, 0)] * 3, [said_gq(23, [cmt("dev", a_)]) for a_ in ("OWNER", "MEMBER", "COLLABORATOR")])
     strangers = [cmt("rando-%d" % i, "NONE") for i in range(100)]
     t("standing-no: ...read past a first page: a collaborator's comment on page 2 lifts it", (True, 2),
       said(23, strangers + [cmt("dev", "MEMBER")], paged=True))
@@ -1461,6 +1507,30 @@ try:
       (True, True, True, False, True),
       ({"alpha-bench-1", "alpha-bench-2"} <= fl_, "alpha-triage" in fl_, FLEET_LOGIN in fl_, "dan-alpha" in fl_,
        hu_ == {"dan-alpha"}))
+    # F5 (round 6): FLEET_HUMAN end to end, through accept's _undone as it runs: their comment lifts the no,
+    # whatever GitHub calls them (NONE); a stranger's does not.
+    a24 = dict(PRIO, **{"class": "comment"}, change={"issue": "acme/a#24", "body": "ping the owner"},
+               summary="tell a24", read=[])
+    plans.set_autonomy("comment", "propose", "dan")
+    r24 = run4(a24, g4)
+    plans.dismiss(r24["proposal"], "dan", "no")
+    plans.set_autonomy("comment", "direct", "dan")
+    c = store.connect(STORE)
+    c.execute("UPDATE proposals SET acted_at=? WHERE id=?", (store.now_iso(time.time() - 120), int(r24["proposal"][2:])))
+    c.close()
+    later = store.now_iso(time.time() - 60)
+    g4.issues["acme/a#24"]["updated_at"] = later
+    g4.comments["acme/a#24"] = [{"id": 61, "body": "do it", "user": {"login": "rando", "type": "User"},
+                                 "created_at": later, "updated_at": later, "author_association": "NONE"}]
+    n_w24 = len(g4.writes())
+    r24b = run4(a24, g4)
+    g4.comments["acme/a#24"].append({"id": 62, "body": "yes, do it", "user": {"login": "Dan-Alpha", "type": "User"},
+                                     "created_at": later, "updated_at": later, "author_association": "NONE"})
+    r24c = run4(a24, g4)
+    t("standing-no: FLEET_HUMAN through accept: a stranger's comment leaves the no, the fleet's human's lifts it, a card",
+      ("duplicate", "proposed", 0), (r24b["outcome"], r24c["outcome"], len(g4.writes()) - n_w24))
+    plans.dismiss(r24c["proposal"], "dan", "still no")
+    plans.set_autonomy("comment", "propose", "dan")
 
     # N2: a follow-up never rewrites an approved route's words; held, it is put before the planner once the apply ends.
     def handed4():
@@ -1564,6 +1634,50 @@ try:
     plans.recover(asks=a27, now=time.time())
     t("held: ...recover() at the floor's start un-hands it, and records it released",
       (False, []), (H_K4 in handed4(), plans.followups(store.connect(STORE), p27c, held=True)))
+    # F3 (round 6): a start with thousands of settled rows (each follow-up held, then released) releases and
+    # writes nothing for them, at once; only the rows still holding one (one failed, one applied) are released.
+    c = store.connect(STORE)
+    pcols = [r_[1] for r_ in c.execute("PRAGMA table_info(proposals)") if r_[1] != "id"]
+    ecols = [r_[1] for r_ in c.execute("PRAGMA table_info(events)") if r_[1] not in ("seq", "msg_id", "payload")]
+    hrow = c.execute("SELECT %s FROM events WHERE kind='planner-followup' AND verdict='held' AND msg_id LIKE ?"
+                     " ORDER BY seq LIMIT 1" % ",".join(ecols), ("P-%d:%%" % p27c,)).fetchone()
+    rrow = c.execute("SELECT %s FROM events WHERE kind='planner-followup-released' AND msg_id LIKE ? LIMIT 1"
+                     % ",".join(ecols), ("P-%d:%%" % p27c,)).fetchone()
+    many = []
+    with c:
+        for i_ in range(3001):
+            pid_ = c.execute("INSERT INTO proposals(%s) SELECT %s FROM proposals WHERE id=?"
+                             % (",".join(pcols), ",".join("NULL" if x_ == "msg_id" else x_ for x_ in pcols)),
+                             (p27c,)).lastrowid
+            c.execute("UPDATE proposals SET state=?, msg_id=? WHERE id=?",
+                      ("failed" if i_ % 2 else "applied", "many-%d" % i_, pid_))
+            seq_ = c.execute("INSERT INTO events(%s, msg_id, payload) VALUES(%s)" % (",".join(ecols), ",".join(
+                "?" * (len(ecols) + 2))), tuple(hrow) + ("P-%d:x%d" % (pid_, i_), json.dumps({"key": "k%d" % i_}))).lastrowid
+            if i_ < 2999:
+                c.execute("INSERT INTO events(%s, msg_id, payload) VALUES(%s)" % (",".join(ecols), ",".join(
+                    "?" * (len(ecols) + 2))), tuple(rrow) + ("P-%d:r%d" % (pid_, i_), json.dumps({"held": [seq_]})))
+            many.append(pid_)
+    n_ev = c.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    c.close()
+    unm = []
+    real_um, services.unmark_handed = services.unmark_handed, lambda role, keys_: unm.append(list(keys_)) or True
+    try:
+        t0_ = time.monotonic()
+        plans.recover(asks=Asks(), now=time.time())
+        dt_ = time.monotonic() - t0_
+        n_ev2 = store.connect(STORE).execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        plans.recover(asks=Asks(), now=time.time())
+        n_ev3 = store.connect(STORE).execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    finally:
+        services.unmark_handed = real_um
+    t("held: ...recover() over 3000 settled rows un-hands only the two still held (failed, applied), once, in seconds",
+      ([["k2999"], ["k3000"]], n_ev + 2, n_ev + 2, True), (unm, n_ev2, n_ev3, dt_ < 10))
+    sys.stderr.write("recover over 3000 settled rows: %.2fs\n" % dt_)
+    c = store.connect(STORE)
+    with c:                                         # out of the way of what follows: a change of their own, settled
+        c.execute("UPDATE proposals SET state='dismissed', change_json='{\"many\": ' || id || '}' WHERE id IN (%s)"
+                  % ",".join(str(x) for x in many))
+    c.close()
 
     # ...one ABSORBED while it was still a card (its words the newest, read before the approve) is no held
     # follow-up: applied, its key stays handed, no second route card for what the operator approved.
