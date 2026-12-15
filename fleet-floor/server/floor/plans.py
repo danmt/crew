@@ -840,47 +840,73 @@ def _followup(conn, box, msg_id, row, ask):
     return held
 
 
-def followups(conn, pid, held=False):
-    """The item keys of the follow-ups P-PID took while it waited (_followup);
-    HELD: only those held on it while approved, and not released since
-    (_release)."""
-    out, gone = [], set()
-    if held:
-        for (pl,) in conn.execute("SELECT payload FROM events WHERE kind='planner-followup-released' AND msg_id LIKE ?",
-                                  ("P-%d:%%" % pid,)):
-            try:
-                ks = json.loads(pl or "{}").get("keys")
-            except ValueError:
-                continue
-            gone.update(k for k in ks or [] if isinstance(k, str))
-    for v, pl in conn.execute("SELECT verdict, payload FROM events WHERE kind='planner-followup' AND msg_id LIKE ?"
-                              " ORDER BY rowid", ("P-%d:%%" % pid,)):
-        if held and v != "held":
+def _held(conn, pid):
+    """[(event seq, item key)]: the follow-ups held on P-PID while it was
+    approved (_followup), each held event not released since (_release): a
+    key held again after its release (a second apply of the same row) is
+    held anew."""
+    gone = set()
+    for (pl,) in conn.execute("SELECT payload FROM events WHERE kind='planner-followup-released' AND msg_id LIKE ?",
+                              ("P-%d:%%" % pid,)):
+        try:
+            seqs = json.loads(pl or "{}").get("held")
+        except ValueError:
             continue
+        gone.update(x for x in seqs or [] if isinstance(x, int))
+    out = []
+    for seq, pl in conn.execute("SELECT seq, payload FROM events WHERE kind='planner-followup' AND verdict='held'"
+                                " AND msg_id LIKE ? ORDER BY seq", ("P-%d:%%" % pid,)):
         try:
             k = json.loads(pl or "{}").get("key")
         except ValueError:
             continue
-        if isinstance(k, str) and k not in out and k not in gone:
+        if isinstance(k, str) and seq not in gone:
+            out.append((seq, k))
+    return out
+
+
+def followups(conn, pid, held=False):
+    """The item keys of the follow-ups P-PID took while it waited (_followup);
+    HELD: only those held on it while approved, and not released since
+    (_held)."""
+    if held:
+        rows = [k for _seq, k in _held(conn, pid)]
+    else:
+        rows = []
+        for (pl,) in conn.execute("SELECT payload FROM events WHERE kind='planner-followup' AND msg_id LIKE ?"
+                                  " ORDER BY seq", ("P-%d:%%" % pid,)):
+            try:
+                rows.append(json.loads(pl or "{}").get("key"))
+            except ValueError:
+                continue
+    out = []
+    for k in rows:
+        if isinstance(k, str) and k not in out:
             out.append(k)
     return out
 
 
 def _release(path, pid, unmark=None):
-    """The follow-ups held on P-PID while it was approved (_followup), once its
+    """The follow-ups held on P-PID while it was approved (_held), once its
     apply has ended (applied, or failed back to a card): un-handed, so the
     escalation is staged again and the planner says what it makes of them
-    (a route card of its own, or the failed card's newest words). Recorded
-    released once the ledger has it, so a later apply never un-hands them
-    again. Best effort: never raises."""
+    (a route card of its own, or the failed card's newest words). Each held
+    event is recorded released once the ledger has it, and only then, so a
+    later end of an apply never un-hands it again, while one held anew (a
+    retry of the same row) is. Best effort: never raises; what it could not
+    release, recover() releases at the floor's next start."""
     try:
         conn = _connect(path)
         try:
-            keys = followups(conn, pid, held=True)
+            held = _held(conn, pid)
         finally:
             conn.close()
-        if not keys:
+        if not held:
             return True
+        keys = []
+        for _seq, k in held:
+            if k not in keys:
+                keys.append(k)
         from floor import services
         if not (unmark or services.unmark_handed)(ROLE, keys):
             sys.stderr.write("planner: P-%d's held follow-ups could not be un-handed (%s): run `crew planner service"
@@ -889,7 +915,7 @@ def _release(path, pid, unmark=None):
         conn = _connect(path)
         try:
             _txn(conn, lambda c: _event(c, "planner-followup-released", "engine", "P-%d:%s" % (pid, secrets.token_hex(6)),
-                                        "released", payload={"keys": keys}))
+                                        "released", payload={"keys": keys, "held": [seq for seq, _k in held]}))
         finally:
             conn.close()
         return True
@@ -898,18 +924,50 @@ def _release(path, pid, unmark=None):
         return False
 
 
-# The issue events that are a change to the issue by their actor (a person
-# mentioned or subscribed is no change of theirs).
-CHANGE_EVENTS = ("labeled", "unlabeled", "renamed", "reopened", "closed", "assigned", "unassigned", "milestoned",
-                 "demilestoned")
+# Who may lift the operator's no (_said_since): a comment's author with
+# write access to its repository (as GitHub says it with the comment, at no
+# extra read), or the fleet's human (FLEET_HUMAN). An issue's events carry no
+# such word, and its author may rename, close and reopen it without any
+# access: no event lifts it.
+WRITERS = ("OWNER", "MEMBER", "COLLABORATOR")
+
+
+def _fleet_dirs():
+    """[fleet definition dir] for every fleet on this host (as ask.stores
+    finds their stores)."""
+    from floor.fleets import list_fleets
+    from floor.roster import CONFIG_DIR
+    return [d for _fid, d in list_fleets()] or ([CONFIG_DIR] if CONFIG_DIR else [])
+
+
+LOGIN_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
+
+
+def _conf_logins(*keys):
+    """The GitHub logins KEYS (fleet.conf: FLEET_BENCH, FLEET_TRIAGE,
+    FLEET_HUMAN; space-separated) name in every fleet's fleet.conf, read and
+    never run (ghread._conf_value), lowercased."""
+    from floor import ghread
+    out = set()
+    for d in _fleet_dirs():
+        for k in keys:
+            try:
+                v = ghread._conf_value(k, d)
+            except Exception:                               # noqa: BLE001 — unread: none from it
+                continue
+            out.update(x.lower() for x in v.split() if LOGIN_RE.match(x))
+    return out
 
 
 def fleet_logins():
     """The fleets' own GitHub logins: every box's .identity in every fleet
-    store on this host (as diagnosis.box_logins reads the sentinel's). A
-    store that cannot be read adds none."""
+    store on this host (as diagnosis.box_logins reads the sentinel's), and
+    the bench and triage accounts each fleet.conf declares (FLEET_BENCH,
+    FLEET_TRIAGE: a box before its first duty run, or triage that is no
+    box). Never FLEET_HUMAN: the maintainer is a person. A store or a
+    fleet.conf that cannot be read adds none."""
     from floor import ask
-    out = set()
+    out = _conf_logins("FLEET_BENCH", "FLEET_TRIAGE")
     for _fid, p in ask.stores():
         try:
             conn = fleet_store.connect(p, readonly=True)
@@ -918,7 +976,7 @@ def fleet_logins():
         try:
             for (v,) in conn.execute("SELECT content FROM state_files WHERE name='.identity'"):
                 v = (v or "").strip().splitlines()
-                if v and re.match(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z", v[0].strip()):
+                if v and LOGIN_RE.match(v[0].strip()):
                     out.add(v[0].strip().lower())
         except Exception:                                   # noqa: BLE001
             pass
@@ -927,51 +985,51 @@ def fleet_logins():
     return out
 
 
-def _person(user, app, fleet):
-    """USER (a comment's or an event's) is a person: a GitHub User, not the
-    App (a Bot, or its login) and not one of the fleets' own logins."""
+def fleet_humans():
+    """The fleets' humans (FLEET_HUMAN of every fleet.conf), lowercased."""
+    return _conf_logins("FLEET_HUMAN")
+
+
+def _writer(c, app, fleet, humans):
+    """C (an issue comment) is by someone who may lift the operator's no: a
+    GitHub User, neither the App nor one of the fleets' own logins (FLEET),
+    who is a fleet's human (HUMANS) or has write access (its
+    author_association: WRITERS). Never a bot, nor a stranger, nor a
+    contributor without access."""
+    user = c.get("user")
     if not isinstance(user, dict) or user.get("type") != "User":
         return False
     login = (user.get("login") or "").lower()
-    return bool(login) and login != (app or "").lower() and login not in fleet
+    if not login or login == (app or "").lower() or login in fleet:
+        return False
+    return login in humans or c.get("author_association") in WRITERS
 
 
-def _person_since(gh, repo, n, token, since, app, fleet):
-    """True when a person (_person) changed REPO#N after SINCE (an ISO time):
-    a comment written or edited, or an issue event of theirs (CHANGE_EVENTS:
-    a label, a title, its state, its assignees). False when none did; None
-    when that cannot be told (unread, or past MAX_PAGES): the App's own
-    acts and the fleets' never count."""
+def _said_since(gh, repo, n, token, since, app, fleet, humans=()):
+    """True when someone who may lift the operator's no (_writer) commented
+    on REPO#N after SINCE (an ISO time): a comment written, or edited, since.
+    False when none did; None when that cannot be told (unread, or more than
+    MAX_PAGES of comments since): their no stands. One read: the comments
+    since SINCE, each with its author's association."""
     t0 = _epoch(since)
     if not t0:
         return None
+    humans = {h.lower() for h in humans}
     q = "per_page=100&since=%s" % urllib.parse.quote(since, safe="")
     for page in range(1, MAX_PAGES + 1):
         st, js = gh("GET", "/repos/%s/issues/%s/comments?%s&page=%d" % (repo, n, q, page), token)
         if st != 200 or not isinstance(js, list):
             return None
         for c in js:
-            if isinstance(c, dict) and _person(c.get("user"), app, fleet) and \
+            if isinstance(c, dict) and _writer(c, app, fleet, humans) and \
                     _epoch(c.get("updated_at") or c.get("created_at")) > t0:
-                return True
-        if len(js) < 100:
-            break
-    else:
-        return None
-    for page in range(1, MAX_PAGES + 1):
-        st, js = gh("GET", "/repos/%s/issues/%s/events?per_page=100&page=%d" % (repo, n, page), token)
-        if st != 200 or not isinstance(js, list):
-            return None
-        for e in js:
-            if isinstance(e, dict) and e.get("event") in CHANGE_EVENTS and _person(e.get("actor"), app, fleet) and \
-                    _epoch(e.get("created_at")) > t0:
                 return True
         if len(js) < 100:
             return False
     return None
 
 
-def _undone(ask, path=None, gh=None, token_of=None, prefix=None, fleet=None):
+def _undone(ask, path=None, gh=None, token_of=None, prefix=None, fleet=None, humans=None):
     """(undone, duplicate of) for ASK, an act on an issue, read now as the App.
 
     UNDONE: it sets a priority that was applied once (whenever: no window),
@@ -979,11 +1037,12 @@ def _undone(ask, path=None, gh=None, token_of=None, prefix=None, fleet=None):
     a card, never applied over them, whatever its class's level.
 
     DUPLICATE OF (a proposal id, or None): the operator's standing no, the
-    same change they dismissed, until a PERSON changes its issue after that
-    dismissal (_person_since: a comment, a label, its title or state, by a
-    User who is neither the App nor a fleet's own login, FLEET; never its
-    updated_at alone, which the App and the fleets move all day): their word
-    stands, at any age, until someone has said more. Or a priority applied
+    same change they dismissed, until someone with write access to its
+    repository, or a fleet's human (HUMANS), comments on its issue after that
+    dismissal (_said_since: never the App, a bot or a fleet's own login,
+    FLEET; never a stranger; never an issue event, nor its updated_at alone,
+    which the App and the fleets move all day): their word stands, at any
+    age, until one who may overrule it has said more. Or a priority applied
     once that its issue still holds. Unread, or no token: a duplicate of the
     last such row, never a card per wake nor an apply over the operator.
     Lifted, it is at most a card again (accept: never direct over a no)."""
@@ -1024,8 +1083,8 @@ def _undone(ask, path=None, gh=None, token_of=None, prefix=None, fleet=None):
         if not changed or _epoch(changed) <= _epoch(no["acted_at"]):
             return undone, no["id"]
         try:
-            said = _person_since(gh, repo, n, tok["token"], no["acted_at"], tok.get("actor") or "",
-                                 fleet_logins() if fleet is None else fleet)
+            said = _said_since(gh, repo, n, tok["token"], no["acted_at"], tok.get("actor") or "",
+                               fleet_logins() if fleet is None else fleet, fleet_humans() if humans is None else humans)
         except Exception:                                   # noqa: BLE001 — unread: their no stands
             said = None
         if said is not True:
@@ -1066,7 +1125,7 @@ def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None, undo
                 rec.update(plan=pid, version=version)
             elif mtype in (T_ACT, T_ROUTE):
                 # An act the operator undid by hand, or one they dismissed
-                # before (their no lifted by a person since: _undone), comes
+                # before (their no lifted by a writer's comment since: _undone), comes
                 # back as a card, whatever its class's level: theirs is the
                 # last word, never acted on over it.
                 refused = ask["class"] != ESCALATION and c.execute(
@@ -1097,7 +1156,7 @@ def accept(box, msg_id, mtype, wake, ask, path=None, mark=None, level=None, undo
                     else:
                         res = _res("proposed", "P-%d (%s) waits for the operator in Needs you%s"
                                    % (pid, ask["class"], " (a card: the operator dismissed P-%d, exactly this, before;"
-                                      " a person has changed its issue since)" % refused[0] if refused else ""),
+                                      " one with write access has commented on its issue since)" % refused[0] if refused else ""),
                                    proposal="P-%d" % pid)
                 rec.update({"class": ask["class"], "target": ask["target"], "level": lv,
                             "proposal": "P-%d" % (pid or dup)})
@@ -1802,8 +1861,10 @@ def on_message(box, mtype, msg, msg_id=None, asks=None, handler=None):
 
 def recover(asks=None, handler=None, path=None, now=None, applier=None):
     """At the floor's start: every accepted planner message with no outcome
-    is queued again; one older than RECOVER_S is answered `error`; and every
-    proposal still `approved` is applied again. Returns how many were queued."""
+    is queued again; one older than RECOVER_S is answered `error`; every
+    proposal still `approved` is applied again; and the follow-ups still held
+    on an applied or failed one are released (_release). Returns how many
+    were queued."""
     now = time.time() if now is None else now
     conn = _connect(path)
     try:
@@ -1839,12 +1900,20 @@ def recover(asks=None, handler=None, path=None, now=None, applier=None):
     conn = _connect(path)
     try:
         stuck = [r[0] for r in conn.execute("SELECT id FROM proposals WHERE state='approved' ORDER BY id")]
+        ended = [r[0] for r in conn.execute(
+            "SELECT DISTINCT p.id FROM proposals p JOIN events e ON e.kind='planner-followup' AND e.verdict='held'"
+            " AND e.msg_id LIKE 'P-' || p.id || ':%' WHERE p.state IN ('applied','failed') ORDER BY p.id")]
     finally:
         conn.close()
     for pid in stuck:
         asks.submit(("planner-apply", "engine", "P-%d" % pid, 0), _apply_job(pid, applier, path),
                     "P-%d's apply, again" % pid)
         queued += 1
+    # Every follow-up still held on a row whose apply has ended (the floor
+    # stopped between _finish and _release, or the ledger could not be told
+    # then) is released now: never handed and unseen for good.
+    for pid in ended:
+        _release(path, pid)
     return queued
 
 

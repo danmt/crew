@@ -915,16 +915,23 @@ as for the mechanic. What differs:
   its issue still holds it (one the operator moved back by hand is a card
   again, under `direct` too, however long ago it was applied); a comment
   or a block for 7 days. A change the operator rejected stays rejected:
-  the same again is a `duplicate` until a person changes its issue after
-  the rejection (a comment, a label, its title or state, by a GitHub user
-  who is neither the App nor a fleet's own login: the planner's other acts
-  and the fleets' labels never count), and even then it is a card again,
-  never applied directly (for a route, until the escalation's key moves).
+  the same again is a `duplicate` until someone who may overrule them
+  comments on its issue after the rejection (a comment written or edited
+  since, by a GitHub user whose `author_association` is `OWNER`, `MEMBER`
+  or `COLLABORATOR`, or who is a fleet's `FLEET_HUMAN`; never the App,
+  another bot or a fleet's own login: a box's identity, `FLEET_BENCH`,
+  `FLEET_TRIAGE`). A stranger's comment never lifts it, nor any issue
+  event: a label, a rename, a close or a reopen (an issue's author may
+  rename, close and reopen it without any access). Even then it is a card
+  again, never applied directly (for a route, until the escalation's key
+  moves).
   A route re-proposed after a person's follow-up while its card still
   waits is that card, with the newest why; rejecting it puts the
   escalation before the planner again, so the follow-up is never lost. A
   route already approved keeps the words the operator approved: a
-  follow-up then is put before the planner again once its apply ends.
+  follow-up then is put before the planner again once its apply ends
+  (applied, or failed back to a card), each time it is held; one the floor
+  stopped before releasing is released when it starts again.
 - **Exactly once, through a restart.** The App's comment ends with a
   marker naming the store and `P-<n>`, looked for among the App's own
   comments since the proposal was made before anything is posted. One

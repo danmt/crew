@@ -838,9 +838,10 @@ try:
     t("undone: ...its updated_at moved by no person (no comment, no event of theirs): their no still stands",
       ("duplicate", p_no, 0), (r["outcome"], r.get("proposal"), len(g2.writes()) - n_w))
     g2.comments["acme/a#9"] = [{"id": 31, "body": "p1 after all?", "user": {"login": "dev", "type": "User"},
-                                "created_at": store.now_iso(time.time() + 5), "updated_at": store.now_iso(time.time() + 5)}]
+                                "author_association": "MEMBER", "created_at": store.now_iso(time.time() + 5),
+                                "updated_at": store.now_iso(time.time() + 5)}]
     r = run2("planner-act", prio9, gh=g2)
-    t("undone: ...a person's comment since, under direct too it is a card, never applied over the operator", ("proposed", 0),
+    t("undone: ...a member's comment since, under direct too it is a card, never applied over the operator", ("proposed", 0),
       (r["outcome"], len(g2.writes()) - n_w))
     p_no = r["proposal"]
     plans.dismiss(p_no, "dan", "still p2")
@@ -857,7 +858,7 @@ try:
     g2.issues["acme/a#9"]["updated_at"] = store.now_iso(time.time() + 5)
     g2.comments["acme/a#9"][0]["updated_at"] = store.now_iso(time.time() + 5)
     r = run2("planner-act", prio9, gh=g2)
-    t("undone: ...8 days on, a person changed its issue: a card (the revert is the operator's), never applied directly",
+    t("undone: ...8 days on, a member edited their comment: a card (the revert is the operator's), never applied directly",
       ("proposed", 0, True), (r["outcome"], len(g2.writes()) - n_w, "no longer holds" in r["reason"]))
     plans.dismiss(r["proposal"], "dan", "p2, still")
     g2.issues["acme/a#9"]["updated_at"] = store.now_iso(time.time() - 60)
@@ -1381,28 +1382,85 @@ try:
         t("standing-no %s: under direct, the App's, a fleet's and another bot's acts on its issue never lift the no" % cls,
           ("duplicate", r1["proposal"], True, 0), (r2["outcome"], r2.get("proposal"), "no stands" in r2["reason"],
                                                   len(g4.writes()) - n_w4))
-        g4.fail = {("GET", "/repos/%s/issues/%s/events" % tuple(ref4.split("#"))): 502}
-        g4.comments[ref4].append({"id": 43, "body": "z", "user": {"login": "dev", "type": "User"}, "created_at": "",
-                                  "updated_at": ""})
+        # No event lifts it: an issue's author renames, closes and reopens it without any access, and
+        # another's label carries no word of theirs. Nor a comment by a stranger, a contributor
+        # without access, or a fleet's login in another case.
+        g4.events[ref4] += [{"event": e_, "created_at": later, "actor": {"login": "dev", "type": "User"}}
+                            for e_ in ("renamed", "closed", "reopened", "unlabeled", "assigned", "milestoned")]
+        g4.comments[ref4] += [{"id": 43, "body": "z", "user": {"login": "rando", "type": "User"}, "created_at": later,
+                               "updated_at": later, "author_association": "NONE"},
+                              {"id": 44, "body": "z", "user": {"login": "drive-by", "type": "User"},
+                               "created_at": later, "updated_at": later, "author_association": "CONTRIBUTOR"},
+                              {"id": 45, "body": "z", "user": {"login": FLEET_LOGIN.title(), "type": "User"},
+                               "created_at": later, "updated_at": later, "author_association": "COLLABORATOR"},
+                              {"id": 46, "body": "z", "user": {"login": "ci[bot]", "type": "Bot"},
+                               "created_at": later, "updated_at": later, "author_association": "MEMBER"}]
         r2b = run4(a4, g4)
+        t("standing-no %s: ...nor a stranger's comment, an author's rename, close or reopen, or a fleet's login" % cls,
+          ("duplicate", 0), (r2b["outcome"], len(g4.writes()) - n_w4))
+        # Its comments unread, or their read raising: the no stands.
+        g4.comments[ref4].append({"id": 47, "body": "w", "user": {"login": "maint", "type": "User"},
+                                  "created_at": later, "updated_at": later, "author_association": "COLLABORATOR"})
+        g4.fail = {("GET", "/repos/%s/issues/%s/comments" % tuple(ref4.split("#"))): 502}
+        r2c = run4(a4, g4)
         g4.fail = {}
-        t("standing-no %s: ...its events unread: the no stands" % cls, ("duplicate", 0), (r2b["outcome"], len(g4.writes()) - n_w4))
-        g4.events[ref4].append({"event": "unlabeled", "created_at": later, "label": {"name": "x"},
-                                "actor": {"login": "dev", "type": "User"}})
+
+        def raising(m_, p_, t_, b_=None):
+            if m_ == "GET" and "/comments" in p_:
+                raise OSError("reset")
+            return g4(m_, p_, t_, b_)
+        r2d = run4(a4, raising)
+        t("standing-no %s: ...its comments unread, or their read raising: the no stands" % cls,
+          ("duplicate", "duplicate", 0), (r2c["outcome"], r2d["outcome"], len(g4.writes()) - n_w4))
         r3 = run4(a4, g4)
-        t("standing-no %s: ...a person's change lifts it, and under direct it is a card, never applied over the no" % cls,
-          ("proposed", 0, True, True), (r3["outcome"], len(g4.writes()) - n_w4, "dismissed %s" % r1["proposal"] in r3["reason"],
-                                        any(x["ref"] == r3.get("proposal") for x in plans.needs_items(STORE))))
+        t("standing-no %s: ...a collaborator's comment lifts it, and under direct it is a card, never applied over the no"
+          % cls, ("proposed", 0, True, True),
+          (r3["outcome"], len(g4.writes()) - n_w4, "dismissed %s" % r1["proposal"] in r3["reason"],
+           any(x["ref"] == r3.get("proposal") for x in plans.needs_items(STORE))))
         plans.dismiss(r3["proposal"], "dan", "still no")
         plans.set_autonomy(cls, "propose", "dan")
-    g4.comments["acme/a#23"] = [{"id": 50, "body": "p0, really", "user": {"login": "Dev", "type": "User"},
-                                 "created_at": store.now_iso(), "updated_at": store.now_iso()}]
-    t("standing-no: a person's comment since the dismissal lifts it too", True,
-      plans._person_since(g4, "acme/a", 23, "t", store.now_iso(time.time() - 3600), APP, {FLEET_LOGIN}))
-    g4.comments["acme/a#24"] = [{"id": 51, "body": "old", "user": {"login": "dev", "type": "User"},
-                                 "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}]
-    t("standing-no: ...one from before it does not, nor no events at all", False,
-      plans._person_since(g4, "acme/a", 24, "t", store.now_iso(time.time() - 3600), APP, {FLEET_LOGIN}))
+    hour_ago = store.now_iso(time.time() - 3600)
+
+    def said(n_, cs, humans=(), paged=False):
+        g_ = GH()
+        g_.paged = paged
+        g_.comments["acme/a#%d" % n_] = cs
+        return plans._said_since(g_, "acme/a", n_, "t", hour_ago, APP, {FLEET_LOGIN}, humans), \
+            len([x for x in g_.calls if "/comments" in x[1]])
+
+    def cmt(login, assoc, created=None, updated=None, typ="User"):
+        now_ = store.now_iso()
+        return {"id": 50, "body": "p0, really", "user": {"login": login, "type": typ}, "author_association": assoc,
+                "created_at": created or now_, "updated_at": updated or created or now_}
+    t("standing-no: an owner's, a member's or a collaborator's comment since the dismissal lifts it, in any case",
+      [(True, 1)] * 3, [said(23, [cmt("Dev", a_)]) for a_ in ("OWNER", "MEMBER", "COLLABORATOR")])
+    t("standing-no: ...never a stranger's, a contributor's, a first-timer's, or none's (FIRST_TIMER, MANNEQUIN)",
+      [(False, 1)] * 5, [said(23, [cmt("dev", a_)]) for a_ in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR",
+                                                                  "FIRST_TIMER", "MANNEQUIN")])
+    t("standing-no: ...the fleet's human (FLEET_HUMAN) lifts it whatever GitHub says of them, in any case",
+      (True, 1), said(23, [cmt("Danmt", "NONE")], humans=("DanMT",)))
+    t("standing-no: ...one from before it does not", (False, 1),
+      said(24, [cmt("dev", "COLLABORATOR", created="2026-01-01T00:00:00Z")]))
+    t("standing-no: ...one from before it, edited since by a collaborator, does: they said more", (True, 1),
+      said(24, [cmt("dev", "COLLABORATOR", created="2026-01-01T00:00:00Z", updated=store.now_iso())]))
+    strangers = [cmt("rando-%d" % i, "NONE") for i in range(100)]
+    t("standing-no: ...read past a first page: a collaborator's comment on page 2 lifts it", (True, 2),
+      said(23, strangers + [cmt("dev", "MEMBER")], paged=True))
+    t("standing-no: ...a full last page read: no more to read, none lifts it", (False, 2),
+      said(23, strangers, paged=True))
+    t("standing-no: ...more than MAX_PAGES of comments since: unread, the no stands", (None, plans.MAX_PAGES),
+      said(23, strangers * (plans.MAX_PAGES + 1) + [cmt("dev", "MEMBER")], paged=True))
+    t("standing-no: ...one issue read: its events never", [],
+      [x for x in g4.calls if x[1].split("?")[0].endswith("/events")])
+    # L3: a fleet's declared bench and triage accounts are its own (a box before its first duty run, or triage
+    # that is no box); its human is a person.
+    with open(os.path.join(FLEETS, "alpha", "fleet.conf"), "a") as f:
+        f.write('FLEET_BENCH="Alpha-Bench-1 alpha-bench-2"\nFLEET_TRIAGE=alpha-Triage\nFLEET_HUMAN="Dan-Alpha"\n')
+    fl_, hu_ = plans.fleet_logins(), plans.fleet_humans()
+    t("standing-no: the fleets' logins add each fleet.conf's FLEET_BENCH and FLEET_TRIAGE, lowercased, never its human",
+      (True, True, True, False, True),
+      ({"alpha-bench-1", "alpha-bench-2"} <= fl_, "alpha-triage" in fl_, FLEET_LOGIN in fl_, "dan-alpha" in fl_,
+       hu_ == {"dan-alpha"}))
 
     # N2: a follow-up never rewrites an approved route's words; held, it is put before the planner once the apply ends.
     def handed4():
@@ -1446,6 +1504,66 @@ try:
     rel = plans._release(STORE, pid22, unmark=lambda *a_: (_ for _ in ()).throw(AssertionError("un-handed twice")))
     t("approved: ...released once: a later end of an apply un-hands nothing again", True, rel)
     plans.dismiss(n3["proposal"], "dan", "no")
+
+    # Held per event, not per key (review r5, L1): a key held again on the same row, after its first release
+    # (a failed apply, then a retry), is released again once that apply ends.
+    def stage27(wake, key):
+        with open(os.path.join(SD, "staged.d", wake + ".json"), "w") as f:
+            json.dump(dict(STAGING4, wake=wake, items=[{"key": key, "kind": "escalation", "ref": "acme/b#27"}],
+                           repos=[dict(STAGING4["repos"][0]), {"repo": "acme/b", "fleet": "beta",
+                                                               "issues": [{"n": 27}]}]), f)
+    g4.issues["acme/b#27"] = issue(27)
+
+    def approve27(pid_):
+        c_ = store.connect(STORE)
+        c_.execute("UPDATE proposals SET state='approved', acted_by='dan', acted_at=? WHERE id=?",
+                   (store.now_iso(time.time() - plans.STUCK_S - 5), pid_))
+        c_.close()
+    W70, W71, W72 = "20261214T100000Z-70", "20261214T100100Z-71", "20261214T100200Z-72"
+    H_K1, H_K2 = "esc:acme/b#27 H1", "esc:acme/b#27 H2"
+    stage27(W70, H_K1)
+    stage27(W71, H_K2)
+    stage27(W72, H_K2)
+    rt27 = dict(escalation="acme/b#27", owner="acme/a", summary="a owns 27", why="a's")
+    p27 = int(run4(rt27, g4, wake=W70, mtype="planner-route", mark=services.mark_handed)["proposal"][2:])
+    approve27(p27)
+    h27 = run4(dict(rt27, why="a person: b is on leave"), g4, wake=W71, mtype="planner-route", mark=services.mark_handed)
+    held1 = H_K2 in handed4()
+    g4.fail = {("POST", "/repos/acme/b/issues/27/comments"): 500}
+    ok27, _w = plans.apply_proposal(p27, path=STORE, gh=g4, token_of=token, repos=REPOS, prefix="priority:")
+    g4.fail = {}
+    t("held: a follow-up held on an approved row is un-handed when its apply FAILS (the card back to the operator)",
+      ("duplicate", True, False, "failed", False), (h27["outcome"], held1, ok27, pstate("P-%d" % p27), H_K2 in handed4()))
+    approve27(p27)                                  # the operator retries; meanwhile the planner routes it again
+    h27b = run4(dict(rt27, why="a person: b is on leave, still"), g4, wake=W72, mtype="planner-route",
+                mark=services.mark_handed)
+    held2 = H_K2 in handed4()
+    ok27b, _w = plans.apply_proposal(p27, path=STORE, gh=g4, token_of=token, repos=REPOS, prefix="priority:")
+    t("held: ...held AGAIN on the retried row, it is released again once that apply ends: staged, never lost",
+      ("duplicate", True, True, "applied", False),
+      (h27b["outcome"], held2, ok27b, pstate("P-%d" % p27), H_K2 in handed4()))
+
+    # A release whose ledger cannot be told records nothing: the next one (recover() at the floor's start)
+    # un-hands it. And one the floor died before (an applied or failed row with a held follow-up) too.
+    W73, W74 = "20261214T100300Z-73", "20261214T100400Z-74"
+    H_K3, H_K4 = "esc:acme/b#27 H3", "esc:acme/b#27 H4"
+    stage27(W73, H_K3)
+    stage27(W74, H_K4)
+    rt27c = dict(rt27, owner="acme/b", summary="b owns 27")
+    p27c = int(run4(rt27c, g4, wake=W73, mtype="planner-route", mark=services.mark_handed)["proposal"][2:])
+    approve27(p27c)
+    run4(dict(rt27c, why="b, now"), g4, wake=W74, mtype="planner-route", mark=services.mark_handed)
+    real_um, services.unmark_handed = services.unmark_handed, lambda role, keys_: False
+    try:
+        ok27c, _w = plans.apply_proposal(p27c, path=STORE, gh=g4, token_of=token, repos=REPOS, prefix="priority:")
+    finally:
+        services.unmark_handed = real_um
+    stuck_ = (ok27c, H_K4 in handed4(), plans.followups(store.connect(STORE), p27c, held=True))
+    t("held: ...an un-hand that fails records no release: still held, still handed", (True, True, [H_K4]), stuck_)
+    a27 = Asks()
+    plans.recover(asks=a27, now=time.time())
+    t("held: ...recover() at the floor's start un-hands it, and records it released",
+      (False, []), (H_K4 in handed4(), plans.followups(store.connect(STORE), p27c, held=True)))
 
     # ...one ABSORBED while it was still a card (its words the newest, read before the approve) is no held
     # follow-up: applied, its key stays handed, no second route card for what the operator approved.
