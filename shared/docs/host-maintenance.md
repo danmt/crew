@@ -477,7 +477,11 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
   them, never as it quotes them, and binary content byte for byte. In a
   ref or file name the `sk-` shape needs a real key's length and mix, so
   `fix/sk-learn-compatibility-pin` passes; a refused ref name is fixed by
-  pushing under another name.
+  pushing under another name. An `sk-` key glued to what precedes it
+  (`\nsk-` in a JSON string, `%22sk-`) is read by the key's own shape: a
+  kind a real key names (`proj`, `ant-api03`, …) with a capital and 40
+  characters from it on, or 40 letters and digits alone; a lower-case
+  kebab word (`task-…`, `disk-…`) never has either (#1070).
 - **What counts as already published.** The target's branches and tags, and
   the upstream's (`crew.fork-upstream`, fetched from
   `https://github.com/<owner>/<name>`, which a session's own

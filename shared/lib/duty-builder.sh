@@ -1208,7 +1208,28 @@ _wt_commit() { # $1=path $2=tree $3=parent $4=message -> commit sha
 # A hit is never pushed: the preservation fails, which is what keeps the
 # builder's release from forcing the tree away and a deep sleep from taking
 # the box. The hit is named by PATH only — the secret itself is never printed.
-WT_TOKEN_RE='gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{36}|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}|[sr]k_(live|test)_[0-9A-Za-z]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
+#
+# The `sk-` shape (OpenAI, Anthropic) is the one a word can hold (`task-`,
+# `disk-`, `mask-`), so it is read two ways (#1070):
+#
+#   - WT_SK_ANCHORED: `sk-` after the line's start or a character that is
+#     not a letter, digit, `_` or `-`, with a 20-character body;
+#   - WT_SK_GLUED: `sk-` after anything at all (`\nsk-` in a JSON string,
+#     `%22sk-`, `KEYsk-`), read by the key's own structure, a body of at
+#     least WT_SK_GLUED_MIN characters that no kebab word has: either
+#     letters and digits alone (a kebab word has a `-` every few letters),
+#     or a kind a real key names (WT_SK_KINDS) and then a capital letter
+#     with the floor's length from it on (kebab is lower case, so
+#     `task-proj-setup-…` is a word). Real keys run 48 (OpenAI's legacy),
+#     95 (Anthropic) and 150+ (OpenAI's `proj`) characters of random case.
+#
+# A 32-hex key (`sk-` and an MD5's shape) is caught anchored only: glued to
+# a word it is a `task-<md5>` file name as often as a key.
+WT_SK_KINDS='(proj|svcacct|admin|None|ant-[a-z]{2,8}[0-9]{2})-'
+WT_SK_GLUED_MIN=40
+WT_SK_ANCHORED='(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}'
+WT_SK_GLUED="sk-(${WT_SK_KINDS}[a-z0-9_-]*[A-Z][A-Za-z0-9_-]{$((WT_SK_GLUED_MIN - 1)),}|[A-Za-z0-9]{$WT_SK_GLUED_MIN,})"
+WT_TOKEN_RE='gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{36}|'"$WT_SK_ANCHORED|$WT_SK_GLUED"'|[sr]k_(live|test)_[0-9A-Za-z]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
 # The shapes keyed by a name, read case-insensitively. Each is `name, then the
 # value`, and the value is always the LAST parenthesised group: that group is
 # what the placeholder test weighs, whole — never a cut inside it (#993 r4).
@@ -1220,14 +1241,15 @@ WT_KEYED_RES=(
 )
 WT_TOKEN_RE_I="$(IFS='|'; printf '%s' "${WT_KEYED_RES[*]}")"
 # WT_TOKEN_RE_PRE, WT_TOKEN_RE_SK — WT_TOKEN_RE as the scan's prefilter
-# reads it, `<tab>LINE` each: every shape but `sk-` as `^<tab>.*(PRE)`, and
-# `sk-` as `^<tab>SK`, still anchored on what precedes it with the tab as
-# that character. Read as `^<tab>.*(…)`, the mid-pattern `(^|[^…])sk-` could
+# reads it, `<tab>LINE` each: every shape but WT_SK_ANCHORED as
+# `^<tab>.*(PRE)` (WT_SK_GLUED among them: it needs no anchor, #1070), and
+# WT_SK_ANCHORED as `^<tab>SK`, still anchored on what precedes it with the
+# tab as that character. Read as `^<tab>.*(…)`, the mid-pattern `(^|[^…])sk-` could
 # never match at the line's start, where the tab is already taken (#1024
 # PR 2 r5, M1); read bare, every `task-…`, `disk-…` or `mask-…` line was
 # weighed in bash one by one, and 20,000 of them outlasted a push's deadline
 # (r6, L1). The exact shape is still what _wt_line_secret weighs.
-WT_TOKEN_RE_PRE="${WT_TOKEN_RE/"|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}"/}"
+WT_TOKEN_RE_PRE="${WT_TOKEN_RE/"|$WT_SK_ANCHORED"/}"
 WT_TOKEN_RE_SK='(.*[^A-Za-z0-9_-])?sk-[A-Za-z0-9_-]{20,}'
 # WT_SCAN_MAX_LINE — the longest line the scan hands bash's own regex
 # (_wt_line_keyed_secret). A longer one is weighed through grep, each match
@@ -1322,7 +1344,7 @@ _wt_token_fake() {
   [ "${#v}" -le "$WT_SCAN_MAX_LINE" ] || return 1
   # AWS's documented example keys (AKIA…EXAMPLE), and only those (#993 r5).
   [[ "$1" =~ AKIA[0-9A-Z]{9}EXAMPLE ]] && return 0
-  v="$(printf '%s' "$v" | sed -E 's/^[^A-Za-z0-9]+//; s/^(gh[pousr]_|github_pat_|npm_|sk-ant-(api[0-9]+-)?|sk-|[sr]k_(live|test)_|xox[baprs]-|glpat-|AKIA|AIza|hooks\.slack\.com\/services\/)//')"
+  v="$(printf '%s' "$v" | sed -E 's/^[^A-Za-z0-9]+//; s/^(gh[pousr]_|github_pat_|npm_|sk-'"$WT_SK_KINDS"'|sk-ant-(api[0-9]+-)?|sk-|[sr]k_(live|test)_|xox[baprs]-|glpat-|AKIA|AIza|hooks\.slack\.com\/services\/)//')"
   _wt_placeholder_word "$v" && return 0
   [ "$(printf '%s' "$v" | tr -d '_=+/-' | fold -w1 | sort -u | wc -l)" -le 2 ]
 }
