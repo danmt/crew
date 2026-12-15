@@ -22,6 +22,7 @@ import re
 import resource
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -985,6 +986,268 @@ def k3_feed_kind():
     same(len(pairs), len(got), "rows read back")
     for (k, t), ev in zip(pairs, got):
         same(ev["kind"], kinds.feed_kind(k, t), "feed_kind(%r, %r) against read_store" % (k, t))
+
+
+# ==== areas and /api/v1 routes (R3-R7, M6b) ====
+
+FEED_ROUTES = ("/api/v1/events", "/api/v1/events/log", "/api/v1/heartbeat", "/api/v1/traffic", "/api/v1/version")
+
+
+def fresh_registry():
+    from floor import areas
+    return areas.build()
+
+
+@check("R3", "after areas.load(), no route is live, no (method, path) repeats, and each area's fixture names its routes")
+def r3_routes():
+    from floor import areas
+    reg = fresh_registry()
+    live = [r.key for r in reg.routes if r.live]
+    need(not live, "live in L0: %s" % live)
+    keys = [r.key for r in reg.routes]
+    dup = sorted({k for k in keys if keys.count(k) > 1})
+    need(not dup, "declared twice: %s" % dup)
+    shapes = [(r.method, re.sub(r"\{[a-z_]+\}", "{}", r.pattern)) for r in reg.routes]
+    need(len(set(shapes)) == len(shapes), "two routes match the same requests")
+    fx = area_fixtures()
+    same(sorted(areas.AREAS), sorted(fx), "fixture files vs AREAS")
+    for area in areas.AREAS:
+        same(sorted(r.key for r in reg.routes if r.area == area), sorted(fx[area]["routes"]),
+             "%s's declared routes vs fixtures/api-v1/%s.json's" % (area, area))
+    # Each family's samples are in the file of the area that emits it.
+    homes = {e["kind"]: a for a, f in fx.items() for e in f["events"]}
+    same(sorted(kinds.FAMILIES), sorted(reg.families), "families some area emits")
+    for fam, area in reg.families.items():
+        same(area, homes.get(fam), "family %s's samples: in its emitting area's file" % fam)
+    # Every contract type is declared by exactly one area.
+    same(sorted(messages.MESSAGES), sorted(reg.bus_types), "contract types an area declares")
+    need(not [t for t, (_a, _c, lv) in reg.bus_types.items() if lv], "a bus type is live in L0")
+    for kind, fns in reg.hooks.items():
+        need(not fns, "an area hooks %s in L0" % kind)
+
+
+@check("R4", "a mutating route declares the cross-site guard; a fleet route lives under fleets/{fid}/")
+def r4_guard():
+    from floor import areas
+    for r in fresh_registry().routes:
+        same(r.method in areas.MUTATING, r.mutating, "%s: mutating" % r.key)
+        if r.mutating:
+            same("csrf", r.guard, "%s: its guard" % r.key)
+        if r.scope == "fleet":
+            need(r.pattern.startswith("fleets/{fid}/"), "%s is fleet-scoped outside fleets/{fid}/" % r.key)
+        else:
+            need(not r.pattern.startswith("fleets/"), "%s is host-scoped under fleets/" % r.key)
+        need(r.pattern == r.pattern.strip("/") and "//" not in r.pattern, "%s: its pattern" % r.key)
+
+
+def server_ast():
+    path = os.path.join(FLOOR, "server.py")
+    return ast.parse(open(path, encoding="utf-8").read(), path)
+
+
+def _docstrings(tree):
+    out = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(getattr(first, "value", None), ast.Constant):
+                out.add(id(first.value))
+    return out
+
+
+def _calls(tree, owner, name):
+    return [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr == name and isinstance(n.func.value, ast.Name) and n.func.value.id == owner]
+
+
+def _inside(node, outer):
+    return any(n is node for n in ast.walk(outer))
+
+
+def _is_bus_enabled(test):
+    return (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute) and test.func.attr == "enabled"
+            and getattr(test.func.value, "id", "") == "bus")
+
+
+@check("R5", "server.py's one L0 edit: no v1 literal, no area import, one Bus each, every hook kind where it belongs (I11, I13)")
+def r5_server():
+    from floor import areas
+    tree = server_ast()
+    docs = _docstrings(tree)
+    lits = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            and "/api/v1" in n.value and id(n) not in docs]
+    need(not lits, "a /api/v1 literal in server.py's code: %s" % lits)
+    imported = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            imported |= {a.name.split(".")[-1] for a in n.names}
+        elif isinstance(n, ast.ImportFrom):
+            imported |= {a.name for a in n.names} | {(n.module or "").split(".")[-1]}
+    hit = imported & (set(areas.AREAS) | {"enginedb", "contract"})
+    need(not hit, "server.py imports an area module or the engine database: %s" % sorted(hit))
+    same(1, len(_calls(tree, "bus", "Bus")), "bus.Bus( calls")
+    same(1, len(_calls(tree, "services", "bus")), "services.bus( calls")
+    serve = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "serve")
+    loads = _calls(tree, "areas", "load")
+    same(1, len(loads), "areas.load() calls")
+    top = [st for st in serve.body if _inside(loads[0], st)]
+    need(len(top) == 1 and isinstance(top[0], ast.Expr) and top[0].value is loads[0],
+         "areas.load() is not a statement of its own at serve()'s top level")
+    fleet_if = [i for i, st in enumerate(serve.body) if isinstance(st, ast.If)
+                and "fleet is not None" == ast.unparse(st.test)]
+    need(fleet_if and serve.body.index(top[0]) < fleet_if[0], "areas.load() is not before `if fleet is not None`")
+    bus_if = [n for n in ast.walk(serve) if isinstance(n, ast.If) and _is_bus_enabled(n.test)]
+    same(1, len(bus_if), "the `if bus.enabled()` block")
+    bus_if = bus_if[0]
+    for fn, owner, name in (("accept_hooks", "bus", "Bus"), ("service_hooks", "services", "bus")):
+        calls = _calls(tree, "areas", fn)
+        same(1, len(calls), "areas.%s() calls" % fn)
+        need(any(_inside(calls[0], a) for c in _calls(tree, owner, name)
+                 for a in list(c.args) + [k.value for k in c.keywords]),
+             "areas.%s() is not in %s.%s(...)'s list" % (fn, owner, name))
+    for fn in ("box_down_hooks", "recoveries", "starts"):
+        calls = _calls(tree, "areas", fn)
+        same(1, len(calls), "areas.%s() calls" % fn)
+        need(_inside(calls[0], bus_if), "areas.%s() is outside the bus block" % fn)
+    ext = [c for c in _calls(tree, "on_box_down", "extend")] + [
+        n for n in ast.walk(bus_if) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "extend" and ast.unparse(n.func.value) == "fleet.on_box_down"]
+    need(any(_inside(_calls(tree, "areas", "box_down_hooks")[0], c) for c in ext),
+         "areas.box_down_hooks() is not joined to fleet.on_box_down")
+    # The area recoveries run after rerun's and merge's, the starts after them.
+    order = [ast.unparse(n) for n in ast.walk(bus_if) if isinstance(n, ast.For)]
+    rec = next((i for i, t in enumerate(order) if "areas.recoveries()" in t.split("\n")[0]), None)
+    kept = next((i for i, t in enumerate(order) if t.startswith("for kind in (rerun, merge)")), None)
+    st = next((i for i, t in enumerate(order) if "areas.starts()" in t.split("\n")[0]), None)
+    need(None not in (rec, kept, st) and kept < rec < st, "the recoveries' order: rerun/merge, areas, starts")
+    v1 = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "v1_route")
+    calls = _calls(v1, "areas", "route")
+    need(len(calls) == 1 and len(calls[0].args) == 4, "v1_route does not hand areas.route the query")
+
+
+@check("R6", "version()'s routes are today's five plus the live ones (none in L0)")
+def r6_version():
+    from floor import feed
+    reg = fresh_registry()
+    want = sorted(set(FEED_ROUTES) | {"/api/v1/" + r.pattern for r in reg.routes if r.live})
+    same(want, sorted(feed.version()["routes"]), "version()['routes']")
+    same(list(FEED_ROUTES), list(feed.ROUTES), "feed.ROUTES")
+
+
+class FakeHandler:
+    """Enough of server.Handler for a route to answer into."""
+
+    def __init__(self, children, headers=None):
+        self.children = children
+        self.headers = headers or {}
+        self.sent = []
+
+    def send_json(self, status, obj):
+        self.sent.append((status, "application/json", json.dumps(obj, sort_keys=True)))
+
+    def send_bytes(self, status, ctype, payload, cache=False):
+        self.sent.append((status, ctype, payload))
+
+    def actor(self):
+        return "op:fixture"
+
+
+class Tripped(Exception):
+    pass
+
+
+@check("R7", "a declared route that is not live answers exactly as feed.route does, and reaches nothing")
+def r7_parity():
+    from floor import areas, enginedb, feed
+    reg = fresh_registry()
+    patched = {}
+
+    def trip(*_a, **_k):
+        raise Tripped("reached")
+    for name in ("fleet_uid", "register_fleet", "retire_fleet", "next_id", "connect"):
+        patched[name] = getattr(enginedb, name)
+        setattr(enginedb, name, trip)
+    real_not_live = areas.not_live
+    areas.not_live = trip
+    for r in reg.routes:
+        object.__setattr__(r, "handler", trip)
+    try:
+        paths = {"/api/v1/" + r.pattern.replace("{fid}", "alpha").replace("{id}", "i-1") for r in reg.routes}
+        paths |= {"/api/v1/fleets/alpha/nope", "/api/v1/goals/", "/api/v1"}
+        for path in sorted(paths):
+            for method in areas.METHODS:
+                for children in ({}, None):
+                    for headers in ({}, {"Content-Type": "application/json", "X-Crew-Floor": "1"},
+                                    {"Sec-Fetch-Site": "cross-site"}):
+                        a, b = FakeHandler(children, dict(headers)), FakeHandler(children, dict(headers))
+                        got_a = areas.route(a, method, path, "x=1", reg=reg)
+                        got_b = feed.route(b, method, path, "x=1")
+                        same((got_b, b.sent), (got_a, a.sent), "%s %s (%s)" % (method, path,
+                                                                               "child" if children is None else "front"))
+    finally:
+        for name, fn in patched.items():
+            setattr(enginedb, name, fn)
+        areas.not_live = real_not_live
+
+
+@check("M6b", "areas.load() registers nothing with the bus: bus.TYPES is the same before and after (I14)")
+def m6b_inert():
+    from floor import areas
+    bus = all_registered()
+    before = {t: dict(s, roles=sorted(s["roles"])) for t, s in bus.TYPES.items()}
+    areas.REG = None
+    areas.load()
+    after = {t: dict(s, roles=sorted(s["roles"])) for t, s in bus.TYPES.items()}
+    same(sorted(before), sorted(after), "bus.TYPES after areas.load()")
+    same(before, after, "bus.TYPES's specs after areas.load()")
+    areas.build()
+    hit = sorted(set(bus.TYPES) & set(messages.MESSAGES))
+    need(not hit, "contract types registered with the bus (by this or any earlier build): %s" % hit)
+
+
+# ==== the engine database is inert in L0 (E1a, E1b) ====
+
+# Where the name `enginedb` may appear outside the tests and enginedb.py
+# itself: the router (which reaches it only for a live route), the docs, and
+# store.py's docstring pointer (sign-off C4a), and CI's map of which suites
+# a change to it runs.
+ENGINEDB_NAMED_IN = {"fleet-floor/server/floor/areas.py", "fleet-floor/server/floor/store.py",
+                     ".github/ci/suites.map", ".github/ci/plan.test.sh"}
+
+
+def enginedb_mentions():
+    out = subprocess.run(["git", "-C", ROOT, "grep", "-l", "--untracked", "-e", "enginedb"],
+                         capture_output=True, text=True, timeout=60)
+    need(out.returncode in (0, 1), "git grep: %s" % out.stderr.strip())
+    return [p for p in out.stdout.split() if not p.startswith("fleet-floor/test/") and not p.endswith(".md")
+            and p != "fleet-floor/server/floor/enginedb.py" and not p.startswith("changelog.d/")]
+
+
+@check("E1a", "no production caller of the engine database: no module, shell, CLI, drill or dist file names it")
+def e1a_no_caller():
+    stray = sorted(set(enginedb_mentions()) - ENGINEDB_NAMED_IN)
+    need(not stray, "names enginedb outside areas.py: %s" % stray)
+    src = open(os.path.join(FLOOR, "areas.py"), encoding="utf-8").read()
+    calls = sorted(set(re.findall(r"\benginedb\.([a-z_]+)\s*\(", src)))
+    same(["fleet_uid"], calls, "what areas.py reaches of enginedb")
+    store_src = open(os.path.join(FLOOR, "store.py"), encoding="utf-8").read()
+    need(not re.search(r"^\s*(import|from)\s.*enginedb", store_src, re.M), "store.py imports enginedb")
+
+
+def files_under(d):
+    return sorted(os.path.relpath(os.path.join(dp, f), d) for dp, _dn, fn in os.walk(d) for f in fn)
+
+
+@check("E1b", "importing the floor's server and loading the areas opens no engine database and makes no file")
+def e1b_no_file():
+    from floor import areas
+    before = files_under(TMP)
+    import floor.server  # noqa: F401
+    areas.REG = None
+    areas.load()
+    after = files_under(TMP)
+    same(before, after, "files under the scratch state after areas.load()")
+    need(not os.path.exists(os.environ["CREW_ENGINE_DB"]), "the engine database was created")
 
 
 # ==== package purity (E1c) ====

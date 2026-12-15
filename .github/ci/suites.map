@@ -167,6 +167,20 @@ fleet-floor/test/parts/*	floor-no-browser,common
 # floor/areas.py, so its suites and the bus's; the floor guards read it.
 fleet-floor/server/floor/contract/*	floor-no-browser,maintain,cli-host,cli-config,bus
 fleet-floor/server/floor/enginedb.py	floor-no-browser,maintain,cli-host,cli-config
+# The area registry and its modules (#1085, L0): server.py imports them, so
+# a broken one stops the floor; server.py's suites (C12).
+fleet-floor/server/floor/areas.py	floor-no-browser,maintain,cli-host,cli-config
+fleet-floor/server/floor/board.py	floor-no-browser,maintain,cli-host,cli-config
+fleet-floor/server/floor/leases.py	floor-no-browser,maintain,cli-host,cli-config
+fleet-floor/server/floor/dispatch.py	floor-no-browser,maintain,cli-host,cli-config
+fleet-floor/server/floor/jobrec.py	floor-no-browser,maintain,cli-host,cli-config
+fleet-floor/server/floor/findings.py	floor-no-browser,maintain,cli-host,cli-config
+fleet-floor/server/floor/strategies.py	floor-no-browser,maintain,cli-host,cli-config
+fleet-floor/server/floor/trail.py	floor-no-browser,maintain,cli-host,cli-config
+fleet-floor/server/floor/goals.py	floor-no-browser,maintain,cli-host,cli-config
+fleet-floor/server/floor/proposals.py	floor-no-browser,maintain,cli-host,cli-config
+fleet-floor/server/floor/rulings.py	floor-no-browser,maintain,cli-host,cli-config
+fleet-floor/server/floor/memory.py	floor-no-browser,maintain,cli-host,cli-config
 fleet-floor/test/contract.py	floor-no-browser
 fleet-floor/*	floor-no-browser
 examples/*	cli-config,conf,cli-lifecycle,cli-reset,cli-host,cli-fleets

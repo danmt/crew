@@ -30,6 +30,7 @@ from floor import world
 from floor import engine
 from floor import bus
 from floor import feed
+from floor import areas
 from floor import traffic
 from floor.fleets import list_fleets
 from floor.boxentry import box_exec, require_entry_mode
@@ -312,9 +313,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def v1_route(self, method):
         """The host's /api/v1/… routes (#1046): the push channel, the
-        heartbeat, traffic and the version. The front's, behind the same auth."""
+        heartbeat, traffic and the version. The front's, behind the same auth.
+        The area modules' routes (#1085) answer through floor/areas.py when
+        live; everything else is feed.route's."""
         u = urlparse(self.path)
-        return feed.route(self, method, u.path, u.query)
+        return areas.route(self, method, u.path, u.query)
 
     def world_route(self, method):
         """The host's /api/world… routes: the front's, behind the same auth as
@@ -816,6 +819,11 @@ def serve(bind, port, user, password, interval):
             raise KeyboardInterrupt
         signal.signal(signal.SIGTERM, _term)
 
+    # The area modules (#1085): their routes, bus types and hooks, declared
+    # once on every process, with or without a fleet or a bus. server.py
+    # joins the hooks below and is otherwise frozen (I11).
+    areas.load()
+
     if fleet is not None:
         threading.Thread(target=fleet.loop, daemon=True).start()
         if PING_INTERVAL_S > 0:
@@ -848,12 +856,14 @@ def serve(bind, port, user, password, interval):
                                                       ghread.on_message,
                                                       hostpush.on_message,
                                                       ghwrite.on_message,
+                                                      *areas.accept_hooks(),
                                                       ask.on_message]).start().poke)
             # A box that stops loses the reads, pushes and writes it had
             # waiting (#1024).
             fleet.on_box_down.append(ghread.on_box_down)
             fleet.on_box_down.append(hostpush.on_box_down)
             fleet.on_box_down.append(ghwrite.on_box_down)
+            fleet.on_box_down.extend(areas.box_down_hooks())
             # Asks accepted before a restart and not yet answered; and
             # bus asks (#1016) stored but never admitted (no `open` reply).
             try:
@@ -867,6 +877,18 @@ def serve(bind, port, user, password, interval):
                 except Exception as e:                      # noqa: BLE001
                     print("floor: %s asks could not be recovered: %s: %s" % (kind.TYPE, type(e).__name__, e),
                           file=sys.stderr)
+            for fn in areas.recoveries():
+                try:
+                    fn()
+                except Exception as e:                      # noqa: BLE001
+                    print("floor: an area's recovery failed: %s: %s" % (type(e).__name__, e), file=sys.stderr)
+            # Each area's loop (a lease sweep, a start queue), once the bus is
+            # up and recovered.
+            for fn in areas.starts():
+                try:
+                    fn(fleet)
+                except Exception as e:                      # noqa: BLE001
+                    print("floor: an area's start failed: %s: %s" % (type(e).__name__, e), file=sys.stderr)
             # Role services (#994): `remedy` is registered everywhere, so a
             # box that posts one hears why it is refused (only the mechanic's
             # service stream carries one). The service streams themselves run
@@ -880,6 +902,7 @@ def serve(bind, port, user, password, interval):
             diagnosis.register()
             if services.configured():
                 fleet.on_box_up.append(services.poker(services.bus([remedy.on_message, ask.on_message,
+                                                                   *areas.service_hooks(),
                                                                    diagnosis.on_message]).start()))
                 for kind in (remedy, diagnosis):
                     try:

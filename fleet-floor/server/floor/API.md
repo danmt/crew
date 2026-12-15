@@ -23,8 +23,10 @@ replace.
 - **Auth.** The floor's Basic login, as every route: no answer before it
   (`401`).
 - **The front alone.** A fleet's child floor answers `/api/v1/…` with `404`.
-- **Read-only.** Every v1 route is `GET`; any other method is `405`, an
-  unknown path under `/api/v1/` is `404`.
+- **Read-only today.** Every live v1 route is `GET`; any other method is
+  `405`, an unknown path under `/api/v1/` is `404`. The areas' declared
+  routes (below) add writable ones, each behind the guard it names, once
+  its lane makes it live.
 - **Not from another site.** A request with `Sec-Fetch-Site: cross-site` is
   `403`, as on the world's mutating routes, so a page the operator has open
   cannot spend the stream slots with the browser's cached login. The stream
@@ -351,6 +353,36 @@ is never borrowed. Nothing else is read: never who caused a run.
 
 `api` moves only when a v1 field is dropped or changes meaning; fields and
 kinds are added within v1, so a client ignores what it does not know.
+
+## The areas' routes (#1085; declared, not live)
+
+The day-one area modules (`floor/areas.py`'s `AREAS`) declare their routes
+now, so every lane's path is fixed; each answers only once its lane makes it
+live, and until then the path is `404` as above. Ids are the engine's
+(`i-42`), qualified by fleet where the route is not (`site/i-42`).
+
+- **Fleet scope** is `/api/v1/fleets/<fleet>/…`: answered by the front from
+  the engine database, never by the fleet's child.
+- **Writable.** A route that changes something is `POST`, `PUT` or `PATCH`
+  (v1 was read-only before #1085) and takes the world's guard: a JSON body
+  (`Content-Type: application/json`, at most 64 KiB), the floor's own
+  `X-Crew-Floor: 1` header, and no `Sec-Fetch-Site: cross-site`; else `403`.
+  The actor is the operator's login.
+- **Operators only.** Goals, proposal decisions, rulings, strategy and
+  capacity are set here or through the CLI; no role sends them on the bus.
+- **Lists** are paged, at most 200 rows a page.
+
+| route | area |
+| --- | --- |
+| `GET`, `POST /api/v1/goals`; `GET`, `PATCH /api/v1/goals/<id>`; `GET /api/v1/fleets/<fleet>/goals` (the goals placed in it) | goals |
+| `GET`, `POST /api/v1/fleets/<fleet>/board`; `GET`, `PATCH …/board/<id>`; `POST …/board/<id>/order` | board |
+| `GET /api/v1/fleets/<fleet>/leases` | leases |
+| `GET /api/v1/fleets/<fleet>/jobs`; `GET …/jobs/<id>` (its rounds, findings and verdicts, paged) | jobrec |
+| `GET`, `POST /api/v1/fleets/<fleet>/proposals`; `POST …/proposals/<id>/decide` | proposals |
+| `GET /api/v1/fleets/<fleet>/memory` | memory |
+| `GET /api/v1/fleets/<fleet>/escalations`; `POST …/escalations/<id>/rule` | rulings |
+| `GET`, `PUT /api/v1/fleets/<fleet>/strategy` | strategies |
+| `GET`, `PUT /api/v1/capacity` | dispatch |
 
 ## Not yet (#1046's other asks)
 

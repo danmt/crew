@@ -151,6 +151,11 @@ out="$(plan fleet-floor/server/floor/contract/roles.py)"
 t plan-the-contract-plans-the-servers-suites "bus,cli-config,cli-host,floor-no-browser,maintain" "$(suites_of "$out")"
 out="$(plan fleet-floor/test/contract.py)"
 t plan-the-contract-test-is-the-floors "floor-no-browser" "$(suites_of "$out")"
+# The area registry and each area module are on server.py's import path (C12).
+for m in areas board leases dispatch jobrec findings strategies trail goals proposals rulings memory; do
+  t "plan-an-area-module-plans-the-servers-suites[$m]" "cli-config,cli-host,floor-no-browser,maintain" \
+    "$(suites_of "$(plan "fleet-floor/server/floor/$m.py")")"
+done
 # run-suite.sh refuses an id it does not know and names it.
 t run-suite-refuses-an-unknown-id 2 "$("$HERE/run-suite.sh" no-such-suite >/dev/null 2>&1; echo $?)"
 echo "passed $PASS, failed $FAIL"
