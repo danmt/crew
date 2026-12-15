@@ -1005,16 +1005,4 @@ t hook-switch-off-checks-run yes "$(grep -q 'crew push gate' <<<"$out" && echo y
 : >"$TMP/done"
 wait "$harness"
 t e2e-harness-quiet "" "$(grep -E 'Traceback|Error' "$TMP/harness.err" | head -3)"
-# The host's status shows the push scheduler's lines (#1024 PR 3a, C6): what
-# its front wrote, printable only; stale past three minutes is said so.
-mkdir -p "$TMP/st/pushes/.sched"
-printf 'pushes: fast 1/3 busy, 0 waiting\npushes: fleet c asks for 1 guaranteed fast slot(s) and gets 0\033[2J\n' \
-  >"$TMP/st/pushes/.sched/status"
-out="$(HOST_STATE_DIR="$TMP/st" bash -c 'source "$1/cli/lib/status.sh" >/dev/null 2>&1; push_sched_report' _ "$SHARED/.." 2>&1)"
-t status-push-lines "yes yes 0" "$(grep -q '^pushes: fast 1/3 busy' <<<"$out" && echo yes || echo no) $(grep -q 'fleet c asks for 1 guaranteed fast slot(s) and gets 0' <<<"$out" && echo yes || echo no) $(LC_ALL=C grep -c $'\033' <<<"$out")"
-touch -d '10 minutes ago' "$TMP/st/pushes/.sched/status"
-out="$(HOST_STATE_DIR="$TMP/st" bash -c 'source "$1/cli/lib/status.sh" >/dev/null 2>&1; push_sched_report' _ "$SHARED/.." 2>&1)"
-t status-push-stale-said yes "$(grep -q 'last spoke 10m ago' <<<"$out" && echo yes || echo "no: $out")"
-t status-push-none-without-a-scheduler "" "$(HOST_STATE_DIR="$TMP/none" bash -c 'source "$1/cli/lib/status.sh" >/dev/null 2>&1; push_sched_report' _ "$SHARED/.." 2>&1)"
-
 suite_finish

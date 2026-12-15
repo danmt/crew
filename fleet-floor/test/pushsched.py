@@ -385,6 +385,17 @@ grants(c, 0)
 c.want("a", "e", 1800, 1)
 grants(c, 1)
 t("disk-no-reservation-idle-fleet", [0, 1], seen)
+# I-11: the disk check hears each running push's scratch, to charge it only
+# what it may still write.
+said = []
+c = core({"a": 1}, fast=2, disk_ok=lambda n, s=(): said.append(list(s)) or True)
+r = c.want("a", "d", 1800, 0)
+grants(c, 0)
+c.scratch(r, "/state/pushes/f/r1")
+c.want("a", "e", 1800, 1)
+grants(c, 1)
+t("disk-hears-the-running-scratches", [], said[0])
+t("disk-hears-the-running-scratches-2", ["/state/pushes/f/r1"], said[-1])
 c = core({"a": 1}, fast=1)
 h = c.want("a", "hog", 1800, 0)
 grants(c, 0)
@@ -845,11 +856,54 @@ with S.cv:
 late.done()
 late.close()
 peer_ok.pop("fleet")
-with S.cv:
-    S._status(S.clock())
-status = open(os.path.join(pushsched.sched_dir(TMP), "status")).read()
+# The front's tick writes it (within a second of the change; not called here).
+status, end = "", time.monotonic() + 10
+while "fl=0" not in status and time.monotonic() < end:
+    time.sleep(0.2)
+    try:
+        status = open(os.path.join(pushsched.sched_dir(TMP), "status")).read()
+    except OSError:
+        pass
 # FAST 1: C1 leaves no guarantee once a second fleet is in the table, and
 # the status file says so for the fleet that asked for one (C6).
+# I-11: the floor says its scratch; the front keeps it only under <state>/pushes.
+sc = ask("b2")
+sc.grant(5)
+
+
+def lease_scratch():
+    with S.cv:
+        return [x.scratch for x in S.core.leases() if x.box == "b2"]
+
+
+sc.scratch("/etc")
+sc.scratch(os.path.join(TMP, "pushes", "f", "r9"))
+got, end = [], time.monotonic() + 10
+while got != [os.path.realpath(os.path.join(TMP, "pushes", "f", "r9"))] and time.monotonic() < end:
+    time.sleep(0.1)
+    got = lease_scratch()
+t("sched-scratch-kept-under-pushes", [os.path.realpath(os.path.join(TMP, "pushes", "f", "r9"))], got)
+sc.scratch("/etc")
+time.sleep(0.5)
+t("sched-scratch-outside-ignored", got, lease_scratch())
+sc.done()
+sc.close()
+
+
+def raw_want(body):
+    cl = pushsched.Client(path=pushsched.sock_path(TMP))
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.connect(pushsched.sock_path(TMP))
+    pushsched._send(conn, dict({"op": "want", "box": "b2", "wait_s": 1800}, **body))
+    cl.conn, cl.rd = conn, pushsched.LineReader(conn)
+    return cl
+
+
+for name, body in (("str", {"size": "5"}), ("bool", {"size": True}), ("negative", {"size": -1}),
+                   ("past", {"size": pushsched.SIZE_MAX + 1}), ("long-str", {"size": 0, "long": "yes"})):
+    bad = raw_want(body)
+    t("sched-size-checked[%s]" % name, "host", gate_of(lambda: bad.grant(5)))
+    bad.close()
 t("sched-status-written", (True, True, True), (status.startswith("pushes: fast 0/1 busy"),
                                                "guarantees fa=0 fl=0" in status,
                                                "fleet fa asks for 1 guaranteed fast slot(s) and gets 0" in status))
