@@ -322,7 +322,7 @@ tick_run() { # DRY_RUN
   # The review sleep's clock and authors (#1061): a sleeper slept as of the
   # board read below, and the fleet's own logins are read once a tick.
   # shellcheck disable=SC2034  # read by wake.sh's review sleep, under tick_run's scope
-  local TICK_BOARD_AT WAKE_FLEET_LOGINS WAKE_HUMAN WAKE_IGNORE
+  local TICK_BOARD_AT WAKE_FLEET_LOGINS WAKE_HUMAN WAKE_IGNORE WAKE_PANEL
   # shellcheck disable=SC2034  # read by wake.sh's review sleep, under tick_run's scope
   TICK_BOARD_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; wake_fleet_logins_load
   # 1. One read per repository, for the whole fleet.
@@ -630,6 +630,9 @@ tick_run() { # DRY_RUN
       # on an active board). A session resets the count.
       idle="$(store_py state --box "$name" --name .idle-ticks 2>/dev/null | head -1 | tr -d '\r')"
     fi
+    # When a builder last worked, for its next review sleep (#1061): the
+    # count as read, never the 0 an unanswered read stands in for.
+    wake_review_seen "$name" "$state" "$([ "$state" != running ] || printf '%s' "$idle")" "$dry" "$roles"
     case "$idle" in ''|*[!0-9]*) idle=0 ;; esac
     # A held, stopped member's stored count is frozen at the restore (#763
     # round 8): it is read as idle, so only a reason that names an item

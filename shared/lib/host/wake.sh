@@ -91,9 +91,9 @@ wake_board_rows() {
   first="$WAKE_PR_LIMIT"; [ "$first" -le 100 ] 2>/dev/null || first=100
   discs="$(wake_gh api graphql -f owner="$owner" -f name="$name" -F first="$first" -f query='
     query($owner:String!,$name:String!,$first:Int!){ repository(owner:$owner,name:$name){
-      discussions(first:50,states:OPEN){ nodes{ number updatedAt } }
+      discussions(first:50,states:OPEN){ nodes{ number updatedAt } } '"$(wake_review_conf_field)"'
       pullRequests(first:$first,states:OPEN,orderBy:{field:CREATED_AT,direction:DESC}){ nodes{ number '"$(wake_review_fields)"' } } } }' \
-    --jq "$(wake_review_token_def)"' .data.repository | (.discussions.nodes[] | "D \(.number) \(.updatedAt)"), (.pullRequests.nodes[]? | "R \(.number) \(rvtok)")' 2>"$err")" \
+    --jq "$(wake_review_token_def)"' .data.repository | (.object.text // "") as $conf | (.discussions.nodes[] | "D \(.number) \(.updatedAt)"), (.pullRequests.nodes[]? | "R \(.number) \(rvtok($conf))")' 2>"$err")" \
     || { wake_read_failed discussions "$err"; return 1; }
   rm -f -- "$err"
   prs="$(awk -v rv="$(sed -n '/^R /p' <<<"$discs")" '
@@ -363,8 +363,9 @@ wake_why() {
 # costs its comments read a tick (wake_review_commented), and a sleeper whose
 # PR a capped board read left out one direct read more (wake_review_direct).
 wake_review_file() { printf '%s/store/in-review/%s' "$CONFIG_DIR" "$1"; }
-# wake_review_seen_file BOX — the board read (TICK_BOARD_AT) of the last tick
-# that saw the member's box stopped: once it runs, when it last woke.
+# wake_review_seen_file BOX — two board reads (TICK_BOARD_AT), a line each
+# (wake_review_seen): `since`, the next review sleep's, and `quiet`, the last
+# tick that saw the box not working (stopped, or running with an idle count).
 wake_review_seen_file() { printf '%s/store/in-review-seen/%s' "$CONFIG_DIR" "$1"; }
 
 # wake_review_forget BOX — the record goes with the member (tasks.sh
@@ -395,6 +396,9 @@ WAKE_IGNORE_LOGINS_DEFAULT="claassistant"
 #                      store holds it, FLEET_BENCH and FLEET_TRIAGE
 #   WAKE_HUMAN         FLEET_HUMAN, whose comment always wakes
 #   WAKE_IGNORE        WAKE_IGNORE_LOGINS_DEFAULT and WAKE_IGNORE_LOGINS
+#   WAKE_PANEL         FLEET_BENCH, the review panel of every repository the
+#                      fleet works when set (conf.sh panel_for_repo); empty,
+#                      each repository's labels.conf decides (wake_review_token_def)
 # A person who signs in as one of the fleet's own logins speaks as the fleet:
 # an accepted limit (FLEET_HUMAN excepted).
 wake_fleet_logins_load() {
@@ -409,6 +413,7 @@ wake_fleet_logins_load() {
     } | wake_logins) "
   WAKE_HUMAN="$( { ! declare -F tick_conf_value >/dev/null || tick_conf_value FLEET_HUMAN; } | wake_logins | cut -d' ' -f1)"
   WAKE_IGNORE=" $( { printf '%s\n' "$WAKE_IGNORE_LOGINS_DEFAULT"; ! declare -F tick_conf_value >/dev/null || tick_conf_value WAKE_IGNORE_LOGINS; } | wake_logins) "
+  WAKE_PANEL="$( { ! declare -F tick_conf_value >/dev/null || tick_conf_value FLEET_BENCH; } | wake_logins)"
 }
 wake_fleet_logins() { [ -n "${WAKE_FLEET_LOGINS+x}" ] || wake_fleet_logins_load; }
 
@@ -421,35 +426,53 @@ wake_review_fields() {
   printf '%s' 'author{login} headRefOid reviews(last:100){nodes{state submittedAt authorAssociation author{__typename login}}} latestOpinionatedReviews(first:100){nodes{state authorAssociation author{__typename login} commit{oid}}} reviewRequests(first:50){nodes{requestedReviewer{__typename ... on Actor{login}}}}'
 }
 
-# wake_review_token_def — jq: `def rvtok`, a PR node (wake_review_fields) to
-# its review column (wake_board_rows): the newest review that asks something
-# of the author (CHANGES_REQUESTED or COMMENTED; never an approval, which
-# asks nothing — a merge wakes the builder), `!` while one at the head
-# requests changes. A review counts (`def rvwho`) from FLEET_HUMAN; from
-# one of the fleet's own (the panel) only once its round is whole — no review
-# request open to the fleet, BUILDER.md's "rounds are answered whole", the
-# rule the builder's round_owed keeps (head-checks.jq) — so a round's first
-# reviews wake nothing; and from a GitHub `User` with write access (OWNER,
-# MEMBER, COLLABORATOR). Never the author's own, an ignored machine account's,
-# an outside App's or anyone else's (a stranger's review buys no boot). The
-# lists ride as strings (wake_logins).
+# wake_review_conf_field — the GraphQL for a repository's .github/labels.conf
+# on its default branch, read beside the board (no read of its own): its
+# `panel[<author>]=` and `panel=` lines name the review panel when
+# FLEET_BENCH is empty (conf.sh panel_for_repo, the builder's own).
+wake_review_conf_field() {
+  printf '%s' 'object(expression:"HEAD:.github/labels.conf"){ ... on Blob{ text } }'
+}
+
+# wake_review_token_def — jq: `def rvtok($conf)`, a PR node
+# (wake_review_fields) to its review column (wake_board_rows), $conf its
+# repository's labels.conf text (wake_review_conf_field, or ""): the newest
+# review that asks something of the author (CHANGES_REQUESTED or COMMENTED;
+# never an approval, which asks nothing — a merge wakes the builder), `!`
+# while one at the head requests changes. A review counts (`def rvwho`) from
+# FLEET_HUMAN; from one of the fleet's own logins only once its panel's round
+# is whole — no review request open to the PR's panel, BUILDER.md's "rounds
+# are answered whole", the rule the builder's round_owed keeps
+# (head-checks.jq) with the same panel: FLEET_BENCH when set, else the
+# repository's `panel[<author>]=` line, then its `panel=` line, else (neither
+# says) every fleet login — so a round's first reviews wake nothing, and a
+# request left open to a fleet login off the panel holds nothing; and from a
+# GitHub `User` who is the repository's owner, a member of the organization
+# that owns it or an invited collaborator (OWNER, MEMBER, COLLABORATOR).
+# Never the author's own, an ignored machine account's, an outside App's or
+# anyone else's (a stranger's review buys no boot). The lists ride as strings
+# (wake_logins).
 wake_review_token_def() {
   wake_fleet_logins
-  printf 'def rvtok: ("%s") as $panel | ("%s") as $ignore | ("%s") as $human
+  printf 'def rvtok($conf): ("%s") as $fleet | ("%s") as $ignore | ("%s") as $human | ("%s") as $bench
     | ((.author.login // "") | ascii_downcase) as $au | (.headRefOid // "") as $h
+    | (if $bench != "" then " " + $bench + " "
+       else ([($conf // "") | ascii_downcase | split("\\n")[] | select(startswith("panel[" + $au + "]=") or startswith("panel="))]
+             | (map(select(startswith("panel[")))[0] // map(select(startswith("panel=")))[0])) as $l
+         | if $l == null then $fleet else " " + ($l | sub("^[^=]*="; "") | gsub("[,[:space:]]+"; " ")) + " " end end) as $panel
     | any((.reviewRequests.nodes? // [])[]; ((.requestedReviewer.login? // "") | ascii_downcase) as $l
         | $l != "" and ($panel | index(" " + $l + " ")) != null) as $open
     | def rvwho: ((.author.login // "") | ascii_downcase) as $l
         | if $l == "" or $l == $au then false
           elif $human != "" and $l == $human then true
           elif ($ignore | index(" " + $l + " ")) != null then false
-          elif ($panel | index(" " + $l + " ")) != null then ($open | not)
+          elif ($fleet | index(" " + $l + " ")) != null then ($open | not)
           else ((.author.__typename // "") == "User" and ((.authorAssociation // "") | IN("OWNER", "MEMBER", "COLLABORATOR"))) end;
       ([.reviews.nodes[]? | select((.state == "CHANGES_REQUESTED" or .state == "COMMENTED") and rvwho)]
        | sort_by(.submittedAt // "") | last) as $n
     | (if $n == null then "-" else (($n.state | ascii_downcase) + "@" + ($n.submittedAt // "-")) end)
       + (if any(.latestOpinionatedReviews.nodes[]?; .state == "CHANGES_REQUESTED" and ((.commit.oid // $h) == $h) and rvwho) then "!" else "" end);' \
-    "$WAKE_FLEET_LOGINS" "$WAKE_IGNORE" "${WAKE_HUMAN:-}"
+    "$WAKE_FLEET_LOGINS" "$WAKE_IGNORE" "${WAKE_HUMAN:-}" "${WAKE_PANEL:-}"
 }
 
 # wake_review_ctx ROWS NUM — what a sleeper's PR is judged by: its merge
@@ -526,25 +549,75 @@ wake_review_pr() {
   printf '%s#%s %s %s\n' "$repo" "$num" "$issue" "$(wake_review_ctx "${ROWS[$repo]}" "$num")"
 }
 
+# wake_review_stamp_ok VALUE — rc 0 when VALUE is a board read as the tick
+# writes one (`YYYY-MM-DDTHH:MM:SSZ`) that is a real time and not in the
+# future: a torn or garbled `in-review-seen` file, or a clock set back, is
+# never a `since`.
+wake_review_stamp_ok() {
+  local at
+  case "${1:-}" in [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-6][0-9]Z) ;; *) return 1 ;; esac
+  at="$(date -u -d "$1" +%s 2>/dev/null)" || return 1
+  [ "$at" -le "$(date -u +%s)" ]
+}
+
+# wake_review_seen BOX STATE IDLE DRY ROLES — once a tick, after the box's
+# idle count is read (cli/crew tick_run; IDLE as read, empty when the box did
+# not answer), a builder's `in-review-seen` (wake_review_seen_file): when it
+# last worked, which the next review sleep's `since` is read from.
+#   stopped        since and quiet: this tick's board read (TICK_BOARD_AT) —
+#                  a wake is later than it
+#   running, 0     a session acted in its last duty tick (or the woken
+#                  sleeper's reset): since is quiet, the last read that saw
+#                  it not working, so the build's sessions, which read the
+#                  threads, read every comment before it (none wakes it
+#                  again) and a reply to them is after it; quiet unknown
+#                  (never seen idle), one tick interval (300 s, the cron both
+#                  sides keep) before this read
+#   running, N>0   quiet: this read; since kept, or this read when it has
+#                  none (a box never seen stopped: hire, `crew start`)
+# Any other state (`?`, a `box info` that failed; frozen), an idle count not
+# read, a dry run or another role: nothing is written. A value that is not a
+# board read (wake_review_stamp_ok) is read as none. A comment made while a
+# session that began before the last quiet read still ran, and that it did
+# not read, is not answered (#1061, an accepted limit).
+wake_review_seen() {
+  local sf since="" quiet=""
+  [ "${4:-0}" != 1 ] && [ -n "${TICK_BOARD_AT:-}" ] || return 0
+  case " $5 " in *" builder "*) ;; *) return 0 ;; esac
+  sf="$(wake_review_seen_file "$1")"
+  { read -r since; read -r quiet; } <"$sf" 2>/dev/null || :
+  wake_review_stamp_ok "$since" || since=""
+  wake_review_stamp_ok "$quiet" || quiet=""
+  case "$2:$3" in
+    stopped:*) since="$TICK_BOARD_AT"; quiet="$TICK_BOARD_AT" ;;
+    running:0) since="${quiet:-$(date -u -d "$TICK_BOARD_AT - 300 sec" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)}" ;;
+    running: | running:*[!0-9]*) return 0 ;;
+    running:*) quiet="$TICK_BOARD_AT"; since="${since:-$TICK_BOARD_AT}" ;;
+    *) return 0 ;;
+  esac
+  { mkdir -p "${sf%/*}" && printf '%s\n%s\n' "$since" "$quiet" >"$sf"; } 2>/dev/null || :
+}
+
 # wake_review_note BOX LOGIN ROLES — at the idle stop: the record written when
 # a builder's PR qualifies (wake_review_pr), removed otherwise. Its `since` is
-# when the box last woke (wake_review_seen_file: the board read of the last
-# tick that saw it stopped), not the stop: nothing answers a comment on a
-# ready PR while the box idles awake — only the resume session a `comment#`
-# buys does — so a comment made since it woke (a reply in the dwell to the
-# answer that wake gave) wakes it again. A box the host never saw stopped
-# falls back to the board read the stop rests on (TICK_BOARD_AT, taken before
-# the tick read its boards), never the stop's own clock. A comment it slept
-# through in a plain sleep, before it woke, is not read (#1061, an accepted
-# limit: no lane answered it before either).
+# when the box last worked (wake_review_seen: the last read that saw it not
+# working before its last session acted, or the read that saw it stopped
+# before it woke), not the stop: nothing answers a comment on a ready PR while
+# the box idles awake — only the resume session a `comment#` buys does — so a
+# comment made since then (a reply in the dwell to the answer that wake gave)
+# wakes it again, and one the build's sessions read does not. A box with no
+# stamp falls back to the board read the stop rests on (TICK_BOARD_AT, taken
+# before the tick read its boards), never the stop's own clock. A comment it
+# slept through in a plain sleep, before it woke, is not read (#1061, an
+# accepted limit: no lane answered it before either).
 wake_review_note() {
-  local f pr="" ref issue ctx since
+  local f pr="" ref issue ctx since=""
   f="$(wake_review_file "$1")"
   case " $3 " in *" builder "*) pr="$(wake_review_pr "$1" "$2")" ;; esac
   if [ -z "$pr" ]; then rm -f "$f"; return 0; fi
   read -r ref issue ctx <<<"$pr"
-  since="$(head -1 "$(wake_review_seen_file "$1")" 2>/dev/null)" || true
-  case "$since" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z) ;; *) since="${TICK_BOARD_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" ;; esac
+  { read -r since <"$(wake_review_seen_file "$1")"; } 2>/dev/null || :
+  wake_review_stamp_ok "$since" || since="${TICK_BOARD_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
   mkdir -p "${f%/*}" && printf '%s %s %s %s\n' "$ref" "$since" "$issue" "$ctx" >"$f"
 }
 
@@ -556,8 +629,10 @@ wake_review_note() {
 # moved) never mutes the other, and what a read that failed half-way did
 # return still counts; each failure is left in WAKE_REVIEW_READ_FAILED
 # (`#<n>: <gh's last word>`) for the caller to say. Who counts: FLEET_HUMAN
-# always; otherwise one with write access — GitHub's author_association
-# OWNER, MEMBER or COLLABORATOR — that is a `User` (an author of unknown type
+# always; otherwise the repository's owner, a member of the organization that
+# owns it or an invited collaborator — GitHub's author_association OWNER,
+# MEMBER or COLLABORATOR, which is not write access (a member may hold none
+# on the repository, a collaborator only read) — that is a `User` (an author of unknown type
 # is judged by name: a `bot` word is a bot), not one of the fleet's own logins
 # (the member's among them) and not an ignored machine account
 # (wake_fleet_logins_load). Anyone else's comment (CONTRIBUTOR,
@@ -596,27 +671,29 @@ wake_review_commented() {
 # wake_review_direct REPO PR — a sleeper's own PR, read directly when the
 # board's capped read left it out: `<state>\t<P row>\t<review column>`, the
 # row graded as the board grades one (wake_pr_row_jq, from the same fields
-# gh's listing flattens), or nothing and rc 1 when unreadable.
+# gh's listing flattens), the column judged on the PR as GitHub gave it (its
+# review requests open, so a partial round holds there too), or nothing and
+# rc 1 when unreadable.
 wake_review_direct() {
   local out
   out="$(wake_gh api graphql -f owner="${1%%/*}" -f name="${1#*/}" -F pr="$2" -f query='
-    query($owner:String!,$name:String!,$pr:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$pr){
+    query($owner:String!,$name:String!,$pr:Int!){ repository(owner:$owner,name:$name){ '"$(wake_review_conf_field)"' pullRequest(number:$pr){
       number state updatedAt isDraft mergeable '"$(wake_review_fields)"'
       commits(last:1){ nodes{ commit{ statusCheckRollup{ contexts(first:100){ nodes{ __typename
         ... on CheckRun{ name status conclusion startedAt checkSuite{ workflowRun{ workflow{ name } } } }
         ... on StatusContext{ context state } } } } } } } } } }' 2>/dev/null)" || return 1
-  jq -r "$(wake_review_token_def)"' .data.repository.pullRequest | select(. != null) | . as $o
+  jq -r "$(wake_review_token_def)"' (.data.repository.object.text // "") as $conf | .data.repository.pullRequest | select(. != null) | . as $o
     | (. + {reviewRequests: [], labels: [], body: "",
             statusCheckRollup: [(.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // [])[]
               | if .__typename == "CheckRun" then . + {workflowName: (.checkSuite.workflowRun.workflow.name // "")} else . end]}) as $p
     | ([$p] | '"$(wake_pr_row_jq)"') as $row
-    | "\($p.state)\t\($row)\t\($o | rvtok)"' <<<"$out" 2>/dev/null
+    | "\($p.state)\t\($row)\t\($o | rvtok($conf))"' <<<"$out" 2>/dev/null
 }
 
 # wake_review_reasons BOX STATE LOGIN DRY — the reasons a member asleep
 # awaiting review has beside its board's: `closed#<repo>#<pr>` once the PR is
 # off the open list (merged or closed: it cleans up and takes the next issue,
-# ready or not), and `comment#<repo>#<pr>` for a comment since it woke last
+# ready or not), and `comment#<repo>#<pr>` for a comment since it last worked
 # (wake_review_commented) or a whole round's findings. A PR a capped read left
 # out is read directly: closed, or its context moved (`pr#<repo>#<pr> -`).
 # None carries a timestamp, so no ledger and no set-aside answers them. A
@@ -626,18 +703,12 @@ wake_review_direct() {
 # IN REVIEW at once, though admission holds the start. A RUNNING member's
 # record goes once its idle count is reset under the duty's lock (kept, and
 # the reset tried again, while the box does not answer or the lock stays
-# held): a woken sleeper earns a full dwell before it sleeps again. A STOPPED
-# member's every tick stamps when it was last seen asleep
-# (wake_review_seen_file; the next sleep's `since`). A board not read this
-# tick says nothing; a repository the fleet no longer has takes the record
-# with it.
+# held): a woken sleeper earns a full dwell before it sleeps again
+# (wake_review_seen stamps when it last worked). A board not read this tick
+# says nothing; a repository the fleet no longer has takes the record with it.
 wake_review_reasons() {
-  local f ref since issue ctx repo num rows d st row tok now then_rv sf
+  local f ref since issue ctx repo num rows d st row tok now then_rv
   f="$(wake_review_file "$1")"
-  if [ "$2" = stopped ] && [ "${4:-0}" != 1 ] && [ -n "${TICK_BOARD_AT:-}" ]; then
-    sf="$(wake_review_seen_file "$1")"
-    { mkdir -p "${sf%/*}" && printf '%s\n' "$TICK_BOARD_AT" >"$sf"; } 2>/dev/null || :
-  fi
   [ -f "$f" ] || return 0
   if [ "$2" = running ]; then
     [ "${4:-0}" = 1 ] || { bxn "$1" "$(wake_review_reset_sh)" >/dev/null 2>&1 && rm -f "$f"; } || true

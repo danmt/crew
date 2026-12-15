@@ -243,8 +243,9 @@ t board-981-the-check-column-is-red-or-ok ok "$(ht981_col 8 "$(ht981_pr false "$
 # listing's oldest-hundred `reviews`): the newest review that asks something
 # of the author, `!` while a reviewer's latest opinionated review requests
 # changes at the head. Through the real jq, the read's own program.
-ht1061_rv() { # reviews-nodes-json [opinionated-nodes-json] [pr-number] [requested-logins-json] -> column 13 of PR 40
-  ( HT1061_G="$(jq -cn --argjson r "$1" --argjson o "${2:-[]}" --argjson n "${3:-40}" --argjson q "${4:-[]}" '{data:{repository:{discussions:{nodes:[]},
+ht1061_rv() { # reviews-nodes-json [opinionated-nodes-json] [pr-number] [requested-logins-json] [labels.conf] -> column 13 of PR 40
+  ( HT1061_G="$(jq -cn --argjson r "$1" --argjson o "${2:-[]}" --argjson n "${3:-40}" --argjson q "${4:-[]}" --arg c "${5:-}" '{data:{repository:{discussions:{nodes:[]},
+      object:(if $c == "" then null else {text:$c} end),
       pullRequests:{nodes:[{number:$n,author:{login:"AU"},headRefOid:"h2",reviews:{nodes:$r},latestOpinionatedReviews:{nodes:$o},
         reviewRequests:{nodes:[$q[] | {requestedReviewer:(if . == null then null else {__typename:"User",login:.} end)}]}}]}}}}')"
     wake_gh() { local a prev="" q=""; for a in "$@"; do [ "$prev" = --jq ] && q="$a"; prev="$a"; done
@@ -281,8 +282,8 @@ t board-1061-the-panels-app-rides "commented@2026-10-24T12:00:00Z" "$(WAKE_FLEET
 t board-1061-the-authors-own-does-not-ride "commented@2026-10-24T10:00:00Z" "$(ht1061_rv "[$HT1061_CM,$HT1061_OWN]")"
 t board-1061-an-ignored-account-does-not-ride "commented@2026-10-24T10:00:00Z" "$(ht1061_rv "[$HT1061_CM,$HT1061_CLA]")"
 t board-1061-the-ignore-list-is-the-fleets "commented@2026-10-24T12:00:00Z" "$(WAKE_FLEET_LOGINS=" " WAKE_IGNORE=" " ht1061_rv "[$HT1061_CM,$HT1061_CLA]")"
-# Only those who may direct the work (#1061, N3): one with write access
-# (OWNER, MEMBER, COLLABORATOR) or FLEET_HUMAN, whatever its standing; a
+# Only those who may direct the work (#1061, N3): the repo's owner, an org
+# member or a collaborator (OWNER, MEMBER, COLLABORATOR) or FLEET_HUMAN, whatever its standing; a
 # CONTRIBUTOR's, a first-timer's or a stranger's review rides nowhere, nor
 # does their changes-requested make changes owed.
 for ht_a in CONTRIBUTOR FIRST_TIME_CONTRIBUTOR NONE MANNEQUIN; do
@@ -310,6 +311,27 @@ t board-1061-a-whole-rounds-changes-are-owed "changes_requested@2026-10-24T12:00
   "$(WAKE_FLEET_LOGINS=" panel-a panel-b " WAKE_IGNORE=" " ht1061_rv "[$(ht1061_r CHANGES_REQUESTED panel-a 2026-10-24T12:00:00Z User NONE)]" "$HT1061_PCR" 40)"
 t board-1061-a-person-rides-in-a-partial-round "commented@2026-10-24T13:00:00Z" \
   "$(WAKE_FLEET_LOGINS=" panel-a panel-b " WAKE_IGNORE=" " ht1061_rv "[$HT1061_P1,$(ht1061_r COMMENTED x 2026-10-24T13:00:00Z User MEMBER)]" '[]' 40 '["panel-b"]')"
+# The requests that hold a round are those open to the PR's panel (O3), the
+# panel the builder's round_owed reads (conf.sh panel_for_repo): FLEET_BENCH
+# when set, else the repository's labels.conf — its `panel[<author>]=` line,
+# then its `panel=` line — else every fleet login. A request left open to a
+# fleet login off the panel (an advisory look) holds nothing.
+HT1061_PA="[$(ht1061_r CHANGES_REQUESTED panel-a 2026-10-24T12:00:00Z User NONE)]"
+t board-1061-an-off-panel-request-holds-nothing "changes_requested@2026-10-24T12:00:00Z!" \
+  "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="panel-a" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["builder-b"]')"
+t board-1061-a-request-open-to-the-bench-holds "-" \
+  "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="panel-a panel-b" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["panel-b"]')"
+t board-1061-the-bench-wins-over-the-repos-panel "changes_requested@2026-10-24T12:00:00Z!" \
+  "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="panel-a" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["builder-b"]' 'panel=panel-a,builder-b')"
+t board-1061-the-repos-panel-line-holds "-" \
+  "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["Panel-C"]' $'# the panel\npanel=panel-a, panel-c\r\n')"
+t board-1061-off-the-repos-panel-holds-nothing "changes_requested@2026-10-24T12:00:00Z!" \
+  "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["builder-b"]' $'panel=panel-a, panel-c')"
+t board-1061-the-authors-panel-line-wins "changes_requested@2026-10-24T12:00:00Z!" \
+  "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["panel-c"]' $'panel=panel-a,panel-c\npanel[other]=panel-a\npanel[AU]=panel-a')"
+t board-1061-no-panel-said-is-every-fleet-login "-" \
+  "$(WAKE_FLEET_LOGINS=" panel-a builder-b " WAKE_PANEL="" WAKE_IGNORE=" " ht1061_rv "$HT1061_PA" "$HT1061_PCR" 40 '["builder-b"]' $'labels=x')"
+t board-1061-the-read-asks-for-labels-conf 2 "$(grep -c "wake_review_conf_field)\"'" "$ROOT/shared/lib/host/wake.sh")"
 t board-1061-the-read-asks-for-standing-and-requests 1 "$(grep -c 'authorAssociation author{__typename login}}} latestOpinionatedReviews(first:100){nodes{state authorAssociation author{__typename login} commit{oid}}} reviewRequests(' "$ROOT/shared/lib/host/wake.sh")"
 # A PR the GraphQL read did not cover keeps `?` (never asleep in review).
 t board-1061-a-pr-the-read-missed-is-unknown "?" "$(ht1061_rv "[$HT1061_CM]" '[]' 99)"
@@ -445,7 +467,8 @@ case "$cmd" in
       *'printf "0\n" >.idle-ticks'*) echo "idle-reset $name" >>"$HT_STATE/calls"
         case "$script" in *'flock -w '*' 9 || exit 1'*'.duty.lock'*|*'.duty.lock'*'flock -w '*' 9 || exit 1'*) echo "idle-reset-locked $name" >>"$HT_STATE/calls" ;; esac
         [ ! -e "$HT_STATE/$name.reset-fail" ] || exit 1; echo 0 >"$HT_STATE/$name.idle" ;;
-      *'.idle-ticks'*) cat "$HT_STATE/$name.idle" 2>/dev/null || echo 0 ;;
+      # <box>.idle-fail: the count does not answer.
+      *'.idle-ticks'*) [ ! -e "$HT_STATE/$name.idle-fail" ] || exit 1; cat "$HT_STATE/$name.idle" 2>/dev/null || echo 0 ;;
       # The live ledger read a running box answers (#763 round 4).
       *'.seen-'*) echo "ledger $name" >>"$HT_STATE/calls"; cat "$HT_STATE/$name.ledger" 2>/dev/null ;;
       # The busy probe the stop path makes: `<box>.lock` names a held lock.
@@ -658,10 +681,11 @@ echo running >"$STATE/alpha.state"; : >"$STATE/calls"
 mkdir -p "$CONF/store/tasks" "$CONF/store/hold"
 printf 'o/r#12 2026-10-23T12:00:00Z op\n' >"$CONF/store/tasks/alpha.parked"; printf 'no-new-claims x op\n' >"$CONF/store/hold/alpha"
 # ...and its review sleep's record (#1061).
-mkdir -p "$CONF/store/in-review"; printf 'o/r#61 2026-10-24T11:00:00Z 60 ok/ok/-\n' >"$CONF/store/in-review/alpha"
+mkdir -p "$CONF/store/in-review" "$CONF/store/in-review-seen"; printf 'o/r#61 2026-10-24T11:00:00Z 60 ok/ok/-\n' >"$CONF/store/in-review/alpha"
+printf '2026-10-24T11:00:00Z\n2026-10-24T11:00:00Z\n' >"$CONF/store/in-review-seen/alpha"
 capture unhire alpha
 t unhire-forgets-its-task-orders 0 "$(find "$CONF/store/tasks" -name 'alpha.*' | wc -l | tr -d ' ')"
-t unhire-forgets-its-review-sleep no "$([ -e "$CONF/store/in-review/alpha" ] && echo yes || echo no)"
+t unhire-forgets-its-review-sleep "no no" "$([ -e "$CONF/store/in-review/alpha" ] && echo yes || echo no) $([ -e "$CONF/store/in-review-seen/alpha" ] && echo yes || echo no)"
 t unhire-lifts-its-hold no "$([ -e "$CONF/store/hold/alpha" ] && echo yes || echo no)"
 t unhire-exits-0 0 "$RC"
 t unhire-hands-the-claims-back 1 "$(calls 'release alpha')"
@@ -2110,7 +2134,7 @@ rs_asleep; ht_board "$RS_I" "$RS_P" ''; rs_comment User codex-bot 2026-10-24T12:
 capture tick
 t review-sleep-the-human-always-wakes-it 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
 sed -i '/^FLEET_HUMAN="codex-bot"$/d' "$CONF/fleet.conf"
-# Who may direct the work (N3): write access (OWNER, MEMBER, COLLABORATOR)
+# Who may direct the work (N3): the repo's owner, org members and collaborators (OWNER, MEMBER, COLLABORATOR)
 # wakes it; anyone else's comment does not, and buys no session — FLEET_HUMAN
 # (danmt, examples/fleet.conf) whatever GitHub says of it.
 for rs_a in OWNER MEMBER COLLABORATOR; do
@@ -2184,6 +2208,11 @@ t review-sleep-a-conflict-wakes-it 1 "$(grep -c 'alpha: starting why=pr#o/r#61$'
 rs_asleep; ht_board "$RS_I" '' ''
 capture tick
 t review-sleep-a-merge-wakes-it 1 "$(grep -c 'alpha: starting why=closed#o/r#61$' <<<"$OUT")"
+rs_asleep; ht_board "$RS_I" '' ''
+capture tick --dry-run
+t review-sleep-a-dry-run-writes-no-closed-record "o/r#61 2026-10-24T11:00:00Z 60 $RS_CTX" "$(cat "$RS_FILE" 2>/dev/null)"
+rs_asleep; ht_board "$RS_I" '' ''
+capture tick
 # The merge is kept in the record (L1): the floor drops IN REVIEW at once,
 # and `closed#` goes on, its board read or not, until the box runs.
 t review-sleep-a-merge-is-kept-in-the-record "o/r#61 2026-10-24T11:00:00Z 60 closed" "$(cat "$RS_FILE" 2>/dev/null)"
@@ -2197,10 +2226,11 @@ t review-sleep-an-unread-board-is-no-merge "0 0" "$(grep -c 'closed#o/r#61' <<<"
 # A read cut at WAKE_PR_LIMIT may have left it out: its PR is read directly —
 # open and unmoved is nothing, a person's comment still wakes it, a merge or
 # a moved context too. Unreadable, nothing is assumed.
-rs_direct() { # STATE [CONCLUSION] [MERGEABLE] [HOUSEKEEPING-CONCLUSION]
-  jq -cn --arg s "$1" --arg c "${2:-SUCCESS}" --arg m "${3:-MERGEABLE}" --arg hk "${4:-}" '{data:{repository:{pullRequest:{number:61,state:$s,
+rs_direct() { # STATE [CONCLUSION] [MERGEABLE] [HOUSEKEEPING-CONCLUSION] [REVIEWS-JSON] [REQUESTED-LOGINS-JSON]
+  jq -cn --arg s "$1" --arg c "${2:-SUCCESS}" --arg m "${3:-MERGEABLE}" --arg hk "${4:-}" --argjson rv "${5:-[]}" --argjson rq "${6:-[]}" '{data:{repository:{pullRequest:{number:61,state:$s,
     updatedAt:"2026-10-24T10:00:00Z",isDraft:false,mergeable:$m,author:{login:"dan-claude-bot"},headRefOid:"h1",
-    reviews:{nodes:[]},latestOpinionatedReviews:{nodes:[]},
+    reviews:{nodes:$rv},latestOpinionatedReviews:{nodes:[]},
+    reviewRequests:{nodes:[$rq[] | {requestedReviewer:{__typename:"User",login:.}}]},
     commits:{nodes:[{commit:{statusCheckRollup:{contexts:{nodes:([{__typename:"CheckRun",name:"ci-shell",status:"COMPLETED",
       conclusion:$c,startedAt:"2026-10-24T09:00:00Z",checkSuite:{workflowRun:{workflow:{name:"ci"}}}}]
       + (if $hk == "" then [] else [{__typename:"CheckRun",name:"labels",status:"COMPLETED",conclusion:$hk,
@@ -2222,6 +2252,16 @@ t review-sleep-a-truncated-board-sees-a-merge 1 "$(grep -c 'alpha: starting why=
 rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''; rs_direct OPEN FAILURE
 WAKE_PR_LIMIT=1 capture tick
 t review-sleep-a-truncated-board-sees-ci-red 1 "$(grep -c 'alpha: starting why=pr#o/r#61$' <<<"$OUT")"
+# The column there is judged with the PR's open requests (X22): a panel's
+# findings hold while its round is partial, as on the board, and wake it
+# once the round is whole.
+RS_PRV="[$(ht1061_r COMMENTED panelist 2026-10-24T12:00:00Z User NONE)]"
+rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''; rs_direct OPEN SUCCESS MERGEABLE '' "$RS_PRV" '["panelist"]'
+WAKE_PR_LIMIT=1 capture tick
+t review-sleep-a-truncated-board-holds-a-partial-round "0 1" "$(calls 'start alpha') $(calls 'direct ')"
+rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''; rs_direct OPEN SUCCESS MERGEABLE '' "$RS_PRV"
+WAKE_PR_LIMIT=1 capture tick
+t review-sleep-a-truncated-board-wakes-for-a-whole-round 1 "$(grep -c 'alpha: starting why=comment#o/r#61' <<<"$OUT")"
 # Housekeeping is outside the gate there too, as on the board (V17).
 rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''; rs_direct OPEN SUCCESS MERGEABLE FAILURE
 WAKE_PR_LIMIT=1 capture tick
@@ -2243,21 +2283,44 @@ t review-sleep-needs-human-reads-no-comment "0 0" "$(calls 'start alpha') $(call
 rs_asleep 'x/gone#61'; ht_board "$RS_I" "$RS_P" ''
 capture tick
 t review-sleep-a-repository-gone-takes-the-record 0 "$(rs_has)"
-# When it last woke (N1): every tick that sees it stopped stamps its board
-# read (a dry run stamps nothing); the next sleep is read from there.
+# When it last worked (N1, O1, O2): `in-review-seen` holds `since` and
+# `quiet` (wake_review_seen). A tick that sees it stopped stamps both with its
+# board read (a dry run stamps nothing); the next sleep is read from `since`.
 RS_SEEN="$CONF/store/in-review-seen/alpha"
 rm -f "$RS_SEEN"; echo stopped >"$STATE/alpha.state"; capture tick --dry-run
 t review-sleep-a-dry-run-stamps-nothing 0 "$([ -e "$RS_SEEN" ] && echo 1 || echo 0)"
 rs_before="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; capture tick
-t review-sleep-stopped-is-stamped 1 "$(grep -cE '^[0-9-]{10}T[0-9:]{8}Z$' "$RS_SEEN" 2>/dev/null)"
-t review-sleep-the-stamp-is-this-ticks 1 "$([[ ! "$(cat "$RS_SEEN" 2>/dev/null)" < "$rs_before" ]] && echo 1 || echo 0)"
-# A person's reply made while the box was awake — after it last woke, in its
-# idle dwell — is answered: its next sleep reads from when it woke, not from
-# the stop, so the reply wakes it (the reviewer's probe PA). One made before
-# it woke (past the clock slack) is not read.
+t review-sleep-stopped-is-stamped 2 "$(grep -cE '^[0-9-]{10}T[0-9:]{8}Z$' "$RS_SEEN" 2>/dev/null)"
+t review-sleep-the-stamp-is-this-ticks 1 "$([[ ! "$(head -1 "$RS_SEEN" 2>/dev/null)" < "$rs_before" ]] && echo 1 || echo 0)"
 rs_woke_at() { date -u -d "$1 sec ago" +%Y-%m-%dT%H:%M:%SZ; }
+rs_seen() { printf '%s\n' "$@" >"$RS_SEEN"; } # SINCE [QUIET]
+rs_since() { awk '{print $2}' "$RS_FILE" 2>/dev/null; }
+# rs_tick STATE [IDLE] — one tick of alpha on the board as it stands: a
+# running box has seen it already (it idles), a stopped one reads it anew.
+rs_tick() {
+  echo "$1" >"$STATE/alpha.state"; printf '%s\n' "${2:-3}" >"$STATE/alpha.idle"; ht_record alpha dan-claude-bot '' "${2:-3}"
+  [ "$1" = running ] || rm -f "$CONF/store/wake"/alpha.*
+  : >"$STATE/calls"; capture tick
+}
+# Only the states it reads: a `box info` that failed (`?`) or a frozen box, a
+# running box whose idle count did not answer, a dry run, a member that is
+# no builder — none is stamped.
+for rs_s in '?' frozen; do
+  rs_seen 2026-10-24T09:00:00Z 2026-10-24T09:00:00Z; rs_tick "$rs_s"
+  t "review-sleep-${rs_s/\?/unknown}-is-not-stamped" "2026-10-24T09:00:00Z 2026-10-24T09:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
+done
+rs_seen 2026-10-24T09:00:00Z 2026-10-24T09:00:00Z; : >"$STATE/alpha.idle-fail"; rs_tick running 3; rm -f "$STATE/alpha.idle-fail"
+t review-sleep-an-unread-idle-count-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T09:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
+rs_seen 2026-10-24T09:00:00Z 2026-10-24T09:00:00Z; echo running >"$STATE/alpha.state"; printf '1\n' >"$STATE/alpha.idle"; capture tick --dry-run
+t review-sleep-a-dry-run-running-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T09:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
+echo stopped >"$STATE/alpha.state"
+t review-sleep-only-a-builder-is-stamped 0 "$([ -e "$CONF/store/in-review-seen/beta" ] || [ -e "$CONF/store/in-review-seen/gamma" ] && echo 1 || echo 0)"
+# A person's reply made while the box was awake — after it last worked, in
+# its idle dwell — is answered: its next sleep reads from when it woke, not
+# from the stop, so the reply wakes it (the reviewer's probe PA). One made
+# before it woke (past the clock slack) is not read.
 rs_dwell_sleep() { # COMMENT-SECONDS-AGO — woke 15 min ago, stopped, a person's comment then
-  printf '%s\n' "$(rs_woke_at 900)" >"$RS_SEEN"
+  rs_seen "$(rs_woke_at 900)" "$(rs_woke_at 900)"
   rs_idle_stop "$RS_I" "$RS_P"
   echo stopped >"$STATE/alpha.state"; ht_record alpha dan-claude-bot '' 3
   rm -f "$CONF/store/wake"/alpha.* "$STATE"/board.comments*; : >"$STATE/calls"
@@ -2266,13 +2329,81 @@ rs_dwell_sleep() { # COMMENT-SECONDS-AGO — woke 15 min ago, stopped, a person'
   capture tick
 }
 rs_dwell_sleep 300
-t review-sleep-its-since-is-when-it-woke 1 "$([ "$(awk '{print $2}' "$RS_FILE" 2>/dev/null)" \< "$(rs_woke_at 600)" ] && echo 1 || echo 0)"
+t review-sleep-its-since-is-when-it-woke 1 "$([ "$(rs_since)" \< "$(rs_woke_at 600)" ] && echo 1 || echo 0)"
 t review-sleep-a-comment-made-in-the-dwell-wakes-it 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
 rs_dwell_sleep 1200
 t review-sleep-a-comment-from-before-it-woke-does-not 0 "$(calls 'start alpha')"
-# One never seen stopped: the stop's board read, as before.
+# The whole cycle (round 3's RV1): asleep, a collaborator's Q1 wakes it, the
+# woken tick's reset and the session it bought, the dwell, the stop; Q2, made
+# after it woke (in the dwell), wakes it again; with no Q2 nothing does.
+rs_cycle() { # dwell | none
+  rm -f "$RS_SEEN"; rs_asleep; ht_board "$RS_I" "$RS_P" ''
+  rs_comment User alice "$(rs_woke_at 600)" 61
+  capture tick
+  RS_W1="$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"; RS_SEEN1="$(head -1 "$RS_SEEN" 2>/dev/null)"
+  echo running >"$STATE/alpha.state"; printf '3\n' >"$STATE/alpha.idle"; ht_record alpha dan-claude-bot '' 0
+  rm -f "$CONF/store/wake"/alpha.*; : >"$STATE/calls"; capture tick
+  sleep 1
+  [ "$1" != dwell ] || rs_comment User alice "$(rs_woke_at 0)" 61
+  rs_tick running 1; rs_tick running 3
+  RS_DOWN="$(calls 'down alpha')"; RS_SINCE="$(rs_since)"
+  rs_tick stopped
+}
+rs_cycle dwell
+t review-sleep-cycle-q1-wakes-it 1 "$RS_W1"
+t review-sleep-cycle-it-sleeps-in-review-again "1 $RS_SEEN1" "$RS_DOWN $RS_SINCE"
+t review-sleep-cycle-a-reply-in-the-dwell-wakes-it 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+rs_cycle none
+t review-sleep-cycle-no-reply-no-wake 0 "$(calls 'start alpha')"
+# A long build (O1, round 3's RV3): seen stopped 3 days ago, it worked for
+# days; a collaborator's comment 2 days ago was read by the build's sessions.
+# The sleep after it reads from the last read that saw it idle before its
+# last session: that comment wakes nothing; one after it, in the dwell, does.
+rs_build() { # IDLE-COUNTS SEEN-FILE-LINES... — the build's ticks, then the stop and a stopped tick
+  local i; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE" "$STATE"/board.comments*
+  rs_comment User alice "$(rs_woke_at 172800)" 60
+  i="$1"; shift; rs_seen "$@"
+  for i in $i; do rs_tick running "$i"; done
+  RS_SINCE="$(rs_since)"; rs_tick stopped
+}
+rs_build '1 0 3' "$(rs_woke_at 259200)" "$(rs_woke_at 259200)"
+t review-sleep-a-comment-the-build-read-wakes-nothing "0 1" "$(calls 'start alpha') $([ "$RS_SINCE" \> "$(rs_woke_at 3600)" ] && echo 1 || echo 0)"
+# ...and so for a stamp with no `quiet` line, or none worth reading: the
+# session that acted began no earlier than a tick before.
+rs_build '0 3' "$(rs_woke_at 259200)"
+t review-sleep-a-stamp-without-quiet-still-moves 0 "$(calls 'start alpha')"
+# A reply made after the last quiet read — to an answer the session that
+# began after it gave — is after `since`, though the host saw the session's
+# work only later: it wakes it.
+rs_seen "$(rs_woke_at 900)" "$(rs_woke_at 600)"; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE" "$STATE"/board.comments*
+rs_comment User alice "$(rs_woke_at 300)" 61
+rs_tick running 0; rs_tick running 3; RS_SINCE="$(rs_since)"; rs_tick stopped
+t review-sleep-a-reply-after-the-quiet-read-wakes-it "1 1" "$([ "$RS_SINCE" \< "$(rs_woke_at 500)" ] && echo 1 || echo 0) $(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+# A box the host never saw stopped (hire, `crew start`, running across the
+# upgrade, O2): the first read that sees it is stamped, so a reply in its
+# dwell (5 min before the stop, past the slack) is answered.
 rm -f "$RS_SEEN"; rs_idle_stop "$RS_I" "$RS_P"
-t review-sleep-never-seen-stopped-is-the-stops-read 1 "$([[ ! "$(awk '{print $2}' "$RS_FILE" 2>/dev/null)" < "$(rs_woke_at 60)" ]] && echo 1 || echo 0)"
+t review-sleep-never-seen-stopped-is-a-tick-before-its-work 1 "$(rs_since | awk -v lo="$(rs_woke_at 400)" -v hi="$(rs_woke_at 200)" '$0 >= lo && $0 <= hi { print 1 }')"
+rm -f "$RS_SEEN"; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE" "$STATE"/board.comments*
+rs_tick running 0; rs_comment User alice "$(rs_woke_at 300)" 61; rs_tick running 3
+rs_tick stopped
+t review-sleep-never-seen-stopped-a-dwell-reply-wakes-it 1 "$(grep -c 'alpha: starting why=comment#o/r#61$' <<<"$OUT")"
+rm -f "$RS_SEEN"; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE" "$STATE"/board.comments*
+rs_before="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; rs_tick running 1
+t review-sleep-first-seen-idle-is-stamped 1 "$([[ ! "$(head -1 "$RS_SEEN" 2>/dev/null)" < "$rs_before" ]] && echo 1 || echo 0)"
+# A stamp that is no board read — torn, garbled, in the future — is none
+# (X05): read as no stamp at all, a tick before the work it saw.
+for rs_g in garbage 2026-99-99T00:00:00Z 2099-01-01T00:00:00Z; do
+  rs_seen "$rs_g" "$rs_g"; ht_board "$RS_I" "$RS_P" ''; rm -f "$RS_FILE"
+  rs_tick running 0; rs_tick running 3
+  t "review-sleep-a-stamp-${rs_g}-is-none" 1 "$(rs_since | awk -v lo="$(rs_woke_at 400)" -v hi="$(rs_woke_at 200)" '$0 >= lo && $0 <= hi { print 1 }')"
+done
+t review-sleep-a-stamp-is-a-board-read "0 1 1 1 1" "$(for v in 2026-10-24T09:00:00Z garbage 2026-13-01T00:00:00Z 2099-01-01T00:00:00Z ''; do wake_review_stamp_ok "$v"; printf '%s ' "$?"; done | sed 's/ $//')"
+t review-sleep-the-note-reads-no-garbled-stamp 2026-10-24T12:00:00Z "$(
+  CONFIG_DIR="$TMP/rs-note"; TICK_BOARD_AT=2026-10-24T12:00:00Z; mkdir -p "$CONFIG_DIR/store/in-review-seen"
+  printf 'garbage\n' >"$CONFIG_DIR/store/in-review-seen/alpha"
+  wake_review_pr() { echo 'o/r#61 60 ok/ok/-'; }
+  wake_review_note alpha dan-claude-bot builder; awk '{print $2}' "$CONFIG_DIR/store/in-review/alpha")"
 # The comment wake rides first in why= (N2): duty.sh keeps 200 bytes of it,
 # and fresh ready issues on the same tick must not push it out (probe PB).
 rs_asleep
