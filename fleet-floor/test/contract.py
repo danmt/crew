@@ -15,6 +15,7 @@ Runs in the floor's collector part (suite floor-no-browser)."""
 
 import ast
 import hashlib
+import json
 import multiprocessing
 import os
 import re
@@ -51,7 +52,7 @@ SERVER = os.path.join(ROOT, "fleet-floor", "server")
 FLOOR = os.path.join(SERVER, "floor")
 sys.path.insert(0, SERVER)
 
-from floor.contract import roles  # noqa: E402
+from floor.contract import messages, roles  # noqa: E402
 from floor import enginedb, feed, pressure, store  # noqa: E402
 
 CHECKS = []
@@ -818,6 +819,98 @@ def b1():
     size = os.path.getsize(path)
     print("  engine db: %d bytes, created in %.0f ms" % (size, dt * 1000))
     expect(size <= ENGINE_MAX_BYTES and dt <= ENGINE_MAX_S, "%d bytes in %.2f s" % (size, dt))
+
+
+# ==== bus message types (M1-M6) ====
+
+def all_registered():
+    """bus.TYPES after every module that registers a type today has, in
+    scratch state (C11: hostpush's sweep is patched to a recorder too)."""
+    from floor import ask, bus, diagnosis, ghread, ghwrite, hostpush, merge, remedy, rerun
+    swept = []
+    real_sweep = hostpush.sweep
+    hostpush.sweep = lambda *a, **k: swept.append(a) or 0
+    try:
+        for mod in (rerun, merge, ask, ghread, hostpush, ghwrite, remedy, diagnosis):
+            mod.register()
+    finally:
+        hostpush.sweep = real_sweep
+    need(os.path.realpath(hostpush.state_dir()).startswith(os.path.realpath(TMP)),
+         "hostpush's state dir is outside the test's scratch: %s" % hostpush.state_dir())
+    return bus
+
+
+@check("M1", "every contract type name is [a-z0-9-] (crew-post.sh refuses anything else)")
+def m1_names():
+    names = list(messages.MESSAGES) + list(messages.NOTICES) + sorted(messages.KEPT | messages.LEGACY)
+    bad = [n for n in names if not re.match(messages.NAME_RE, n)]
+    need(not bad, "names a box cannot post: %s" % bad)
+    need(not (set(messages.MESSAGES) & (messages.KEPT | messages.LEGACY)), "a contract type is also a kept one")
+
+
+@check("M2", "no contract field claims an identity: the sender is the stream (I4)")
+def m2_sender_fields():
+    from floor import bus
+    for name, spec in list(messages.MESSAGES.items()) + [(n, None) for n in messages.NOTICES]:
+        fields = set(spec.bounds) | set(spec.required) | set(spec.optional) if spec else set(messages.NOTICES[name])
+        hit = fields & set(bus.SENDER_FIELDS)
+        need(not hit, "%s carries %s" % (name, sorted(hit)))
+        need("fleet_uid" not in fields, "%s carries a fleet_uid: roles name a fleet, the engine resolves it" % name)
+
+
+@check("M3", "a role sends only its own types: roles.sends and messages.senders are one relation (I5)")
+def m3_relation():
+    by_roles = {(r, t) for r, role in roles.ROLES.items() for t in role.sends if t in messages.MESSAGES}
+    by_msgs = {(r, t) for t, spec in messages.MESSAGES.items() for r in spec.senders}
+    same(sorted(by_msgs), sorted(by_roles), "(role, type) pairs")
+    for r, role in roles.ROLES.items():
+        stray = role.sends - set(messages.MESSAGES) - messages.KEPT
+        need(not stray, "role %s sends types the contract does not hold: %s" % (r, sorted(stray)))
+    for t, spec in messages.MESSAGES.items():
+        need(spec.senders, "%s has no sender" % t)
+        vias = tuple(sorted({roles.ROLES[r].via for r in spec.senders}))
+        same(vias, tuple(sorted(spec.via)), "%s's streams" % t)
+        need(spec.reply in ("standard", "outcome"), "%s: reply %r" % (t, spec.reply))
+        need(spec.reply == "outcome" or not re.search(r"-(request|renew)\Z", t),
+             "%s is a request and must get an outcome reply" % t)
+
+
+@check("M4", "every field is bounded, required is declared, a message fits the bus and a notice its reply")
+def m4_bounds():
+    from floor import bus
+    same(bus.MAX_BYTES, messages.MAX_BYTES, "messages.MAX_BYTES")
+    same(bus.REPLY_MAX_BYTES, messages.REPLY_MAX_BYTES, "messages.REPLY_MAX_BYTES")
+    for t, spec in messages.MESSAGES.items():
+        declared = set(spec.required) | set(spec.optional)
+        same(sorted(declared), sorted(spec.bounds), "%s: declared fields vs bounded fields" % t)
+        need(len(declared) == len(spec.required) + len(spec.optional), "%s: a field both required and optional" % t)
+        size = messages.message_max_bytes(t)
+        need(size <= messages.MAX_BYTES, "%s: %d bytes at its bounds, over the bus's %d" % (t, size, messages.MAX_BYTES))
+    for n, bounds in messages.NOTICES.items():
+        size = messages.notice_max_bytes(n)
+        need(size <= messages.REPLY_MAX_BYTES, "notice %s: %d bytes at its bounds, over %d"
+             % (n, size, messages.REPLY_MAX_BYTES))
+    need(messages.PACK_MAX_BYTES > messages.MAX_BYTES, "a pack this small could ride the bus")
+    need(messages.NOTICES["work-order"]["pack_bytes"][1] == messages.PACK_MAX_BYTES, "the notice's pack bound")
+
+
+@check("M5", "no contract type is an operator's act: goals, approvals, rulings, merges, strategy, capacity (I6)")
+def m5_operator_only():
+    hit = set(messages.MESSAGES) & messages.OPERATOR_ACTS
+    need(not hit, "operator acts as bus types: %s" % sorted(hit))
+    for t in messages.MESSAGES:
+        need(not re.match(r"\A(goal-(?!place\Z)|merge|strategy|capacity-(?!plan\Z)|rul(e|ing)-(?!recommend\Z))", t),
+             "%s reads as an operator's act" % t)
+
+
+@check("M6a", "today's registered types are the kept and legacy ones, sent by registry roles, and no contract type")
+def m6a_registered():
+    bus = all_registered()
+    names = set(bus.TYPES)
+    same(sorted(messages.KEPT | messages.LEGACY), sorted(names), "registered bus types")
+    for t, spec in bus.TYPES.items():
+        stray = set(spec["roles"]) - set(roles.ROLES) - roles.LEGACY
+        need(not stray, "%s is sent by roles outside the registry: %s" % (t, sorted(stray)))
 
 
 # ==== package purity (E1c) ====
