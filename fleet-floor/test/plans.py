@@ -1447,6 +1447,18 @@ try:
     t("approved: ...released once: a later end of an apply un-hands nothing again", True, rel)
     plans.dismiss(n3["proposal"], "dan", "no")
 
+    # ...one ABSORBED while it was still a card (its words the newest, read before the approve) is no held
+    # follow-up: applied, its key stays handed, no second route card for what the operator approved.
+    W60, W61 = "20261214T095300Z-60", "20261214T095400Z-61"
+    stage4(W60, "esc:acme/b#22 A1")
+    stage4(W61, "esc:acme/b#22 A2")
+    ra_ = dict(rt22, owner="acme/b", summary="b, absorbed")
+    a1_ = run4(ra_, g4, wake=W60, mtype="planner-route", mark=services.mark_handed)
+    a2_ = run4(dict(ra_, why="b, the newest"), g4, wake=W61, mtype="planner-route", mark=services.mark_handed)
+    st_a_ = plans.approve(a1_["proposal"], "dan", gh=g4, token_of=token, repos=REPOS, prefix="priority:")
+    t("approved: a follow-up absorbed while it was a card stays handed once that card is approved and applied",
+      ("duplicate", 200, True), (a2_["outcome"], st_a_[0], "esc:acme/b#22 A2" in handed4()))
+
     # N1: a dismiss landing between a follow-up's commit and its mark never loses the follow-up.
     W50, W51 = "20261214T094400Z-50", "20261214T094500Z-51"
     stage4(W50, "esc:acme/b#26 R1", ref="acme/b#26")
