@@ -7,6 +7,10 @@ built from `fleet-floor/src/`). The page's fixture,
 `fleet-floor/test/floor/world.sh` (every key, the same type); the rules are pinned
 in-process by `fleet-floor/test/world-rules.py`.
 
+The routes here are unversioned and unchanged. What a client watches live — an
+event stream, a heartbeat, each fleet's CI traffic, the API's version — is the
+versioned `/api/v1/…`, in [API.md](API.md) (#1046).
+
 ## The door
 
 - **Auth.** Every route below is behind the floor's Basic login, as `/` is. No

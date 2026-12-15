@@ -431,6 +431,14 @@ if [ "$PART" = collector ]; then
     fail "world: a unit's role, behaviour and health, the layout's rules, seats and the page's allowlist (#932)" "see output above"
   fi
 
+  # #1046: the push channel — the event log, the streams' bounds, the
+  # collector's diffs, a fleet's traffic and its lanes, the /api/v1 routes.
+  if python3 "$HERE/events.py"; then
+    ok "events: the /api/v1 log, streams, bounds, diffs and traffic lanes (#1046)"
+  else
+    fail "events: the /api/v1 log, streams, bounds, diffs and traffic lanes (#1046)" "see output above"
+  fi
+
   # #864: the engine's GitHub App — tokens, the manifest flow, the floor's routes.
   if python3 "$HERE/engine.py"; then
     ok "engine: the host reads GitHub as its App, and no reply or journal holds the key (#864)"
