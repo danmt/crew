@@ -374,6 +374,7 @@ unset -f idle_ticks_account
 # alert and the log stubbed: every demand here is outside repos.txt, so the
 # function returns after the report and the alert and no session is reached.
 W794_DIR="$TMP/w794"
+# shellcheck disable=SC2030  # each tick's fixture globals stay in its subshell
 w794_tick() { # ROWS — one tick; prints the alerts it sent, one per line
   (
     BOT_ROLES="${BOT_ROLES:-}"; DUTY_DIR="$W794_DIR"
@@ -421,6 +422,7 @@ t w794-without-a-fleet-file-every-outside-demand-alerts 1 "$(grep -c '^ALERT �
 # are the host's, read repository by repository; the wide read adds only the
 # demands OUTSIDE it, which still report and alert; a wide read that fails is
 # said, never a silent "none".
+# shellcheck disable=SC2030,SC2031,SC2153  # fixture globals per subshell; W794_IN/_WIDE are set on the call
 w794_host_tick() { # IN_ROWS WIDE_ROWS|FAIL — one tick; prints its alerts
   (
     BOT_ROLES="${BOT_ROLES:-}"; DUTY_DIR="$W794_DIR"
