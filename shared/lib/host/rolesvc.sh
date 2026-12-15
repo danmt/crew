@@ -147,7 +147,9 @@
 #   restarted              a restart could not settle the run in flight (its
 #                          box did not answer) and kept its ledger: when that
 #                          run is settled, it is not counted a failed wake
-#                          (svc_settle, svc_ledger) — the operator stopped it
+#                          (svc_settle, svc_ledger) — the operator stopped it.
+#                          "<when> <box> <unit> <the run's start>": it holds
+#                          for that run alone, and goes wherever handing does
 #
 # A ROLE plugs in with (see mechsvc.sh):
 #   svc_role_<role>                 sets the descriptor: SVC_IN (what it
@@ -578,6 +580,7 @@ svc_settle() {
     return 0
   fi
   read -r wbox unit max at digest memmax boot 2>/dev/null <"$sd/wake.run"
+  local at0="$at"
   [[ "$max" =~ ^[0-9]+$ ]] || max="$SVC_WAKE_MAX_DEFAULT"
   [[ "$at" =~ ^[0-9]+$ ]] || at=0
   result=""
@@ -608,8 +611,13 @@ svc_settle() {
       else why="it left no record of how it ended in $wbox (its systemd or the box restarted, or it never ran)"; fi
     fi
   fi
-  local raw="${status:-}" rst=""
-  [ ! -f "$sd/restarted" ] || rst=1
+  local raw="${status:-}" rst="" _t rbox runit rat
+  # The restart's mark holds for the run it could not settle, and for no
+  # other: one left by a run settled meanwhile (its ledger dropped on a path
+  # that kept it) is dropped here, and this run counted as any other.
+  if read -r _t rbox runit rat 2>/dev/null <"$sd/restarted"; then
+    if [ "$rbox $runit $rat" = "$wbox $unit $at0" ]; then rst=1; else rm -f "$sd/restarted"; fi
+  fi
   [[ "${status:-}" =~ ^[0-9]+$ ]] || status="$(kill -l "${status:-}" 2>/dev/null)" || status=""  # Decision-path empty fallback: neither a number nor a signal name, so read as 0 just below (the record is said whole in last-wake.log)
   [[ "$status" =~ ^[0-9]+$ ]] || status=0
   case "$result" in
@@ -915,7 +923,7 @@ svc_pass() {
       # a `service off` that cleared it meanwhile is never undone.
       ( flock -w 30 9 || exit 3
         [ -n "$(svc_box "$role" "$dir")" ] || exit 4
-        rm -f "$sd/handing"
+        rm -f "$sd/handing" "$sd/restarted"
         printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$blocked" | svc_write_lines "$sd/blocked"
       ) 9>>"$sd/.failures.lock" 2>/dev/null || true
     fi
@@ -1041,7 +1049,7 @@ svc_pass() {
     if ! ( umask 077; mkdir -p "$sd/staged.d" && printf '%s\n' "$staged" | svc_write_lines "$sd/staged.d/$SVC_WAKE_ID.json" ); then
       # Not woken: its handing comes off the record, so the next pass never
       # settles a wake that never ran as a failed one.
-      rm -f "$sd/handing"
+      rm -f "$sd/handing" "$sd/restarted"
       echo "  $role service: cannot keep this wake's copy of the staging — not woken"; return 0
     fi
     find "$sd/staged.d" -maxdepth 1 -name '*.json' -printf '%f\n' | sort | head -n "-$SVC_HISTORY" \
@@ -1055,7 +1063,7 @@ svc_pass() {
   unit="$(svc_unit "$role")"
   boot="$(sed -n 's/.* boot=\([0-9a-f-]*\)$/\1/p' <<<"$uout" | tail -1)"
   if ! sout="$(svc_systemctl "$box" start --no-block "$unit" 2>&1)"; then
-    rm -f "$sd/handing"
+    rm -f "$sd/handing" "$sd/restarted"
     { flock -w 30 9 || true
       local n=0 c
       read -r c _ 2>/dev/null <"$sd/wake.failures" && [[ "$c" =~ ^[0-9]+$ ]] && n=$c
@@ -1375,7 +1383,7 @@ svc_retry() {
 # maintenance lock, so no tick starts a wake meanwhile. The switch off,
 # nothing is done.
 svc_restart() {
-  local role="$1" dir="$2" sd wbox unit _r lk keep="" age=""
+  local role="$1" dir="$2" sd wbox unit _max at _r lk keep="" age=""
   svc_role "$role" || die "the $role does not run as a service"
   [ -n "$(svc_box "$role" "$dir")" ] || { echo "$role service: off — nothing to restart (crew $role init --service turns it on)"; return 0; }
   sd="$(svc_state_dir "$dir")" || die "cannot write $dir/service"
@@ -1407,7 +1415,7 @@ svc_restart() {
   # A run it could not settle is the operator's to have stopped: when a tick
   # settles it, it is not counted a failed wake (no backoff after a restart).
   if [ -n "$keep" ] && [ -z "$age" ]; then
-    { read -r wbox unit _r <"$sd/wake.run" && printf '%s %s %s\n' "$(date +%s)" "$wbox" "$unit" >"$sd/restarted"; } 2>/dev/null || true
+    { read -r wbox unit _max at _r <"$sd/wake.run" && printf '%s %s %s %s\n' "$(date +%s)" "$wbox" "$unit" "$at" >"$sd/restarted"; } 2>/dev/null || true
   fi
   exec {lk}>&-
   if [ -n "$keep" ] && [ -z "$age" ]; then

@@ -493,9 +493,11 @@ t "host: restart with no wake's ledger to settle clears what was handed" "0 1 ab
 # the wake can be neither stopped-and-settled nor told ended, so its answers
 # may yet arrive: its ledger is kept, whatever the age of the last settled
 # wake — never cleared for the next tick to stage its items again.
+# Its run ends as a stop ends one (Result=signal, SIGTERM), so a settle that
+# ignored the restart's mark would count it.
 items "$(item request:8 R-8 request)"
 reset
-capture tick
+SU_RESULT=signal SU_STATUS=15 capture tick
 t "host: a wake runs, request:8 handed to it" "present request:8" \
   "$([ -f "$SVC/wake.run" ] && echo present || echo absent) $(paste -sd' ' "$SVC/handing" 2>/dev/null)"
 printf '0\n' >"$SVC/last-wake.rc"; touch -d '-10 min' "$SVC/last-wake.rc"
@@ -511,6 +513,8 @@ reset
 capture tick
 t "host: ...the next tick settles the stopped run, not counted as a failed wake, and wakes it again" "1 0 none absent 1" \
   "$(grep -c 'its last wake, stopped by a restart, left 1 of what it was handed unanswered — not counted as a failed wake' <<<"$OUT") $(grep -c 'backing off' <<<"$OUT") $(cat "$SVC/wake.failures" 2>/dev/null || echo none) $([ -f "$SVC/restarted" ] && echo present || echo absent) $(grep -c '^  planner service: staged R-8 and woke it' <<<"$OUT")"
+t "host: ...ended by its signal, and no note of an interrupted, timed-out or OOM-killed wake" "signal none" \
+  "$(cat "$SVC/last-wake.result") $(ls "$SVC/interrupted" "$SVC/timed-out" "$SVC/oom-killed" 2>/dev/null || echo none)"
 # The box answering again, a restart settles it and (its grace 0) clears.
 capture planner service restart
 t "host: ...the box answering again, a restart settles it" "0 absent" \
@@ -532,6 +536,50 @@ t "host: restart with the switch off does nothing" "0 1 present" \
   "$RC $(grep -c '^planner service: off — nothing to restart (crew planner init --service turns it on)$' <<<"$OUT") $([ -f "$SVC/wake.failures" ] && echo present || echo absent)"
 printf 'PLANNER_SERVICE_BOX=crew-host\n' >>"$FLEETS/planner/fleet.conf"
 rm -f "$SVC/wake.failures"
+
+# The restart's mark holds for the run it could not settle and no other
+# (review r5, L2). A pass that drops the ledger (here: the engine App gone)
+# drops the mark with it, so the next real failed wake is counted.
+wait_asleep
+items "$(item request:9 R-9 request)"
+reset
+capture tick
+SU_SHOW_FAIL=1 capture planner service restart
+t "host: a restart of a wake its box does not answer marks it" "0 present request:9" \
+  "$RC $([ -f "$SVC/restarted" ] && echo present || echo absent) $(paste -sd' ' "$SVC/handing" 2>/dev/null)"
+mv "$CREW_HOST_STATE_DIR/engine/app.json" "$CREW_HOST_STATE_DIR/engine/app.json.off"
+reset
+capture tick
+mv "$CREW_HOST_STATE_DIR/engine/app.json.off" "$CREW_HOST_STATE_DIR/engine/app.json"
+t "host: ...a pass not woken (no engine App) drops its ledger, and the mark with it" "1 absent absent" \
+  "$(grep -c 'NOT WOKEN — no engine App' <<<"$OUT") $([ -f "$SVC/handing" ] && echo present || echo absent) $([ -f "$SVC/restarted" ] && echo present || echo absent)"
+reset
+SS_WAKE_RC=1 capture tick
+wait_asleep
+reset
+capture tick
+t "host: ...so the next wake that fails is counted, never said stopped by a restart" "1 0" \
+  "$(grep -c '^  planner service: its last wake failed (1 in a row)' <<<"$OUT") $(grep -c 'stopped by a restart' <<<"$OUT")"
+# A mark that is not the settled run's (written by hand: another run's
+# start) never spares it: counted, and the mark dropped.
+rm -f "$SVC/wake.failures" "$SVC/gave-up"
+reset
+SS_WAKE_RC=1 capture tick
+read -r _w _u _m _at _r <"$SVC/wake.run"
+printf '%s %s %s %s\n' "$(date +%s)" "$_w" "$_u" "$((_at - 1))" >"$SVC/restarted"
+wait_asleep
+reset
+capture tick
+t "host: ...a mark of another run's: this one is counted, the mark dropped" "1 0 absent" \
+  "$(grep -c '^  planner service: its last wake failed (1 in a row)' <<<"$OUT") $(grep -c 'stopped by a restart' <<<"$OUT") $([ -f "$SVC/restarted" ] && echo present || echo absent)"
+# A full clear (a restart with nothing left to settle) drops the mark.
+wait_asleep
+printf '%s crew-host crew-svc@planner.service 1\n' "$(date +%s)" >"$SVC/restarted"
+capture planner service restart
+t "host: a restart that clears the ledger drops the mark" "0 1 absent" \
+  "$RC $(grep -c 'its failed wakes and its ledger are cleared' <<<"$OUT") $([ -f "$SVC/restarted" ] && echo present || echo absent)"
+rm -f "$SVC/wake.failures"
+accepted request:9
 
 # The operator's side: requests and autonomy, in the planner's store.
 STORE="$FLEETS/planner/store/fleet.sqlite"
