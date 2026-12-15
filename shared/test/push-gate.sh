@@ -136,7 +136,11 @@ bash "$PG_GATE" --install "$PG_HOOKS" >/dev/null
 t install-sweeps-stale-gate-refs "refs/crew-push-gate/cache/up/heads/main" "$(git -C "$DUTY_DIR/work/r" for-each-ref --format='%(refname)' refs/crew-push-gate/)"
 # A person at a terminal keeps Ctrl-C on the fetch (--foreground); anything
 # else gets a group of its own, killed whole on timeout (tested below).
-t fetch-foreground-only-at-a-terminal 1 "$(grep -c '^  if \[ -t 2 \]; then$' "$SHARED/lib/duty-builder.sh")"
+# The gate's text is read wherever it lives: duty-builder.sh, plus
+# secrets-gate.sh once the gate moved there (#1085). One stream, one count.
+pg_gate_text=("$SHARED/lib/duty-builder.sh")
+[ ! -f "$SHARED/lib/secrets-gate.sh" ] || pg_gate_text+=("$SHARED/lib/secrets-gate.sh")
+t fetch-foreground-only-at-a-terminal 1 "$(cat "${pg_gate_text[@]}" | grep -c '^  if \[ -t 2 \]; then$')"
 t release-names-the-push-gate 1 "$(grep -c 'refused by its lane (budget, breaker or push gate)' "$SHARED/lib/duty-release.sh")"
 # The duty tick verifies too, and says so.
 chmod u+w "$PG_HOOKS"; rm -f "$PG_HOOKS/commit-msg"; chmod 0555 "$PG_HOOKS"
