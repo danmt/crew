@@ -926,9 +926,11 @@ def _release(path, pid, unmark=None):
 
 # Who may lift the operator's no (_said_since): a comment by the repo's
 # owner, org members and collaborators (its author_association, as GitHub
-# says it with the comment, at no extra read), or by the fleet's human
+# says it with the comment, at no extra read; a collaborator of any
+# permission, triage included, is a person), or by the fleet's human
 # (FLEET_HUMAN); never the App, a bot, or a fleet's own login (a member box,
-# FLEET_BENCH, FLEET_TRIAGE), whatever GitHub calls them. Only their word
+# FLEET_BENCH, the FLEET_TRIAGE account), whatever GitHub calls them, nor
+# anyone while who the fleets are is unread (fleet_logins). Only their word
 # counts: a comment written after the dismissal, or one edited after it BY
 # ITS AUTHOR (GraphQL lastEditedAt, editor == author). Hiding a comment, a
 # reaction, or someone else's edit is never their word (a hide and another's
@@ -949,17 +951,29 @@ def _fleet_dirs():
 LOGIN_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
 
 
-def _conf_logins(*keys):
+def _conf_logins(*keys, strict=False):
     """The GitHub logins KEYS (fleet.conf: FLEET_BENCH, FLEET_TRIAGE,
     FLEET_HUMAN; space-separated) name in every fleet's fleet.conf, read and
-    never run (ghread._conf_value), lowercased."""
+    never run (ghread._conf_value), lowercased. STRICT: None when a
+    fleet.conf that exists cannot be read (what it names is unknown);
+    otherwise that fleet.conf adds none."""
     from floor import ghread
     out = set()
     for d in _fleet_dirs():
+        if strict:
+            try:
+                with open(os.path.join(d, "fleet.conf"), encoding="utf-8") as f:
+                    f.read()
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                return None
         for k in keys:
             try:
                 v = ghread._conf_value(k, d)
-            except Exception:                               # noqa: BLE001 — unread: none from it
+            except Exception:                               # noqa: BLE001 — unread
+                if strict:
+                    return None
                 continue
             out.update(x.lower() for x in v.split() if LOGIN_RE.match(x))
     return out
@@ -970,22 +984,26 @@ def fleet_logins():
     store on this host (as diagnosis.box_logins reads the sentinel's), and
     the bench and triage accounts each fleet.conf declares (FLEET_BENCH,
     FLEET_TRIAGE: a box before its first duty run, or triage that is no
-    box). Never FLEET_HUMAN: the maintainer is a person. A store or a
-    fleet.conf that cannot be read adds none."""
+    box). Never FLEET_HUMAN: the maintainer is a person. None when a
+    store or a fleet.conf that exists cannot be read: who the fleets are
+    is then unknown, and the no stands (_undone), never a box's login
+    taken for a person's."""
     from floor import ask
-    out = _conf_logins("FLEET_BENCH", "FLEET_TRIAGE")
+    out = _conf_logins("FLEET_BENCH", "FLEET_TRIAGE", strict=True)
+    if out is None:
+        return None
     for _fid, p in ask.stores():
         try:
             conn = fleet_store.connect(p, readonly=True)
-        except (Exception, SystemExit):                     # noqa: BLE001 — unread: none from it
-            continue
+        except (Exception, SystemExit):                     # noqa: BLE001 — unread: the no stands
+            return None
         try:
             for (v,) in conn.execute("SELECT content FROM state_files WHERE name='.identity'"):
                 v = (v or "").strip().splitlines()
                 if v and LOGIN_RE.match(v[0].strip()):
                     out.add(v[0].strip().lower())
-        except Exception:                                   # noqa: BLE001
-            pass
+        except Exception:                                   # noqa: BLE001 — unread: the no stands
+            return None
         finally:
             conn.close()
     return out
@@ -1126,8 +1144,10 @@ def _undone(ask, path=None, gh=None, token_of=None, prefix=None, fleet=None, hum
         if not changed or _epoch(changed) <= _epoch(no["acted_at"]):
             return undone, no["id"]
         try:
-            said = _said_since(gh, repo, n, tok["token"], no["acted_at"], tok.get("actor") or "",
-                               fleet_logins() if fleet is None else fleet, fleet_humans() if humans is None else humans)
+            fl = fleet_logins() if fleet is None else fleet
+            said = None if fl is None else \
+                _said_since(gh, repo, n, tok["token"], no["acted_at"], tok.get("actor") or "", fl,
+                            fleet_humans() if humans is None else humans)
         except Exception:                                   # noqa: BLE001 — unread: their no stands
             said = None
         if said is not True:
@@ -1961,9 +1981,10 @@ def recover(asks=None, handler=None, path=None, now=None, applier=None):
 
 def _unreleased(conn):
     """[P-id]: the applied or failed rows with a follow-up held on them and
-    not released since (_held, for every row at once): reads linear in the
-    events, so a start with thousands of settled rows releases (and writes)
-    nothing, at once."""
+    not released since (_held, for every row at once, and as it reads them:
+    a held event without a key holds nothing, so no start calls _release
+    for it again and again): reads linear in the events, so a start with
+    thousands of settled rows releases (and writes) nothing, at once."""
     gone = set()
     for (pl,) in conn.execute("SELECT payload FROM events WHERE kind='planner-followup-released'"):
         try:
@@ -1972,9 +1993,16 @@ def _unreleased(conn):
             continue
         gone.update(x for x in (seqs if isinstance(seqs, list) else []) if isinstance(x, int))
     pids = set()
-    for seq, mid in conn.execute("SELECT seq, msg_id FROM events WHERE kind='planner-followup' AND verdict='held'"):
+    for seq, mid, pl in conn.execute("SELECT seq, msg_id, payload FROM events WHERE kind='planner-followup'"
+                                     " AND verdict='held'"):
         m = HELD_ID_RE.match(mid or "")
-        if m and seq not in gone:
+        if not m or seq in gone:
+            continue
+        try:                                        # as _held reads it: one without a key holds nothing
+            k = json.loads(pl or "{}").get("key")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(k, str):
             pids.add(int(m.group(1)))
     ids = sorted(pids)
     out = []

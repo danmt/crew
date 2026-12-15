@@ -25,6 +25,7 @@ import io
 import hashlib
 import importlib.util
 import json
+import sqlite3
 import subprocess
 import threading
 import urllib.error
@@ -150,6 +151,7 @@ class GH:
         self.ids = 1000
         self.paged = False                  # comments read a page of per_page at a time
         self.gate = None                    # (entered, release): a write waits on release
+        self.gq_ids = []                    # the ids of each GraphQL read, counted
 
     def __call__(self, method, path, token, body=None):
         if self.gate is not None and method != "GET":
@@ -171,9 +173,14 @@ class GH:
             return 0, None
         if method == "POST" and p == "/graphql":
             ids = (body or {}).get("variables", {}).get("ids") or []
+            self.gq_ids.append(len(ids))
+            if len(ids) > 100:                      # as GitHub answers it (ARGUMENT_LIMIT)
+                return 200, {"data": None, "errors": [{"type": "ARGUMENT_LIMIT", "message": "You may not provide"
+                                                       " more than 100 node ids; you provided %d." % len(ids)}]}
             byid = {c_.get("node_id"): c_ for cs_ in self.comments.values() for c_ in cs_ if c_.get("node_id")}
             return 200, {"data": {"nodes": [
-                {"id": i, "lastEditedAt": byid[i].get("_edited"), "author": {"login": byid[i]["user"]["login"]},
+                {"id": i, "lastEditedAt": byid[i].get("_edited"),
+                 "author": {"login": byid[i].get("_author") or byid[i]["user"]["login"]},
                  "editor": {"login": byid[i]["_editor"]} if byid[i].get("_editor") else None}
                 if i in byid else None for i in ids]}}
         if method == "GET" and p in self.lists:
@@ -1437,14 +1444,15 @@ try:
         return plans._said_since(g_, "acme/a", n_, "t", hour_ago, APP, {FLEET_LOGIN}, humans), \
             len([x for x in g_.calls if "/comments" in x[1]])
 
-    def cmt(login, assoc, created=None, updated=None, typ="User", edited=None, editor=None, node="IC_50"):
+    def cmt(login, assoc, created=None, updated=None, typ="User", edited=None, editor=None, node="IC_50", author=None):
         now_ = store.now_iso()
         return {"id": 50, "node_id": node, "body": "p0, really", "user": {"login": login, "type": typ},
                 "author_association": assoc, "created_at": created or now_, "updated_at": updated or created or now_,
-                "_edited": edited, "_editor": editor}
+                "_edited": edited, "_editor": editor, "_author": author}
 
-    def said_gq(n_, cs, humans=(), fail=None, fleet=(FLEET_LOGIN,)):
+    def said_gq(n_, cs, humans=(), fail=None, fleet=(FLEET_LOGIN,), paged=False):
         g_ = GH(fail=fail)
+        g_.paged = paged
         g_.comments["acme/a#%d" % n_] = cs
         try:
             r_ = plans._said_since(g_, "acme/a", n_, "t", hour_ago, APP, set(fleet), humans)
@@ -1461,9 +1469,19 @@ try:
     t("standing-no: ...one from before it does not", (False, 1),
       said(24, [cmt("dev", "COLLABORATOR", created="2026-01-01T00:00:00Z")]))
     old_ = "2026-01-01T00:00:00Z"
-    t("standing-no: ...one from before it, edited since by its own author, a collaborator, does: they said more",
-      (True, 1), said_gq(24, [cmt("dev", "COLLABORATOR", created=old_, updated=store.now_iso(),
-                                  edited=store.now_iso(), editor="Dev")]))
+    t("standing-no: ...one from before it, edited since by its own author, a collaborator, does: they said more"
+      " (logins in any case: REST's, GraphQL's author and editor)",
+      [(True, 1)] * 2, [said_gq(24, [cmt("dev", "COLLABORATOR", created=old_, updated=store.now_iso(),
+                                         edited=store.now_iso(), editor="Dev")]),
+                        said_gq(24, [cmt("Dev", "COLLABORATOR", created=old_, updated=store.now_iso(),
+                                         edited=store.now_iso(), editor="dev", author="dev")])])
+    # N5 (round 7): GitHub reads at most 100 node ids at once; every one of them is read.
+    moved_ = [cmt("dev", "MEMBER", created=old_, updated=store.now_iso(), edited=store.now_iso(), editor="maint",
+                  node="IC_m%d" % i) for i in range(149)]
+    t("standing-no: ...150 writers' old comments moved since, only the 150th edited by its author: read 100 at a time,"
+      " it lifts", (True, 2), said_gq(24, moved_ + [cmt("dev", "MEMBER", created=old_, updated=store.now_iso(),
+                                                       edited=store.now_iso(), editor="dev", node="IC_m149")],
+                                      paged=True))
     # F2 (round 6): what moves updated_at without its author saying more never lifts it.
     t("standing-no: ...one from before it, hidden since (updated_at moved, never edited), does not", (False, 1),
       said_gq(24, [cmt("dev", "COLLABORATOR", created=old_, updated=store.now_iso())]))
@@ -1535,6 +1553,49 @@ try:
       ("duplicate", "proposed", 0), (r24b["outcome"], r24c["outcome"], len(g4.writes()) - n_w24))
     plans.dismiss(r24c["proposal"], "dan", "still no")
     plans.set_autonomy("comment", "propose", "dan")
+    # N2 (round 7): who the fleets are, unread (a store or a fleet.conf that exists and cannot be read), is no
+    # licence: a member box's MEMBER comment then never lifts the no. Read, a login no fleet names does.
+    from floor import ask as ask_mod
+    c = store.connect(STORE)
+    c.execute("UPDATE proposals SET acted_at=? WHERE id=?", (store.now_iso(time.time() - 120), int(r24c["proposal"][2:])))
+    c.close()
+    g4.comments["acme/a#24"] = [{"id": 63, "body": "do it", "user": {"login": "box-9", "type": "User"},
+                                 "created_at": later, "updated_at": later, "author_association": "MEMBER"}]
+    junk_ = os.path.join(TMP, "junk.sqlite")
+    with open(junk_, "wb") as f:
+        f.write(b"garbage-not-sqlite" * 64)
+    bare_ = os.path.join(TMP, "bare.sqlite")
+    c = sqlite3.connect(bare_)                                # it opens (a schema stamp), but holds no state_files
+    c.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+    c.execute("INSERT INTO meta VALUES('schema_version', '1')")
+    c.commit()
+    c.close()
+    real_st = ask_mod.stores
+    p24c = int(r24c["proposal"][2:])
+
+    def undone24(stores_):
+        ask_mod.stores = lambda: stores_
+        try:
+            return plans.fleet_logins(), plans._undone(a24, path=STORE, gh=g4, token_of=token)[1]
+        finally:
+            ask_mod.stores = real_st
+    fl_ok, dup_ok = undone24(real_st())
+    fl_junk, dup_junk = undone24(real_st() + [("x", junk_)])
+    fl_bare, dup_bare = undone24(real_st() + [("x", bare_)])
+    conf_ = os.path.join(FLEETS, "beta-unread")
+    os.makedirs(os.path.join(conf_, "fleet.conf"))            # a fleet.conf that exists and cannot be read
+    with open(os.path.join(conf_, "fleet.roster"), "w") as f:
+        f.write("b1 claude builder\n")
+    try:
+        fl_conf, dup_conf = undone24(real_st())
+    finally:
+        os.rmdir(os.path.join(conf_, "fleet.conf"))
+        os.remove(os.path.join(conf_, "fleet.roster"))
+        os.rmdir(conf_)
+    t("standing-no: the fleets' logins unread (a store of garbage, a store without them, a fleet.conf unread): None,"
+      " and a MEMBER's comment then never lifts the no; read, it does",
+      (True, None, None, True, None, True, None, True),
+      (isinstance(fl_ok, set), dup_ok, fl_junk, dup_junk == p24c, fl_bare, dup_bare == p24c, fl_conf, dup_conf == p24c))
 
     # N2: a follow-up never rewrites an approved route's words; held, it is put before the planner once the apply ends.
     def handed4():
@@ -1661,9 +1722,21 @@ try:
                 c.execute("INSERT INTO events(%s, msg_id, payload) VALUES(%s)" % (",".join(ecols), ",".join(
                     "?" * (len(ecols) + 2))), tuple(rrow) + ("P-%d:r%d" % (pid_, i_), json.dumps({"held": [seq_]})))
             many.append(pid_)
-        for j_, bad_ in enumerate(("[1]", '{"held": 5}', "not json")):  # a release record that does not read: skipped
+        # A release record that does not read is skipped, by _unreleased and _held alike: on rows still held
+        # (N5, round 7), their follow-ups are released all the same.
+        for j_, bad_ in enumerate(("[1]", '{"held": 5}', "not json")):
+            for pb_ in (many[-2], many[-1]):
+                c.execute("INSERT INTO events(%s, msg_id, payload) VALUES(%s)" % (",".join(ecols), ",".join(
+                    "?" * (len(ecols) + 2))), tuple(rrow) + ("P-%d:bad%d" % (pb_, j_), bad_))
+        # A held event without a key (N4, round 7) holds nothing: no start calls _release for its row.
+        pk_ = c.execute("INSERT INTO proposals(%s) SELECT %s FROM proposals WHERE id=?"
+                        % (",".join(pcols), ",".join("NULL" if x_ == "msg_id" else x_ for x_ in pcols)),
+                        (p27c,)).lastrowid
+        c.execute("UPDATE proposals SET state='applied', msg_id='many-keyless' WHERE id=?", (pk_,))
+        for j_, kl_ in enumerate(("{}", '{"key": 5}', "[1]")):
             c.execute("INSERT INTO events(%s, msg_id, payload) VALUES(%s)" % (",".join(ecols), ",".join(
-                "?" * (len(ecols) + 2))), tuple(rrow) + ("P-%d:bad%d" % (many[0], j_), bad_))
+                "?" * (len(ecols) + 2))), tuple(hrow) + ("P-%d:kl%d" % (pk_, j_), kl_))
+        many.append(pk_)
     n_ev = c.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     c.close()
     unm = []
@@ -1679,6 +1752,14 @@ try:
         services.unmark_handed = real_um
     t("held: ...recover() over 3000 settled rows un-hands only the two still held (failed, applied), once, in seconds",
       ([["k2999"], ["k3000"]], n_ev + 2, n_ev + 2, True), (unm, n_ev2, n_ev3, dt_ < 10))
+    rel_ = []
+    real_rel, plans._release = plans._release, lambda path_, pid_, unmark=None: rel_.append(pid_) or True
+    try:
+        plans.recover(asks=Asks(), now=time.time())
+    finally:
+        plans._release = real_rel
+    t("held: ...a held event without a key holds nothing: a start releases nothing for its row, nor any other",
+      ([], False), (rel_, pk_ in plans._unreleased(store.connect(STORE))))
     sys.stderr.write("recover over 3000 settled rows: %.2fs\n" % dt_)
     c = store.connect(STORE)
     with c:                                         # out of the way of what follows: a change of their own, settled
