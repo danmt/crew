@@ -48,7 +48,10 @@ jq: .login' "$(parse api user --jq .login)"
 t parse-api-graphql '{"op":"graphql_pr","repo":"acme/app","number":"3","query":"query{x}"}' \
   "$(parse api graphql -f 'query=query{x}' -f owner=acme -f name=app -F num=3)"
 # Everything else is the box's own gh (refused from #1024's PR 3).
-t parse-gql-other-variables pass "$(parse api graphql -f 'query=query($me:String!){x}' -f owner=a -f name=b -F num=1 -f me=x)"
+# `$me` is the host's to fill (#1024 PR 3b): the box's own `me` is dropped.
+t parse-gql-me-is-dropped '{"op":"graphql_pr","repo":"a/b","number":"1","query":"query($me:String!){x}"}' \
+  "$(parse api graphql -f 'query=query($me:String!){x}' -f owner=a -f name=b -F num=1 -f me=x)"
+t parse-gql-other-variables pass "$(parse api graphql -f 'query=query($id:ID!){x}' -f owner=a -f name=b -F num=1 -f id=x)"
 t parse-gql-mutation-no-vars pass "$(parse api graphql -f 'query=mutation{x}')"
 t parse-gql-file pass "$(parse api graphql -F query=@q.graphql -f owner=a -f name=b -F num=1)"
 # A comment is a write the host makes (#1024 PR 2, shared/test/hostpush.sh), not a read.
@@ -82,8 +85,9 @@ printf '#!/usr/bin/env bash\nprintf "real gh:%%s\\n" "$*"\nexit 7\n' >"$TMP/real
 chmod +x "$TMP/realbin/gh"
 mkdir -p "$TMP/shimbin"
 ln -s "$SHIM" "$TMP/shimbin/gh"
-out="$(PATH="$TMP/shimbin:$TMP/realbin:$PATH" DUTY_DIR="$TMP/nowhere" gh pr close 5 --comment "a b")"; rc=$?
-t passthrough-runs-real-gh "real gh:pr close 5 --comment a b" "$out"
+# An unmapped command (`pr close` maps from #1024 PR 3b; `run rerun` does not).
+out="$(PATH="$TMP/shimbin:$TMP/realbin:$PATH" DUTY_DIR="$TMP/nowhere" gh run rerun 5 --job "a b")"; rc=$?
+t passthrough-runs-real-gh "real gh:run rerun 5 --job a b" "$out"
 t passthrough-keeps-status 7 "$rc"
 t passthrough-posts-nothing absent "$([ -e "$TMP/nowhere/outbox" ] && echo present || echo absent)"
 
