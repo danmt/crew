@@ -177,6 +177,21 @@ QSV = ("query($owner:String!,$name:String!,$num:Int!,$me:String!){ repository(ow
        " nodes{... on ReviewRequestedEvent{createdAt requestedReviewer{... on User{login}}}}} } } }")
 
 
+def listed(raw):
+    """An answer's JSON list, or [] when it is none (a failed test, not a crash)."""
+    try:
+        v = json.loads(raw)
+    except ValueError:
+        return []
+    return v if isinstance(v, list) else []
+
+
+def clock_of(*ticks):
+    """A clock that reads TICKS in turn, then stays past any budget."""
+    ticks = list(ticks)
+    return lambda: ticks.pop(0) if ticks else ghread.RUN_TIMEOUT_S * 10
+
+
 def read(box, gh, **req):
     return ghread.answer(box, {"body": json.dumps(req)}, gh=gh)
 
@@ -228,7 +243,7 @@ page1 = [thread(1), thread(2, "evil/elsewhere"), thread(3, "ACME/App")] + [threa
 gh = GH({NP + "1": (0, page1), NP + "2": (0, [thread(4)])})
 res = read("t1", gh, op="notifications")
 t("notif-answered", ("answer", 0), res[:2])
-t("notif-own-repos-only", ["1", "3"] + [str(100 + i) for i in range(47)] + ["4"], [x["id"] for x in json.loads(res[2])])
+t("notif-own-repos-only", ["1", "3"] + [str(100 + i) for i in range(47)] + ["4"], [x["id"] for x in listed(res[2])])
 t("notif-not-cut", b"", res[3])
 t("notif-pages-read", 2, len(gh.calls))
 t("notif-argv-flagless", True, flagless(gh.calls))
@@ -240,40 +255,47 @@ gh = GH({NP: (0, full)})
 res = read("t1", gh, op="notifications")
 t("notif-page-cap", ghread.NOTIF_PAGES, len(gh.calls))
 t("notif-truncated-said", True, res[3].startswith(b"crew-gh: notifications truncated after 500 thread(s) (the host reads 10"))
-t("notif-truncated-still-answered", (0, 500), (res[1], len(json.loads(res[2]))))
+t("notif-truncated-still-answered", (0, 500), (res[1], len(listed(res[2]))))
 gh = GH({NP: (0, {"message": "x"})})
 t("notif-not-a-list", 1, read("t1", gh, op="notifications")[1])
-gh = GH({NP: (1, "")})
-t("notif-gh-failure-said", 1, read("t1", gh, op="notifications")[1])
+gh = GH({NP: (1, "gh: Bad Gateway (HTTP 502)")})
+res = read("t1", gh, op="notifications")
+t("notif-gh-failure-said", (1, b"", b"gh: Bad Gateway (HTTP 502)"), res[1:])
 # The time runs out after a page was read: what was read is kept, the cut said.
-clock = iter([0, 0, ghread.RUN_TIMEOUT_S + 1])
 gh = GH({NP: (0, full)})
-rc, out, err = ghread.notifications("tok", ["acme/app"], gh, clock=lambda: next(clock))
-t("notif-one-budget-keeps-what-was-read", (0, 1, 50, True), (rc, len(gh.calls), len(json.loads(out)),
+rc, out, err = ghread.notifications("tok", ["acme/app"], gh, clock=clock_of(0, 0))
+t("notif-one-budget-keeps-what-was-read", (0, 1, 50, True), (rc, len(gh.calls), len(listed(out)),
                                                              b"truncated after 50 thread(s) (no answer within" in err))
-clock = iter([0, ghread.RUN_TIMEOUT_S + 1])
 gh = GH()
-rc, out, err = ghread.notifications("tok", ["acme/app"], gh, clock=lambda: next(clock))
+rc, out, err = ghread.notifications("tok", ["acme/app"], gh, clock=clock_of(0))
 t("notif-no-time-nothing-read-fails", (1, 0, b""), (rc, len(gh.calls), out))
 # A later page that fails keeps the earlier ones, the cut said.
 gh = GH({NP + "1": (0, full), NP + "2": (1, "gh: Bad Gateway (HTTP 502)")})
 rc, out, err = ghread.notifications("tok", ["acme/app"], gh)
-t("notif-later-page-failed-keeps-read", (0, 50, True), (rc, len(json.loads(out)), b"page 2: gh: Bad Gateway" in err))
+t("notif-later-page-failed-keeps-read", (0, 50, True), (rc, len(listed(out)), b"page 2: gh: Bad Gateway" in err))
 gh = GH({NP + "1": (0, full), NP + "2": (0, {"message": "x"})})
 rc, out, err = ghread.notifications("tok", ["acme/app"], gh)
-t("notif-later-page-not-a-list-keeps-read", (0, 50, True), (rc, len(json.loads(out)), b"did not read as a list" in err))
+t("notif-later-page-not-a-list-keeps-read", (0, 50, True), (rc, len(listed(out)), b"did not read as a list" in err))
 # The forensics' I2 probe: ten pages of an outsider's threads are never read
 # now; the mention in the member's repository is.
 gh = GH({NP + "1": (0, [thread(9999)]), "api --method=GET -- notifications": (0, [thread(1, "outsider/spam")] * 50)})
 rc, out, err = ghread.notifications("tok", ["acme/app"], gh)
-t("notif-outsider-flood-never-buries", (0, ["9999"], b""), (rc, [x["id"] for x in json.loads(out)], err))
+t("notif-outsider-flood-never-buries", (0, ["9999"], b""), (rc, [x["id"] for x in listed(out)], err))
 # Two repositories (a member may carry more): each read, one cap for all.
 gh = GH({NP + "1": (0, [thread(1)]), "api --method=GET -- repos/acme/lib/notifications": (0, [thread(2, "acme/lib")])})
 rc, out, err = ghread.notifications("tok", ["acme/app", "acme/lib"], gh)
-t("notif-each-repo-read", (0, ["1", "2"]), (rc, [x["id"] for x in json.loads(out)]))
+t("notif-each-repo-read", (0, ["1", "2"]), (rc, [x["id"] for x in listed(out)]))
 gh = GH({"api --method=GET -- repos/": (0, full)})
 rc, out, err = ghread.notifications("tok", ["acme/app", "acme/lib"], gh)
 t("notif-one-cap-for-all-repos", (ghread.NOTIF_PAGES, 0), (len(gh.calls), rc))
+# The cap is for all repositories together, not each: 7 pages of the first
+# leave 3 for the second.
+LP = "api --method=GET -- repos/acme/lib/notifications"
+gh = GH(dict([(NP + "%d" % i, (0, full)) for i in range(1, 7)] + [(NP + "7", (0, [thread(7)])),
+                                                                 (LP, (0, [thread(8, "acme/lib")] * 50))]))
+rc, out, err = ghread.notifications("tok", ["acme/app", "acme/lib"], gh)
+t("notif-cap-shared-by-repos", (0, 10, 3, True), (rc, len(gh.calls), len([a for a, _ in gh.calls if "acme/lib" in a[-1]]),
+                                                  b"reads 10 pages at most" in err))
 res = read("t1", GH(), op="notifications", all=True)
 t("notif-takes-no-fields", ("refuse", True), (res[0], "takes no all" in res[1]))
 
@@ -392,16 +414,19 @@ t("review-reviews-past-the-cap-refused", ("refused", True, []),
 gh = rgh()
 gh.table[REVIEWS] = (0, {"message": "x"})
 t("review-reviews-not-a-list-fails", "failed", review(gh=gh)["outcome"])
-clock = iter([0, 0, ghread.RUN_TIMEOUT_S + 1])
 gh = GH({"api --method=GET -- x": (0, [{}] * ghwrite.READ_PER_PAGE)})
 try:
-    ghwrite._pages(gh, "tok", "x", "the xs", clock=lambda: next(clock))
+    ghwrite._pages(gh, "tok", "x", "the xs", clock=clock_of(0, 0))
     r = "read"
-except ghwrite.Failed as e:
+except (ghwrite.Failed, ghwrite.Refused) as e:
     r = str(e)
 t("pages-one-budget", ("GitHub's the xs did not answer within %ds" % ghread.RUN_TIMEOUT_S, 1), (r, len(gh.calls)))
 gh = GH({"api --method=GET -- x?a=b&per_page=100&page=1": (0, [{"n": 1}, "junk"])})
-t("pages-query-kept-objects-only", [{"n": 1}], ghwrite._pages(gh, "tok", "x?a=b", "the xs"))
+try:
+    r = ghwrite._pages(gh, "tok", "x?a=b", "the xs")
+except (ghwrite.Failed, ghwrite.Refused) as e:
+    r = str(e)
+t("pages-query-kept-objects-only", [{"n": 1}], r)
 
 # --- H3b: pr-close --------------------------------------------------------------------
 OWN = {"user": {"login": "bot-one"}, "state": "open", "html_url": "https://github.com/acme/app/pull/7"}
