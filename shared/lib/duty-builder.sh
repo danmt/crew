@@ -1363,13 +1363,15 @@ _wt_value_fake() {
 
 # _wt_line_secret LINE — 0 when LINE holds a token that is not plainly a
 # placeholder. Each match is weighed on its own: one real token on a line is
-# a hit, whatever placeholder or label sits beside it.
+# a hit, whatever placeholder or label sits beside it. The same match twice
+# is weighed once (#1070: a 1 MiB line of one placeholder, repeated, was
+# weighed 20,000 times, for minutes).
 _wt_line_secret() {
   local m
   while IFS= read -r m; do
     [ -n "$m" ] || continue
     _wt_token_fake "$m" || return 0
-  done < <(printf '%s\n' "$1" | LC_ALL=C grep -oaE -- "$WT_TOKEN_RE")
+  done < <(printf '%s\n' "$1" | LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" | LC_ALL=C awk '!seen[$0]++')
   _wt_line_keyed_secret "$1"
 }
 

@@ -795,6 +795,16 @@ _wt_name_secret "fix/KEYsk-""proj-$(pg_rand 45)9aZ" && pg_r=secret || pg_r=MISSE
 t name-sk-glued-key-is-a-secret secret "$pg_r"
 _wt_name_secret "fix/task-proj-setup-and-configuration-of-the-repository-v2" && pg_r=FLAGGED || pg_r=fine
 t name-sk-glued-kebab-is-a-name fine "$pg_r"
+# One long line of one placeholder, repeated, is weighed once a match
+# (#1070: 20,000 weighings took minutes), and a real key after them is
+# still found.
+pg_x40="$(printf 'X%.0s' $(seq 40))"
+{ printf 'reps\n\t'; for pg_i in $(seq 1 8000); do printf 'xsk-''proj-Q%s ' "$pg_x40"; done; printf '\n'; } >"$TMP/tagged-reps"
+SECONDS=0
+t scan-repeated-placeholders-clean "" "$(_wt_scan_tagged "$TMP/tagged-reps")"
+t scan-repeated-placeholders-quick yes "$([ "$SECONDS" -lt 20 ] && echo yes || echo "no: ${SECONDS}s")"
+{ head -c -1 "$TMP/tagged-reps"; printf ' %s\n' "\\n$PG_SK_LONG"; } >"$TMP/tagged-reps2"
+t scan-repeated-placeholders-then-real reps "$(_wt_scan_tagged "$TMP/tagged-reps2")"
 R="$(pg_repo kebab)"
 git -C "$R" checkout -qb build/16-kebab
 # Half CSS classes, half long kebab ids naming a kind (`task-proj-…`) and
