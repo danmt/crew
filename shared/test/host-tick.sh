@@ -2401,6 +2401,12 @@ t review-sleep-an-unread-idle-count-is-not-stamped "2026-10-24T09:00:00Z 2026-10
 # read (G4).
 : >"$STATE/alpha.idle-cut"; rs_tick running 1; rm -f "$STATE/alpha.idle-cut"
 t review-sleep-a-cut-answer-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T10:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
+# ...nor a count too long to be one: 2^64 wraps to 0 in the shell's
+# arithmetic, and would read as a session's 0.
+t review-sleep-an-overlong-count-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T10:00:00Z" "$(
+  CONFIG_DIR="$TMP/rs-big"; TICK_BOARD_AT=2026-10-24T12:00:00Z; mkdir -p "$CONFIG_DIR/store/in-review-seen"
+  printf '2026-10-24T09:00:00Z\n2026-10-24T10:00:00Z\n' >"$CONFIG_DIR/store/in-review-seen/alpha"
+  wake_review_seen alpha running 18446744073709551616 free 0 builder; paste -sd' ' "$CONFIG_DIR/store/in-review-seen/alpha")"
 rs_seen 2026-10-24T09:00:00Z 2026-10-24T09:00:00Z; echo running >"$STATE/alpha.state"; printf '1\n' >"$STATE/alpha.idle"; capture tick --dry-run
 t review-sleep-a-dry-run-running-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T09:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
 echo stopped >"$STATE/alpha.state"
