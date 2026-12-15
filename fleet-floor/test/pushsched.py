@@ -201,6 +201,12 @@ t("over-refused-when-it-cannot-outlast-the-run-ahead", "share",
   (refusal(c.want, "a", "hogL", 2 * HOLD_LONG + MARGIN_S - 1, 1800, size=BIG) or ("",))[0])
 o = c.want("a", "hogL", 2 * HOLD_LONG + MARGIN_S, 1801, size=BIG)
 t("over-admitted-outlasts-the-run-ahead", ("O", True), (o.cls, o.last - o.e >= HOLD_LONG))
+# With a long slot free, nothing is ahead: one run's wait is enough.
+c = core({"a": 1}, cap=12)
+c.runs[("a", "hogL")] = [[0, 1800]]
+c.runs[("a", "other")] = [[0, 900]]
+o = c.want("a", "hogL", HOLD_LONG + MARGIN_S, 1800, size=BIG)
+t("over-admitted-in-a-free-lane-on-one-run", ("O", [("a", "hogL", "L0")]), (o.cls, grants(c, 1800)))
 # A cut whose move cannot start within its wait is answered `long`: the box
 # asks again at once as a long push, with its long wait (I-4: never refused
 # for the wait it spent in the fast lane).

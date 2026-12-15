@@ -911,7 +911,8 @@ t crew-push-fast-bytes-is-the-hosts "$(cd "$SHARED/../fleet-floor/server" && pyt
 # A bundle past FAST_BYTES waits the long wait: the fleet's HOST_PUSH_LONG_WAIT_S.
 mkdir -p "$FD2/conf"
 printf 'HOST_PUSH_LONG_WAIT_S=2400\n' >"$FD2/conf/fleet.conf"
-sed 's/^FAST_BYTES=.*/FAST_BYTES=10/' "$SHARED/bin/crew-push.sh" >"$FB/crew-push-tiny.sh"
+# (-1: any bundle, even an empty one, is past it)
+sed 's/^FAST_BYTES=.*/FAST_BYTES=-1/' "$SHARED/bin/crew-push.sh" >"$FB/crew-push-tiny.sh"
 rm -f "$FD2/posted"
 DUTY_DIR="$FD2" bash "$FB/crew-push-tiny.sh" -C "$BOX" feat-wait >/dev/null 2>&1
 DUTY_DIR="$FD2" bash "$FB/crew-push.sh" -C "$BOX" feat-wait >/dev/null 2>&1
