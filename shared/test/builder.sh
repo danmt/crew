@@ -4704,8 +4704,12 @@ r1="$(printf '%s\n' \
   '/x/shared/bin/ready-push-check.sh:8:gh pr ready "$pr" $(: --undo)' \
   '/x/shared/bin/ready-push-check.sh:9:gh pr ready "$pr" --undo --undo=false' \
   '/x/shared/bin/ready-push-check.sh:10:say "  gh pr ready $num -R $repo --undo"' \
-  '/x/shared/bin/ready-push-check.sh:11:gh pr ready "$pr" --undo' | ready_unexempt | cut -d: -f2 | paste -sd' ')"
-t redraft-exemption-by-form "2 3 4 5 6 7 8 9" "$r1"
+  '/x/shared/bin/ready-push-check.sh:11:gh pr ready "$pr" --undo' \
+  '/x/shared/lib/host/push-recv.sh:12:gh pr ready "$pr"  # --undo' \
+  '/x/shared/lib/host/push-recv.sh:13:gh pr ready "$pr" | x --undo' \
+  '/x/shared/lib/host/push-recv.sh:14:gh pr ready "$pr" & x --undo' \
+  '/x/shared/lib/host/push-recv.sh:15:gh pr ready "$pr" `: --undo`' | ready_unexempt | cut -d: -f2 | paste -sd' ')"
+t redraft-exemption-by-form "2 3 4 5 6 7 8 9 12 13 14 15" "$r1"
 if ! grep -q 'convertPullRequestToDraft' "$SHARED/lib/duty-review.sh" \
   && grep -q 'convertPullRequestToDraft' "$SHARED/lib/duty-builder.sh" \
   && [ -z "$ready_marks" ]; then
