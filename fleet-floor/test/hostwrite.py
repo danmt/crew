@@ -383,7 +383,7 @@ gh = GH({"api --method=GET -- repos/acme/app/issues/5": (0, dict(ISSUE, labels=[
 t("restore-lost-claim", "done", ans("b1", "issue-claim", gh, number=5, action="restore")["outcome"])
 t("restore-argv", ["issue", "edit", "--repo=acme/app", "--remove-label=claimed", "--add-label=ready", "--", "5"],
   gh.calls[-1][0])
-EVENTS = "api --method=GET --paginate -- repos/acme/app/issues/5/events?per_page=100"
+EVENTS = "api --method=GET -- repos/acme/app/issues/5/events?per_page=100"
 
 
 def unlabeled(by, also=()):

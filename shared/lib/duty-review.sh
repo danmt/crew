@@ -814,10 +814,14 @@ $(printf '%s' "$page" | jq -r --arg me "$ME" --arg sr "$SR" \
   # write to it. Cheap by construction: one search call, and the index's lag
   # is acceptable for a hint in a way it never was for the queue itself.
   # A fleet that reads through the host (HOST_MIRROR=1) has one repository
-  # (#1014) and no search: nothing outside it to report (#1024 PR 3b).
+  # (#1014) and no host search: the search is the box's own gh until #1024's
+  # PR 3c, and when it fails there that is said, never dropped (r1, I5).
   local outside="" cand repo_list unscoped=""
-  [ "${HOST_MIRROR:-}" = 1 ] || outside="$(gh search prs --review-requested="$ME" --state open --limit 50 \
-    --json repository,number --jq '.[] | "\(.repository.nameWithOwner)#\(.number)"' 2>/dev/null || true)"
+  if ! outside="$(gh search prs --review-requested="$ME" --state open --limit 50 \
+    --json repository,number --jq '.[] | "\(.repository.nameWithOwner)#\(.number)"' 2>/dev/null)"; then
+    outside=""
+    [ "${HOST_MIRROR:-}" != 1 ] || warn "review: requests outside repos.txt could not be read this tick (the #794 report)"
+  fi
   while IFS= read -r cand; do
     [ -n "$cand" ] || continue
     repo_list="$(read_repo_list "$REPOS_FILE")"

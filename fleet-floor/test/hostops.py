@@ -223,37 +223,65 @@ def thread(i, repo="acme/app"):
     return {"id": str(i), "repository": {"full_name": repo}, "reason": "mention"}
 
 
-page1 = [thread(1), thread(2, "evil/elsewhere"), thread(3, "ACME/App")] + [thread(100 + i, "x/y") for i in range(47)]
-gh = GH({"api --method=GET -- notifications?per_page=50&page=1": (0, page1),
-         "api --method=GET -- notifications?per_page=50&page=2": (0, [thread(4)])})
+NP = "api --method=GET -- repos/acme/app/notifications?per_page=50&page="
+page1 = [thread(1), thread(2, "evil/elsewhere"), thread(3, "ACME/App")] + [thread(100 + i) for i in range(47)]
+gh = GH({NP + "1": (0, page1), NP + "2": (0, [thread(4)])})
 res = read("t1", gh, op="notifications")
 t("notif-answered", ("answer", 0), res[:2])
-t("notif-own-repos-only", ["1", "3", "4"], [x["id"] for x in json.loads(res[2])])
+t("notif-own-repos-only", ["1", "3"] + [str(100 + i) for i in range(47)] + ["4"], [x["id"] for x in json.loads(res[2])])
 t("notif-not-cut", b"", res[3])
 t("notif-pages-read", 2, len(gh.calls))
 t("notif-argv-flagless", True, flagless(gh.calls))
+# r1, I2: read per repository of the member's, so a thread about any other
+# repository is never read, nor counted against the cap.
+t("notif-per-repo-never-the-whole-list", [], [a for a, _ in gh.calls if "-- notifications" in " ".join(a)])
 full = [thread(i) for i in range(50)]
-gh = GH({"api --method=GET -- notifications": (0, full)})
+gh = GH({NP: (0, full)})
 res = read("t1", gh, op="notifications")
 t("notif-page-cap", ghread.NOTIF_PAGES, len(gh.calls))
-t("notif-truncated-flag", True, b"truncated" in res[3])
+t("notif-truncated-said", True, res[3].startswith(b"crew-gh: notifications truncated after 500 thread(s) (the host reads 10"))
 t("notif-truncated-still-answered", (0, 500), (res[1], len(json.loads(res[2]))))
-gh = GH({"api --method=GET -- notifications": (0, {"message": "x"})})
+gh = GH({NP: (0, {"message": "x"})})
 t("notif-not-a-list", 1, read("t1", gh, op="notifications")[1])
-gh = GH({"api --method=GET -- notifications": (1, "")})
+gh = GH({NP: (1, "")})
 t("notif-gh-failure-said", 1, read("t1", gh, op="notifications")[1])
+# The time runs out after a page was read: what was read is kept, the cut said.
 clock = iter([0, 0, ghread.RUN_TIMEOUT_S + 1])
-gh = GH({"api --method=GET -- notifications": (0, full)})
+gh = GH({NP: (0, full)})
 rc, out, err = ghread.notifications("tok", ["acme/app"], gh, clock=lambda: next(clock))
-t("notif-one-budget", (1, 1, True), (rc, len(gh.calls), b"within" in err))
+t("notif-one-budget-keeps-what-was-read", (0, 1, 50, True), (rc, len(gh.calls), len(json.loads(out)),
+                                                             b"truncated after 50 thread(s) (no answer within" in err))
+clock = iter([0, ghread.RUN_TIMEOUT_S + 1])
+gh = GH()
+rc, out, err = ghread.notifications("tok", ["acme/app"], gh, clock=lambda: next(clock))
+t("notif-no-time-nothing-read-fails", (1, 0, b""), (rc, len(gh.calls), out))
+# A later page that fails keeps the earlier ones, the cut said.
+gh = GH({NP + "1": (0, full), NP + "2": (1, "gh: Bad Gateway (HTTP 502)")})
+rc, out, err = ghread.notifications("tok", ["acme/app"], gh)
+t("notif-later-page-failed-keeps-read", (0, 50, True), (rc, len(json.loads(out)), b"page 2: gh: Bad Gateway" in err))
+gh = GH({NP + "1": (0, full), NP + "2": (0, {"message": "x"})})
+rc, out, err = ghread.notifications("tok", ["acme/app"], gh)
+t("notif-later-page-not-a-list-keeps-read", (0, 50, True), (rc, len(json.loads(out)), b"did not read as a list" in err))
+# The forensics' I2 probe: ten pages of an outsider's threads are never read
+# now; the mention in the member's repository is.
+gh = GH({NP + "1": (0, [thread(9999)]), "api --method=GET -- notifications": (0, [thread(1, "outsider/spam")] * 50)})
+rc, out, err = ghread.notifications("tok", ["acme/app"], gh)
+t("notif-outsider-flood-never-buries", (0, ["9999"], b""), (rc, [x["id"] for x in json.loads(out)], err))
+# Two repositories (a member may carry more): each read, one cap for all.
+gh = GH({NP + "1": (0, [thread(1)]), "api --method=GET -- repos/acme/lib/notifications": (0, [thread(2, "acme/lib")])})
+rc, out, err = ghread.notifications("tok", ["acme/app", "acme/lib"], gh)
+t("notif-each-repo-read", (0, ["1", "2"]), (rc, [x["id"] for x in json.loads(out)]))
+gh = GH({"api --method=GET -- repos/": (0, full)})
+rc, out, err = ghread.notifications("tok", ["acme/app", "acme/lib"], gh)
+t("notif-one-cap-for-all-repos", (ghread.NOTIF_PAGES, 0), (len(gh.calls), rc))
 res = read("t1", GH(), op="notifications", all=True)
 t("notif-takes-no-fields", ("refuse", True), (res[0], "takes no all" in res[1]))
 
 # --- H3a: review-submit ------------------------------------------------------------------
 PR = {"state": "open", "user": {"login": "bot-one"}, "head": {"sha": SHA}, "requested_reviewers": [{"login": "rev-one"}],
       "html_url": "https://github.com/acme/app/pull/3"}
-REVIEWS = "api --method=GET --paginate -- repos/acme/app/pulls/3/reviews?per_page=100"
-EVENTS = "api --method=GET --paginate -- repos/acme/app/issues/3/events?per_page=100"
+REVIEWS = "api --method=GET -- repos/acme/app/pulls/3/reviews?per_page=100"
+EVENTS = "api --method=GET -- repos/acme/app/issues/3/events?per_page=100"
 POSTED = {"html_url": "https://github.com/acme/app/pull/3#pullrequestreview-1"}
 
 
@@ -336,6 +364,44 @@ t("review-verdict-at-another-head-no-round", "done", r["outcome"])
 ghwrite._reviewed.clear()
 r = review(repo="other/app", gh=rgh())
 t("review-other-repo-refused", ("refused", True), (r["outcome"], "not one of this member's" in r.get("reason", "")))
+# r1, I7: a list the host judges on is read page by page, never --paginate,
+# at most READ_PAGES; a longer one is refused, said, and nothing is posted.
+ghwrite._reviewed.clear()
+gh = rgh(reviews=[mine("APPROVED", "2026-01-02T00:00:00Z")])
+gh.table[EVENTS] = (0, [{"event": "commented"}] * ghwrite.READ_PER_PAGE)
+r = review(gh=gh)
+t("review-events-past-the-cap-refused", ("refused", True, []),
+  (r["outcome"], "run past 1000 entries" in r.get("reason", ""), gh.argvs(["api", "--method=POST"])))
+t("review-events-pages-capped", ghwrite.READ_PAGES, len([a for a, _ in gh.calls if "/events?" in a[-1]]))
+t("review-reads-never-paginate", [], [a for a, _ in gh.calls if "--paginate" in a])
+gh = rgh(reviews=[mine("APPROVED", "2026-01-02T00:00:00Z")])
+gh.table[EVENTS + "&page=1"] = (0, [{"event": "commented"}] * ghwrite.READ_PER_PAGE)
+gh.table[EVENTS + "&page=2"] = (0, [asked("2026-01-03T00:00:00Z")])
+t("review-events-second-page-read", ("done", 2), (review(gh=gh)["outcome"],
+                                                  len([a for a, _ in gh.calls if "/events?" in a[-1]])))
+ghwrite._reviewed.clear()
+gh = rgh(reviews=[mine("APPROVED", "2026-01-02T00:00:00Z")])
+gh.table[EVENTS] = (1, "gh: crew-gh: gh did not answer within 60s on the host")
+r = review(gh=gh)
+t("review-events-unread-fails", ("failed", True, []),
+  (r["outcome"], "did not answer within 60s" in r.get("reason", ""), gh.argvs(["api", "--method=POST"])))
+gh = rgh(reviews=[mine("COMMENTED", "2026-01-01T00:00:00Z")] * ghwrite.READ_PER_PAGE)
+r = review(gh=gh)
+t("review-reviews-past-the-cap-refused", ("refused", True, []),
+  (r["outcome"], "reviews of acme/app#3 run past" in r.get("reason", ""), gh.argvs(["api", "--method=POST"])))
+gh = rgh()
+gh.table[REVIEWS] = (0, {"message": "x"})
+t("review-reviews-not-a-list-fails", "failed", review(gh=gh)["outcome"])
+clock = iter([0, 0, ghread.RUN_TIMEOUT_S + 1])
+gh = GH({"api --method=GET -- x": (0, [{}] * ghwrite.READ_PER_PAGE)})
+try:
+    ghwrite._pages(gh, "tok", "x", "the xs", clock=lambda: next(clock))
+    r = "read"
+except ghwrite.Failed as e:
+    r = str(e)
+t("pages-one-budget", ("GitHub's the xs did not answer within %ds" % ghread.RUN_TIMEOUT_S, 1), (r, len(gh.calls)))
+gh = GH({"api --method=GET -- x?a=b&per_page=100&page=1": (0, [{"n": 1}, "junk"])})
+t("pages-query-kept-objects-only", [{"n": 1}], ghwrite._pages(gh, "tok", "x?a=b", "the xs"))
 
 # --- H3b: pr-close --------------------------------------------------------------------
 OWN = {"user": {"login": "bot-one"}, "state": "open", "html_url": "https://github.com/acme/app/pull/7"}
@@ -354,6 +420,37 @@ t("close-argv-flagless", True, flagless(gh.calls))
 gh = GH({"api --method=GET -- repos/acme/app/pulls/7": (0, OWN), "api --method=PATCH": (0, {})})
 ans("b1", "pr-close", gh, pr=7)
 t("close-no-comment-no-post", [], gh.argvs(["api", "--method=POST"]))
+# r1, I6: a retry after a close that failed never posts the comment twice:
+# the PR's last comment (one read) already the member's with that body.
+LASTC = "api --method=GET -- repos/acme/app/issues/7/comments?per_page=1&page=3"
+gh = GH({"api --method=GET -- repos/acme/app/pulls/7": (0, dict(OWN, comments=3)),
+         LASTC: (0, [{"user": {"login": "Bot-One"}, "body": "bye\n"}]), "api --method=PATCH": (0, {})})
+r = ans("b1", "pr-close", gh, pr=7, comment="bye")
+t("close-retry-comment-not-twice", ("done", [], 1), (r["outcome"], gh.argvs(["api", "--method=POST"]),
+                                                     len(gh.argvs(["api", "--method=PATCH"]))))
+for name, last in (("close-last-comment-another-s-posts", {"user": {"login": "eve"}, "body": "bye"}),
+                   ("close-last-comment-other-body-posts", {"user": {"login": "bot-one"}, "body": "hi"})):
+    gh = GH({"api --method=GET -- repos/acme/app/pulls/7": (0, dict(OWN, comments=3)), LASTC: (0, [last]),
+             "api --method=POST": (0, {}), "api --method=PATCH": (0, {})})
+    t(name, ("done", 1), (ans("b1", "pr-close", gh, pr=7, comment="bye")["outcome"],
+                          len(gh.argvs(["api", "--method=POST"]))))
+gh = GH({"api --method=GET -- repos/acme/app/pulls/7": (0, dict(OWN, comments=3)), LASTC: (1, "")})
+t("close-comments-unread-fails", ("failed", [], []), (ans("b1", "pr-close", gh, pr=7, comment="bye")["outcome"],
+                                                      gh.argvs(["api", "--method=POST"]), gh.argvs(["api", "--method=PATCH"])))
+gh = GH({"api --method=GET -- repos/acme/app/pulls/7": (0, dict(OWN, comments=3)), LASTC: (0, "x"),
+         "api --method=POST": (0, {})})
+t("close-comments-not-json-fails", ("failed", []), (ans("b1", "pr-close", gh, pr=7, comment="bye")["outcome"],
+                                                    gh.argvs(["api", "--method=POST"])))
+# The forensics' P-I6: the comment lands, the close fails, the retry closes
+# and posts nothing more.
+gh = GH({"api --method=GET -- repos/acme/app/pulls/7": [(0, dict(OWN, comments=0)), (0, dict(OWN, comments=1))],
+         "api --method=GET -- repos/acme/app/issues/7/comments?per_page=1&page=1": (0, [{"user": {"login": "bot-one"},
+                                                                                       "body": "bye"}]),
+         "api --method=POST": (0, {}), "api --method=PATCH": [(1, "gh: Bad Gateway (HTTP 502)"), (0, {})]})
+r1 = ans("b1", "pr-close", gh, pr=7, comment="bye")
+r2 = ans("b1", "pr-close", gh, pr=7, comment="bye")
+t("close-retry-after-failed-close-one-comment", ("failed", "done", 1),
+  (r1["outcome"], r2["outcome"], len(gh.argvs(["api", "--method=POST"]))))
 gh = GH({"api --method=GET -- repos/acme/app/pulls/7": (0, dict(OWN, state="closed"))})
 t("close-closed-refused", ("refused", 1), (ans("b1", "pr-close", gh, pr=7)["outcome"], len(gh.calls)))
 gh = GH({"api --method=GET -- repos/acme/app/pulls/7": (0, dict(OWN, user={"login": "eve"}))})
@@ -362,7 +459,7 @@ t("close-another-s-refused", "refused", ans("b1", "pr-close", gh, pr=7)["outcome
 # --- H3c: branch-delete ------------------------------------------------------------------
 FORK = {"fork": True, "owner": {"login": "bot-one"}, "full_name": "bot-one/app", "default_branch": "main",
         "parent": {"full_name": "acme/app"}}
-PULLS = "api --method=GET --paginate -- repos/acme/app/pulls?state=all&head=bot-one%3Arel%2Fv1&per_page=100"
+PULLS = "api --method=GET -- repos/acme/app/pulls?state=all&head=bot-one%3Arel%2Fv1&per_page=100"
 
 
 def bpr(n, state="closed", merged=None, who="bot-one", ref="rel/v1", repo="bot-one/app"):
@@ -412,8 +509,20 @@ r = bdel(bgh([bpr(9, ref="main")]), branch="main")
 t("branch-del-default-refused", ("refused", True), (r["outcome"], "default branch" in r.get("reason", "")))
 r = bdel(bgh([bpr(9)], delete=(1, "gh: Reference does not exist (HTTP 422)")))
 t("branch-del-gone-is-done", "done", r["outcome"])
+# r1, I3: only "Reference does not exist" is gone; any other 422 is
+# GitHub's refusal, said; a 404 is a failure.
 r = bdel(bgh([bpr(9)], delete=(1, "gh: Not Found (HTTP 404)")))
-t("branch-del-404-is-done", "done", r["outcome"])
+t("branch-del-404-fails", "failed", r["outcome"])
+r = bdel(bgh([bpr(9)], delete=(1, "gh: Cannot delete this protected branch (HTTP 422)")))
+t("branch-del-protected-refused", ("refused", "GitHub refused to delete bot-one:rel/v1: gh: Cannot delete this"
+                                              " protected branch (HTTP 422)"), (r["outcome"], r.get("reason")))
+r = bdel(bgh([bpr(9)], delete=(1, "gh: Validation Failed (HTTP 422)")))
+t("branch-del-any-422-refused", "refused", r["outcome"])
+r = bdel(bgh([bpr(9)], delete=(1, "gh: Reference does not exist (HTTP 404)")))
+t("branch-del-gone-only-as-422", "failed", r["outcome"])
+t("branch-del-gone-either-order", True, bool(ghwrite.RE_REF_GONE.search("HTTP 422: Reference does not exist")))
+r = bdel(bgh([bpr(i) for i in range(ghwrite.READ_PER_PAGE)]))
+t("branch-del-prs-past-the-cap-refused", ("refused", True), (r["outcome"], "run past" in r.get("reason", "")))
 r = bdel(bgh([bpr(9)], delete=(1, "gh: Server Error (HTTP 500)")))
 t("branch-del-other-failure-said", "failed", r["outcome"])
 ghwrite._branch_dels.clear()
@@ -479,7 +588,7 @@ I5 = "api --method=GET -- repos/acme/app/issues/5"
 
 def cgh(issue=None, events=()):
     return GH({I5: (0, issue or CL), "issue edit": (0, ""),
-               "api --method=GET --paginate -- repos/acme/app/issues/5/events?per_page=100": (0, list(events))})
+               "api --method=GET -- repos/acme/app/issues/5/events?per_page=100": (0, list(events))})
 
 
 def order(action, gh, box="b1", roles=("builder",), **k):
@@ -539,9 +648,64 @@ t("handback-order", [["issue", "edit", "--repo=acme/app", "--remove-label=claime
 gh = cgh(dict(CL, labels=[]))
 order("hand-back", gh)
 t("handback-retry-claimed-off", ["--remove-assignee=bot-one", "--add-label=ready"], [e[3] for e in edits(gh)])
+# r1, I1: a hand-back no order names is the member's release of its OWN
+# claim: withdraw then restore, as CLAIM_RULES let it send them one by one.
 records("b1", order="park acme/app#5 2026-01-01T00:00:00Z op 0\n")
 gh = cgh()
-t("handback-no-order-refused", ("refused", []), (order("hand-back", gh)["outcome"], edits(gh)))
+t("release-no-order-own-claim", ("done", [["issue", "edit", "--repo=acme/app", "--remove-assignee=bot-one", "--", "5"],
+                                           ["issue", "edit", "--repo=acme/app", "--remove-label=claimed",
+                                            "--add-label=ready", "--", "5"]]), (order("hand-back", gh)["outcome"], edits(gh)))
+records("b1")
+for name, issue in (("release-another-s-claim-refused", dict(CL, assignees=[{"login": "eve"}])),
+                    ("release-shared-claim-refused", dict(CL, assignees=[{"login": "bot-one"}, {"login": "eve"}])),
+                    ("release-parked-refused", ASIDE),
+                    ("release-closed-refused", dict(CL, state="closed")),
+                    ("release-not-claimed-refused", dict(CL, labels=[])),
+                    ("release-ready-and-claimed-refused", dict(CL, labels=[{"name": "claimed"}, {"name": "ready"}])),
+                    ("release-unassigned-unclaimed-refused", dict(CL, labels=[], assignees=[]))):
+    gh = cgh(issue)
+    t(name, ("refused", []), (order("hand-back", gh, assignee="bot-one")["outcome"], edits(gh)))
+gh = cgh(dict(CL, assignees=[]))
+t("release-retry-after-unassign", ("done", [["issue", "edit", "--repo=acme/app", "--remove-label=claimed",
+                                             "--add-label=ready", "--", "5"]]), (order("hand-back", gh)["outcome"], edits(gh)))
+gh = cgh(dict(CL, labels=[{"name": "ready"}], assignees=[]))
+t("release-already-done-no-write", ("done", []), (order("hand-back", gh)["outcome"], edits(gh)))
+gh = cgh(dict(CL, labels=[{"name": "ready"}]))
+t("release-ready-but-still-mine-refused", ("refused", []), (order("hand-back", gh)["outcome"], edits(gh)))
+t("release-for-another-refused", "refused", order("hand-back", cgh(), assignee="eve")["outcome"])
+t("release-builder-only", "refused", order("hand-back", cgh(), box="r1", roles=("reviewer",))["outcome"])
+# A cancel's order still takes the hand-back's own path (three writes).
+records("b1", order="cancel acme/app#5 2026-01-01T00:00:00Z op 0\n")
+gh = cgh()
+order("hand-back", gh)
+t("release-a-cancel-is-still-a-hand-back", 3, len(edits(gh)))
+records("b1")
+# The attention session's one-command release, through the shim: what
+# crew-gh.sh --parse makes of it is what the host answers, done.
+SHIM = os.path.join(os.path.dirname(os.path.dirname(HERE)), "shared", "bin", "crew-gh.sh")
+
+
+def shim(*argv):
+    import subprocess
+    p = subprocess.run(["bash", SHIM, "--parse"] + list(argv), cwd=TMP, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, env=dict(os.environ, DUTY_DIR=os.path.join(TMP, "no-duty")))
+    lines = p.stdout.decode().splitlines()
+    return [ln.split(" ", 2)[1:] for ln in lines if ln.startswith("write ")]
+
+
+for who in ("@me", "bot-one"):
+    w = shim("issue", "edit", "5", "-R", "acme/app", "--remove-label", "claimed", "--remove-assignee", who,
+             "--add-label", "ready")
+    gh = cgh()
+    r = ghwrite.answer("b1", "m1", {"type": w[0][0], "body": w[0][1]}, gh=gh, roles=["builder"]) if w else None
+    r = json.loads(r[2].decode()) if r else {}
+    t("release-attention-form-through-the-shim-" + who.strip("@"), ("issue-claim", "done", 2),
+      (w[0][0] if w else None, r.get("outcome"), len(edits(gh))))
+w = shim("issue", "edit", "5", "-R", "acme/app", "--remove-label", "claimed", "--remove-assignee", "@me",
+         "--add-label", "ready")
+gh = cgh(dict(CL, assignees=[{"login": "eve"}]))
+r = json.loads(ghwrite.answer("b1", "m1", {"type": w[0][0], "body": w[0][1]}, gh=gh, roles=["builder"])[2].decode())
+t("release-attention-form-another-s-claim-refused", ("refused", []), (r["outcome"], edits(gh)))
 records("b1", order="cancel acme/app#5 2026-01-01T00:00:00Z op 0\n")
 gh = cgh(dict(CL, assignees=[{"login": "bot-one"}, {"login": "eve"}]))
 t("handback-other-assignee-refused", ("refused", []), (order("hand-back", gh)["outcome"], edits(gh)))

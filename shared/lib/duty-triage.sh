@@ -453,7 +453,7 @@ duty_triage() {
   repo_json="$(printf '%s\n' "${repos[@]}" | awk 'NF' | jq -R . | jq -cs .)"
   if [ "${#repos[@]}" -eq 0 ]; then
     :
-  elif notification_pages="$(gh api notifications --paginate 2>/dev/null)" &&
+  elif notification_pages="$(gh api notifications --paginate 2>"$DUTY_DIR/.notifications.err")" &&
      all_mentions="$(printf '%s\n' "$notification_pages" | jq -c -s --argjson repos "$repo_json" '
        (add // [])
        | [ .[]
@@ -470,6 +470,11 @@ duty_triage() {
   else
     warn "notifications probe failed; mention wake skipped this tick"
     all_mentions='[]'
+  fi
+  # An answer the host cut short (#1024 PR 3b r1, I2) is said, not dropped:
+  # what it kept is worked, and the rest come once these are read.
+  if grep -q '^crew-gh: notifications truncated' "$DUTY_DIR/.notifications.err" 2>/dev/null; then
+    warn "mentions: $(grep -m1 '^crew-gh: notifications truncated' "$DUTY_DIR/.notifications.err" | tr -cd '[:print:]' | cut -c1-300)"
   fi
   # The starting point and the real cue (#887).
   since="$(mentions_since)"

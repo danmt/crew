@@ -146,7 +146,7 @@ d601_drive() (
            number:7, user:{login:"author"}}]'
       return 0
     fi
-    if [ "$1" = search ]; then return 0; fi
+    if [ "$1" = search ]; then [ -z "${D601_SEARCH:-}" ] || printf '%s\n' "$D601_SEARCH"; return "${D601_SEARCH_RC:-0}"; fi
     if [ "$1" = api ] && [ "$2" = graphql ]; then
       if [[ "$*" == *'timelineItems(itemTypes:'* ]]; then
         printf '%s - - - 2026-08-30T06:30:00Z\n' "$D601_HEAD"
@@ -213,11 +213,20 @@ t review-session-removes-its-mutation-copy gone \
 t completed-session-exact-head-verdict-settles \
   'fx/repo#7 2026-08-30T07:00:00Z' "$(cat "$D601/.seen-review")"
 t review-search-awareness-runs-off-the-switch 1 "$(grep -c '^search prs' "$D601_CALLS")"
-# Through the host (HOST_MIRROR=1, #1024 PR 3b) there is no search: one
-# repository per fleet (#1014) leaves nothing outside it to report.
+# Through the host (HOST_MIRROR=1, #1024 PR 3b) the #794 report still runs
+# (the box's own gh until PR 3c): a request outside repos.txt is said, and a
+# search that fails is said too, never a silent nothing (r1, I5).
 rm -f "$D601/.seen-review"
-if HOST_MIRROR=1 d601_drive; then r1=0; else r1=$?; fi
-t review-search-skipped-under-the-switch "0 0" "$r1 $(grep -c '^search prs' "$D601_CALLS")"
+if HOST_MIRROR=1 D601_SEARCH='other/repo#3' d601_drive; then r1=0; else r1=$?; fi
+t review-search-runs-under-the-switch "0 1" "$r1 $(grep -c '^search prs' "$D601_CALLS")"
+t review-search-outside-said-under-the-switch 1 "$(grep -c 'request(s) outside repos.txt, NOT acted on: other/repo#3 ' "$D601_WARN")"
+rm -f "$D601/.seen-review"
+if HOST_MIRROR=1 D601_SEARCH_RC=1 d601_drive; then r1=0; else r1=$?; fi
+t review-search-failure-said-under-the-switch "0 1" \
+  "$r1 $(grep -c '^review: requests outside repos.txt could not be read this tick (the #794 report)$' "$D601_WARN")"
+rm -f "$D601/.seen-review"
+if D601_SEARCH_RC=1 d601_drive; then r1=0; else r1=$?; fi
+t review-search-failure-quiet-off-the-switch "0 0" "$r1 $(grep -c 'could not be read this tick' "$D601_WARN")"
 
 # --- #981: a review starts only once CI has RUN and PASSED on the ready head -
 # The builder marks a PR ready to submit it; CI runs on that ready head, and

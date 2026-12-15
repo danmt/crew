@@ -494,15 +494,18 @@ KEYS = {
     "run_view": ("repo", "run", "job", "mode", "fields"), "repo_view": ("repo", "fields"),
     "graphql_pr": ("repo", "number", "query", "select"), "notifications": (),
 }
-# notifications: the member's unread threads, read page by page (never gh's
-# --paginate, which has no cap), at most NOTIF_PAGES of NOTIF_PER_PAGE, newest
-# first as GitHub lists them, in one RUN_TIMEOUT_S for them all; only threads
-# of the member's repositories reach the box. Past the last page the answer is
-# cut, and its stderr says so (NOTIF_TRUNCATED): the oldest are read once the
-# newer ones are marked read.
+# notifications: the member's unread threads, read per repository of the
+# member's (`repos/<R>/notifications`; a fleet has one, #1014), so no thread
+# about any other repository is read or counted (r1, I2); page by page (never
+# gh's --paginate, which has no cap), at most NOTIF_PAGES of NOTIF_PER_PAGE in
+# all, each repository's newest first as GitHub lists them, in one
+# RUN_TIMEOUT_S. An answer cut short (the page cap, the time, a page that
+# failed after one was read) keeps what was read, and says so on stderr
+# (NOTIF_TRUNCATED, which the triage duty logs): the rest come once these are
+# read.
 NOTIF_PAGES = 10
 NOTIF_PER_PAGE = 50
-NOTIF_TRUNCATED = b"crew-gh: notifications truncated: the host read the newest %d; the rest come once these are read\n"
+NOTIF_TRUNCATED = b"crew-gh: notifications truncated after %d thread(s) (%s); the rest come once these are read\n"
 
 
 def build(req, repos, login=""):
@@ -522,7 +525,7 @@ def build(req, repos, login=""):
     if op == "user":
         return ["api", "--method=GET", "--", "user"]
     if op == "notifications":
-        return ["api", "--method=GET", "--", "notifications?per_page=%d&page=1" % NOTIF_PER_PAGE]
+        return ["api", "--method=GET", "--", _notif_path((repos or ["-/-"])[0], 1)]
     if op == "api_get":
         argv = ["api", "--method=GET"] + (["--paginate"] if _bool(req, "paginate") else [])
         return argv + ["--", api_path(req, repos, login)]
@@ -760,31 +763,48 @@ def answer(box, msg, config_dir=None, roster=None, gh=None):
     return ("answer", rc, out, err)
 
 
+def _notif_path(repo, page):
+    return "repos/%s/notifications?per_page=%d&page=%d" % (repo, NOTIF_PER_PAGE, page)
+
+
 def notifications(token, repos, gh, clock=time.monotonic):
     """(rc, out, err): the member's unread threads of REPOS, as one JSON list
-    (what `gh api notifications --paginate` gives a jq -s), newest first;
-    page by page, at most NOTIF_PAGES, all within one RUN_TIMEOUT_S."""
-    mine = {r.lower() for r in repos}
-    kept, t0 = [], clock()
-    for page in range(1, NOTIF_PAGES + 1):
-        left = RUN_TIMEOUT_S - (clock() - t0)
-        if left < 1:
-            return 1, b"", b"crew-gh: GitHub's notifications did not answer within %ds on the host\n" % RUN_TIMEOUT_S
-        rc, out, err = gh(["api", "--method=GET", "--", "notifications?per_page=%d&page=%d" % (NOTIF_PER_PAGE, page)],
-                          token, timeout=left)
-        if rc != 0:
-            return rc, b"", err
-        try:
-            items = json.loads(out.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            items = None
-        if not isinstance(items, list):
-            return 1, b"", b"crew-gh: GitHub's notifications did not read as a list\n"
-        kept += [t for t in items if isinstance(t, dict) and isinstance(t.get("repository"), dict)
-                 and str(t["repository"].get("full_name", "")).lower() in mine]
-        if len(items) < NOTIF_PER_PAGE:
-            return 0, json.dumps(kept).encode(), b""
-    return 0, json.dumps(kept).encode(), NOTIF_TRUNCATED % (NOTIF_PAGES * NOTIF_PER_PAGE)
+    (what `gh api notifications --paginate` gives a jq -s), read repository by
+    repository, newest first; at most NOTIF_PAGES pages in all, within one
+    RUN_TIMEOUT_S. Nothing read yet and a failure: rc 1. Cut short after
+    something was read: rc 0, what was read, and NOTIF_TRUNCATED."""
+    kept, t0, pages = [], clock(), 0
+
+    def cut(why):
+        if not pages:
+            return 1, b"", ("crew-gh: GitHub's notifications: %s\n" % why).encode()
+        return 0, json.dumps(kept).encode(), NOTIF_TRUNCATED % (len(kept), why.encode())
+
+    for repo in repos:
+        page = 0
+        while True:
+            if pages >= NOTIF_PAGES:
+                return cut("the host reads %d pages at most" % NOTIF_PAGES)
+            left = RUN_TIMEOUT_S - (clock() - t0)
+            if left < 1:
+                return cut("no answer within %ds on the host" % RUN_TIMEOUT_S)
+            page += 1
+            rc, out, err = gh(["api", "--method=GET", "--", _notif_path(repo, page)], token, timeout=left)
+            if rc != 0:
+                why = (err.decode("utf-8", "replace").strip().splitlines() or ["gh failed (rc %d)" % rc])[-1][:200]
+                return cut("%s page %d: %s" % (repo, page, why)) if pages else (rc, b"", err)
+            try:
+                items = json.loads(out.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                items = None
+            if not isinstance(items, list):
+                return cut("%s page %d did not read as a list" % (repo, page))
+            pages += 1
+            kept += [t for t in items if isinstance(t, dict) and isinstance(t.get("repository"), dict)
+                     and str(t["repository"].get("full_name", "")).lower() == repo.lower()]
+            if len(items) < NOTIF_PER_PAGE:
+                break
+    return 0, json.dumps(kept).encode(), b""
 
 
 def reply_refusal(box, msg_id, why, path=None):

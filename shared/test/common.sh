@@ -417,5 +417,44 @@ t w794-a-returning-demand-alerts-again 1 "$(grep -c '^ALERT' <<<"$r1" || true)"
 rm -rf "$W794_DIR"; mkdir -p "$W794_DIR"; printf 'me/own\n' >"$W794_DIR/repos.txt"
 r1="$(w794_tick "$(printf 'me/sib 1 2026-11-22T10:00:00Z')")"
 t w794-without-a-fleet-file-every-outside-demand-alerts 1 "$(grep -c '^ALERT 📥 box-a: .* — me/sib#1 — ' <<<"$r1" || true)"
+# Through the host (HOST_MIRROR=1, #1024 PR 3b r1, I5): the registry's rows
+# are the host's, read repository by repository; the wide read adds only the
+# demands OUTSIDE it, which still report and alert; a wide read that fails is
+# said, never a silent "none".
+w794_host_tick() { # IN_ROWS WIDE_ROWS|FAIL — one tick; prints its alerts
+  (
+    BOT_ROLES="${BOT_ROLES:-}"; DUTY_DIR="$W794_DIR"
+    # shellcheck source=shared/lib/common.sh
+    source "$SHARED/lib/common.sh"
+    # shellcheck source=shared/lib/duty-attention.sh
+    source "$SHARED/lib/duty-attention.sh"
+    DUTY_DIR="$W794_DIR" REPOS_FILE="$W794_DIR/repos.txt" FLEET_REPOS_FILE="$W794_DIR/fleet-repos.txt"
+    LABEL_ATTENTION=attention HOST_MIRROR=1 ME=me-bot
+    gh() {
+      printf '%s\n' "$2" >>"$W794_DIR/gh-calls"
+      case "$2" in
+        /issues\?*) [ "$W794_WIDE" != FAIL ] || return 1; printf '%s\n' "$W794_WIDE" ;;
+        *) printf '%s\n' "$W794_IN" ;;
+      esac
+    }
+    alert() { printf 'ALERT %s\n' "$*"; }
+    log() { printf 'LOG %s\n' "$*" >>"$W794_DIR/log"; }
+    warn() { printf 'WARN %s\n' "$*" >>"$W794_DIR/log"; }
+    hostname() { echo box-a; }
+    W794_IN="$1" W794_WIDE="$2" duty_attention
+  )
+}
+rm -rf "$W794_DIR"; mkdir -p "$W794_DIR"; printf 'me/own\n' >"$W794_DIR/repos.txt"
+r1="$(w794_host_tick '' "$(printf 'me/own 9 2026-11-22T10:00:00Z\nme/lost 2 2026-11-22T10:00:00Z')")"
+t w794-host-the-outside-demand-alerts 1 "$(grep -c '^ALERT 📥 box-a: .* — me/lost#2 — ' <<<"$r1" || true)"
+t w794-host-the-outside-demand-is-logged 1 "$(grep -c '^WARN attention: outside repos.txt: 1 item(s) .* me/lost#2(' "$W794_DIR/log" || true)"
+t w794-host-an-inside-row-is-only-the-host-s 1 "$(grep -c '^LOG attention: none in registry$' "$W794_DIR/log" || true)"
+t w794-host-reads-the-registry-through-the-host 1 \
+  "$(grep -c '^repos/me/own/issues?assignee=me-bot&state=open&labels=attention&per_page=100$' "$W794_DIR/gh-calls" || true)"
+: >"$W794_DIR/log"
+r1="$(w794_host_tick '' FAIL)"
+t w794-host-a-failed-wide-read-is-said 1 \
+  "$(grep -c '^WARN attention: demands outside repos.txt could not be read this tick (the #794 report)$' "$W794_DIR/log" || true)"
+t w794-host-a-failed-wide-read-alerts-nothing 0 "$(grep -c '^ALERT' <<<"$r1" || true)"
 
 suite_finish

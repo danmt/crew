@@ -820,6 +820,11 @@ t prompt-form-pr-create-draft mapped "$(mapped pr create --draft --title T --bod
 t prompt-form-pr-ready-undo mapped "$(mapped pr ready 4 -R acme/app --undo)"
 t prompt-form-pr-view-isdraft mapped "$(mapped pr view 4 -R acme/app --json isDraft)"
 t prompt-form-issue-edit-label mapped "$(mapped issue edit 4 -R acme/app --add-label state:needs-human)"
+# attention.txt's release of unstarted work ("unassigned and moved from
+# claimed to ready"), in one command: the host's hand-back, a release when no
+# cancel is on record (r1, I1; fleet-floor/test/hostops.py release-*).
+t prompt-form-attention-release 'write issue-claim {"repo":"acme/app","number":5,"action":"hand-back","assignee":"@me"}' \
+  "$(parse issue edit 5 -R acme/app --remove-label claimed --remove-assignee @me --add-label ready)"
 # Not mapped, on purpose: `gh pr review` is forbidden (fragment-oneshot-rules:
 # verdicts go through submit-verdict.sh, whose form is review-submit); `gh run
 # rerun` is the engine's `rerun` bus type (#985); the release PR's `--label`

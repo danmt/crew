@@ -128,8 +128,7 @@ duty_attention_audit() {
 # _attention_rows_by_repo — the same rows as /issues?filter=assigned, read
 # repository by repository (`repos/<R>/issues?assignee=<me>`): a fleet that
 # reads through the host (HOST_MIRROR=1) reads only its own repositories
-# (#1014: one), so there is nothing outside them to report (#1024 PR 3b).
-# rc 1 when any read failed.
+# (#1014: one) through it (#1024 PR 3b). rc 1 when any read failed.
 _attention_rows_by_repo() {
   local R
   while IFS= read -r R; do
@@ -146,6 +145,17 @@ duty_attention() {
   # re-parked demand reads as new rather than as the same stale row.
   if [ "${HOST_MIRROR:-}" = 1 ]; then
     rows="$(_attention_rows_by_repo)" || { warn "attention fetch failed this tick"; return 0; }
+    # The #794 report still sees demands OUTSIDE the registry: the wide read,
+    # which no host read answers (the box's own gh until #1024's PR 3c), adds
+    # only those; when it fails that is said, never a silent "none" (r1, I5).
+    local wide
+    if wide="$(gh api "/issues?filter=assigned&state=open&labels=$LABEL_ATTENTION&per_page=100" \
+         --jq '.[] | "\(.repository.full_name) \(.number) \(.updated_at)"' 2>/dev/null)"; then
+      rows="$(printf '%s\n' "$rows" "$(printf '%s\n' "$wide" | _attention_partition "$(read_repo_list "$REPOS_FILE")" \
+        | awk '$1 == "OUT" { print $2, $3, $4 }')" | awk NF)"
+    else
+      warn "attention: demands outside repos.txt could not be read this tick (the #794 report)"
+    fi
   else
     rows="$(gh api "/issues?filter=assigned&state=open&labels=$LABEL_ATTENTION&per_page=100" \
       --jq '.[] | "\(.repository.full_name) \(.number) \(.updated_at)"' 2>/dev/null)" \

@@ -54,7 +54,7 @@ set -eu
 printf '%s\n' "${*//$'\n'/ }" >>"$TR_CALLS"
 p=1; [ -f "$TR_PHASE" ] && p="$(cat "$TR_PHASE")"
 case "$*" in
-  *"api notifications"*)    cat "$TR_FIX/notif.json" ;;
+  *"api notifications"*)    [ ! -f "$TR_FIX/notif.cut" ] || cat "$TR_FIX/notif.cut" >&2; cat "$TR_FIX/notif.json" ;;
   # The round-count census (#503) is a GraphQL read too, so it must be matched
   # BEFORE the discussions arm or it would be served discussion rows. Keyed on
   # `pullRequests(`, which only its query carries. `prs.fail` is how a scenario
@@ -453,6 +453,15 @@ t triage466-empty-response-fetch-once 1 "$(trc 'api notifications')"
 t triage466-empty-response-no-session 0 "$(trc '^SESSION')"
 if grep -q 'notifications probe failed' "$TR_LOG"; then r1=WARNED; else r1=empty; fi
 t triage466-empty-response-is-not-probe-failure empty "$r1"
+# An answer the host cut short (#1024 PR 3b r1, I2) is worked AND said: its
+# stderr notice reaches the log, never dropped; an uncut one says nothing.
+t triage1024-uncut-notifications-say-nothing 0 "$(grep -c 'notifications truncated' "$TR_LOG")"
+printf 'crew-gh: notifications truncated after 0 thread(s) (the host reads 10 pages at most); the rest\033[31m come\n' \
+  >"$TRF/notif.cut"
+tr_run 0
+t triage1024-cut-notifications-said 1 "$(grep -c 'WARN: mentions: crew-gh: notifications truncated after 0 thread(s) (the host reads 10 pages at most); the rest\[31m come$' "$TR_LOG")"
+t triage1024-cut-notifications-not-a-failure 0 "$(grep -c 'notifications probe failed' "$TR_LOG")"
+rm -f "$TRF/notif.cut"
 
 # With no configured repositories there is nothing to partition, so the tick
 # does not spend an otherwise-useless notifications pagination or create work.

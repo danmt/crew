@@ -50,7 +50,9 @@
 #   api -X PATCH notifications/threads/ID      notification-read
 #   issue edit N --add-label|--remove-label <LABEL_SET_ASIDE>   issue-claim aside-on|aside-off
 #   issue edit N --remove-label <claimed> --remove-assignee ME --add-label <ready>
-#                                              issue-claim hand-back (a cancel's)
+#                                              issue-claim hand-back: a cancel's, or,
+#                                              with no order, the member's release
+#                                              of its own claim (attention.txt)
 #
 # `issue edit --add-assignee|--remove-assignee NAME` names NAME to the host,
 # which assigns or unassigns only the member itself (`@me`, or its login).
@@ -388,7 +390,9 @@ ghwrite_issue_edit() {
       [ "${addl[*]}" = "$ready" ] && { [ ${#rml[@]} -eq 0 ] || [ "${rml[*]}" = "$claimed" ]; } || return 1
       _claim restore ;;
     # The operator's task orders (#1013), checked by the host against its
-    # own record: `set-aside` on or off alone, and a cancel's hand-back.
+    # own record: `set-aside` on or off alone, and a cancel's hand-back —
+    # which, with no cancel on record, is the member's release of its own
+    # claim (the attention session's one command; the host's release()).
     a0r0:aside)
       if [ "${addl[*]}" = "$aside" ] && [ ${#rml[@]} -eq 0 ]; then _claim aside-on
       elif [ "${rml[*]}" = "$aside" ] && [ ${#addl[@]} -eq 0 ]; then _claim aside-off
