@@ -1184,8 +1184,13 @@ _wt_commit() { # $1=path $2=tree $3=parent $4=message -> commit sha
 }
 
 # The secrets gate and the push gate (#993, #1006, #1070) live in secrets-gate.sh; sourced here, where they stood.
+# A copy that has this file but not that one fails closed (#1085, QD): the
+# push gates refuse (they check declare -F _wt_push_gate_hits), and with the
+# weigher missing, every ref name counts as a secret, so crew-push.sh's
+# record() redacts it instead of showing it.
 # shellcheck source=shared/lib/secrets-gate.sh
-source "$BUILDER_LIB_DIR/secrets-gate.sh"
+source "$BUILDER_LIB_DIR/secrets-gate.sh" || true
+declare -F _wt_name_secret >/dev/null || _wt_name_secret() { return 0; }
 
 # _wt_preserve PATH BRANCH — capture PATH's uncommitted content and push it as
 # `wip/BRANCH`. Prints "<remote> <ref> <sha> <url> <staged-sha-or-dash>" and
