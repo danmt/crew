@@ -132,14 +132,20 @@ task_builder_orders() {
     | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd' ' -)"
 }
 
+# pr_redraft REPO PR — the ready -> draft edge through the host's `pr-draft`
+# tool (HOST_MIRROR=1; the member's own PR; #1024 PR 3b). The engine's one
+# `gh pr ready`, and it only ever undoes: builder.sh's
+# redraft-engine-never-marks-ready exempts this file by that form.
+pr_redraft() {
+  gh pr ready "$2" -R "$1" --undo
+}
+
 # _task_redraft REPO PR — the pull request back to draft (#1018), as the
-# engine's round-close conversion does it; nonzero where it could not. A
-# fleet that writes through the host (HOST_MIRROR=1) asks its `pr-draft` tool
-# (`gh pr ready --undo`: the member's own PR; #1024 PR 3b).
+# engine's round-close conversion does it; nonzero where it could not.
 _task_redraft() {
   local id
   if [ "${HOST_MIRROR:-}" = 1 ]; then
-    gh pr ready "$2" -R "$1" --undo >/dev/null 2>&1
+    pr_redraft "$1" "$2" >/dev/null 2>&1
     return
   fi
   id="$(gh pr view "$2" -R "$1" --json id --jq .id 2>/dev/null)" || return 1

@@ -4679,7 +4679,8 @@ t redraft-panel-fallback-contract fallback-owned "$r1"
 # builder's judgement, and draft exclusion is shared by request and handoff.
 # One exemption, by file and by form: ready-push-check.sh, and the host's
 # push-recv.sh that relays its refusal (#1024), NAME the ready -> draft edge
-# (`gh pr ready … --undo`) for the builder to run (#981). Any other mention
+# (`gh pr ready … --undo`) for the builder to run (#981); duty-tasks.sh's
+# pr_redraft RUNS it through the host's pr-draft tool (#1024 PR 3b). Any other mention
 # anywhere, an --undo elsewhere included, fails; so does a line of theirs
 # with a second `gh pr ready` beside its --undo (#1024 PR 2 r5, L8). The
 # form is the flag itself: `gh pr ready`, plain words, then `--undo` that
@@ -4687,7 +4688,7 @@ t redraft-panel-fallback-contract fallback-owned "$r1"
 # comment, in `$(…)`, as `--undo=false` or with a flag after it fails (r6, L2).
 ready_unexempt() { # grep -n lines in; the ones the exemption does not cover out
   awk '{ l = $0; n = gsub(/gh pr ready/, "", l) }
-    !($0 ~ /^[^:]*\/shared\/(bin\/ready-push-check|lib\/host\/push-recv)\.sh:[0-9]+:/ \
+    !($0 ~ /^[^:]*\/shared\/(bin\/ready-push-check|lib\/host\/push-recv|lib\/duty-tasks)\.sh:[0-9]+:/ \
       && n == 1 && $0 ~ /gh pr ready( +[^[:space:]|;&#=`()]+)* +--undo([[:space:]]*$|["'"'"')`])/)'
 }
 ready_marks="$(grep -Rn 'markPullRequestReadyForReview\|gh pr ready' \
@@ -4708,8 +4709,11 @@ r1="$(printf '%s\n' \
   '/x/shared/lib/host/push-recv.sh:12:gh pr ready "$pr"  # --undo' \
   '/x/shared/lib/host/push-recv.sh:13:gh pr ready "$pr" | x --undo' \
   '/x/shared/lib/host/push-recv.sh:14:gh pr ready "$pr" & x --undo' \
-  '/x/shared/lib/host/push-recv.sh:15:gh pr ready "$pr" `: --undo`' | ready_unexempt | cut -d: -f2 | paste -sd' ')"
-t redraft-exemption-by-form "2 3 4 5 6 7 8 9 12 13 14 15" "$r1"
+  '/x/shared/lib/host/push-recv.sh:15:gh pr ready "$pr" `: --undo`' \
+  '/x/shared/lib/duty-tasks.sh:16:  gh pr ready "$2" -R "$1" --undo' \
+  '/x/shared/lib/duty-tasks.sh:17:  gh pr ready "$2" -R "$1"' \
+  '/x/shared/lib/duty-builder.sh:18:  gh pr ready "$2" -R "$1" --undo' | ready_unexempt | cut -d: -f2 | paste -sd' ')"
+t redraft-exemption-by-form "2 3 4 5 6 7 8 9 12 13 14 15 17 18" "$r1"
 if ! grep -q 'convertPullRequestToDraft' "$SHARED/lib/duty-review.sh" \
   && grep -q 'convertPullRequestToDraft' "$SHARED/lib/duty-builder.sh" \
   && [ -z "$ready_marks" ]; then

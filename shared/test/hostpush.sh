@@ -802,6 +802,7 @@ t parse-aside-with-another pass "$(parse issue edit 5 -R acme/app --add-label se
 t parse-hand-back 'write issue-claim {"repo":"acme/app","number":5,"action":"hand-back","assignee":"bot-one"}' \
   "$(parse issue edit 5 -R acme/app --remove-label claimed --remove-assignee bot-one --add-label ready)"
 t parse-hand-back-odd pass "$(parse issue edit 5 -R acme/app --remove-label claimed --remove-assignee bot-one --add-label bug)"
+# shellcheck disable=SC2016  # GraphQL's own variables, never expanded
 QM='query($owner:String!,$name:String!,$num:Int!,$me:String!){ repository(owner:$owner,name:$name){ pullRequest(number:$num){ headRefOid } } }'
 t parse-graphql-me-dropped "$(jq -nc --arg q "$QM" '{op: "graphql_pr", repo: "acme/app", number: "3", query: $q}')" \
   "$(parse api graphql -f query="$QM" -f owner=acme -f name=app -F num=3 -f me=someone-else)"

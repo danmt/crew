@@ -991,6 +991,7 @@ esac
 GH
 chmod +x "$ATT_GH/gh"
 printf '%s\n' "$ATT_REG" >"$TMP/attention-repos.txt"
+# shellcheck disable=SC2030  # the stub PATH is this subshell's alone
 att_rows() { (export ATT_GH_LOG="$TMP/attention-gh.log" PATH="$ATT_GH:$PATH"; : >"$ATT_GH_LOG"
   for kv in "$@"; do export "${kv?}"; done
   ME=bot LABEL_ATTENTION=attention REPOS_FILE="$TMP/attention-repos.txt" _attention_rows_by_repo; echo "rc=$?"); }

@@ -436,7 +436,7 @@ _redraft_authored_pr() {
         log "$repo#$num: round closed without full approval — author converting to draft"
         if [ "${HOST_MIRROR:-}" = 1 ]; then
           # Through the host's `pr-draft` tool (#1024 PR 3b): its own PR.
-          gh pr ready "$num" -R "$repo" --undo >/dev/null 2>&1 \
+          pr_redraft "$repo" "$num" >/dev/null 2>&1 \
             || warn "$repo#$num: could not convert to draft; retrying on the author's next tick"
         else
           gh api graphql -f query='mutation($id:ID!){
