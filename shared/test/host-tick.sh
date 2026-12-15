@@ -2262,6 +2262,12 @@ t review-sleep-a-truncated-board-holds-a-partial-round "0 1" "$(calls 'start alp
 rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''; rs_direct OPEN SUCCESS MERGEABLE '' "$RS_PRV"
 WAKE_PR_LIMIT=1 capture tick
 t review-sleep-a-truncated-board-wakes-for-a-whole-round 1 "$(grep -c 'alpha: starting why=comment#o/r#61' <<<"$OUT")"
+# The panel is the fleet's bench (FLEET_BENCH, read each tick): a request left
+# open to another fleet login (codex-bot, a roster member off the bench)
+# holds nothing.
+rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''; rs_direct OPEN SUCCESS MERGEABLE '' "$RS_PRV" '["codex-bot"]'
+WAKE_PR_LIMIT=1 capture tick
+t review-sleep-an-off-bench-request-holds-nothing 1 "$(grep -c 'alpha: starting why=comment#o/r#61' <<<"$OUT")"
 # Housekeeping is outside the gate there too, as on the board (V17).
 rs_asleep; ht_board "$RS_I" "$RS_OTHER" ''; rs_direct OPEN SUCCESS MERGEABLE FAILURE
 WAKE_PR_LIMIT=1 capture tick
@@ -2309,8 +2315,8 @@ for rs_s in '?' frozen; do
   rs_seen 2026-10-24T09:00:00Z 2026-10-24T09:00:00Z; rs_tick "$rs_s"
   t "review-sleep-${rs_s/\?/unknown}-is-not-stamped" "2026-10-24T09:00:00Z 2026-10-24T09:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
 done
-rs_seen 2026-10-24T09:00:00Z 2026-10-24T09:00:00Z; : >"$STATE/alpha.idle-fail"; rs_tick running 3; rm -f "$STATE/alpha.idle-fail"
-t review-sleep-an-unread-idle-count-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T09:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
+rs_seen 2026-10-24T09:00:00Z 2026-10-24T10:00:00Z; : >"$STATE/alpha.idle-fail"; rs_tick running 3; rm -f "$STATE/alpha.idle-fail"
+t review-sleep-an-unread-idle-count-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T10:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
 rs_seen 2026-10-24T09:00:00Z 2026-10-24T09:00:00Z; echo running >"$STATE/alpha.state"; printf '1\n' >"$STATE/alpha.idle"; capture tick --dry-run
 t review-sleep-a-dry-run-running-is-not-stamped "2026-10-24T09:00:00Z 2026-10-24T09:00:00Z" "$(paste -sd' ' "$RS_SEEN")"
 echo stopped >"$STATE/alpha.state"
