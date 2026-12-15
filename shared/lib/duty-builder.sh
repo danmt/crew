@@ -3338,7 +3338,8 @@ _builder_forget_drafts() {
 
 # _builder_commented_prs REPO LISTING — the PRs of mine (LISTING: my open,
 # unparked PRs, resume's) commented on while I slept awaiting review (#1061),
-# space-separated: by the operator or someone with write access, or a whole
+# space-separated: by the operator, the repo's owner, org members or
+# collaborators (author_association, not write access), or a whole
 # panel round's findings. The host woke this box for each with a
 # `comment#<repo>#<pr>` in WAKE_REASON (first in it, so duty.sh's 200-byte cut
 # never takes it), so a comment buys one resume session — no other lane buys
