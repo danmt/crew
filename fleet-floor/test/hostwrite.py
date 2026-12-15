@@ -924,6 +924,13 @@ t("fast-cut-before-the-push-moves", ("move", True), (got[0], time.time() - t0 < 
 got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("head -c 5000 /dev/zero"), mirror_base=STATE,
                       fleet="f1", script=slow, cap_s=20, fast_s=10, fast_bytes=100)
 t("fast-big-bundle-moves", "move", got[0])
+# The fast hand-over stops reading at the fast lane's bytes: a slow stream
+# past them moves at once, not at FAST_S (where it would be the box's `time`).
+t0 = time.time()
+got = hostpush.answer("b1", "m1", push_msg(), gh=GH3,
+                      command=cmd("while :; do head -c 1000 /dev/zero; sleep 0.05; done"), mirror_base=STATE,
+                      fleet="f1", script=slow, cap_s=20, fast_s=10, fast_bytes=100)
+t("fast-hand-over-capped-at-the-fast-bytes", ("move", True), (got[0], time.time() - t0 < 5))
 # C2: past the push's start, the total cap answers `unknown`, cut (no strike).
 open(slow, "w").write('touch "$HOME/pushing"; sleep 30\n')
 cut = []
@@ -1046,6 +1053,22 @@ t("disk-held-second-refused", True, is_refused(hostpush.hold_disk, TMP, "w2", fr
 hostpush.free_disk("w1")
 t("disk-freed", False, is_refused(hostpush.hold_disk, TMP, "w2", free=240))
 hostpush.free_disk("w2")
+# I-11: a push under way is charged only what it may still write; what it
+# wrote is out of the free disk already.
+MiB = 1 << 20
+hostpush.PUSH_DISK, hostpush.MIN_FREE = 4 * MiB, 50
+wrote = os.path.join(TMP, "wrote-3m")
+os.makedirs(wrote)
+with open(os.path.join(wrote, "pack"), "wb") as f:
+    f.write(os.urandom(3 * MiB))
+    f.flush()
+    os.fsync(f.fileno())
+hostpush.hold_disk(TMP, wrote, free=10 * MiB)
+t("disk-charges-what-is-left-to-write", False, is_refused(hostpush.hold_disk, TMP, "w3", free=6 * MiB + 50))
+hostpush.free_disk("w3")
+t("disk-charges-what-is-left-to-write-only", True, is_refused(hostpush.hold_disk, TMP, "w3", free=4 * MiB + 50))
+hostpush.free_disk("w3")
+hostpush.free_disk(wrote)
 hostpush.PUSH_DISK, hostpush.MIN_FREE = keep
 
 # The scope probe: a limit it cannot read back is no scope.
