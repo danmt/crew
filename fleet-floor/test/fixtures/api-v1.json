@@ -554,7 +554,7 @@
             "event": "push",
             "actor": "maint",
             "lane": "deploy",
-            "lane_why": "a deploy workflow started by a push to the default branch (main)",
+            "lane_why": "a deploy workflow started by a push to main",
             "deploy": true,
             "pr": null,
             "head_sha": "zzz",
@@ -608,7 +608,7 @@
             "event": "push",
             "actor": "maint",
             "lane": "deploy",
-            "lane_why": "a deploy workflow started by a push to the default branch (main)",
+            "lane_why": "a deploy workflow started by a push to main",
             "deploy": true,
             "pr": null,
             "head_sha": "zzz",
@@ -639,16 +639,11 @@
             "at": "2026-12-01T12:02:00Z",
             "status": 200,
             "error": ""
-          },
-          "repo": {
-            "at": "2026-12-01T12:02:00Z",
-            "status": 200,
-            "error": ""
           }
         },
         "budget": {
           "per_hour": 150,
-          "used": 4,
+          "used": 3,
           "held": 0
         },
         "interval": 60

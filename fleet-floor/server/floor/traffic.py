@@ -16,8 +16,13 @@ list is a 304, which costs no rate limit):
 
   - `/repos/<repo>/actions/runs?per_page=30`  the newest runs;
   - `/repos/<repo>/pulls?state=open…&per_page=100`  the open pull requests;
-  - `/repos/<repo>/releases?per_page=10`  every RELEASES_EVERY-th round;
-  - `/repos/<repo>`  its default branch, every RELEASES_EVERY-th round.
+  - `/repos/<repo>/releases?per_page=10`  every RELEASES_EVERY-th round.
+
+The pull requests are read first: each carries its base repository's
+default branch (`base.repo.default_branch`), the one fact the lanes need
+beyond the run, so no read of the repository itself. With no open pull
+request the last one seen is kept, else a run's own `repository` if it
+carries one (GitHub's runs list does not), else it is not known.
 
 THE BUDGET. Every answer that is not a 304 is counted; past READS_PER_HOUR
 counted reads in the last hour a list is not read again until the hour frees
@@ -28,34 +33,40 @@ from this cache.
 
 THE LANE of a run is crew's classification of its trust, from the run's own
 facts (its workflow file, its name, the event that started it, its branch,
-whether its head lives in a fork) and the open pull requests' heads, first
-match wins. It is display only: nothing gates on it. Trust is by the event
-alone, an allowlist: a run started by an event only someone who can write to
-the repository can cause may be trusted; every other event, one an outsider
-can cause or one not known here, is untrusted, with no read of who caused it.
+whether its head lives in a fork) and the default branch, first match
+wins. It is display only: nothing gates on it. Trust is by the event alone,
+an allowlist: a run started by an event only someone who can write to the
+repository can cause may be trusted; every other event, one an outsider can
+cause or one not known here, is untrusted, with no read of who caused it.
 
   untrusted  its head is in a fork, or a pull request it lists into this
              repository has a fork's head;
   untrusted  started by an event not in TRUSTED_EVENTS (OUTSIDER_EVENTS names
              the ones an outsider can cause: a pull request, a comment, an
-             issue, a star, a `workflow_run` or `repository_dispatch` another
-             run sent, a check or a status; anything else not known is too).
-             So a ChatOps `/deploy` or a `workflow_run`-chained deploy is
-             untrusted: the run cannot show who caused it;
+             issue, a star, a `workflow_run` another run sent, a check or a
+             status; anything else not known is too). So a comment's
+             ChatOps `/deploy` or a `workflow_run`-chained deploy is
+             untrusted: the run cannot show who caused it. A ChatOps relay
+             that dispatches (`workflow_dispatch`, `repository_dispatch`)
+             is trusted: sending one needs a write token, so the relaying
+             workflow's own permission check vouches for it;
   hosted     a GitHub-run dynamic workflow (its path is `dynamic/…`: Pages,
              CodeQL default setup, Dependabot), started by `dynamic` or a
              trusted event;
-  untrusted  started by `deployment` at the head of a pull request still
-             open (a preview: code that has not landed), or while the open
-             pull requests are not read;
-  deploy     a deploy workflow (see DEPLOY below) started by `deployment`,
-             `workflow_dispatch`, `release`, `schedule`, `merge_group`, or by
-             `push` to the default branch;
+  untrusted  started by `deployment` of a ref that is neither the default
+             branch nor a version tag: a branch's, possibly a pull request's
+             preview (whatever that pull request's state), or the default
+             branch not known;
+  deploy     a deploy workflow (see DEPLOY below) started by `deployment` of
+             the default branch or a version tag, or by `workflow_dispatch`,
+             `repository_dispatch`, `release`, `schedule`, `merge_group`, or
+             by `push` to any branch or tag of the repository itself (a push
+             needs write) but a Dependabot one (`dependabot/…`);
   release    the event is `release`, or a word of the file name or name
              starts with `release`, or its head branch is a tag-like
              `v1.2.3` / `1.2.3`;
   trusted    anything else: a push, a schedule, a dispatch, a merge group,
-             a deploy workflow's push to another branch than the default.
+             a deploy workflow's push to a Dependabot branch.
 
 DEPLOY, a run's own key beside its lane, says the run is a deploy workflow's,
 whatever its trust: the event is `deployment`, or a word of the workflow's
@@ -88,21 +99,21 @@ TIMEOUT_S = 15
 RUNS = "/repos/%s/actions/runs?per_page=" + str(RUNS_PAGE)
 PULLS = "/repos/%s/pulls?state=open&sort=updated&direction=desc&per_page=100"
 RELEASES = "/repos/%s/releases?per_page=10"
-REPO = "/repos/%s"
 LANES = ("untrusted", "trusted", "release", "deploy", "hosted")
 # Only someone who can write to the repository causes these (a push needs
-# write, a dispatch needs write, a release, a schedule and a merge queue are
-# the repository's own; a `deployment` needs write unless it is a preview at
-# an open pull request's head, which lane() checks). The allowlist: every
-# other event is untrusted.
-TRUSTED_EVENTS = ("push", "workflow_dispatch", "release", "schedule", "merge_group", "deployment")
+# write, either dispatch needs a write token, a release, a schedule and a
+# merge queue are the repository's own; a `deployment` needs write, but an
+# integration makes one per pull request push, so lane() trusts only one of
+# the default branch or a version tag). The allowlist: every other event is
+# untrusted.
+TRUSTED_EVENTS = ("push", "workflow_dispatch", "repository_dispatch", "release", "schedule", "merge_group",
+                  "deployment")
 # An outsider can cause these (or another run sends them, so the run cannot
 # show who caused it). Named for the docs and the tests: lane() needs only
 # TRUSTED_EVENTS, so an event in neither list is untrusted too.
 OUTSIDER_EVENTS = ("issue_comment", "issues", "discussion", "discussion_comment", "fork", "watch", "gollum",
                    "pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment",
-                   "check_run", "check_suite", "status", "workflow_run", "repository_dispatch",
-                   "deployment_status")
+                   "check_run", "check_suite", "status", "workflow_run", "deployment_status")
 # GitHub starts a dynamic workflow (Pages, CodeQL default setup, Dependabot)
 # with this event; its path says it.
 HOSTED_EVENT = "dynamic"
@@ -110,6 +121,8 @@ OK_CONCLUSIONS = ("success", "neutral", "skipped")
 # A finished run with one of these did not do its work: never a deploy.
 NOT_RAN = ("skipped", "cancelled", "neutral", "action_required", "stale", "startup_failure")
 RE_TAG = re.compile(r"^v?\d+\.\d+\.\d+([.-].*)?$")
+# Dependabot's branches: GitHub runs their pushes without write (as a fork's).
+DEPENDABOT = "dependabot/"
 RE_REPO = engine.RE_REPO
 
 
@@ -146,10 +159,9 @@ def actor(run):
     return ""
 
 
-def lane(run, open_heads=None, default_branch=""):
+def lane(run, default_branch=""):
     """(lane, why) for one workflow run as GitHub lists it: its trust.
-    OPEN_HEADS maps the open pull requests' head shas to their numbers (None:
-    not read); DEFAULT_BRANCH is the repository's ("": not known)."""
+    DEFAULT_BRANCH is the repository's ("": not known)."""
     run = run if isinstance(run, dict) else {}
     path = str(run.get("path") or "")
     name = str(run.get("name") or "")
@@ -175,27 +187,32 @@ def lane(run, open_heads=None, default_branch=""):
     if hosted:
         return "hosted", "a GitHub-run dynamic workflow (%s)" % path
     if event == "deployment":
-        sha = str(run.get("head_sha") or "")
-        if open_heads is None:
-            return "untrusted", "started by deployment while the open pull requests are not read"
-        if sha and sha in open_heads:
-            return "untrusted", "started by deployment at open pull request #%s's head: code that has not landed" % (
-                open_heads[sha])
-        return "deploy", "started by deployment"
-    if deploy and event != "push":
+        # An integration (a preview host, a bot) makes a deployment per pull
+        # request push, a fork's included: only the default branch's or a
+        # version tag's is a deploy, never a branch's, whatever its pull
+        # request's state (open, superseded, closed, merged).
+        ref = branch[len("refs/tags/"):] if branch.startswith("refs/tags/") else branch
+        if branch.startswith("refs/tags/") or RE_TAG.match(ref):
+            return "deploy", "started by deployment of tag %s" % ref
+        ref = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        if not default_branch:
+            return "untrusted", "started by deployment of %s, the default branch not known" % (ref or "a ref not named")
+        if ref == default_branch:
+            return "deploy", "started by deployment of the default branch (%s)" % ref
+        return "untrusted", ("started by deployment of %s, not the default branch (%s) or a tag: possibly a pull "
+                             "request's preview" % (ref or "a ref not named", default_branch))
+    if deploy and event == "push":
+        if branch.startswith(DEPENDABOT):
+            return "trusted", "a deploy workflow's push to a Dependabot branch (%s), not a deploy" % branch
+        return "deploy", "a deploy workflow started by a push to %s" % (branch or "a ref not named")
+    if deploy:
         return "deploy", "a deploy workflow started by %s" % event
-    if deploy and default_branch and branch == default_branch:
-        return "deploy", "a deploy workflow started by a push to the default branch (%s)" % branch
     if event == "release":
         return "release", "started by release"
     if any(w.startswith("release") for w in words):
         return "release", "its workflow is named for a release"
     if RE_TAG.match(branch):
         return "release", "its head is a version tag"
-    if deploy:
-        return "trusted", "a deploy workflow's push to %s, %s" % (
-            branch or "a branch not named",
-            "not the default branch (%s)" % default_branch if default_branch else "the default branch not known")
     return "trusted", "%s on the repository's own refs" % (event or "a run")
 
 
@@ -252,7 +269,7 @@ def _state(status):
 
 
 def run_record(run, fleet, repo, pr_by_head=None, default_branch=""):
-    ln, why = lane(run, pr_by_head, default_branch)
+    ln, why = lane(run, default_branch)
     status = str(run.get("status") or "")
     conclusion = run.get("conclusion")
     done = status == "completed"
@@ -316,6 +333,7 @@ class Traffic:
         self._reads = deque()           # epochs of counted (non-304) reads, the last hour
         self._lists = {}                # (repo, what) -> {"data", "etag", "at", "status", "error"}
         self._repo, self._source, self._error, self._held = "", "off", "", 0
+        self._default = ""              # the default branch last seen (a pull request's base)
 
     # -- the budget ------------------------------------------------------------
     def _room(self):
@@ -347,6 +365,8 @@ class Traffic:
                 self._lists[key] = dict(have, at=now, status=304, error="")
             elif st == 200 and js is not None:
                 self._lists[key] = {"data": js, "etag": etag, "at": now, "status": 200, "error": ""}
+                if what == "pulls":
+                    self._default = _default_branch(js, []) or self._default
             else:
                 msg = (js or {}).get("message") if isinstance(js, dict) else ""
                 self._lists[key] = dict(have, status=st,
@@ -364,6 +384,7 @@ class Traffic:
         with self.lock:
             if repo.lower() != self._repo.lower():
                 self._lists.clear()
+                self._default = ""
             self._repo = repo
         if not repo:
             with self.lock:
@@ -383,12 +404,13 @@ class Traffic:
         with self.lock:
             self._source, self._error = "app", ""
             due = self._rounds % self.releases_every == 1 or self.releases_every == 1
-            want = [w for w in ("repo", "releases") if due or (repo.lower(), w) not in self._lists]
-        self._read(repo, "runs", RUNS, tok)
+            want = due or (repo.lower(), "releases") not in self._lists
+        # The pull requests first: they carry the default branch, so a
+        # snapshot taken between the two reads never lanes the new runs
+        # without it.
         self._read(repo, "pulls", PULLS, tok)
-        if "repo" in want:
-            self._read(repo, "repo", REPO, tok)
-        if "releases" in want:
+        self._read(repo, "runs", RUNS, tok)
+        if want:
             self._read(repo, "releases", RELEASES, tok)
 
     def snapshot(self):
@@ -399,22 +421,20 @@ class Traffic:
             pulls_js = (self._lists.get((k, "pulls")) or {}).get("data") or []
             rel_js = (self._lists.get((k, "releases")) or {}).get("data") or []
             reads = {}
-            for what in ("runs", "pulls", "releases", "repo"):
+            for what in ("runs", "pulls", "releases"):
                 r = self._lists.get((k, what)) or {}
                 reads[what] = {"at": _iso(r["at"]) if r.get("at") else "", "status": r.get("status"),
                                "error": r.get("error", "")}
             self._room()
             budget = {"per_hour": self.per_hour, "used": len(self._reads), "held": self._held}
             source, error = self._source, self._error
-            pulls_read = isinstance((self._lists.get((k, "pulls")) or {}).get("data"), list)
-            repo_js = (self._lists.get((k, "repo")) or {}).get("data")
-        default = str(repo_js.get("default_branch") or "") if isinstance(repo_js, dict) else ""
+            run_list = [r for r in (runs_js.get("workflow_runs") or [] if isinstance(runs_js, dict) else [])
+                        if isinstance(r, dict) and r.get("id") is not None]
+            default = self._default or _default_branch([], run_list)
         prs = [pr_record(p, self.fleet, repo) for p in pulls_js
                if isinstance(p, dict) and isinstance(p.get("number"), int)]
-        by_head = _open_heads(pulls_js) if pulls_read else None
-        runs = [run_record(r, self.fleet, repo, by_head, default)
-                for r in (runs_js.get("workflow_runs") or [] if isinstance(runs_js, dict) else [])
-                if isinstance(r, dict) and r.get("id") is not None]
+        by_head = _open_heads(pulls_js)
+        runs = [run_record(r, self.fleet, repo, by_head, default) for r in run_list]
         releases = [release_record(r, self.fleet, repo) for r in rel_js
                     if isinstance(r, dict) and r.get("id") is not None]
         ats = [v["at"] for v in reads.values() if v["at"]]
@@ -446,6 +466,21 @@ def _open_heads(pulls_js):
             if sha:
                 out[sha] = p["number"]
     return out
+
+
+def _default_branch(pulls_js, runs):
+    """The repository's default branch: an open pull request's base
+    repository says it, else a run's own repository if it carries it (the
+    runs list's does not), else ""."""
+    for p in pulls_js if isinstance(pulls_js, list) else []:
+        b = ((p.get("base") or {}).get("repo") or {}) if isinstance(p, dict) and isinstance(p.get("base"), dict) else {}
+        if isinstance(b, dict) and isinstance(b.get("default_branch"), str) and b["default_branch"]:
+            return b["default_branch"]
+    for r in runs:
+        rp = r.get("repository")
+        if isinstance(rp, dict) and isinstance(rp.get("default_branch"), str) and rp["default_branch"]:
+            return rp["default_branch"]
+    return ""
 
 
 def _fleet_repos():

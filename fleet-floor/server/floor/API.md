@@ -209,12 +209,14 @@ cache (`GET /api/traffic` on that floor), never a GitHub read per request.
  "releases": [{"id": 9, "fleet": "site", "repo": "acme/site", "tag": "v1.0.0", "draft": false, "prerelease": false,
                "created": "<iso>", "published": "<iso>", "url": "…"}],
  "deploys": [<the runs whose lane is deploy that ran or are on their way>],
- "reads": {"runs": {"at", "status", "error"}, "pulls": {…}, "releases": {…}, "repo": {…}},
+ "reads": {"runs": {"at", "status", "error"}, "pulls": {…}, "releases": {…}},
  "budget": {"per_hour": 150, "used": 12, "held": 0}, "interval": 60}
 ```
 
-- `default_branch`: the repository's, as GitHub last answered it (`""` until
-  read).
+- `default_branch`: the repository's, as the open pull requests' base
+  repository last said it (`base.repo.default_branch`); with no open pull
+  request, the last one seen, else `""` (not known). crew reads no
+  repository object for it.
 - `source`: `app` (read through the engine's App), `none` (no App on the host,
   or no FLEET_REPO: `error` says which), `off` (`CREW_TRAFFIC_S=0`), `unread`
   (the fleet's floor did not answer).
@@ -239,29 +241,29 @@ cache (`GET /api/traffic` on that floor), never a GitHub read per request.
 - `deploys` are the runs whose lane is `deploy` (so `deploy` is `true` too)
   and that are queued, running, or done having run: never one that ended
   `skipped`, `cancelled`, `neutral`, `action_required`, `stale` or
-  `startup_failure`. So the deploy on merge (a push to the default branch), a
-  dispatched, scheduled, released or merge-queue deploy and a `deployment`
-  that is no open pull request's preview are there; a fork's run, a pull
-  request's, a comment's, a `workflow_run`'s and every other untrusted run
-  never are. Releases are GitHub releases.
+  `startup_failure`. So a deploy workflow's push (to any branch or tag of the
+  repository but a Dependabot one), a dispatched, scheduled, released or
+  merge-queue deploy and a `deployment` of the default branch or a version
+  tag are there; a fork's run, a pull request's, a comment's, a
+  `workflow_run`'s, a branch's `deployment` (a preview) and every other
+  untrusted run never are. Releases are GitHub releases.
 
 ### The lane
 
-crew's classification of a run's trust, from the run's own facts, the open
-pull requests' heads and the default branch; first match wins. It is display
+crew's classification of a run's trust, from the run's own facts and the
+default branch; first match wins. It is display
 only: nothing gates on it. Trust is by the event that started the run alone,
-against an allowlist: only `push`, `workflow_dispatch`, `release`,
-`schedule`, `merge_group` and `deployment` can be caused only by someone who
-can write to the repository. Every other event is `untrusted`, whoever
+against an allowlist: only `push`, `workflow_dispatch`,
+`repository_dispatch`, `release`, `schedule`, `merge_group` and
+`deployment` can be caused only by someone who can write to the repository. Every other event is `untrusted`, whoever
 caused it, and crew reads nothing about who that was. The events an outsider
 can cause are `issue_comment`, `issues`, `discussion`, `discussion_comment`,
 `fork`, `watch`, `gollum`, `pull_request` (any action), `pull_request_target`,
 `pull_request_review`, `pull_request_review_comment`, `check_run`,
-`check_suite`, `status`, `workflow_run`, `repository_dispatch` and
-`deployment_status`; an event in neither list is `untrusted` too (fail
+`check_suite`, `status`, `workflow_run` and `deployment_status`; an event in neither list is `untrusted` too (fail
 closed).
 
-**ChatOps and chained deploys are `untrusted` by design.** A comment's run
+**A comment's ChatOps run and chained deploys are `untrusted` by design.** A comment's run
 (a `/deploy` ChatOps command) looks the same whoever commented: GitHub runs
 it on the default branch, and only its `triggering_actor` names who caused
 it. A `workflow_run` run (a deploy chained after CI) carries the default
@@ -271,18 +273,25 @@ outsider would need GitHub's collaborator-permission read, which answers only
 a caller with push access; the engine's App reads with a read-only token, so
 the run cannot prove who triggered it. Such a run is `untrusted` and never in
 `deploys`, but its `deploy` key still says it is a deploy workflow's: a
-client shows it as "a deploy workflow, an untrusted trigger". A
-`repository_dispatch` is the same: another workflow or token sent it.
+client shows it as "a deploy workflow, an untrusted trigger".
+
+**A ChatOps relay that dispatches is trusted.** Sending a
+`workflow_dispatch` or a `repository_dispatch` needs a token that can write
+to the repository, so both are trusted alike, whoever's comment the relaying
+workflow acted on: a relay (a `/deploy` comment workflow that dispatches the
+deploy) inherits the relaying workflow's own permission check. A relay that
+checks nothing makes an outsider's comment a trusted deploy; that is the
+relay's to guard. The comment's own run stays `untrusted`.
 
 | lane | when |
 | --- | --- |
 | `untrusted` | a fork's: its head lives in a fork, or a pull request into this repository that the run lists has a fork's head. GitHub lists on a run every open pull request whose head is the run's branch, in any repository: a fork's "sync upstream" pull request (head this repository, base the fork) is ignored. First, so a dynamic workflow on a fork's pull request is `untrusted` too |
 | `untrusted` | started by an event that is not in the trusted list above (an outsider's, or one not known) |
 | `hosted` | a GitHub-run dynamic workflow: its path is `dynamic/…` (Pages, CodeQL default setup, Dependabot), not a file of the repository, started by `dynamic` or a trusted event. Never in `deploys`, Pages' included |
-| `untrusted` | started by `deployment` at the head sha of a pull request still open (a preview of code that has not landed), or while the open pull requests are not read |
-| `deploy` | a deploy workflow's run (`deploy: true`) started by `deployment`, `workflow_dispatch`, `release`, `schedule` or `merge_group`, or by a `push` to the default branch. A push is judged by its event and branch alone: an open pull request whose head is the same commit (a `main` → `production` promotion) does not change it |
-| `release` | started by `release`, or a word of its file name or name starts with `release`, or its head branch is a version tag (`v1.2.3`, `1.2.3`) |
-| `trusted` | anything else: a push, a schedule, a dispatch, a merge group; a deploy workflow's push to another branch than the default (or while the default branch is not read) |
+| `untrusted` | started by `deployment` of a ref that is neither the default branch nor a version tag (`v1.2.3`, `1.2.3`, or a `refs/tags/…` ref): a branch's, possibly a pull request's preview, whatever that pull request's state (open, superseded, closed, merged); or the default branch not known (fail closed). An integration (a preview host, a bot) makes a deployment per pull request push, a fork's included |
+| `deploy` | a deploy workflow's run (`deploy: true`) started by `deployment` of the default branch or a version tag, by `workflow_dispatch`, `repository_dispatch`, `release`, `schedule` or `merge_group`, or by a `push` to any branch or tag of the repository itself (a push needs write: `production`, `v1.2.3` and `prod-2026-12-15` alike), but not a Dependabot branch's (`dependabot/…`). A `merge_group` deploy runs before its code lands on the default branch: the queue may still reject it |
+| `release` | a run that is not a deploy workflow's, started by `release`, or a word of its file name or name starts with `release`, or its head branch is a version tag (`v1.2.3`, `1.2.3`) |
+| `trusted` | anything else: a push, a schedule, a dispatch, a merge group; a deploy workflow's push to a Dependabot branch (GitHub runs it without write) |
 
 `lane_why` names the fact that decided. The runs list carries no runner
 labels (one more read per run), so a runner is not a fact here.
@@ -292,8 +301,8 @@ labels (one more read per run), so a runner is not a fact here.
 Each fleet's floor reads its one repository (FLEET_REPO) through the engine's
 App (the read-only board token, `engine.token_for`), every `CREW_TRAFFIC_S`
 (60 s; `0` turns it off): one conditional GET each of the newest 30 runs and
-the open pull requests, and the newest 10 releases and the repository itself
-(its default branch) every fifth round. Each carries the last answer's ETag,
+the open pull requests (first: each carries the default branch), and the
+newest 10 releases every fifth round. The repository itself is never read. Each carries the last answer's ETag,
 so an unchanged list is a `304`, which costs no rate limit. Answers that are
 not a `304` are counted: past `CREW_TRAFFIC_READS_PER_HOUR` (150) in the last
 hour a list is not read until the hour frees room (`budget.held` counts the
