@@ -212,6 +212,12 @@ t review-session-removes-its-mutation-copy gone \
   "$([ ! -e "$D601/trees/fx__repo/mutation-7" ] && printf gone || printf PRESENT)"
 t completed-session-exact-head-verdict-settles \
   'fx/repo#7 2026-08-30T07:00:00Z' "$(cat "$D601/.seen-review")"
+t review-search-awareness-runs-off-the-switch 1 "$(grep -c '^search prs' "$D601_CALLS")"
+# Through the host (HOST_MIRROR=1, #1024 PR 3b) there is no search: one
+# repository per fleet (#1014) leaves nothing outside it to report.
+rm -f "$D601/.seen-review"
+if HOST_MIRROR=1 d601_drive; then r1=0; else r1=$?; fi
+t review-search-skipped-under-the-switch "0 0" "$r1 $(grep -c '^search prs' "$D601_CALLS")"
 
 # --- #981: a review starts only once CI has RUN and PASSED on the ready head -
 # The builder marks a PR ready to submit it; CI runs on that ready head, and

@@ -7533,6 +7533,22 @@ t t1013-a-park-left-ready-is-rc-1 1 "$(grep -c '^rc=1$' <<<"$T1013_OUT")"
 t t1013-a-park-left-ready-is-said 1 "$(grep -c 'could NOT be returned to draft — the park is retried' <<<"$T1013_OUT")"
 t t1013-a-park-left-ready-labels-nothing 0 "$(grep -c -- '--add-label set-aside' "$T1013/log")"
 t t1013-a-park-left-ready-posts-nothing 0 "$(grep -c '^post' "$T1013/log")"
+# Through the host (HOST_MIRROR=1, #1024 PR 3b): the draft is the `pr-draft`
+# tool's `gh pr ready --undo`, never a GraphQL mutation, and the hand-back is
+# ONE ask of `issue-claim hand-back` (claimed off, unassigned, ready on).
+rm -f "$T1013/.cancelled"
+T1013_OUT="$(t1013_order cancel HOST_MIRROR=1)"
+t t1013-mirror-cancel-done 1 "$(grep -c '^cancelled o/r#5 — back to ready pr=7$' <<<"$T1013_OUT")"
+t t1013-mirror-cancel-order "pr ready 7 -R o/r --undo|edit --remove-label set-aside|edit --remove-label claimed --remove-assignee bot --add-label ready" \
+  "$(grep -oE 'pr ready .*|convertPullRequestToDraft|issue edit 5 -R o/r .*$' "$T1013/log" \
+     | sed -E 's/^issue edit 5 -R o\/r /edit /' | paste -sd'|' -)"
+T1013_OUT="$(t1013_order cancel HOST_MIRROR=1 T1013_EDIT_RC=1)"
+t t1013-mirror-hand-back-refused-is-rc-1 1 "$(grep -c '^rc=1$' <<<"$T1013_OUT")"
+rm -f "$(DUTY_DIR="$T1013" _task_cancelling_mark o/r 5)"
+: >"$T1013/.wait-o_r-7"
+T1013_OUT="$(t1013_order park HOST_MIRROR=1)"
+t t1013-mirror-park-drafts-through-the-tool "1 0" \
+  "$(grep -c 'pr ready 7 -R o/r --undo' "$T1013/log") $(grep -c 'convertPullRequestToDraft' "$T1013/log")"
 t t1013-task-order-usage-is-2 2 "$(bash "$SHARED/bin/task-order.sh" park o/r >/dev/null 2>&1; echo $?)"
 t t1013-task-order-refuses-a-bad-repo 2 "$(bash "$SHARED/bin/task-order.sh" park '../x' 5 op b1 >/dev/null 2>&1; echo $?)"
 t t1013-task-order-says-its-protocol "task-order 1" "$(bash "$SHARED/bin/task-order.sh" version)"

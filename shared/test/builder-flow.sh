@@ -975,6 +975,28 @@ t attention-prefix-is-not-membership "OUT heavy-duty/rig-fork 9 T4" \
 # An empty registry authorizes nothing — it must not read as "no filter".
 t attention-empty-registry-acts-on-nothing "" \
   "$(printf '%s\n' "$ATT_ROWS" | _attention_partition "" | grep '^IN ' || true)"
+# Through the host (HOST_MIRROR=1, #1024 PR 3b): the registry's repositories,
+# one by one, assigned to me — never /issues?filter=assigned, which no host
+# read answers; the rows keep their shape, and a failed read is a failed fetch.
+ATT_GH="$TMP/attention-gh"; mkdir -p "$ATT_GH"
+cat >"$ATT_GH/gh" <<'GH'
+#!/usr/bin/env bash
+echo "gh $*" >>"$ATT_GH_LOG"
+case "$2" in
+  repos/heavy-duty/ceremony/issues\?assignee=bot\&state=open\&labels=attention\&per_page=100)
+    jq -r "$4" <<<'[{"repository_url":"https://api.github.com/repos/heavy-duty/ceremony","number":12,"updated_at":"T1"}]' ;;
+  repos/heavy-duty/rig/*) [ -z "${ATT_GH_FAIL:-}" ] || exit 1; echo '' ;;
+  *) exit 1 ;;
+esac
+GH
+chmod +x "$ATT_GH/gh"
+printf '%s\n' "$ATT_REG" >"$TMP/attention-repos.txt"
+att_rows() { (export ATT_GH_LOG="$TMP/attention-gh.log" PATH="$ATT_GH:$PATH"; : >"$ATT_GH_LOG"
+  for kv in "$@"; do export "${kv?}"; done
+  ME=bot LABEL_ATTENTION=attention REPOS_FILE="$TMP/attention-repos.txt" _attention_rows_by_repo; echo "rc=$?"); }
+t attention-mirror-rows-per-repo "heavy-duty/ceremony 12 T1|rc=0" "$(att_rows | awk NF | paste -sd'|' -)"
+t attention-mirror-never-filter-assigned 0 "$(grep -c 'filter=assigned' "$TMP/attention-gh.log")"
+t attention-mirror-failed-read-fails "rc=1" "$(att_rows ATT_GH_FAIL=1 | tail -1)"
 
 # --- the attention wake is ledgered too (#59's last site) --------------------
 # It looked exempt: the pickup session acks by REMOVING the label, so the
