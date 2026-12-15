@@ -22,7 +22,8 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=shared/test/lib.sh
 source "$HERE/lib.sh"
-unset CREW_CONFIG_DIR CREW_EXPECT_OPERATOR_CONFIG CREW_PLANS_PY
+unset CREW_CONFIG_DIR CREW_EXPECT_OPERATOR_CONFIG
+unset CREW_PLANS_PY
 unset CREW_FLEET CREW_FLEETS_DIR CREW_ROSTER CREW_FLOOR_STORE CREW_FLEET_WALK CREW_SCHED_RUN CREW_SCHED_INTERNAL
 TMP="$(mktemp -d)"
 trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
