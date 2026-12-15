@@ -1,0 +1,38 @@
+{
+ "_comment": "The trail area's /api/v1 samples (#1085, L0): one envelope per event family x op it emits, and every route it declares. L0 pins the envelope and the routes only; the lane that makes a route live replaces its null with a sample answer, and fills each event's payload. Read by fleet-floor/test/contract.py (K2, R3). Not generated after L0: edit by hand.",
+ "routes": {},
+ "events": [
+  {
+   "id": 1796000100061,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "trail",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "trail:alpha/j-1",
+   "payload": {
+    "op": "posted"
+   }
+  },
+  {
+   "id": 1796000100062,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "trail",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "trail:alpha/j-1",
+   "payload": {
+    "op": "failed"
+   }
+  }
+ ]
+}

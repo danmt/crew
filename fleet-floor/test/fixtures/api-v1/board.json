@@ -1,0 +1,150 @@
+{
+ "_comment": "The board area's /api/v1 samples (#1085, L0): one envelope per event family x op it emits, and every route it declares. L0 pins the envelope and the routes only; the lane that makes a route live replaces its null with a sample answer, and fills each event's payload. Read by fleet-floor/test/contract.py (K2, R3). Not generated after L0: edit by hand.",
+ "routes": {},
+ "events": [
+  {
+   "id": 1796000100005,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "board",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "item",
+    "id": "alpha/i-1"
+   },
+   "repeat": "board:alpha/i-1",
+   "payload": {
+    "op": "created"
+   }
+  },
+  {
+   "id": 1796000100006,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "board",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "item",
+    "id": "alpha/i-1"
+   },
+   "repeat": "board:alpha/i-1",
+   "payload": {
+    "op": "edited"
+   }
+  },
+  {
+   "id": 1796000100007,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "board",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "item",
+    "id": "alpha/i-1"
+   },
+   "repeat": "board:alpha/i-1",
+   "payload": {
+    "op": "framed"
+   }
+  },
+  {
+   "id": 1796000100008,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "board",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "item",
+    "id": "alpha/i-1"
+   },
+   "repeat": "board:alpha/i-1",
+   "payload": {
+    "op": "ready"
+   }
+  },
+  {
+   "id": 1796000100009,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "board",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "item",
+    "id": "alpha/i-1"
+   },
+   "repeat": "board:alpha/i-1",
+   "payload": {
+    "op": "prioritized"
+   }
+  },
+  {
+   "id": 1796000100010,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "board",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "item",
+    "id": "alpha/i-1"
+   },
+   "repeat": "board:alpha/i-1",
+   "payload": {
+    "op": "ordered"
+   }
+  },
+  {
+   "id": 1796000100011,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "board",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "item",
+    "id": "alpha/i-1"
+   },
+   "repeat": "board:alpha/i-1",
+   "payload": {
+    "op": "split"
+   }
+  },
+  {
+   "id": 1796000100012,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "board",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "item",
+    "id": "alpha/i-1"
+   },
+   "repeat": "board:alpha/i-1",
+   "payload": {
+    "op": "parked"
+   }
+  },
+  {
+   "id": 1796000100013,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "board",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "item",
+    "id": "alpha/i-1"
+   },
+   "repeat": "board:alpha/i-1",
+   "payload": {
+    "op": "closed"
+   }
+  }
+ ]
+}

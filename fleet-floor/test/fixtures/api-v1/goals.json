@@ -1,0 +1,70 @@
+{
+ "_comment": "The goals area's /api/v1 samples (#1085, L0): one envelope per event family x op it emits, and every route it declares. L0 pins the envelope and the routes only; the lane that makes a route live replaces its null with a sample answer, and fills each event's payload. Read by fleet-floor/test/contract.py (K2, R3). Not generated after L0: edit by hand.",
+ "routes": {},
+ "events": [
+  {
+   "id": 1796000100001,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "goal",
+   "fleet": "alpha",
+   "box": "",
+   "sev": "info",
+   "subject": {
+    "kind": "goal",
+    "id": "alpha/g-1"
+   },
+   "repeat": "goal:alpha/g-1",
+   "payload": {
+    "op": "added"
+   }
+  },
+  {
+   "id": 1796000100002,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "goal",
+   "fleet": "alpha",
+   "box": "",
+   "sev": "info",
+   "subject": {
+    "kind": "goal",
+    "id": "alpha/g-1"
+   },
+   "repeat": "goal:alpha/g-1",
+   "payload": {
+    "op": "edited"
+   }
+  },
+  {
+   "id": 1796000100003,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "goal",
+   "fleet": "alpha",
+   "box": "",
+   "sev": "info",
+   "subject": {
+    "kind": "goal",
+    "id": "alpha/g-1"
+   },
+   "repeat": "goal:alpha/g-1",
+   "payload": {
+    "op": "placed"
+   }
+  },
+  {
+   "id": 1796000100004,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "goal",
+   "fleet": "alpha",
+   "box": "",
+   "sev": "info",
+   "subject": {
+    "kind": "goal",
+    "id": "alpha/g-1"
+   },
+   "repeat": "goal:alpha/g-1",
+   "payload": {
+    "op": "closed"
+   }
+  }
+ ]
+}

@@ -52,7 +52,7 @@ SERVER = os.path.join(ROOT, "fleet-floor", "server")
 FLOOR = os.path.join(SERVER, "floor")
 sys.path.insert(0, SERVER)
 
-from floor.contract import messages, roles  # noqa: E402
+from floor.contract import kinds, messages, roles  # noqa: E402
 from floor import enginedb, feed, pressure, store  # noqa: E402
 
 CHECKS = []
@@ -911,6 +911,80 @@ def m6a_registered():
     for t, spec in bus.TYPES.items():
         stray = set(spec["roles"]) - set(roles.ROLES) - roles.LEGACY
         need(not stray, "%s is sent by roles outside the registry: %s" % (t, sorted(stray)))
+
+
+# ==== event families (K1-K3) ====
+
+FIXTURES = os.path.join(HERE, "fixtures", "api-v1")
+
+
+def area_fixtures():
+    """{area: its fixtures/api-v1/<area>.json}. fixtures/api-v1.json, the
+    feed's own, stays where it is and is read by events.py and world.sh only
+    (decision 13, sign-off C10)."""
+    return {f[:-5]: json.load(open(os.path.join(FIXTURES, f), encoding="utf-8"))
+            for f in sorted(os.listdir(FIXTURES)) if f.endswith(".json")}
+
+
+@check("K1", "no family takes a feed kind the floor emits today, and RESERVED_FEED is feed.KINDS")
+def k1_disjoint():
+    from floor import feed
+    same(tuple(feed.KINDS), tuple(kinds.RESERVED_FEED), "kinds.RESERVED_FEED")
+    hit = set(kinds.FAMILIES) & set(feed.KINDS)
+    need(not hit, "families that are already feed kinds: %s" % sorted(hit))
+    for fam, (ops, subj) in kinds.FAMILIES.items():
+        need(re.match(r"\A[a-z]+\Z", fam), "family %r is not one lowercase word" % fam)
+        need(ops and len(set(ops)) == len(ops), "family %s: empty or repeated ops" % fam)
+        need(all(re.match(r"\A[a-z][a-z-]*\Z", o) for o in ops), "family %s: an op outside [a-z-]" % fam)
+        need(re.match(r"\A[a-z]+\Z", subj), "family %s: subject kind %r" % (fam, subj))
+
+
+@check("K2", "every family x op has one sample in fixtures/api-v1/<area>.json, in feed.envelope's exact shape")
+def k2_samples():
+    from floor import feed
+    keys = set(feed.envelope({}))
+    seen, homes = {}, {}
+    for area, fx in area_fixtures().items():
+        same(["_comment", "events", "routes"], sorted(fx), "fixtures/api-v1/%s.json's keys" % area)
+        for e in fx["events"]:
+            same(sorted(keys), sorted(e), "%s: a sample's envelope keys" % area)
+            same(e, feed.envelope(e), "%s: a sample through feed.envelope" % area)
+            fam, op = e["kind"], (e.get("payload") or {}).get("op")
+            need(fam in kinds.FAMILIES, "%s: sample of kind %r, not a family" % (area, fam))
+            need(op in kinds.ops(fam), "%s: %s sample with op %r, not one of its ops" % (area, fam, op))
+            need(isinstance(e["subject"], dict) and sorted(e["subject"]) == ["id", "kind"],
+                 "%s: %s/%s's subject" % (area, fam, op))
+            want_subj = "item" if (fam, op) == ("lease", "refused") else kinds.subject_kind(fam)
+            same(want_subj, e["subject"]["kind"], "%s/%s's subject kind" % (fam, op))
+            need((fam, op) not in seen, "%s/%s has two samples (%s, %s)" % (fam, op, seen.get((fam, op)), area))
+            seen[(fam, op)] = area
+            need(homes.setdefault(fam, area) == area, "family %s has samples in two areas" % fam)
+    want = {(f, o) for f, (ops, _s) in kinds.FAMILIES.items() for o in ops}
+    same(sorted(want), sorted(seen), "family x op samples")
+
+
+@check("K3", "feed_kind reads a family row as its family, and every row today's store holds as feed.read_store does")
+def k3_feed_kind():
+    from floor import feed, store
+    for fam, (ops, _s) in kinds.FAMILIES.items():
+        for op in ops + ("ask",):
+            same(fam, kinds.feed_kind(fam, op), "feed_kind(%r, %r)" % (fam, op))
+    # Today's rows, through today's reader: a v2 fleet store made by
+    # store.connect, each legacy (kind, type) pair once.
+    path = os.path.join(TMP, "k3", "fleet.sqlite")
+    os.makedirs(os.path.dirname(path))
+    conn = store.connect(path)
+    pairs = [(k, t) for k in kinds.LEGACY_STORE_KINDS for t in ("ask", "rerun", "push", "gh-read", "merge-approved",
+                                                                  "remedy", "lease-request", "", None)]
+    with conn:
+        for i, (k, t) in enumerate(pairs):
+            conn.execute("INSERT INTO events(at, kind, box, roles, msg_id, type, verdict) VALUES (?,?,?,?,?,?,?)",
+                         ("2026-12-15T09:00:00Z", k, "a-build", "builder", "m%d" % i, t, "accepted"))
+    conn.close()
+    got, _top = feed.read_store("alpha", path, 0)
+    same(len(pairs), len(got), "rows read back")
+    for (k, t), ev in zip(pairs, got):
+        same(ev["kind"], kinds.feed_kind(k, t), "feed_kind(%r, %r) against read_store" % (k, t))
 
 
 # ==== package purity (E1c) ====

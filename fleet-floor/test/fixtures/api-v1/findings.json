@@ -1,0 +1,134 @@
+{
+ "_comment": "The findings area's /api/v1 samples (#1085, L0): one envelope per event family x op it emits, and every route it declares. L0 pins the envelope and the routes only; the lane that makes a route live replaces its null with a sample answer, and fills each event's payload. Read by fleet-floor/test/contract.py (K2, R3). Not generated after L0: edit by hand.",
+ "routes": {},
+ "events": [
+  {
+   "id": 1796000100035,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "finding",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "finding",
+    "id": "alpha/f-1"
+   },
+   "repeat": "finding:alpha/f-1",
+   "payload": {
+    "op": "candidate"
+   }
+  },
+  {
+   "id": 1796000100036,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "finding",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "finding",
+    "id": "alpha/f-1"
+   },
+   "repeat": "finding:alpha/f-1",
+   "payload": {
+    "op": "routed"
+   }
+  },
+  {
+   "id": 1796000100037,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "finding",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "finding",
+    "id": "alpha/f-1"
+   },
+   "repeat": "finding:alpha/f-1",
+   "payload": {
+    "op": "fixed"
+   }
+  },
+  {
+   "id": 1796000100038,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "finding",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "finding",
+    "id": "alpha/f-1"
+   },
+   "repeat": "finding:alpha/f-1",
+   "payload": {
+    "op": "disputed"
+   }
+  },
+  {
+   "id": 1796000100039,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "finding",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "finding",
+    "id": "alpha/f-1"
+   },
+   "repeat": "finding:alpha/f-1",
+   "payload": {
+    "op": "followup"
+   }
+  },
+  {
+   "id": 1796000100040,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "verdict",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "finding",
+    "id": "alpha/f-1"
+   },
+   "repeat": "verdict:alpha/f-1",
+   "payload": {
+    "op": "confirmed"
+   }
+  },
+  {
+   "id": 1796000100041,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "verdict",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "finding",
+    "id": "alpha/f-1"
+   },
+   "repeat": "verdict:alpha/f-1",
+   "payload": {
+    "op": "refuted"
+   }
+  },
+  {
+   "id": 1796000100042,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "verdict",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "finding",
+    "id": "alpha/f-1"
+   },
+   "repeat": "verdict:alpha/f-1",
+   "payload": {
+    "op": "unproven"
+   }
+  }
+ ]
+}

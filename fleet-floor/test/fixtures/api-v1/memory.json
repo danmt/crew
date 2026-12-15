@@ -1,0 +1,86 @@
+{
+ "_comment": "The memory area's /api/v1 samples (#1085, L0): one envelope per event family x op it emits, and every route it declares. L0 pins the envelope and the routes only; the lane that makes a route live replaces its null with a sample answer, and fills each event's payload. Read by fleet-floor/test/contract.py (K2, R3). Not generated after L0: edit by hand.",
+ "routes": {},
+ "events": [
+  {
+   "id": 1796000100048,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "memory",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "memory",
+    "id": "alpha/m-1"
+   },
+   "repeat": "memory:alpha/m-1",
+   "payload": {
+    "op": "written"
+   }
+  },
+  {
+   "id": 1796000100049,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "memory",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "memory",
+    "id": "alpha/m-1"
+   },
+   "repeat": "memory:alpha/m-1",
+   "payload": {
+    "op": "stale"
+   }
+  },
+  {
+   "id": 1796000100050,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "memory",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "memory",
+    "id": "alpha/m-1"
+   },
+   "repeat": "memory:alpha/m-1",
+   "payload": {
+    "op": "verified"
+   }
+  },
+  {
+   "id": 1796000100051,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "memory",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "memory",
+    "id": "alpha/m-1"
+   },
+   "repeat": "memory:alpha/m-1",
+   "payload": {
+    "op": "compacted"
+   }
+  },
+  {
+   "id": 1796000100052,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "memory",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "memory",
+    "id": "alpha/m-1"
+   },
+   "repeat": "memory:alpha/m-1",
+   "payload": {
+    "op": "archived"
+   }
+  }
+ ]
+}

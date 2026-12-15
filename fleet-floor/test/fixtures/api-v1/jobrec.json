@@ -1,0 +1,246 @@
+{
+ "_comment": "The jobrec area's /api/v1 samples (#1085, L0): one envelope per event family x op it emits, and every route it declares. L0 pins the envelope and the routes only; the lane that makes a route live replaces its null with a sample answer, and fills each event's payload. Read by fleet-floor/test/contract.py (K2, R3). Not generated after L0: edit by hand.",
+ "routes": {},
+ "events": [
+  {
+   "id": 1796000100020,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "opened"
+   }
+  },
+  {
+   "id": 1796000100021,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "stage"
+   }
+  },
+  {
+   "id": 1796000100022,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "plan-round"
+   }
+  },
+  {
+   "id": 1796000100023,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "signoff"
+   }
+  },
+  {
+   "id": 1796000100024,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "order-issued"
+   }
+  },
+  {
+   "id": 1796000100025,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "order-done"
+   }
+  },
+  {
+   "id": 1796000100026,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "pr-opened"
+   }
+  },
+  {
+   "id": 1796000100027,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "ci"
+   }
+  },
+  {
+   "id": 1796000100028,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "round-opened"
+   }
+  },
+  {
+   "id": 1796000100029,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "round-closed"
+   }
+  },
+  {
+   "id": 1796000100030,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "cap-hit"
+   }
+  },
+  {
+   "id": 1796000100031,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "gate"
+   }
+  },
+  {
+   "id": 1796000100032,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "merge-card"
+   }
+  },
+  {
+   "id": 1796000100033,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "merged"
+   }
+  },
+  {
+   "id": 1796000100034,
+   "at": "2026-12-15T09:00:00Z",
+   "kind": "work",
+   "fleet": "alpha",
+   "box": "alpha-build",
+   "sev": "info",
+   "subject": {
+    "kind": "job",
+    "id": "alpha/j-1"
+   },
+   "repeat": "work:alpha/j-1",
+   "payload": {
+    "op": "cancelled"
+   }
+  }
+ ]
+}

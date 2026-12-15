@@ -9,7 +9,10 @@ Code: `floor/feed.py` (the event log, the streams, the collector, the routes)
 and `floor/traffic.py` (a fleet's CI runs, pull requests and releases). Pinned
 in-process by `fleet-floor/test/events.py`, read off a running front by
 `fleet-floor/test/floor/world.sh`, whose answers are held to
-`fleet-floor/test/fixtures/api-v1.json` (every key, the same type).
+`fleet-floor/test/fixtures/api-v1.json` (every key, the same type). The
+day-one areas' declared routes and event families (#1085) have their own
+samples, one file per area module, in `fleet-floor/test/fixtures/api-v1/`,
+read by `fleet-floor/test/contract.py`.
 
 The routes crew-world reads today (`GET /api/world/state`, `GET /api/sentinel`,
 `GET /api/world/activity`, WORLD_API.md) are unchanged: v1 adds, it does not
@@ -94,6 +97,30 @@ same change again.
 
 An open ask is also a Needs you item: its admission is a `queue` add, and its
 message and answer are `ask` events.
+
+### The engine's families (#1085; declared, not emitted yet)
+
+The engine records each of its acts as a family row in its event log:
+`kind` the family, `type` the op. On v1 such a row is an event of the kind
+with the family's name, its `payload.op` the op. No family takes a kind
+above (`job` is the host's job slot, so the job record's family is `work`).
+Nothing emits these yet: a kind joins `version().kinds` when its lane emits
+it. The list is `floor/contract/kinds.py`; each family's samples are in its
+area's `fleet-floor/test/fixtures/api-v1/<area>.json`.
+
+| kind | ops | subject |
+| --- | --- | --- |
+| `goal` | `added`, `edited`, `placed`, `closed` | `goal`, `<fleet>/g-<n>` |
+| `board` | `created`, `edited`, `framed`, `ready`, `prioritized`, `ordered`, `split`, `parked`, `closed` | `item`, `<fleet>/i-<n>` |
+| `lease` | `granted`, `refused`, `renewed`, `released`, `expired`, `pr-held` | `lease`, `<fleet>/l-<n>`; `refused` names the item |
+| `work` | `opened`, `stage`, `plan-round`, `signoff`, `order-issued`, `order-done`, `pr-opened`, `ci`, `round-opened`, `round-closed`, `cap-hit`, `gate`, `merge-card`, `merged`, `cancelled` | `job`, `<fleet>/j-<n>` |
+| `finding` | `candidate`, `routed`, `fixed`, `disputed`, `followup` | `finding`, `<fleet>/f-<n>` |
+| `verdict` | `confirmed`, `refuted`, `unproven` | `finding` |
+| `proposal` | `proposed`, `approved`, `rejected`, `withdrawn`, `applied` | `proposal`, `<fleet>/p-<n>` |
+| `memory` | `written`, `stale`, `verified`, `compacted`, `archived` | `memory`, `<fleet>/m-<n>` |
+| `escalation` | `opened`, `position`, `recommended`, `ruled`, `withdrawn` | `escalation`, `<fleet>/e-<n>` |
+| `capacity` | `allotted`, `queued`, `started` | `fleet`, its id |
+| `trail` | `posted`, `failed` | `job` |
 
 ## `GET /api/v1/events`: the push channel
 
