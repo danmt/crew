@@ -801,7 +801,7 @@ def record_refusal(box, reason, store_path=None, now=None):
     never a secret; printable ASCII only."""
     from floor import store
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
-    line = "%s PUSH REFUSED check=host-secrets remote=fork url=crew source=host: %s" % (
+    line = "%s PUSH REFUSED check=host-secrets source=host remote=fork url=crew: %s" % (
         ts, printable(reason)[:600])
     bus._log("%s: %s" % (box, line))
     try:
