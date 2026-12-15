@@ -287,7 +287,7 @@ t("review-argv-flagless", True, flagless(gh.calls))
 t("review-as-the-member", "ghp_REV_ONE_TOKEN", gh.calls[-1][1])
 gh = rgh()
 r = review(gh=gh)
-t("review-one-a-minute", ("refused", True, []), (r["outcome"], "one review a minute" in r["reason"], gh.calls))
+t("review-one-a-minute", ("refused", True, []), (r["outcome"], "one review a minute" in r.get("reason", ""), gh.calls))
 ghwrite._reviewed.clear()
 r = review(gh=rgh(post=(1, "")))
 t("review-failed-post-said", "failed", r["outcome"])
@@ -296,18 +296,18 @@ t("review-failed-post-not-charged", "done", r["outcome"])
 ghwrite._reviewed.clear()
 gh = rgh()
 r = review("b1", gh, roles=("builder",))
-t("review-role-refused", ("refused", True, []), (r["outcome"], "only a reviewer" in r["reason"], gh.calls))
+t("review-role-refused", ("refused", True, []), (r["outcome"], "only a reviewer" in r.get("reason", ""), gh.calls))
 r = review(gh=rgh(pr=dict(PR, user={"login": "Rev-One"})))
-t("review-own-pr-refused", ("refused", True), (r["outcome"], "own pull request" in r["reason"]))
+t("review-own-pr-refused", ("refused", True), (r["outcome"], "own pull request" in r.get("reason", "")))
 gh = rgh(pr=dict(PR, head={"sha": SHA2}))
 r = review(gh=gh)
-t("review-head-moved", ("refused", True), (r["outcome"], "it moved" in r["reason"]))
+t("review-head-moved", ("refused", True), (r["outcome"], "it moved" in r.get("reason", "")))
 t("review-head-moved-no-post", [], gh.argvs(["api", "--method=POST"]))
 r = review(gh=rgh(pr=dict(PR, state="closed")))
 t("review-closed-refused", "refused", r["outcome"])
 gh = rgh(pr=dict(PR, requested_reviewers=[{"login": "someone"}]))
 r = review(gh=gh)
-t("review-not-requested", ("refused", True), (r["outcome"], "not a requested reviewer" in r["reason"]))
+t("review-not-requested", ("refused", True), (r["outcome"], "not a requested reviewer" in r.get("reason", "")))
 t("review-not-requested-no-post", [], gh.argvs(["api", "--method=POST"]))
 r = review(gh=rgh(pr=dict(PR, requested_reviewers=[]), reviews=[mine("COMMENTED", "2026-01-01T00:00:00Z")]))
 t("review-a-comment-is-no-prior-review", "refused", r["outcome"])
@@ -320,7 +320,7 @@ t("review-another-s-review-no-standing", "refused", r["outcome"])
 # The round rule: a second verdict at this head needs a newer request.
 gh = rgh(reviews=[mine("APPROVED", "2026-01-02T00:00:00Z")], events=[asked("2026-01-01T00:00:00Z")])
 r = review(gh=gh)
-t("review-double-refused", ("refused", True), (r["outcome"], "round is covered" in r["reason"]))
+t("review-double-refused", ("refused", True), (r["outcome"], "round is covered" in r.get("reason", "")))
 t("review-double-no-post", [], gh.argvs(["api", "--method=POST"]))
 r = review(gh=rgh(reviews=[mine("APPROVED", "2026-01-02T00:00:00Z")],
                   events=[asked("2026-01-03T00:00:00Z", who="other")]))
@@ -335,7 +335,7 @@ r = review(gh=rgh(reviews=[mine("APPROVED", "2026-01-02T00:00:00Z", SHA2)]))
 t("review-verdict-at-another-head-no-round", "done", r["outcome"])
 ghwrite._reviewed.clear()
 r = review(repo="other/app", gh=rgh())
-t("review-other-repo-refused", ("refused", True), (r["outcome"], "not one of this member's" in r["reason"]))
+t("review-other-repo-refused", ("refused", True), (r["outcome"], "not one of this member's" in r.get("reason", "")))
 
 # --- H3b: pr-close --------------------------------------------------------------------
 OWN = {"user": {"login": "bot-one"}, "state": "open", "html_url": "https://github.com/acme/app/pull/7"}
@@ -390,7 +390,7 @@ t("branch-del-argv", [["api", "--method=DELETE", "--", "repos/bot-one/app/git/re
 t("branch-del-argv-flagless", True, flagless(gh.calls))
 gh = bgh([bpr(9, state="open")])
 r = bdel(gh)
-t("branch-del-open-refused", ("refused", True, []), (r["outcome"], "open pull request" in r["reason"],
+t("branch-del-open-refused", ("refused", True, []), (r["outcome"], "open pull request" in r.get("reason", ""),
                                                      gh.argvs(["api", "--method=DELETE"])))
 r = bdel(bgh([bpr(9, merged="2026-01-01T00:00:00Z")]))
 t("branch-del-merged-refused", "refused", r["outcome"])
@@ -406,10 +406,10 @@ r = bdel(bgh([bpr(9, repo="eve/app")]))
 t("branch-del-pr-from-another-fork-refused", "refused", r["outcome"])
 gh = bgh([bpr(9)])
 r = bdel(gh, fork="eve/app")
-t("branch-del-other-fork-refused", ("refused", True, []), (r["outcome"], "is not bot-one's fork" in r["reason"],
+t("branch-del-other-fork-refused", ("refused", True, []), (r["outcome"], "is not bot-one's fork" in r.get("reason", ""),
                                                            gh.argvs(["api", "--method=DELETE"])))
 r = bdel(bgh([bpr(9, ref="main")]), branch="main")
-t("branch-del-default-refused", ("refused", True), (r["outcome"], "default branch" in r["reason"]))
+t("branch-del-default-refused", ("refused", True), (r["outcome"], "default branch" in r.get("reason", "")))
 r = bdel(bgh([bpr(9)], delete=(1, "gh: Reference does not exist (HTTP 422)")))
 t("branch-del-gone-is-done", "done", r["outcome"])
 r = bdel(bgh([bpr(9)], delete=(1, "gh: Not Found (HTTP 404)")))
@@ -421,7 +421,7 @@ for _ in range(ghwrite.BRANCH_DEL_MAX):
     bdel(bgh([bpr(9)]))
 gh = bgh([bpr(9)])
 r = bdel(gh)
-t("branch-del-ten-an-hour", ("refused", True, []), (r["outcome"], "this hour" in r["reason"],
+t("branch-del-ten-an-hour", ("refused", True, []), (r["outcome"], "this hour" in r.get("reason", ""),
                                                     gh.argvs(["api", "--method=DELETE"])))
 ghwrite._branch_dels.clear()
 
@@ -435,11 +435,18 @@ t("att-argv", [["api", "--method=DELETE", "--", "repos/acme/app/issues/4/labels/
   gh.argvs(["api", "--method=DELETE"]))
 gh = GH({"api --method=GET -- repos/acme/app/issues/4": (0, ISS), "api --method=DELETE": (0, "")})
 r = ans("b1", "label-rm", gh, number=4, labels=["attention"])
-t("att-not-assigned-refused", ("refused", True, []), (r["outcome"], "not assigned to bot-one" in r["reason"],
+t("att-not-assigned-refused", ("refused", True, []), (r["outcome"], "not assigned to bot-one" in r.get("reason", ""),
                                                       gh.argvs(["api", "--method=DELETE"])))
 gh = GH({"api --method=GET -- repos/acme/app/issues/4": (0, ISS), "api --method=DELETE": (0, "")})
 r = ans("r1", "label-rm", gh, roles=("reviewer",), number=4, labels=["attention", "bug"])
 t("att-with-another-issue-label-refused", ("refused", []), (r["outcome"], gh.argvs(["api", "--method=DELETE"])))
+# Even a label the member could take off its OWN pull request (`rerun`): on an
+# issue, every label but `attention` stays issue-claim's.
+MYISS = dict(ISS, labels=[{"name": "attention"}, {"name": "rerun"}], user={"login": "rev-one"})
+gh = GH({"api --method=GET -- repos/acme/app/issues/4": (0, MYISS), "api --method=DELETE": (0, "")})
+r = ans("r1", "label-rm", gh, roles=("reviewer",), number=4, labels=["attention", "rerun"])
+t("att-with-an-own-label-on-an-issue-refused", ("refused", True, []),
+  (r["outcome"], "issue-claim's" in r.get("reason", ""), gh.argvs(["api", "--method=DELETE"])))
 gh = GH({"api --method=GET -- repos/acme/app/issues/4": (0, ISS), "api --method=POST": (0, [])})
 r = ans("r1", "label-add", gh, roles=("reviewer",), number=4, labels=["attention"])
 t("att-never-added", ("refused", []), (r["outcome"], gh.argvs(["api", "--method=POST"])))
@@ -483,7 +490,7 @@ edits = lambda gh: [a for a, _ in gh.calls if a[:2] == ["issue", "edit"]]  # noq
 records("b1")
 gh = cgh()
 r = order("aside-on", gh)
-t("aside-no-order-refused", ("refused", True, []), (r["outcome"], "no order" in r["reason"], gh.calls))
+t("aside-no-order-refused", ("refused", True, []), (r["outcome"], "no order" in r.get("reason", ""), gh.calls))
 records("b1", order="park acme/app#5 2026-01-01T00:00:00Z op 0\n")
 gh = cgh()
 t("aside-on-park-order", "done", order("aside-on", gh)["outcome"])
@@ -540,7 +547,7 @@ gh = cgh(dict(CL, assignees=[{"login": "bot-one"}, {"login": "eve"}]))
 t("handback-other-assignee-refused", ("refused", []), (order("hand-back", gh)["outcome"], edits(gh)))
 gh = cgh(ASIDE)
 r = order("hand-back", gh)
-t("handback-set-aside-first", ("refused", True, []), (r["outcome"], "aside-off" in r["reason"], edits(gh)))
+t("handback-set-aside-first", ("refused", True, []), (r["outcome"], "aside-off" in r.get("reason", ""), edits(gh)))
 gh = cgh(dict(CL, state="closed"))
 t("handback-closed-refused", "refused", order("hand-back", gh)["outcome"])
 t("handback-for-another-refused", "refused", order("hand-back", cgh(), assignee="eve")["outcome"])
@@ -562,7 +569,37 @@ t("handback-claimed-unassigned-refused", ("refused", []), (order("hand-back", gh
 records("b1")
 # A record line past the host's read cap, or a box name that is not one,
 # names nothing.
-t("task-record-box-name-checked", False, ghwrite.task_names(CONF, "../b1", "hand-back", "acme/app#5"))
+with open(os.path.join(CONF, "store", "x.order"), "w") as f:
+    f.write("cancel acme/app#5 2026-01-01T00:00:00Z op 0\n")
+t("task-record-box-name-checked", False, ghwrite.task_names(CONF, "../x", "hand-back", "acme/app#5"))
+os.remove(os.path.join(CONF, "store", "x.order"))
+records("b1", order=" " * ghwrite.TASK_RECORD_MAX + "\ncancel acme/app#5 2026-01-01T00:00:00Z op 0\n")
+t("task-record-read-capped", False, ghwrite.task_names(CONF, "b1", "hand-back", "acme/app#5"))
+# A cancel's order is no park: it never sets aside.
+records("b1", order="cancel acme/app#5 2026-01-01T00:00:00Z op 0\n")
+gh = cgh()
+t("aside-on-cancel-order-refused", ("refused", []), (order("aside-on", gh)["outcome"], edits(gh)))
+# Unassigned, its own unassign the last, but `claimed` still on: not a retry.
+gh = cgh(dict(UNASSIGNED, labels=[{"name": "claimed"}]), own)
+t("handback-claimed-after-own-unassign-refused", ("refused", []), (order("hand-back", gh)["outcome"], edits(gh)))
+# Assigned to another since, and that one unassigned again: not the member's
+# hand-back to finish.
+gh = cgh(UNASSIGNED, own + [{"event": "assigned", "assignee": {"login": "eve"}, "actor": {"login": "human"}},
+                            {"event": "unassigned", "assignee": {"login": "eve"}, "actor": {"login": "human"}}])
+t("handback-reassigned-since-refused", ("refused", []), (order("hand-back", gh)["outcome"], edits(gh)))
+records("b1")
+# build itself refuses `$me` without a login the host knows (answer reads it
+# first; this is build's own check).
+try:
+    ghread.build({"op": "graphql_pr", "repo": "acme/app", "number": 3, "query": QME}, ["acme/app"], login="")
+    r = "built"
+except ghread.Refused as e:
+    r = str(e)
+t("me-build-needs-a-login", True, "does not know this member's login" in r)
+# A count in the query text is 1 to 100, as the select form's is.
+gh = GH({"api graphql": (0, {"data": {}})})
+res = read("r1", gh, op="graphql_pr", repo="acme/app", number=3, query=QME.replace("last:1,", "last:101,"))
+t("me-query-count-capped", ("refuse", []), (res[0], gh.calls))
 t("every-argv-flagless", True, flagless([c for c in gh.calls]))
 
 shutil.rmtree(TMP, ignore_errors=True)

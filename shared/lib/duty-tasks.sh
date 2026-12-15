@@ -134,7 +134,7 @@ task_builder_orders() {
 
 # pr_redraft REPO PR — the ready -> draft edge through the host's `pr-draft`
 # tool (HOST_MIRROR=1; the member's own PR; #1024 PR 3b). The engine's one
-# `gh pr ready`, and it only ever undoes: builder.sh's
+# ready call, and it only ever undoes: builder.sh's
 # redraft-engine-never-marks-ready exempts this file by that form.
 pr_redraft() {
   gh pr ready "$2" -R "$1" --undo
