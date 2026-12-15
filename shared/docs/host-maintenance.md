@@ -478,13 +478,18 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
   ref or file name the `sk-` shape needs a real key's length and mix, so
   `fix/sk-learn-compatibility-pin` passes; a refused ref name is fixed by
   pushing under another name. An `sk-` key right after an escape or an
-  encoding (`\nsk-` in a JSON string, `%22sk-`, an ANSI colour code) is
-  read as after a space, 20 characters on. One glued to a word (`KEYsk-`)
+  encoding (`\nsk-` in a JSON string, `%22sk-`, `%2522sk-`, `=3Dsk-`,
+  `\012sk-`, an ANSI colour or erase-line code) is read as after a space,
+  20 characters on, unless its first 20 are lower-case kebab (a Windows
+  path's `\tsk-toolkit-…`). One glued to a word (`KEYsk-`)
   is read by the key's own shape: a kind a real key names (`proj`,
   `ant-api03`, …) with a capital and 40 characters from it on,
   OpenRouter's `or-v1-` and 64 hex digits, or 40 mixed-case letters and
   digits alone; a lower-case kebab word (`task-…`) or a hex hash
-  (`disk-<sha256>`) has none of them (#1070).
+  (`disk-<sha256>`) has none of them (#1070). A scan that cannot finish
+  (a grep out of memory, a reader killed) refuses the push as
+  `unscanned`, and says why on the gate's stderr; it is never read as
+  clean.
 - **What counts as already published.** The target's branches and tags, and
   the upstream's (`crew.fork-upstream`, fetched from
   `https://github.com/<owner>/<name>`, which a session's own

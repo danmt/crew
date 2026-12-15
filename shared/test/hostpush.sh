@@ -86,6 +86,7 @@ recv() {
   PATH="$TMP/ghbin:$PATH" CREW_PUSH_GITHUB="$GH" CREW_PUSH_TOKEN=tok GH_TOKEN=tok READY_PUSH_RECHECK_SECONDS=0 \
     bash "$RECV" "$M" "$w" "$w/in.bundle" b1 "m$RANDOM" acme/app bot-one/app main "$1" "$2" "${3:--}" "${4:-0}" \
       "$(stat -c %s "$w/in.bundle")" 2>"$TMP/recv.err" | tail -1
+  cp "$w/recv.err" "$TMP/host.err" 2>/dev/null || : >"$TMP/host.err" # the host's own log of the run
   rm -rf "$w"
 }
 commit() { # FILE TEXT — one commit in the box, its sha
@@ -510,8 +511,12 @@ hp_b64u() { head -c 2000 /dev/urandom | tr -dc 'A-Za-z0-9_-' | head -c "$1"; }
 HP_SK_LONG="sk-""proj-$(hp_b64u 156)"
 HP_ANT_LONG="sk-""ant-api03-$(hp_b64u 93)AA"
 HP_OR="sk-""or-v1-$(head -c 400 /dev/urandom | od -An -tx1 | tr -dc 0-9a-f | head -c 64)"
+# Keys only the escaped rule reads (r2, C9): 32 hex after an escaped
+# newline, 22 url-safe characters after grep's colour and erase-line.
+HP_HEX32="sk-""$(head -c 400 /dev/urandom | od -An -tx1 | tr -dc 0-9a-f | head -c 32)"
+HP_L22="sk-""Q$(hp_b64u 21)"
 hp_sk=0
-for c in only start noeol crlf json pct ansi; do
+for c in only start noeol crlf json pct ansi esc csi; do
   git -C "$BOX" checkout -qB "sk-$c" fix-1
   case "$c" in
     only) printf '%s\n' "$HP_SK" >"$BOX/key.txt" ;;
@@ -521,6 +526,8 @@ for c in only start noeol crlf json pct ansi; do
     json) printf '{"env": "A=1\\n%s"}\n' "$HP_SK_LONG" >"$BOX/key.txt" ;;
     pct) printf 'curl "https://x.invalid/?q=%%22%s%%22"\n' "$HP_ANT_LONG" >"$BOX/key.txt" ;;
     ansi) printf '\033[32m%s\033[0m\n' "$HP_OR" >"$BOX/key.txt" ;;
+    esc) printf '{"env": "A=1\\n%s"}\n' "$HP_HEX32" >"$BOX/key.txt" ;;
+    csi) printf '\033[01;31m\033[K%s\033[m\033[K\n' "$HP_L22" >"$BOX/key.txt" ;;
   esac
   git -C "$BOX" add key.txt; git -C "$BOX" commit -qm "$c"
   ks="$(git -C "$BOX" rev-parse HEAD)"
@@ -528,8 +535,35 @@ for c in only start noeol crlf json pct ansi; do
   out="$(recv "sk-$c" "$ks")"
   [ "$(cut -d: -f1 <<<"$out") $(fork_sha "sk-$c")" = "refused secrets none" ] && [[ "$out" == *"key.txt"* ]] && hp_sk=$((hp_sk + 1))
 done
-t recv-key-at-line-start-refused 7 "$hp_sk"
-git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD sk-only sk-start sk-noeol sk-crlf sk-json sk-pct sk-ansi
+t recv-key-at-line-start-refused 9 "$hp_sk"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD sk-only sk-start sk-noeol sk-crlf sk-json sk-pct sk-ansi sk-esc sk-csi
+# The host's gate fails closed when a reader of its scan dies (r2, C1):
+# its token grep out of memory before the key in a later file, and its
+# file-name grep (a clean push). Refused unscanned, the fork untouched, and the reason in
+# the host's log of the run (the gate's stderr); never pushed.
+mkdir -p "$TMP/failbin"
+cat >"$TMP/failbin/grep" <<SHIM
+#!/usr/bin/env bash
+for a; do
+  if [ "\$a" = "\${HP_FAIL_ARG:-}" ]; then echo "grep: memory exhausted" >&2; exit 2; fi
+done
+exec $(command -v grep) "\$@"
+SHIM
+chmod +x "$TMP/failbin/grep"
+hp_c1=0
+for a in -noaE -zaiE; do
+  git -C "$BOX" checkout -qB "c1$a" fix-1
+  printf 'clean\n' >"$BOX/a.txt"; printf 'notes, no key\n' >"$BOX/z.txt"
+  [ "$a" = -zaiE ] || printf 'OPENAI_API_KEY=%s\n' "$HP_SK_LONG" >"$BOX/z.txt"
+  git -C "$BOX" add a.txt z.txt; git -C "$BOX" commit -qm "c1 $a"
+  ks="$(git -C "$BOX" rev-parse HEAD)"
+  bundle "$ks"
+  out="$(PATH="$TMP/failbin:$PATH" HP_FAIL_ARG="$a" recv "c1$a" "$ks")"
+  [ "$(cut -d: -f1 <<<"$out") $(fork_sha "c1$a")" = "refused unscanned none" ] && [[ "$out" == *"secrets gate could not"* ]] \
+    && grep -q '^secrets gate: .* failed' "$TMP/host.err" && hp_c1=$((hp_c1 + 1))
+done
+t recv-scan-reader-dies-refused 2 "$hp_c1"
+git -C "$BOX" checkout -q fix-1 && git -C "$BOX" branch -qD c1-noaE c1-zaiE
 # The budget counts what the gate reads: both sides of a change (a big file
 # taken out), and nothing the fork already holds (round 3).
 git -C "$BOX" checkout -qb bigbase "$c1"

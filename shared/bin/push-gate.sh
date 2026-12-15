@@ -200,12 +200,15 @@ fi
 shown() { sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#' <<<"$1"; }
 # shown_refs — the refs pushed, for the record; a token-shaped one redacted,
 # by the rule the gate weighs a ref name with (_wt_name_secret), so a
-# `fix/sk-learn-…` branch is shown as itself.
+# `fix/sk-learn-…` branch is shown as itself, and one whose weigh failed
+# (rc 2, #1070 r2) is redacted.
 shown_refs() {
-  local r out=""
+  local r out="" w
   while read -r _ _ r _; do
     [ -n "$r" ] || continue
-    if ! declare -F _wt_name_secret >/dev/null || _wt_name_secret "$r"; then r="(redacted)"; fi
+    w=0
+    if declare -F _wt_name_secret >/dev/null; then _wt_name_secret "$r"; w=$?; fi
+    [ "$w" -eq 1 ] || r="(redacted)"
     out="${out:+$out,}$r"
   done <"$IN"
   printf '%s\n' "${out:-?}"

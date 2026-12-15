@@ -1195,12 +1195,15 @@ _wt_commit() { # $1=path $2=tree $3=parent $4=message -> commit sha
 #   - every added line, binary files and files a .gitattributes marks -diff
 #     included (--text, no textconv, no attributes file of the box's), against
 #     the shapes tokens take: WT_TOKEN_RE, and WT_TOKEN_RE_I for the ones
-#     keyed by a name (an AWS secret, an npm auth value, a docker auth). The
-#     shapes are anchored on their prefix and need the length a real one has,
-#     so a doc saying "ghp_…" is not one, and a value that is plainly a
-#     placeholder (one or two distinct characters after the prefix, or
-#     EXAMPLE, fake, dummy, xxxx, placeholder, redacted, sample in it) is
-#     skipped (_wt_token_fake).
+#     keyed by a name (an AWS secret, an npm auth value, a docker auth). Each
+#     shape starts at its prefix and needs the length a real one has, so a
+#     doc saying "ghp_…" is not one; the `sk-` shape is the exception that
+#     reads what precedes it too (below). A match that is plainly a
+#     placeholder is skipped (_wt_token_fake): one or two distinct characters
+#     after the prefix, a placeholder word as the WHOLE body
+#     (_wt_placeholder_word: x…, fake, example, dummy, placeholder, changeme,
+#     redacted, your_token…), or AWS's documented example key. A word merely
+#     inside a body (`sk-proj-SAMPLEkey…`) never makes it one.
 #
 # There is no in-tree allow list, by design: a review checkout holds code a
 # PR wrote, and a file in it could exempt itself.
@@ -1216,10 +1219,17 @@ _wt_commit() { # $1=path $2=tree $3=parent $4=message -> commit sha
 #   - WT_SK_ANCHORED: `sk-` after the line's start or a character that is
 #     not a letter, digit, `_` or `-`, with a 20-character body;
 #   - WT_SK_ESCAPED: `sk-` right after an escape or an encoding
-#     (WT_SK_ESC: `\n`, `\r`, `\t`, `\uXXXX`, `\xXX`, `%XX`, and an ANSI
-#     colour code's `[…m`, which `\u001b`, `\033` and a raw ESC all end
-#     in), with the anchored rule's own 20-character floor: what precedes
-#     is not a word there, so a word's argument does not apply;
+#     (WT_SK_ESC: a backslash escape `\n \r \t \f \b \v \0`, a 3-digit
+#     octal `\012`, `\uXXXX`, `\UXXXXXXXX`, `\xXX`, each also with the
+#     backslash URL-encoded (`%5Cn`); `%XX` and `%25XX`; quoted-printable
+#     `=XX`; and an ANSI code's `[…m` or `[…K`, colon parameters too, which
+#     `\u001b`, `\033` and a raw ESC all end in), with the anchored rule's
+#     own 20-character floor: what precedes is not a word there, so a
+#     word's argument does not apply. Its first 20 characters are not
+#     lower-case kebab (r2, C8): no `-` in them, or a capital, so a Windows
+#     path's `\tsk-forensics-toolkit` or `\nsk-deployment-runner-2024` is a
+#     name; a 32-hex key has no `-`, and a 22-character url-safe one a
+#     capital or no `-` but for odds of 3e-6;
 #   - WT_SK_GLUED: `sk-` after anything at all (`KEYsk-`), read by the
 #     key's own structure, at least WT_SK_GLUED_MIN characters that no word
 #     or hash has:
@@ -1235,19 +1245,28 @@ _wt_commit() { # $1=path $2=tree $3=parent $4=message -> commit sha
 #         (OpenAI's `proj`) characters of random case.
 #
 # Kept out on purpose: a 32-hex or a 22-character key glued to a word or a
-# digit (`KEYsk-<32 hex>`), which is a `task-<md5>` name as often as a key.
+# digit (`KEYsk-<32 hex>`), which is a `task-<md5>` name as often as a key;
+# and a bare body glued to a word with no case switch (all lower case,
+# `x_sk-<64 lower>`), which is a word's or a hash's shape (r2, C6).
 #
-# Bounds (#1070 r1, M1): _wt_line_secret reads these with `grep -o`, which
-# runs the regex matcher from every start in turn, not the DFA, so a class
+# Bounds (#1070 r1, M1): the scan (_wt_scan_tagged) and _wt_line_secret
+# read these with `grep -o`, which, on a line the DFA passes, runs the
+# regex matcher from every start in turn, so a class
 # that loops BEFORE something a match still needs is bounded ({0,63}):
 # unbounded, a line of `sk-proj-` repeated ran it to the line's end from
 # every start (1 MiB, 6 minutes). A class that ends an alternative only
 # extends a match that has already succeeded, and the next start is past it.
 WT_SK_KINDS='(proj|svcacct|admin|None|ant-[a-z]{2,8}[0-9]{2})-'
 WT_SK_GLUED_MIN=40
-WT_SK_ESC='(\\[nrt]|\\u[0-9A-Fa-f]{4}|\\x[0-9A-Fa-f]{2}|%[0-9A-Fa-f]{2}|\[[0-9;]{0,31}m)'
+WT_SK_ESC='((\\|%5[Cc])([nrtfbv0]|[0-3][0-7]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{2})|%(25)?[0-9A-Fa-f]{2}|=[0-9A-F]{2}|\[[0-9;:]{0,31}[mK])'
 WT_SK_ANCHORED='(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}'
-WT_SK_ESCAPED="${WT_SK_ESC}sk-[A-Za-z0-9_-]{20,}"
+# The escaped body: 20 or more whose first 20 have no `-`, or a capital,
+# one alternative an offset of the capital.
+WT_SK_ESC_BODY='[A-Za-z0-9_]{20}[A-Za-z0-9_-]*'
+for ((_wt_i = 0; _wt_i < 20; _wt_i++)); do
+  WT_SK_ESC_BODY+="|[A-Za-z0-9_-]{$_wt_i}[A-Z][A-Za-z0-9_-]{$((19 - _wt_i)),}"
+done
+WT_SK_ESCAPED="${WT_SK_ESC}sk-($WT_SK_ESC_BODY)"
 # The bare body's rule spelt in ERE: a case switch at offset i (i before it,
 # 2 in it) and the body at least WT_SK_GLUED_MIN long, one alternative an
 # offset up to where the switch alone reaches the floor, then any offset
@@ -1270,17 +1289,11 @@ WT_KEYED_RES=(
   '"auth"[[:space:]]*:[[:space:]]*"([A-Za-z0-9+/=]{8,})"'
 )
 WT_TOKEN_RE_I="$(IFS='|'; printf '%s' "${WT_KEYED_RES[*]}")"
-# WT_TOKEN_RE_PRE, WT_TOKEN_RE_SK — WT_TOKEN_RE as the scan's prefilter
-# reads it, `<tab>LINE` each: every shape but WT_SK_ANCHORED as
-# `^<tab>.*(PRE)` (WT_SK_GLUED among them: it needs no anchor, #1070), and
-# WT_SK_ANCHORED as `^<tab>SK`, still anchored on what precedes it with the
-# tab as that character. Read as `^<tab>.*(…)`, the mid-pattern `(^|[^…])sk-` could
-# never match at the line's start, where the tab is already taken (#1024
-# PR 2 r5, M1); read bare, every `task-…`, `disk-…` or `mask-…` line was
-# weighed in bash one by one, and 20,000 of them outlasted a push's deadline
-# (r6, L1). The exact shape is still what _wt_line_secret weighs.
-WT_TOKEN_RE_PRE="${WT_TOKEN_RE/"|$WT_SK_ANCHORED"/}"
-WT_TOKEN_RE_SK='(.*[^A-Za-z0-9_-])?sk-[A-Za-z0-9_-]{20,}'
+# The scan reads WT_TOKEN_RE with one `grep -o` over its `<tab>LINE`s
+# (_wt_scan_tagged, #1070 r2): the tab stands for the character before a
+# line's first, so WT_SK_ANCHORED matches at a line's start too (#1024 PR 2
+# r5, M1), and a kebab line (`task-…`, `disk-…`, `mask-…`) matches no shape:
+# grep's DFA passes it over, and bash never sees it (r6, L1).
 # WT_SCAN_MAX_LINE — the longest line the scan hands bash's own regex
 # (_wt_line_keyed_secret). A longer one is weighed through grep, each match
 # on its own, and a match longer than this is a hit: fail-closed, never a
@@ -1367,18 +1380,34 @@ _wt_placeholder_word() {
 # characters (`ghp_000…`, `sk-XXXX…`), a placeholder word as the whole body,
 # or one of AWS's documented example keys (`AKIA` + 9 + `EXAMPLE`). A word merely inside a random body never
 # makes it fake, and a private key block never is one.
+#
+# Bash alone, no fork (#1070 r2, C3): the gate weighs every distinct match,
+# and a fork pipeline here cost milliseconds a match. Only bash's regex
+# (linear here: a prefix, or one bracket searched for), never a `${v//…}`
+# (quadratic in bash on a 16 KiB value).
 _wt_token_fake() {
-  local v="$1"
+  local v="$1" c1 c2 LC_ALL=C
   case "$v" in *PRIVATE\ KEY*) return 1 ;; esac
   # Past what a line may hand bash whole, never weighed: real (r5, L6).
   [ "${#v}" -le "$WT_SCAN_MAX_LINE" ] || return 1
   # AWS's documented example keys (AKIA…EXAMPLE), and only those (#993 r5).
-  [[ "$1" =~ AKIA[0-9A-Z]{9}EXAMPLE ]] && return 0
+  [[ "$v" =~ AKIA[0-9A-Z]{9}EXAMPLE ]] && return 0
   # An escape before `sk-` (WT_SK_ESCAPED) is not the key's, nor is a kind
   # (`proj-`, `ant-oat01-`, `or-v1-`) or a bare `ant-`.
-  v="$(printf '%s' "$v" | sed -E 's/^'"$WT_SK_ESC"'sk-/sk-/; s/^[^A-Za-z0-9]+//; s/^(gh[pousr]_|github_pat_|npm_|sk-'"$WT_SK_KINDS"'|sk-or-v[0-9]-|sk-ant-|sk-|[sr]k_(live|test)_|xox[baprs]-|glpat-|AKIA|AIza|hooks\.slack\.com\/services\/)//')"
+  [[ "$v" =~ ^${WT_SK_ESC}sk- ]] && v="sk-${v:${#BASH_REMATCH[0]}}"
+  [[ "$v" =~ ^[^A-Za-z0-9]+ ]] && v="${v:${#BASH_REMATCH[0]}}"
+  [[ "$v" =~ ^(gh[pousr]_|github_pat_|npm_|sk-${WT_SK_KINDS}|sk-or-v[0-9]-|sk-ant-|sk-|[sr]k_(live|test)_|xox[baprs]-|glpat-|AKIA|AIza|hooks\.slack\.com/services/) ]] \
+    && v="${v:${#BASH_REMATCH[0]}}"
   _wt_placeholder_word "$v" && return 0
-  [ "$(printf '%s' "$v" | tr -d '_=+/-' | fold -w1 | sort -u | wc -l)" -le 2 ]
+  # One or two distinct characters, `_=+/-` aside: the first one, the first
+  # other one, and then none a third.
+  [[ "$v" =~ [^_=+/-] ]] || return 0
+  c1="${BASH_REMATCH[0]}"
+  [[ "$c1" == [A-Za-z0-9] ]] || return 1 # a body of letters and digits; anything else is weighed real
+  [[ "$v" =~ [^_=+/${c1}-] ]] || return 0
+  c2="${BASH_REMATCH[0]}"
+  [[ "$c2" == [A-Za-z0-9] ]] || return 1
+  ! [[ "$v" =~ [^_=+/${c1}${c2}-] ]]
 }
 
 # _wt_value_fake VALUE — 0 when a keyed VALUE (the value group of a
@@ -1386,25 +1415,50 @@ _wt_token_fake() {
 # repeated (base64 padding aside), or a placeholder word as the whole value.
 # No distinct-character count: a real base64 value can look plain.
 _wt_value_fake() {
-  local v="$1"
+  local v="$1" c1 LC_ALL=C
   while [ "${v%=}" != "$v" ]; do v="${v%=}"; done # trailing padding only
   [ -n "$v" ] || return 0
   _wt_placeholder_word "$v" && return 0
-  [ "$(printf '%s' "$v" | fold -w1 | sort -u | wc -l)" -le 1 ]
+  # One character repeated, with no fork (as _wt_token_fake).
+  c1="${v:0:1}"
+  [[ "$c1" == [A-Za-z0-9] ]] || return 1 # anything else is weighed real
+  ! [[ "$v" =~ [^$c1] ]]
 }
 
 # _wt_line_secret LINE — 0 when LINE holds a token that is not plainly a
 # placeholder. Each match is weighed on its own: one real token on a line is
 # a hit, whatever placeholder or label sits beside it. The same match twice
 # is weighed once (#1070: a 1 MiB line of one placeholder, repeated, was
-# weighed 20,000 times, for minutes).
+# weighed 20,000 times, for minutes). rc 0 a token · 1 none · 2 the read
+# failed (a grep or awk that died, said on stderr; #1070 r2, C1): the
+# caller fails closed. The scan (_wt_scan_tagged) weighs its lines in one
+# pass of its own; this one is a line's (the tests', a name's).
 _wt_line_secret() {
-  local m
+  local m rc=""
   while IFS= read -r m; do
+    case "$m" in $'\001rc '*) rc="${m#$'\001rc '}"; continue ;; esac
     [ -n "$m" ] || continue
     _wt_token_fake "$m" || return 0
-  done < <(printf '%s\n' "$1" | LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" | LC_ALL=C awk '!seen[$0]++')
+  done < <(printf '%s\n' "$1" | LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" | LC_ALL=C awk '!seen[$0]++'
+    printf '\001rc %s %s\n' "${PIPESTATUS[1]}" "${PIPESTATUS[2]}")
+  _wt_read_ok "the secrets gate's grep, awk" "$rc" || return 2
   _wt_line_keyed_secret "$1"
+}
+
+# _wt_read_ok WHAT "GREP-RC [STAGE-RC…]" — 0 when a scan's read ended as
+# it should: its grep found or did not find (0, 1), and every later stage
+# exited 0. Else says so on stderr, naming WHAT, and returns 1: an empty
+# status (the reader died before it said one) is a failure too.
+_wt_read_ok() {
+  local -a st
+  read -ra st <<<"$2"
+  if [ "${#st[@]}" -ge 1 ] && [[ "${st[0]}" =~ ^[01]$ ]]; then
+    local x ok=1
+    for x in "${st[@]:1}"; do [ "$x" = 0 ] || ok=0; done
+    [ "$ok" -eq 0 ] || return 0
+  fi
+  printf 'secrets gate: %s failed (exit status: %s); the push is refused, unscanned\n' "$1" "${2:-none}" >&2
+  return 1
 }
 
 # _wt_line_keyed_secret LINE [name] — 0 when LINE holds a value one of the
@@ -1418,9 +1472,10 @@ _wt_line_secret() {
 # each match (linear), and each is weighed on its own as below; a match
 # itself past WT_SCAN_MAX_LINE is a hit, unweighed. The `"auths": {…}`
 # shape is left to the `"auth"` one there: every value it names is one of
-# `"auth"`'s, and its `.*` would make the match the whole line.
+# `"auth"`'s, and its `.*` would make the match the whole line. rc 0 a
+# value · 1 none · 2 such a grep failed (_wt_read_ok; #1070 r2, C1).
 _wt_line_keyed_secret() {
-  local line="$1" mode="${2:-}" m rest re matched long=0 keyed_hit
+  local line="$1" mode="${2:-}" m rest re matched long=0 keyed_hit keyed_rc
   local had_nocase=0
   [ "${#line}" -le "$WT_SCAN_MAX_LINE" ] || long=1
   shopt -q nocasematch && had_nocase=1
@@ -1428,11 +1483,13 @@ _wt_line_keyed_secret() {
   for re in "${WT_KEYED_RES[@]}"; do
     if [ "$long" -eq 1 ]; then
       case "$re" in '"auths"'*) continue ;; esac
+      keyed_rc=""
       while IFS= read -r keyed_hit; do
         if [ "$keyed_hit" = $'\001long' ]; then
           [ "$had_nocase" -eq 1 ] || shopt -u nocasematch
           return 0
         fi
+        case "$keyed_hit" in $'\001rc '*) keyed_rc="${keyed_hit#$'\001rc '}"; continue ;; esac
         [[ "$keyed_hit" =~ $re ]] || continue
         case "$re" in aws*) m="${BASH_REMATCH[1]}" ;; *) m="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}" ;; esac
         if ! _wt_value_fake "$m" && { [ "$mode" != name ] || _wt_name_value_real "$m"; }; then
@@ -1440,7 +1497,14 @@ _wt_line_keyed_secret() {
           return 0
         fi
       done < <(printf '%s\n' "$line" | LC_ALL=C grep -oaiE -- "$re" \
-        | LC_ALL=C awk -v max="$WT_SCAN_MAX_LINE" 'length($0) > max + 0 { print "\001long"; exit } !seen[$0]++')
+        | LC_ALL=C awk -v max="$WT_SCAN_MAX_LINE" 'length($0) > max + 0 { print "\001long"; exit } !seen[$0]++'
+        printf '\001rc %s %s\n' "${PIPESTATUS[1]}" "${PIPESTATUS[2]}")
+      # The awk's early exit (a match past the cap) said `long` above and
+      # returned; reaching here, every stage ran to its end.
+      if ! _wt_read_ok "the secrets gate's keyed grep, awk" "$keyed_rc"; then
+        [ "$had_nocase" -eq 1 ] || shopt -u nocasematch
+        return 2
+      fi
       continue
     fi
     rest="$line"
@@ -1465,37 +1529,84 @@ _wt_line_keyed_secret() {
 # line under it that holds a real token, once. A tag is written once per
 # block, never once per line (#1024 PR 2 r4, H1: a path thousands of bytes
 # long, repeated on every line of a file of empty lines, filled the host's
-# disk from a bundle of a few KiB). The lines are read byte for byte
-# (LC_ALL=C, in the loop's own subshell): under a UTF-8 locale bash's `read`
-# drops a line that ends in an incomplete multibyte sequence, which is about
-# every other line of a binary file (#1006 r3). A last line with no newline
-# is read too. Nothing is written to disk: the lines a shape matches and the
-# tag lines are merged in FILE's order (each grep's -n output is sorted).
+# disk from a bundle of a few KiB). Lines are read byte for byte (LC_ALL=C):
+# under a UTF-8 locale bash's `read` drops a line that ends in an incomplete
+# multibyte sequence, which is about every other line of a binary file
+# (#1006 r3). A last line with no newline is read too. Nothing is written to
+# disk.
+#
+# ONE PASS A SHAPE, NOT A GREP A LINE (#1070 r2, C3). Three greps read FILE
+# once each, by line number: the tags (`-v ^<tab>`), every token match on
+# every line (`-o`, its numbers made `N.5` so a line's matches sort after
+# a tag on the same line, which are dropped), and the lines a keyed shape
+# may be on. They are merged in FILE's order, and each distinct match in a
+# block is weighed in bash with no fork (_wt_token_fake); a keyed line by
+# _wt_line_keyed_secret. A grep a weighed line cost about 9 ms, and 26,000
+# distinct placeholder lines held a host's push worker past its 600 s.
+#
+# FAIL-CLOSED (#1070 r2, C1). Each reader's exit status comes down the same
+# stream, as a last line no FILE line can be (a line number of 19 digits),
+# and the weigher's own failures with them; the stages after are checked by
+# the last one, which wants the weigher's `done` line. Any grep that did
+# not end in "found" or "not found" (0, 1), any other stage that failed or
+# died, or a weigh that could not finish, is rc 3, said on stderr: the
+# caller refuses the push as unscanned, never clean (a prefilter grep that
+# ran out of memory used to drop every later line silently). rc 0 read whole.
+WT_SCAN_RC_KEY=1000000000000000000 # 19 digits, and bash's arithmetic holds it
 _wt_scan_tagged() {
-  local line
-  LC_ALL=C sort -m -u -t: -k1,1n \
-    <(LC_ALL=C grep -naE -e "^	.*($WT_TOKEN_RE_PRE)" -e "^	$WT_TOKEN_RE_SK" "$1" 2>/dev/null) \
-    <(LC_ALL=C grep -naiE -- "^	.*($WT_TOKEN_RE_I)" "$1" 2>/dev/null) \
-    <(LC_ALL=C grep -nav -- "^	" "$1" 2>/dev/null) \
-    | {
+  {
+    LC_ALL=C sort -m -t: -k1,1n \
+      <(LC_ALL=C grep -nav -- "^	" "$1"; printf '%s:tags %s\n' "$((WT_SCAN_RC_KEY + 1))" "$?") \
+      <(LC_ALL=C grep -noaE -- "$WT_TOKEN_RE" "$1" | LC_ALL=C sed 's/^\([0-9]*\):/\1.5:/'
+        printf '%s:matches %s %s\n' "$((WT_SCAN_RC_KEY + 2))" "${PIPESTATUS[0]}" "${PIPESTATUS[1]}") \
+      <(LC_ALL=C grep -naiE -- "^	.*($WT_TOKEN_RE_I)" "$1"; printf '%s:keyed %s\n' "$((WT_SCAN_RC_KEY + 3))" "$?")
+    printf '%s:merge 1 %s\n' "$((WT_SCAN_RC_KEY + 4))" "$?"
+  } | {
         LC_ALL=C
-        local tag="" said="" n=0
-        local -A seen=()
+        local line k rest key tag="" tn="" said="" n=0 krc fail=""
+        local -A seen=() got=()
         while IFS= read -r line || [ -n "$line" ]; do
-          line="${line#*:}"
-          if [ "${line:0:1}" != $'\t' ]; then
-            tag="$line"; seen=(); n=0; continue
+          k="${line%%:*}"; rest="${line#*:}"
+          if [ "${#k}" -eq 19 ]; then
+            # A reader's status: `NAME RC…`, once each.
+            got[${rest%% *}]="${rest#* }"; continue
           fi
-          # Once per tag and block; the same line twice is weighed once
-          # (at most 4096 remembered a block).
+          if [ "${k%.5}" != "$k" ]; then
+            # A match on line ${k%.5}; none on a tag's own line counts.
+            [ "${k%.5}" != "$tn" ] || continue
+            key="m$rest"
+          elif [ "${rest:0:1}" != $'\t' ]; then
+            tag="$rest"; tn="$k"; seen=(); n=0; continue
+          else
+            key="l$rest"
+          fi
+          # Once per tag and block; the same match, or keyed line, twice is
+          # weighed once (at most 4096 remembered a block).
           [ "$tag" != "$said" ] || continue
-          [ -z "${seen[$line]:-}" ] || continue
-          [ "$n" -ge 4096 ] || { seen[$line]=1; n=$((n + 1)); }
-          if _wt_line_secret "${line:1}"; then
-            printf '%s\n' "$tag"; said="$tag"
+          [ -z "${seen[$key]:-}" ] || continue
+          if [ "${key:0:1}" = m ]; then
+            if _wt_token_fake "$rest"; then krc=1; else krc=0; fi
+          else
+            _wt_line_keyed_secret "${rest:1}"; krc=$?
           fi
+          case "$krc" in
+            0) printf 'T%s\n' "$tag"; said="$tag"; continue ;;
+            1) ;;
+            *) fail="${fail:+$fail; }a keyed line could not be weighed" ;;
+          esac
+          [ "$n" -ge 4096 ] || { seen[$key]=1; n=$((n + 1)); }
         done
-      } | LC_ALL=C sort -u
+        _wt_read_ok "the secrets gate's tag grep" "${got[tags]:-}" || fail="${fail:+$fail; }tags"
+        _wt_read_ok "the secrets gate's token grep, sed" "${got[matches]:-}" || fail="${fail:+$fail; }matches"
+        _wt_read_ok "the secrets gate's keyed grep" "${got[keyed]:-}" || fail="${fail:+$fail; }keyed"
+        # The merge has no grep: its `1` stands for one.
+        _wt_read_ok "the secrets gate's merge (sort)" "${got[merge]:-}" || fail="${fail:+$fail; }merge"
+        if [ -n "$fail" ]; then printf 'F%s\n' "$fail"; else printf 'K\n'; fi
+      } | LC_ALL=C sort -u | LC_ALL=C awk '
+        /^T/ { print substr($0, 2); next }
+        /^K$/ { ok = 1; next }
+        { bad = 1 }
+        END { exit (ok && !bad) ? 0 : 3 }'
 }
 
 # _wt_scan_end — a line to end a scan's scratch with, new each call: the
@@ -1528,7 +1639,7 @@ _wt_scan_whole() {
 # prints "unscanned …" and counts as a hit when git could not answer.
 # rc 0 hits (said) · 1 clean.
 _wt_secret_hits() {
-  local path="$1" spec hits="" names f line m tagged revin end; shift
+  local path="$1" spec hits="" names f line m tagged revin end scanned; shift
   # The box's own attributes and textconv never decide what is read.
   local -a g=("${WT_SCAN_GIT[@]}" -C "$path")
   for spec in "$@"; do
@@ -1569,9 +1680,12 @@ _wt_secret_hits() {
     end="$(_wt_scan_end)"
     printf '\n%s\n' "$end" >>"$tagged"
     _wt_scan_whole "$tagged" "$end" || hits="${hits}unscanned: the scan's scratch was cut short (what $spec adds)"$'\n'
+    # The scan fails closed (#1070 r2, C1): what it found is said either way.
+    scanned="$(_wt_scan_tagged "$tagged")" \
+      || hits="${hits}unscanned: the secrets gate could not finish reading what $spec adds (its stderr says why)"$'\n'
     while IFS= read -r f; do
       [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
-    done < <(_wt_scan_tagged "$tagged")
+    done <<<"$scanned"
     # A commit's message is published with it: read it too (#993 r4), as git
     # stores it — every header and ident with it, in no output encoding
     # (#1006 r5).
@@ -1582,9 +1696,11 @@ _wt_secret_hits() {
       end="$(_wt_scan_end)"
       printf '\n%s\n' "$end" >>"$tagged"
       _wt_scan_whole "$tagged" "$end" || hits="${hits}unscanned: the scan's scratch was cut short (the commits $spec publishes)"$'\n'
+      scanned="$(_wt_scan_tagged "$tagged")" \
+        || hits="${hits}unscanned: the secrets gate could not finish reading the commits $spec publishes (its stderr says why)"$'\n'
       while IFS= read -r f; do
         [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
-      done < <(_wt_scan_tagged "$tagged")
+      done <<<"$scanned"
     fi
     rm -f "$tagged"
   done
@@ -1688,17 +1804,21 @@ _wt_name_value_real() {
 # _wt_name_secret NAME — 0 when a ref or file NAME holds a token. As
 # _wt_line_secret, except where a name reads like words: the `sk-` shape
 # needs a 32-character body, and a keyed shape (`x/_password=…`) a value,
-# that _wt_name_value_real takes for a secret.
+# that _wt_name_value_real takes for a secret. rc 2 when its grep failed
+# (said on stderr; #1070 r2, C1): a caller treats it as unscanned, and one
+# that shows a name redacts it.
 _wt_name_secret() {
-  local m body
+  local m body rc=""
   while IFS= read -r m; do
+    case "$m" in $'\001rc '*) rc="${m#$'\001rc '}"; continue ;; esac
     [ -n "$m" ] || continue
     if [[ "$m" =~ ^($WT_SK_ESC|[^A-Za-z0-9_-])?sk-([A-Za-z0-9_-]+)$ ]]; then
       body="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}"
       if [ "${#body}" -lt 32 ] || ! _wt_name_value_mixed "$body"; then continue; fi
     fi
     _wt_token_fake "$m" || return 0
-  done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$1")
+  done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$1"; printf '\001rc %s\n' "$?")
+  _wt_read_ok "the secrets gate's name grep" "$rc" || return 2
   _wt_line_keyed_secret "$1" name
 }
 
@@ -1812,7 +1932,7 @@ _wt_gate_sweep() {
 }
 
 _wt_push_gate_hits() {
-  local path="$1" url="$2" lref lsha rref up sha typ revs raw hits="" tagged f p ns_t ns_u="" shown shallow obj graft enc n end
+  local path="$1" url="$2" lref lsha rref up sha typ revs raw hits="" tagged f p ns_t ns_u="" shown shallow obj graft enc n end scanned nrc
   local -a pushed=() refnames=() nonc=()
   local -a g=("${WT_SCAN_GIT[@]}" -C "$path" -c gc.auto=0 -c maintenance.auto=false)
   shown="$(_wt_shown_url "$url")"
@@ -1881,11 +2001,32 @@ _wt_push_gate_hits() {
     done < <("${g[@]}" log --stdin --no-renames --diff-merges=combined --diff-filter=A --format= --name-only -z <"$revs" 2>/dev/null)
     # The names a push publishes: its refs, every name a commit touches.
     for f in "${refnames[@]}"; do
-      ! _wt_name_secret "$f" || { hits="${hits:+$hits$'\n'}token-shaped ref name"; break; }
+      _wt_name_secret "$f"
+      case $? in
+        0) hits="${hits:+$hits$'\n'}token-shaped ref name"; break ;;
+        2) hits="${hits:+$hits$'\n'}unscanned: the secrets gate could not weigh a ref name (its stderr says why)"; break ;;
+      esac
     done
+    # Only a name one of the shapes can match, read case-insensitively (a
+    # superset), is weighed one by one (#1070 r2, C3: a grep a name, 30,000
+    # names): one grep for them all, whose status, and git's, come last,
+    # after a line no name can be (`end`, 128 random bits). Either failing
+    # is unscanned.
+    end="$(_wt_scan_end)"; nrc=""
     while IFS= read -r -d '' f; do
-      [ -n "$f" ] && _wt_name_secret "$f" && { hits="${hits:+$hits$'\n'}token-shaped file name"; break; }
-    done < <("${g[@]}" log --stdin --no-renames --diff-merges=combined --format= --name-only -z <"$revs" 2>/dev/null)
+      case "$f" in "$end "*) nrc="${f#"$end "}"; continue ;; esac
+      [ -n "$f" ] || continue
+      _wt_name_secret "$f"
+      case $? in
+        0) hits="${hits:+$hits$'\n'}token-shaped file name"; nrc="0 0"; break ;;
+        2) hits="${hits:+$hits$'\n'}unscanned: the secrets gate could not weigh a file name (its stderr says why)"; nrc="0 0"; break ;;
+      esac
+    done < <("${g[@]}" log --stdin --no-renames --diff-merges=combined --format= --name-only -z <"$revs" 2>/dev/null \
+      | LC_ALL=C grep -zaiE -e "$WT_TOKEN_RE" -e "$WT_TOKEN_RE_I"
+      printf '%s %s %s\0' "$end" "${PIPESTATUS[1]}" "${PIPESTATUS[0]}")
+    # grep's status, then git's.
+    _wt_read_ok "the secrets gate's file-name read (git log, grep)" "$nrc" \
+      || hits="${hits:+$hits$'\n'}unscanned: the secrets gate could not read every file name this push sends (its stderr says why)"
     # Who made every commit, and its message, are read as git stores them
     # (_wt_secret_hits, _wt_tag_commits). A commit that declares a message
     # encoding other than UTF-8 is blocked: its bytes are not what a reader
@@ -1932,7 +2073,11 @@ _wt_push_gate_hits() {
         # already has the blob behind the name: read them from the tree.
         while IFS=$'\t' read -r -d '' f n; do
           n="${p:+$p/}$n"
-          _wt_name_secret "$n" && hits="${hits:+$hits$'\n'}token-shaped file name"
+          _wt_name_secret "$n"
+          case $? in
+            0) hits="${hits:+$hits$'\n'}token-shaped file name" ;;
+            2) hits="${hits:+$hits$'\n'}unscanned: the secrets gate could not weigh a file name (its stderr says why)" ;;
+          esac
           if [ "${f#* }" != "${f#* blob }" ] && [ -z "${known[${f##* }]:-}" ] \
             && _wt_high_risk_name "$n" && ! _wt_gate_allowed "$n"; then
             hits="${hits:+$hits$'\n'}blocked: a file that is a secret by its name, with no token in it: $(_wt_shown_path "$n")"
@@ -1955,9 +2100,11 @@ _wt_push_gate_hits() {
     end="$(_wt_scan_end)"
     printf '\n%s\n' "$end" >>"$tagged"
     _wt_scan_whole "$tagged" "$end" || hits="${hits:+$hits$'\n'}unscanned: the scan's scratch was cut short (tags and the objects they name)"
+    scanned="$(_wt_scan_tagged "$tagged")" \
+      || hits="${hits:+$hits$'\n'}unscanned: the secrets gate could not finish reading the tags and the objects they name (its stderr says why)"
     while IFS= read -r f; do
       [ -n "$f" ] && hits="${hits:+$hits$'\n'}token-shaped content in: $f"
-    done < <(_wt_scan_tagged "$tagged")
+    done <<<"$scanned"
     # Git LFS content goes up through git-lfs, which this gate cannot read.
     # A merge is read as a combined diff (#1006 r5): only a line new to
     # every parent counts (as many leading `+` as parents), so merging main
@@ -1977,7 +2124,14 @@ _wt_push_gate_hits() {
   # A path in a hit can itself be the secret: such a line is said redacted.
   while IFS= read -r f; do
     [ -n "$f" ] || continue
-    if _wt_name_secret "${f#*: }"; then printf '%s\n' "${f%%:*}: (redacted: a token-shaped name)"; else printf '%s\n' "$f"; fi
+    # Shown only when its weigh said "no token" (1): a weigh that failed
+    # (2) redacts too.
+    _wt_name_secret "${f#*: }"
+    case $? in
+      1) printf '%s\n' "$f" ;;
+      0) printf '%s\n' "${f%%:*}: (redacted: a token-shaped name)" ;;
+      *) printf '%s\n' "${f%%:*}: (redacted: the gate could not weigh it)" ;;
+    esac
   done <<<"$hits" | sort -u
   return 0
 }

@@ -702,11 +702,15 @@ pg_b64u() { head -c 2000 /dev/urandom | tr -dc 'A-Za-z0-9_-' | head -c "$1"; }
 PG_SK_LONG="sk-""proj-$(pg_b64u 156)"
 PG_ANT_LONG="sk-""ant-api03-$(pg_b64u 93)AA"
 PG_OR="sk-""or-v1-$(head -c 400 /dev/urandom | od -An -tx1 | tr -dc 0-9a-f | head -c 64)"
+# Keys only WT_SK_ESCAPED reads (#1070 r2, C9): a 32-hex one, and a
+# 22-character url-safe one with a capital.
+PG_HEX32="sk-""$(head -c 400 /dev/urandom | od -An -tx1 | tr -dc 0-9a-f | head -c 32)"
+PG_L22="sk-""Q$(pg_b64u 21)"
 printf 'only\n\t%s\nstart\n\tclean line here\n\t%s and more\neof\n\tx\n\t%s' "$PG_SK" "$PG_SK" "$PG_ANT" >"$TMP/tagged-sk"
 t scan-key-at-line-start "eof only start" "$(_wt_scan_tagged "$TMP/tagged-sk" | paste -sd' ')"
 R="$(pg_repo skstart)"
 pg_sk_n=0
-for pg_case in only start noeol crlf json pct ansi; do
+for pg_case in only start noeol crlf json pct ansi esc csi; do
   git -C "$R" checkout -q -B "build/12-$pg_case" main
   case "$pg_case" in
     only) printf '%s\n' "$PG_SK" >"$R/key.txt" ;;
@@ -719,13 +723,17 @@ for pg_case in only start noeol crlf json pct ansi; do
     json) printf '{"env": "A=1\\n%s"}\n' "$PG_SK_LONG" >"$R/key.txt" ;;
     pct) printf 'curl "https://x.invalid/?q=%%22%s%%22"\n' "$PG_ANT_LONG" >"$R/key.txt" ;;
     ansi) printf '\033[32m%s\033[0m\n' "$PG_OR" >"$R/key.txt" ;;
+    # Only after the escape (r2, C9): an escaped newline, and grep's colour
+    # with its erase-line (r2, C4).
+    esc) printf '{"env": "A=1\\n%s"}\n' "$PG_HEX32" >"$R/key.txt" ;;
+    csi) printf '\033[01;31m\033[K%s\033[m\033[K\n' "$PG_L22" >"$R/key.txt" ;;
   esac
   git -C "$R" add key.txt; git -C "$R" commit -qm "$pg_case"
   pg_push "$R" fork "build/12-$pg_case"
   [ "$(grep -c 'push REFUSED by check_secrets — token-shaped content in: key.txt' <<<"$PG_ERR") $(pg_has "$R.git" "build/12-$pg_case")" = "1 no" ] \
     && pg_sk_n=$((pg_sk_n + 1))
 done
-t push-key-at-line-start-refused 7 "$pg_sk_n"
+t push-key-at-line-start-refused 9 "$pg_sk_n"
 # Every shape, at the start of a line: none is anchored on what precedes it
 # but `sk-`, and the prefilter now reads that one bare.
 pg_miss=""
@@ -737,16 +745,15 @@ for pg_s in "$PG_TOKEN" "github_pat_$(pg_rand 40)" "npm_$(pg_rand 36)" "$PG_SK" 
   [ "$(_wt_scan_tagged "$TMP/tagged-one")" = f ] || pg_miss="$pg_miss ${pg_s:0:6}"
 done
 t scan-every-shape-at-line-start "" "$pg_miss"
-# WT_SK_ANCHORED keeps its anchor in the prefilter, the tab standing for
+# WT_SK_ANCHORED keeps its anchor in the scan's grep, the tab standing for
 # the character before it (r6, L1): honest `task-…`, `disk-…`, `mask-…`
-# lines never reach the per-line weigher, and 20,000 of them push well
+# lines match no shape and never reach the weigher, and 20,000 of them push well
 # within a small push's deadline on the host (120 s); a key mid-line, quoted
 # or at the start still hits. A key glued to a word, `task-<key>`, is read
 # by WT_SK_GLUED (#1070); a kebab id is not.
 { printf 'k\n'; printf '\t%s\n' "$PG_SK" "x $PG_ANT" "\"$PG_SK\"" "task-list-item-container-variant-with-a-long-kebab-id-42" \
   "f($PG_SK)" "task-${PG_SK_LONG#sk-}"; } >"$TMP/tagged-skpre"
-t scan-sk-prefilter-anchored "1 5" "$(_wt_scan_tagged "$TMP/tagged-skpre" | wc -l) $(LC_ALL=C grep -caE \
-  -e "^	.*($WT_TOKEN_RE_PRE)" -e "^	$WT_TOKEN_RE_SK" "$TMP/tagged-skpre")"
+t scan-sk-prefilter-anchored "1 5" "$(_wt_scan_tagged "$TMP/tagged-skpre" | wc -l) $(LC_ALL=C grep -caE -- "$WT_TOKEN_RE" "$TMP/tagged-skpre")"
 # A key glued to what precedes it (#1070): every kind a real key names,
 # OpenRouter's, and the bare 48-character body, each after every character
 # it can hide behind (a word character, an escape, a URL-encoded or an
@@ -777,12 +784,121 @@ t scan-sk-glued-every-place "$pg_n" "$(_wt_scan_tagged "$TMP/tagged-glued" | wc 
 pg_hex32="$(head -c 400 /dev/urandom | od -An -tx1 | tr -dc 0-9a-f | head -c 32)"
 pg_n=0
 for pg_k in "sk-$pg_hex32" "sk-""Ab$(pg_b64u 18)"; do
-  for pg_at in '\n' '\t' '\r' '%22' '%3D' '\u000a' '\x22' '\u001b[32m' $'\e[0m' '\033[38;5;208m' ' ' '"'; do
+  # r2 (C4, C5): grep's and gcc's colour, `ESC[K` after it, an erase-line,
+  # a colon SGR; double URL encoding, a URL-encoded backslash, quoted-
+  # printable, octal, `\0 \f \b \v`, Python's `\U`.
+  for pg_at in '\n' '\t' '\r' '%22' '%3D' '\u000a' '\x22' '\u001b[32m' $'\e[0m' '\033[38;5;208m' ' ' '"' \
+    $'\e[01;31m\e[K' $'\e[2K' $'\e[38:5:208m' '\033[K' '%2522' '%5Cn' '%5Cu0022' '=3D' '=22' '\012' '\042' '\0' '\f' '\b' '\v' \
+    '\U0000000A'; do
     pg_n=$((pg_n + 1)); printf 'e%d\n\t{"k": "v%s%s"}\n' "$pg_n" "$pg_at" "$pg_k"
   done
   for pg_at in KEY x_ 1 "[$(printf '0;%.0s' $(seq 16))m"; do printf 'gap\n\t{"k": "v%s%s"}\n' "$pg_at" "$pg_k"; done
 done >"$TMP/tagged-escaped"
-t scan-sk-escaped-other-providers "24 0" "$(_wt_scan_tagged "$TMP/tagged-escaped" | grep -c '^e') $(_wt_scan_tagged "$TMP/tagged-escaped" | grep -c '^gap')"
+t scan-sk-escaped-other-providers "56 0" "$(_wt_scan_tagged "$TMP/tagged-escaped" | grep -c '^e') $(_wt_scan_tagged "$TMP/tagged-escaped" | grep -c '^gap')"
+# After an escape, a body whose first 20 are lower-case kebab is a name
+# (r2, C8): a Windows path's `\tsk-…`, `\nsk-…`, `\bsk-…` component, a
+# `sk-learn-…` id after an escape. The rule's edges: 20 with no `-` is a
+# key, 19 then a `-` is not; a capital at offset 19 is, at 20 not; and
+# the floor, 20.
+pg_lc() { head -c 4000 /dev/urandom | tr -dc '[:lower:]' | head -c "$1"; }
+for pg_c in 'w1 C:\work\tsk-forensics-toolkit-build\out.txt' 'w2 C:\Users\nsk-deployment-runner-2024\log.txt' \
+  'w3 C:\Users\bsk-admin-tools-for-windows-x\y' 'w4 {"a": "x\nsk-learn-compatibility-pin-extra"}' \
+  'w5 %2Fsk-learn-compatibility-pin-extra' $'w6 \e[32msk-learn-compatibility-pin-extra' \
+  "k19 \\nsk-$(pg_lc 19)-$(pg_lc 10)" "c20 \\nsk-$(pg_lc 19)-Q$(pg_lc 5)" "f19 \\nsk-Q$(pg_lc 18)" \
+  "d20 \\nsk-$(pg_lc 20)" "c19 \\nsk-$(pg_lc 9)-$(pg_lc 9)Q-$(pg_lc 3)" "c0 \\nsk-Q$(pg_lc 9)-$(pg_lc 9)"; do
+  printf '%s\n\t%s\n' "${pg_c%% *}" "${pg_c#* }"
+done >"$TMP/tagged-esckebab"
+t scan-sk-escaped-kebab-is-a-name "c0 c19 d20" "$(_wt_scan_tagged "$TMP/tagged-esckebab" | paste -sd' ')"
+
+# The scan fails closed (r2, C1): a reader that dies, a grep that runs out
+# of memory (exit 2), the merge, the stage after it, a reader's subshell
+# killed before it said its status, and a weigh that could not finish, each
+# make the scan rc nonzero and say so on stderr; never a clean read of
+# what came before. The key sits in a later file than the first block.
+mkdir -p "$TMP/failbin"
+for pg_tool in grep sed sort awk; do
+  cat >"$TMP/failbin/$pg_tool" <<SHIM
+#!/usr/bin/env bash
+if [ "\${PG_FAIL_TOOL:-}" = $pg_tool ]; then
+  for a; do
+    # shellcheck disable=SC2053 # the glob is the point
+    if [[ "\$a" == \$PG_FAIL_ARG ]]; then
+      # after<N>: the whole output, then a failing exit (a stage that
+      # wrote everything and still failed).
+      case "\${PG_FAIL_RC:-2}" in after*) $(command -v "$pg_tool") "\$@"; echo "$pg_tool: memory exhausted" >&2; exit "\${PG_FAIL_RC#after}" ;; esac
+      echo "$pg_tool: memory exhausted" >&2
+      [ "\${PG_FAIL_RC:-2}" != kill ] || kill -KILL "\$PPID"
+      exit "\${PG_FAIL_RC:-2}"
+    fi
+  done
+fi
+exec $(command -v "$pg_tool") "\$@"
+SHIM
+  chmod +x "$TMP/failbin/$pg_tool"
+done
+pg_long="$(head -c 20000 /dev/zero | tr '\0' y)"
+printf 'a.txt\n\tclean line one\n\t_password=%s %s\nz.txt\n\tOPENAI_API_KEY=%s\n' "$(pg_rand 12)" "$pg_long" "$PG_SK_LONG" >"$TMP/tagged-c1"
+t scan-c1-whole "a.txt z.txt rc0" "$(_wt_scan_tagged "$TMP/tagged-c1" | paste -sd' ') rc$?"
+pg_n=0
+pg_bad=""
+for pg_c in "grep -nav 2" "grep -noaE 2" "grep -naiE 2" "sed *.5:* 4" "sort -m 2" "awk *!bad* 2" "grep -noaE kill" "grep -oaiE 2" \
+  "sed *.5:* after4" "sort -m after2"; do
+  read -r pg_tool pg_arg pg_rc <<<"$pg_c"
+  pg_out="$(PATH="$TMP/failbin:$PATH" PG_FAIL_TOOL="$pg_tool" PG_FAIL_ARG="$pg_arg" PG_FAIL_RC="$pg_rc" _wt_scan_tagged "$TMP/tagged-c1" 2>"$TMP/c1.err")"
+  pg_r=$?
+  if [ "$pg_r" -ne 0 ] && grep -q 'memory exhausted' "$TMP/c1.err" \
+    && { [ "$pg_tool" = awk ] || grep -q '^secrets gate: .* failed' "$TMP/c1.err"; }; then
+    pg_n=$((pg_n + 1))
+  else
+    pg_bad="$pg_bad $pg_tool$pg_arg($pg_r:$pg_out)"
+  fi
+done
+t scan-c1-every-reader-fails-closed "10" "$pg_n$pg_bad"
+pg_r="$(PATH="$TMP/failbin:$PATH" PG_FAIL_TOOL=grep PG_FAIL_ARG=-oaE _wt_line_secret "x $PG_ZERO" 2>/dev/null; echo $?)"
+t line-secret-grep-fails-closed 2 "$pg_r"
+pg_r="$(PATH="$TMP/failbin:$PATH" PG_FAIL_TOOL=grep PG_FAIL_ARG=-oaE _wt_name_secret "docs/readme.md" 2>/dev/null; echo $?)"
+t name-secret-grep-fails-closed 2 "$pg_r"
+# Through the box's own hook: a push whose scan dies is refused unscanned,
+# with the gate's reason on its stderr, and lands nothing (r2, C1): the
+# token grep (the key in a later file), the file-name read, the ref-name
+# weigh (a clean push each but the first). The token grep fails each of the
+# gate's three scans: what the push adds, its commits, its tags.
+R="$(pg_repo c1)"
+pg_n=0
+pg_bad=""
+# With the name grep gone, the gate cannot weigh its own hit lines for a
+# name either: each is said redacted, never shown unweighed.
+for pg_c in "-noaE unscanned: the secrets gate could not finish reading what" "-zaiE unscanned: the secrets gate could not read every file name" \
+  "-oaE unscanned: (redacted: the gate could not weigh it)"; do
+  pg_arg="${pg_c%% *}"
+  git -C "$R" checkout -q -B "build/c1$pg_arg" main
+  printf 'clean\n' >"$R/a.txt"; printf 'notes, no key\n' >"$R/z.txt"
+  [ "$pg_arg" != -noaE ] || printf 'OPENAI_API_KEY=%s\n' "$PG_SK_LONG" >"$R/z.txt"
+  git -C "$R" add a.txt z.txt; git -C "$R" commit -qm "c1 $pg_arg"
+  PATH="$TMP/failbin:$PATH" PG_FAIL_TOOL=grep PG_FAIL_ARG="$pg_arg" pg_push "$R" fork "build/c1$pg_arg"
+  if [ "$PG_RC" -ne 0 ] && [ "$(pg_has "$R.git" "build/c1$pg_arg")" = no ] && [[ "$PG_ERR" == *"${pg_c#* }"* ]] \
+    && [[ "$PG_ERR" == *"secrets gate: "*" failed"* ]] && [[ "$PG_ERR" != *"token-shaped"* ]] \
+    && { [ "$pg_arg" != -noaE ] || { [[ "$PG_ERR" == *"could not finish reading the commits"* ]] \
+      && [[ "$PG_ERR" == *"could not finish reading the tags"* ]]; }; }; then
+    pg_n=$((pg_n + 1))
+  else
+    pg_bad="$pg_bad $pg_arg"
+  fi
+done
+t push-scan-reader-dies-refused 3 "$pg_n$pg_bad"
+# The weighers fork nothing (r2, C3): with no command on PATH, a match and
+# a keyed value are still weighed, placeholder and real alike.
+pg_r=""
+for pg_v in "sk-""proj-$(printf 'X%.0s' $(seq 40))" "gh""p_$(printf '0%.0s' $(seq 36))" "gh""p_$(printf 'ab%.0s' $(seq 18))" "\\nsk-""xxxxxxxxxxxxxxxxxxxxxxxx" "xox""b-------------"; do
+  PATH=/nonexistent _wt_token_fake "$pg_v" 2>/dev/null && pg_r="$pg_r fake" || pg_r="$pg_r real"
+done
+for pg_v in "$PG_TOKEN" "gh""p_$(printf 'abc%.0s' $(seq 12))"; do
+  PATH=/nonexistent _wt_token_fake "$pg_v" 2>/dev/null && pg_r="$pg_r fake" || pg_r="$pg_r real"
+done
+for pg_v in aaaaaaaa Ab3dEf7h "QUFBQUFB=="; do
+  PATH=/nonexistent _wt_value_fake "$pg_v" 2>/dev/null && pg_r="$pg_r fake" || pg_r="$pg_r real"
+done
+t weighers-fork-nothing " fake fake fake fake fake real real fake real real" "$pg_r"
 # The glued shape's floor (WT_SK_GLUED_MIN, 40): a 39-character body glued
 # to a word is a word; at 40 it is a key, when it is mixed case: a
 # lower-case letter next to a capital (`aB`, `Ab`) at an offset up to 62
