@@ -1612,7 +1612,9 @@ _wt_scan_tagged() {
     printf '%s:dedupe 1 %s\n' "$((WT_SCAN_RC_KEY + 5))" "$?"
   } | {
         LC_ALL=C
-        local line k rest key tag="" tn="" said="" n=0 krc fail=""
+        # Not `fail`: ShellCheck -x then reads every suite's `r1=fail-open`
+        # that sources this file as arithmetic (SC2100).
+        local line k rest key tag="" tn="" said="" n=0 krc unweighed=""
         local -A seen=() got=()
         while IFS= read -r line || [ -n "$line" ]; do
           k="${line%%:*}"; rest="${line#*:}"
@@ -1641,18 +1643,18 @@ _wt_scan_tagged() {
           case "$krc" in
             0) printf 'T%s\n' "$tag"; said="$tag"; continue ;;
             1) ;;
-            *) fail="${fail:+$fail; }a keyed line could not be weighed" ;;
+            *) unweighed="${unweighed:+$unweighed; }a keyed line could not be weighed" ;;
           esac
           [ "$n" -ge 4096 ] || { seen[$key]=1; n=$((n + 1)); }
         done
-        _wt_read_ok "the secrets gate's tag grep" "${got[tags]:-}" || fail="${fail:+$fail; }tags"
-        _wt_read_ok "the secrets gate's token grep, sed" "${got[matches]:-}" || fail="${fail:+$fail; }matches"
-        _wt_read_ok "the secrets gate's kind-key grep, sed" "${got[kinds]:-}" || fail="${fail:+$fail; }kinds"
-        _wt_read_ok "the secrets gate's keyed grep" "${got[keyed]:-}" || fail="${fail:+$fail; }keyed"
+        _wt_read_ok "the secrets gate's tag grep" "${got[tags]:-}" || unweighed="${unweighed:+$unweighed; }tags"
+        _wt_read_ok "the secrets gate's token grep, sed" "${got[matches]:-}" || unweighed="${unweighed:+$unweighed; }matches"
+        _wt_read_ok "the secrets gate's kind-key grep, sed" "${got[kinds]:-}" || unweighed="${unweighed:+$unweighed; }kinds"
+        _wt_read_ok "the secrets gate's keyed grep" "${got[keyed]:-}" || unweighed="${unweighed:+$unweighed; }keyed"
         # The merge has no grep: its `1` stands for one.
-        _wt_read_ok "the secrets gate's merge (sort)" "${got[merge]:-}" || fail="${fail:+$fail; }merge"
-        _wt_read_ok "the secrets gate's repeat filter (awk)" "${got[dedupe]:-}" || fail="${fail:+$fail; }dedupe"
-        if [ -n "$fail" ]; then printf 'F%s\n' "$fail"; else printf 'K\n'; fi
+        _wt_read_ok "the secrets gate's merge (sort)" "${got[merge]:-}" || unweighed="${unweighed:+$unweighed; }merge"
+        _wt_read_ok "the secrets gate's repeat filter (awk)" "${got[dedupe]:-}" || unweighed="${unweighed:+$unweighed; }dedupe"
+        if [ -n "$unweighed" ]; then printf 'F%s\n' "$unweighed"; else printf 'K\n'; fi
       } | LC_ALL=C sort -u | LC_ALL=C awk '
         /^T/ { print substr($0, 2); next }
         /^K$/ { ok = 1; next }
