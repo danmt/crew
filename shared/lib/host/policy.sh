@@ -25,6 +25,11 @@
 #   HOST_AGING_TICKS          6      held ticks per priority step gained
 #   HOST_MIN_STAY_TICKS       2      a started box is not stopped for room sooner
 #   HOST_LIMITED_RETRY_S      3600   a LIMITED login with no known reset is tried this often
+#   HOST_PUSH_FAST            3      fast push slots, host-wide (#1024 PR 3a): a push of up to
+#                                     150 s of host work and 64 MiB; 2 GiB of disk and of
+#                                     memory each while it runs
+#   HOST_PUSH_LONG            1      long push slots: a bigger push (up to 960 s); the lever
+#                                     when large pushes are refused "cannot start in time"
 #   PLANNER_AUTONOMY             propose  the planner proposes (propose) or acts (direct)
 #   PLANNER_PLAN_HOUR            06     the planner's daily planning pass, host time
 #   TRUSTED_MINTERS           (none) logins every fleet's triage treats as its own
@@ -68,7 +73,7 @@
 POLICY_HOST_ONLY="ALERT_WEBHOOK_HOSTS HOST_ALERT_NOTIFIER HOST_ALERT_DEST"
 # Only policy_set names the host list it is writing; never the environment.
 unset POLICY_PENDING_HOSTS
-POLICY_KEYS="HOST_MEMORY_RESERVE HOST_MEMORY_RESERVE_PCT HOST_CPU_RATIO_PCT HOST_DISK_RESERVE HOST_MAX_RUNNING HOST_SHARES HOST_AGING_TICKS HOST_MIN_STAY_TICKS HOST_LIMITED_RETRY_S PLANNER_AUTONOMY PLANNER_PLAN_HOUR TRUSTED_MINTERS MECHANIC_AUTONOMY FLEET_DAILY_TOKENS DISK_WARN_PCT DISK_CRITICAL_PCT DISK_TRIM_HOURS DEEP_SLEEP_AFTER DEEP_SLEEP_WARN_AFTER DEEP_SLEEP_PER_PASS DEEP_SLEEP_WAKES_PER_PASS DEEP_SLEEP_RETRY_AFTER ALERT_WEBHOOK_HOSTS HOST_ALERT_NOTIFIER HOST_ALERT_DEST"
+POLICY_KEYS="HOST_MEMORY_RESERVE HOST_MEMORY_RESERVE_PCT HOST_CPU_RATIO_PCT HOST_DISK_RESERVE HOST_MAX_RUNNING HOST_SHARES HOST_AGING_TICKS HOST_MIN_STAY_TICKS HOST_LIMITED_RETRY_S HOST_PUSH_FAST HOST_PUSH_LONG PLANNER_AUTONOMY PLANNER_PLAN_HOUR TRUSTED_MINTERS MECHANIC_AUTONOMY FLEET_DAILY_TOKENS DISK_WARN_PCT DISK_CRITICAL_PCT DISK_TRIM_HOURS DEEP_SLEEP_AFTER DEEP_SLEEP_WARN_AFTER DEEP_SLEEP_PER_PASS DEEP_SLEEP_WAKES_PER_PASS DEEP_SLEEP_RETRY_AFTER ALERT_WEBHOOK_HOSTS HOST_ALERT_NOTIFIER HOST_ALERT_DEST"
 
 policy_file() {
   if [ -n "${CREW_HOST_CONF:-}" ]; then printf '%s\n' "$CREW_HOST_CONF"
@@ -85,6 +90,8 @@ policy_default() {
     HOST_AGING_TICKS) echo 6 ;;
     HOST_MIN_STAY_TICKS) echo 2 ;;
     HOST_LIMITED_RETRY_S) echo 3600 ;;
+    HOST_PUSH_FAST) echo 3 ;;
+    HOST_PUSH_LONG) echo 1 ;;
     PLANNER_AUTONOMY) echo propose ;;
     MECHANIC_AUTONOMY) echo propose ;;
     PLANNER_PLAN_HOUR) echo 06 ;;
@@ -114,6 +121,8 @@ policy_valid() {
     HOST_MAX_RUNNING) [ -z "$v" ] || [[ "$v" =~ ^[1-9][0-9]{0,3}$ ]] ;;
     HOST_AGING_TICKS|HOST_MIN_STAY_TICKS) [[ "$v" =~ ^[0-9]{1,4}$ ]] ;;
     HOST_LIMITED_RETRY_S) [[ "$v" =~ ^[1-9][0-9]{2,6}$ ]] ;;
+    HOST_PUSH_FAST) [[ "$v" =~ ^[1-9][0-9]?$ ]] && [ "$v" -le 16 ] ;;
+    HOST_PUSH_LONG) [[ "$v" =~ ^[1-8]$ ]] ;;
     PLANNER_AUTONOMY) [ "$v" = propose ] || [ "$v" = direct ] ;;
     MECHANIC_AUTONOMY) [ "$v" = propose ] || [ "$v" = ring1 ] ;;
     FLEET_DAILY_TOKENS)
@@ -246,6 +255,8 @@ policy_hint() {
     HOST_MAX_RUNNING) echo "empty, or a whole number" ;;
     HOST_AGING_TICKS|HOST_MIN_STAY_TICKS) echo "a whole number of ticks" ;;
     HOST_LIMITED_RETRY_S) echo "seconds, 100 or more" ;;
+    HOST_PUSH_FAST) echo "1 to 16 slots (the floor reads it at its start)" ;;
+    HOST_PUSH_LONG) echo "1 to 8 slots (the floor reads it at its start)" ;;
     PLANNER_AUTONOMY) echo "propose or direct" ;;
     MECHANIC_AUTONOMY) echo "propose or ring1" ;;
     FLEET_DAILY_TOKENS) echo "'<fleet>=<tokens> …', empty for none" ;;

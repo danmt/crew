@@ -793,6 +793,13 @@ def serve(bind, port, user, password, interval):
         world.Ctx.children, world.Ctx.fleet, world.Ctx.jobs = children, fleet, Handler.jobs
         world.Ctx.home_fid, world.Ctx.host_jobs = Handler.home_fid, Handler.host_jobs
         world.TRAINER.start()
+        # The host's one push scheduler (#1024 PR 3a), before any child:
+        # every fleet's pushes take their turns from it, host-wide.
+        try:
+            from floor import pushsched
+            pushsched.start_host(children, Handler.home_fid, None if empty else CONFIG_DIR)
+        except Exception as e:                              # noqa: BLE001
+            log("floor: the host's push scheduler could not start: %s: %s" % (type(e).__name__, e))
         threading.Thread(target=children.start_all, daemon=True).start()
         # The push channel's collector (#1046): what the floor records, as events.
         feed.Collector().start()

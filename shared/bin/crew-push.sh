@@ -38,15 +38,24 @@
 # HOST's to record (floor/hostpush.py record_refusal): a box can neither hide
 # it nor count it twice.
 #
-# Waits CREW_PUSH_WAIT_S (1500) for the host: longer than the host's whole
-# deadline for an ask (hostpush.HOST_DEADLINE_S: its queue, the bundle, the
-# checks and the push), so a push the host makes is never reported here as
-# one that did not happen. Past it, the outcome is UNKNOWN, and said so.
+# Waits CREW_PUSH_WAIT_S (1800; at most 7200) for the host, and sends it (at least 60) as the
+# ask's wait_s: the host's push scheduler (floor/pushsched.py, #1024 PR 3a)
+# admits the push only when it can start it within that wait, and refuses it
+# at once otherwise (`busy`: nothing was pushed), so a push the host makes is
+# never reported here as one that did not happen. Past it, the outcome is
+# UNKNOWN, and said so.
+#
+# A re-run of the same push re-attaches (N4): each ask is kept as a pending
+# record, $DUTY_DIR/push/pending/<sha256 of branch and head> = `<id> <nonce>
+# <sent> <wait>`, until its answer is read or its wait (plus 300 s) is over;
+# a run whose tool call was killed and is run again waits for the SAME
+# answer, and posts no second ask. One run of a push at a time (flock).
 set -uo pipefail
 export LC_ALL=C
 DUTY_DIR="${DUTY_DIR:-$HOME/duty}"
 SPOOL="$DUTY_DIR/push"
-WAIT_S="${CREW_PUSH_WAIT_S:-1500}"
+WAIT_S="${CREW_PUSH_WAIT_S:-1800}"
+[[ "$WAIT_S" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$WAIT_S" -le 7200 ] || WAIT_S=1800
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 BIN="$(dirname "$SELF")"
 
@@ -93,34 +102,56 @@ make_bundle() {
 # GATE, REASON, PUSHED; rc 0 pushed · 1 refused.
 push_one() {
   local branch="$1" sha="$2" force="$3" base="$4" remote="$5" nonce body id reply deadline tries=0 repo
+  local pend lk sent wait now rec
   OUTCOME=refused GATE=box REASON="" PUSHED=""
   command -v jq >/dev/null || { REASON="jq is required"; return 1; }
   mkdir -p "$SPOOL" || { REASON="no spool directory"; return 1; }
   find "$SPOOL" -mindepth 1 -maxdepth 1 -mmin +120 -delete 2>/dev/null
+  mkdir -p "$SPOOL/pending" || { REASON="no spool directory"; return 1; }
+  find "$SPOOL/pending" -mindepth 1 -maxdepth 1 -mmin +130 -delete 2>/dev/null
   repo="$(git config --get crew.fork-upstream 2>/dev/null || git config --get crew.mirror-repo 2>/dev/null)" || repo="" # Decision-path empty fallback: the host takes the member's one repository.
+  pend="$SPOOL/pending/$(printf '%s\n%s\n' "$branch" "$sha" | sha256sum | cut -c1-64)"
+  # One run of this push at a time: a second waits for the first's answer.
+  if command -v flock >/dev/null && exec {lk}>>"$pend.lock"; then
+    flock -w "$WAIT_S" "$lk" || { GATE=busy REASON="another run of this same push held it past ${WAIT_S}s"; exec {lk}>&-; return 1; }
+  fi
   while :; do
     tries=$((tries + 1))
-    nonce="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-    if ! make_bundle "$SPOOL/$nonce.bundle" "refs/crew-push/$nonce" "$sha" "$remote"; then
-      rm -f "$SPOOL/$nonce.bundle"; REASON="git could not bundle $sha"; return 1
+    id="" now="$(date +%s)"
+    # The same push, asked before and not yet answered: wait for its answer.
+    if [ "$tries" -eq 1 ] && read -r rec nonce sent wait 2>/dev/null <"$pend" \
+      && [[ "$rec" =~ ^[A-Za-z0-9._-]{1,128}$ && "$nonce" =~ ^[0-9a-f]{32}$ && "$sent" =~ ^[0-9]{1,12}$ && "$wait" =~ ^[0-9]{1,5}$ ]] \
+      && [ "$now" -lt $((sent + wait + 300)) ] \
+      && { [ -f "$DUTY_DIR/inbox/new/$rec.reply" ] || [ -f "$SPOOL/$nonce.bundle" ]; }; then
+      id="$rec" deadline=$((sent + wait))
+      say "still queued with the host (asked $(( (now - sent) / 60 ))m ago): waiting for the same answer"
     fi
-    body="$(jq -nc --arg b "$branch" --arg h "$sha" --arg base "$base" --argjson f "$force" --arg n "$nonce" --arg r "$repo" \
-      '{branch: $b, head: $h, force: $f, nonce: $n} + (if $base == "" then {} else {base: $base} end)
-       + (if $r == "" then {} else {repo: $r} end)')"
-    if ! id="$("$BIN/crew-post.sh" push --body "$body" </dev/null)"; then
-      rm -f "$SPOOL/$nonce.bundle"; GATE=box REASON="the push could not be posted to the host"; return 1
+    if [ -z "$id" ]; then
+      nonce="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+      if ! make_bundle "$SPOOL/$nonce.bundle" "refs/crew-push/$nonce" "$sha" "$remote"; then
+        rm -f "$SPOOL/$nonce.bundle"; REASON="git could not bundle $sha"; return 1
+      fi
+      body="$(jq -nc --arg b "$branch" --arg h "$sha" --arg base "$base" --argjson f "$force" --arg n "$nonce" --arg r "$repo" \
+        --argjson w "$(( WAIT_S < 60 ? 60 : WAIT_S ))" \
+        '{branch: $b, head: $h, force: $f, nonce: $n, wait_s: $w} + (if $base == "" then {} else {base: $base} end)
+         + (if $r == "" then {} else {repo: $r} end)')"
+      if ! id="$("$BIN/crew-post.sh" push --body "$body" </dev/null)"; then
+        rm -f "$SPOOL/$nonce.bundle"; GATE=box REASON="the push could not be posted to the host"; return 1
+      fi
+      now="$(date +%s)"
+      deadline=$((now + WAIT_S))
+      printf '%s %s %s %s\n' "$id" "$nonce" "$now" "$WAIT_S" >"$pend.tmp" && mv -f "$pend.tmp" "$pend"
     fi
     reply="$DUTY_DIR/inbox/new/$id.reply"
-    deadline=$(( $(date +%s) + WAIT_S ))
     while [ ! -f "$reply" ]; do
       if [ "$(date +%s)" -ge "$deadline" ]; then
-        rm -f "$SPOOL/$nonce.bundle"
+        rm -f "$SPOOL/$nonce.bundle" "$pend"
         GATE=unknown REASON="the host did not answer within ${WAIT_S}s (is the floor running?): whether the push landed is unknown. Check the fork (git fetch fork; git log fork/$branch) before pushing again"
         return 1
       fi
       sleep 0.5
     done
-    rm -f "$SPOOL/$nonce.bundle"
+    rm -f "$SPOOL/$nonce.bundle" "$pend"
     OUTCOME="$(jq -r '.outcome // "refused"' "$reply" 2>/dev/null)" || OUTCOME=refused
     GATE="$(jq -r '.gate // "bus"' "$reply" 2>/dev/null | tr -cd 'a-z-' | cut -c1-32)"
     REASON="$(jq -r '.reason // ""' "$reply" 2>/dev/null | tr -d '\000-\037' | cut -c1-1500)"

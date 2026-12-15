@@ -23,6 +23,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 
 TMP = tempfile.mkdtemp(prefix="crew-hostwrite-test.")
 CONF = os.path.join(TMP, "config")
@@ -46,7 +47,7 @@ for name in ("bot-one", "rev-one"):
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "server"))
-from floor import bus, ghread, ghwrite, hostpush  # noqa: E402
+from floor import bus, ghread, ghwrite, hostpush, pushsched  # noqa: E402
 
 failures = []
 passed = 0
@@ -108,13 +109,17 @@ hostpush.register()
 ghwrite.register()
 spec = bus.TYPES["push"]
 t("push-is-a-box-type", ("box",), bus.vias_of(spec))
-t("push-is-a-builder-s", {"builder"}, spec["roles"])
+# N1 (#1024 PR 3a): every member role has a fork remote, so every role pushes
+# through the host; the scheduler gives the fast lane to builder and triage.
+t("push-is-every-member-role-s", set(ghread.ROLES), spec["roles"])
 t("push-keeps-no-payload", False, spec["payload"])
 t("tools-registered", sorted(ghwrite.TOOLS), sorted(k for k in bus.TYPES if k in ghwrite.TOOLS))
 t("tools-keep-no-payload", [False] * len(ghwrite.TOOLS), [bus.TYPES[k]["payload"] for k in sorted(ghwrite.TOOLS)])
 t("tools-are-box-types", [("box",)] * len(ghwrite.TOOLS), [bus.vias_of(bus.TYPES[k]) for k in sorted(ghwrite.TOOLS)])
 v, verdict, why = bus.judge(json.dumps(push_msg()).encode(), ["reviewer"])
-t("push-from-a-reviewer-rejected", "rejected", verdict)
+t("push-from-a-reviewer-accepted-n1", "accepted", verdict)
+v, verdict, why = bus.judge(json.dumps(push_msg()).encode(), ["service"])
+t("push-from-no-member-role-rejected", "rejected", verdict)
 v, verdict, why = bus.judge(json.dumps(push_msg()).encode(), ["builder"])
 t("push-from-a-builder-accepted", ("accepted", ""), (verdict, why))
 v, verdict, why = bus.judge(json.dumps(push_msg()).encode(), ["builder"], via="service")
@@ -461,7 +466,6 @@ t("reply-reason-printable", "a?b?c", json.loads(hostpush.reply_body("m1", "refus
                                                                     reason="a\rb\u2028c"))["reason"])
 t("run-deadline-small-bundle", hostpush.RUN_BASE_S, hostpush.run_deadline(16 * 1024))
 t("run-deadline-capped", hostpush.RUN_TIMEOUT_S, hostpush.run_deadline(10 ** 12))
-t("box-waits-past-the-host", True, hostpush.HOST_DEADLINE_S < 1500)
 os.environ["CREW_PUSH_MEM_SCOPE"] = "0"
 hostpush._scope = None
 t("mem-scope-off", [], hostpush.scope_prefix())
@@ -478,11 +482,43 @@ conn = store.connect(path=os.path.join(TMP, "rec.sqlite"), readonly=True)
 t("recorded-in-duty-log", [line], [r[0] for r in conn.execute("SELECT line FROM duty_log WHERE box='b1'")])
 conn.close()
 
-# The queue: an ask that waited past QUEUE_MAX_S is dropped before any exec;
-# the stamp is the host's, over anything the box put under its key.
+# The scheduler's client, faked: what answer() asked it, and what it says.
+class FakeSched:
+    def __init__(self, grants=(), refuse=None):
+        self.grants, self.refuse_with, self.said = list(grants), refuse, []
+
+    def want(self, box, wait_s):
+        self.said.append(("want", box, wait_s))
+        if self.refuse_with:
+            raise pushsched.Refuse(*self.refuse_with)
+
+    def grant(self, timeout):
+        if not self.grants:
+            raise pushsched.Refuse("host", "no grant")
+        return self.grants.pop(0)
+
+    def done(self, cut=False, penalize=False):
+        self.said.append(("done", cut, penalize))
+
+    def orphan(self):
+        self.said.append(("orphan",))
+
+
+# N5: no ask is dropped for its wait once admitted; one that reaches the
+# scheduler after the box's wait is over is refused before it asks, nothing
+# pushed; the stamp is the host's.
 old = dict(push_msg(), **{hostpush.ACCEPTED: 1.0})
-r = reply_of(hostpush.answer("b1", "m1", old, gh=GH(), command=no_exec, mirror_base=STATE, fleet="f1"))
-t("push-queued-too-long-refused", ("refused", True), (r["outcome"], "nothing was pushed" in r["reason"]))
+fs = FakeSched()
+r = reply_of(hostpush.answer("b1", "m1", old, gh=GH(), command=no_exec, mirror_base=STATE, fleet="f1", sched=fs))
+t("push-no-wait-left-refused", ("refused", True, []), (r["outcome"], "nothing was pushed" in r["reason"], fs.said))
+fs = FakeSched(refuse=("busy", "3 pushes are ahead of yours"))
+r = reply_of(hostpush.answer("b1", "m1", dict(push_msg(wait_s=900), **{hostpush.ACCEPTED: time.time()}), gh=GH(),
+                             command=no_exec, mirror_base=STATE, fleet="f1", sched=fs))
+t("push-admission-refused-busy-at-once", ("busy", "want", True), (r["gate"], fs.said[0][0],
+                                                               880 <= fs.said[0][2] <= 900))
+t("push-old-box-waits-default", pushsched.WAIT_DEFAULT_S, hostpush.parse(push_msg())["wait_s"])
+for bad in (59, 7201, "900", True, 1.5):
+    t("push-wait-s-bad-%r" % (bad,), True, is_refused(hostpush.parse, push_msg(wait_s=bad)))
 
 
 class Box:
@@ -604,99 +640,34 @@ with rp._cv:
     t("pool-penalty-ends", 0.0, rp.load("a"))
 
 
-class FakePool:
-    def __init__(self, reserve):
-        self.reserve, self.penalized = reserve, []
-
-    def on_reserve(self, box):
-        return self.reserve
-
-    def penalize(self, box, s):
-        self.penalized.append((box, s))
-
-
-def fake_answer(gate):
-    def f(box, mid, msg, cap_s=None, cut=None):
-        f.cap = cap_s
+def fake_answer(gate, seconds=1.0):
+    def f(box, mid, msg, sched=None):
+        f.sched = sched
         return ("answer", 0, hostpush.reply_body(mid, "refused" if gate else "pushed", sha="" if gate else SHA,
                                                  gate=gate, reason="x" if gate else "").encode(), b"")
     return f
 
 
-fp, fa = FakePool(True), fake_answer("time")
-hostpush.run_pooled("h", "m", {}, pushes=fp, answer_fn=fa)
-t("reserve-run-capped", hostpush.RESERVE_RUN_S, fa.cap)
-t("time-penalized", [("h", hostpush.PENALTY_S)], fp.penalized)
-fp, fa = FakePool(False), fake_answer("")
-hostpush.run_pooled("h", "m", {}, pushes=fp, answer_fn=fa)
-t("normal-run-uncapped-not-penalized", (None, []), (fa.cap, fp.penalized))
-ticks = iter([0.0, hostpush.LONG_S + 1.0])
-fp = FakePool(False)
-hostpush.run_pooled("h", "m", {}, pushes=fp, answer_fn=fake_answer("bundle"), clock=lambda: next(ticks))
-t("long-refused-run-penalized", [("h", hostpush.PENALTY_S)], fp.penalized)
+class Closing:
+    closed = False
+
+    def close(self):
+        self.closed = True
+
+
+c = Closing()
+fa = fake_answer("time")
+hostpush.run_pooled("h", "m", {}, answer_fn=fa, client=c)
+t("run-pooled-through-the-scheduler", (c, True), (fa.sched, c.closed))
+t("long-refused-run-penalized", True, hostpush.should_penalize("bundle", hostpush.LONG_S + 1))
 # A push that landed is never struck for its length (round 4, M1).
-ticks = iter([0.0, hostpush.LONG_S + 1.0])
-fp = FakePool(False)
-hostpush.run_pooled("h", "m", {}, pushes=fp, answer_fn=fake_answer(""), clock=lambda: next(ticks))
-t("long-pushed-run-not-penalized", [], fp.penalized)
-for g in ("size", "unscanned", "unknown"):
+t("long-pushed-run-not-penalized", False, hostpush.should_penalize("", hostpush.LONG_S + 1))
+for g in ("time", "size", "unscanned", "unknown"):
     t("penalized-" + g, True, hostpush.should_penalize(g, 1))
 t("not-penalized-secrets", False, hostpush.should_penalize("secrets", 1))
+t("not-penalized-busy", False, hostpush.should_penalize("busy", 1))
 
 
-# M-B: paced hostile boxes (each asking the moment it is light again, each
-# push holding its worker as long as it may) never starve an honest box's
-# push past the queue's drop (the review's fair_smart.py, on the real pool
-# and the real policy).
-def paced(nh, hold=720.0, hours=6):
-    now = [0.0]
-    p = ghread.Reads(run=None, deliver_fn=None, refuse=lambda *a: None, workers=hostpush.WORKERS, deliverers=0,
-                     clock=lambda: now[0], start=False, max_queued=hostpush.MAX_QUEUED, rate_max=10 ** 9,
-                     reserve=hostpush.RESERVE, heavy_s=hostpush.HEAVY_S)
-    running, idle, asked, waits, n = [], {"h%d" % i for i in range(nh)}, {}, [], 0
-    # The first hour is the cold start: boxes the pool has never seen are
-    # alike, and each takes its turn; what is counted is every hour after.
-    for t_ in range(0, hours * 3600):
-        now[0] = float(t_)
-        if t_ % 450 == 7:
-            n += t_ >= 3600
-            asked["d%d" % t_] = t_
-            p.submit("honest", "d%d" % t_, {})
-        for job in [j for j in running if j[0] <= t_]:
-            running.remove(job)
-            _, box, mid, st, capped = job
-            p.charge(box, t_ - st)
-            p.done(box, mid, None)
-            if box != "honest":
-                if hostpush.should_penalize("time" if capped else "", t_ - st):
-                    p.penalize(box, hostpush.PENALTY_S)
-                idle.add(box)
-        for h in sorted(idle):
-            with p._cv:
-                light = p.load(h) < hostpush.HEAVY_S - 1
-            if light:
-                idle.discard(h)
-                p.submit(h, "m", {})
-        while len(running) < hostpush.WORKERS:
-            with p._cv:
-                job = p.take()
-            if job is None:
-                break
-            box, mid, _ = job
-            if box == "honest":
-                if asked[mid] >= 3600:
-                    waits.append(t_ - asked[mid])
-                running.append((t_ + 10, box, mid, t_, False))
-                continue
-            cap = hostpush.RESERVE_RUN_S if p._reserved.get(box) else None
-            d = hold if cap is None else min(hold, cap)
-            running.append((t_ + d, box, mid, t_, cap is not None and hold > cap))
-    return sum(w > hostpush.QUEUE_MAX_S for w in waits) + (n - len(waits)), n
-
-
-for nh in (3, 6):
-    dropped, asks = paced(nh)
-    t("paced-%d-hostile-honest-never-dropped" % nh, (0, True), (dropped, asks > 30))
 
 
 # The bundle scanner, against crafted packs: every refusal it owes.
@@ -799,9 +770,6 @@ t("bundle-past-cap-is-size", "size", gate_raised("b1", NONCE, dest, cmd("head -c
 t("bundle-late-is-time", "time", gate_raised("b1", NONCE, dest, cmd("printf x; exec sleep 30"), timeout=1))
 t("bundle-trickle-is-time", "time", gate_raised("b1", NONCE, dest, cmd("while :; do printf x; sleep 0.2; done"),
                                                 timeout=30, min_rate=1024, grace=1))
-t("host-deadline-counts-gh", True, hostpush.HOST_DEADLINE_S >= hostpush.QUEUE_MAX_S + hostpush.REQUEUE_S
-  + hostpush.GH_CALLS_S + hostpush.EMIT_TIMEOUT_S + hostpush.RUN_TIMEOUT_S)
-t("host-deadline-under-box-wait", True, hostpush.HOST_DEADLINE_S < hostpush.BOX_WAIT_S)
 
 # L-A: a future-stamped line, dismissed, never hides the host's later refusals.
 FL = os.path.join(TMP, "sfleet")
@@ -859,39 +827,6 @@ out, _, _ = sentinel.run({"f": FL3}, SS3, {})
 t("host-refusal-after-near-future-line-raised", True,
   any("source=host" in ln for ln in out.get("push-refused:b1", {}).get("evidence", {}).get("lines", [])))
 
-# M3: the reserved worker's cut-off is no penalty: queued again, for a
-# regular worker only; a cut-off after the push began is answered, unpenalised.
-class FakePool3(FakePool):
-    def __init__(self, reserve):
-        FakePool.__init__(self, reserve)
-        self.requeued = []
-
-    def requeue(self, box, mid, msg):
-        self.requeued.append((box, mid, msg))
-
-
-fp = FakePool3(True)
-got = hostpush.run_pooled("h", "m", {"x": 1}, pushes=fp, answer_fn=lambda *a, **k: ("requeue", "cut"))
-t("reserve-cut-requeued", (None, [("h", "m", {"x": 1, hostpush.REQUEUED: True})], []),
-  (got, fp.requeued, fp.penalized))
-
-
-def cut_unknown(box, mid, msg, cap_s=None, cut=None):
-    cut.append(True)
-    return ("answer", 0, hostpush.reply_body(mid, "refused", gate="unknown", reason="x").encode(), b"")
-
-
-fp = FakePool3(True)
-got = hostpush.run_pooled("h", "m", {}, pushes=fp, answer_fn=cut_unknown)
-t("reserve-cut-after-push-began-unpenalised", ("unknown", []), (hostpush.gate_of(got), fp.penalized))
-q = Box()
-hostpush.on_message("b1", "push", dict(push_msg(), **{hostpush.REQUEUED: True}), "m1", pushes=q)
-t("requeued-never-the-box-s-word", False, hostpush.REQUEUED in q.got[0])
-# A requeued ask waits up to REQUEUE_S longer than a fresh one.
-old = dict(push_msg(), **{hostpush.ACCEPTED: time.time() - hostpush.QUEUE_MAX_S - 10, hostpush.REQUEUED: True})
-r = reply_of(hostpush.answer("b1", "m1", old, gh=GH({"api --method=GET -- repos/bot-one/app": (0, FORK)}),
-                             command=cmd("exit 3"), mirror_base=STATE, fleet="f1"))
-t("requeued-waits-longer", (True, False), ("no bundle" in r["reason"], "waited" in r["reason"]))
 
 # The pool: a requeued id never takes a reserved worker; strikes count as use.
 clock = [5000.0]
@@ -944,61 +879,86 @@ t("bundle-held-then-failed-is-time", "time",
 t("bundle-failed-at-once-is-host", "Refused", gate_raised("b1", NONCE, dest, cmd("exit 1")))
 hostpush.EMIT_HELD_S = keep_held
 
-# The reserve's cap reaches the hand-over and the run (answer itself).
+# The fast lane's caps reach the hand-over and the run (answer itself).
 GH3 = GH({"api --method=GET -- repos/bot-one/app": (0, FORK)})
 keep = (hostpush.EMIT_TIMEOUT_S, hostpush.RUN_BASE_S)
 hostpush.EMIT_TIMEOUT_S, hostpush.RUN_BASE_S = 20, 9
-# A hand-over the reserve's cap cuts off is the box's own pace: `time`,
-# answered and penalised, never requeued (round 5, L4: a box that stalls it
-# would buy a regular worker ahead of every other box).
+# A hand-over the fast lane's FAST_S cuts off is the box's own pace: `time`,
+# answered (and a strike), never moved (round 5, L4: a box that stalls it
+# would buy the long lane).
 t0 = time.time()
-fp = FakePool3(True)
-got = hostpush.settle(fp, "b1", "m1", push_msg(), hostpush.answer(
-    "b1", "m1", push_msg(), gh=GH3, command=cmd("exec sleep 30"), mirror_base=STATE, fleet="f1", cap_s=1), 1)
-t("reserve-cap-cuts-the-hand-over", ("time", [], [("b1", hostpush.PENALTY_S)], True),
-  (hostpush.gate_of(got), fp.requeued, fp.penalized, time.time() - t0 < 15))
+got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("exec sleep 30"), mirror_base=STATE, fleet="f1",
+                      cap_s=10, fast_s=1)
+t("fast-cap-cuts-the-hand-over", ("time", True), (hostpush.gate_of(got), time.time() - t0 < 15))
 slow = os.path.join(TMP, "slow-recv.sh")
 open(slow, "w").write("sleep 30\n")
 t0 = time.time()
 got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
-                      script=slow, cap_s=6)
-t("reserve-cap-cuts-the-run", ("requeue", True), (got[0], time.time() - t0 < 15))
+                      script=slow, cap_s=20, fast_s=3)
+t("fast-cut-before-the-push-moves", ("move", True), (got[0], time.time() - t0 < 15))
+# A bundle past the fast lane's bytes moves too, before push-recv.sh runs.
+got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("head -c 5000 /dev/zero"), mirror_base=STATE,
+                      fleet="f1", script=slow, cap_s=20, fast_s=10, fast_bytes=100)
+t("fast-big-bundle-moves", "move", got[0])
+# C2: past the push's start, the total cap answers `unknown`, cut (no strike).
 open(slow, "w").write('touch "$HOME/pushing"; sleep 30\n')
-fp, keep_cap = FakePool3(True), hostpush.RESERVE_RUN_S
-hostpush.RESERVE_RUN_S = 6
-got = hostpush.run_pooled("b1", "m1", push_msg(), pushes=fp, answer_fn=lambda *a, **k: hostpush.answer(
-    *a, gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1", script=slow, **k))
-hostpush.RESERVE_RUN_S = keep_cap
-t("reserve-cap-after-push-began", ("unknown", [], []), (hostpush.gate_of(got), fp.penalized, fp.requeued))
+cut = []
+got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
+                      script=slow, cap_s=4, fast_s=2, cut=cut)
+t("fast-cap-after-push-began-unknown-no-strike", ("unknown", [True]), (hostpush.gate_of(got), cut))
 got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
                       script=slow, cap_s=None)
 t("uncapped-run-own-deadline-unknown", "unknown", hostpush.gate_of(got))
-# Requeued with no penalty is the reserve's cap alone (round 4): on a
-# regular worker, or on the reserve when its cap is not what stopped it, a
-# hand-over or a run cut off by its own deadline is the box's `time`,
-# answered and penalised; push-recv.sh's own `refused unknown` is no cut.
+# A hand-over or a run cut off by its own deadline is the box's `time`;
+# push-recv.sh's own `refused unknown` is no cut.
 hostpush.EMIT_TIMEOUT_S, hostpush.RUN_BASE_S = 2, 2
-for name, cap in (("regular", None), ("reserve-own-deadline", 100)):
-    fp = FakePool3(cap is not None)
-    got = hostpush.settle(fp, "b1", "m1", push_msg(), hostpush.answer(
-        "b1", "m1", push_msg(), gh=GH3, command=cmd("exec sleep 30"), mirror_base=STATE, fleet="f1", cap_s=cap), 3)
-    t("hand-over-late-%s-is-time" % name, ("time", [], [("b1", hostpush.PENALTY_S)]),
-      (hostpush.gate_of(got), fp.requeued, fp.penalized))
-    open(slow, "w").write("sleep 30\n")
-    fp = FakePool3(cap is not None)
-    got = hostpush.settle(fp, "b1", "m1", push_msg(), hostpush.answer(
-        "b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1", script=slow, cap_s=cap), 3)
-    t("run-late-%s-is-time" % name, ("time", [], [("b1", hostpush.PENALTY_S)]),
-      (hostpush.gate_of(got), fp.requeued, fp.penalized))
+got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("exec sleep 30"), mirror_base=STATE, fleet="f1")
+t("hand-over-late-is-time", "time", hostpush.gate_of(got))
+open(slow, "w").write("sleep 30\n")
+got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1", script=slow)
+t("run-late-is-time", "time", hostpush.gate_of(got))
 open(slow, "w").write("echo 'refused unknown: the push did not finish'\n")
-# The reserve's cap well under the run's own deadline (run_s < full_s), as a
-# cut would need: push-recv.sh's own verdict, at once, is still no cut.
 hostpush.RUN_BASE_S = 100
 cut = []
 got = hostpush.answer("b1", "m1", push_msg(), gh=GH3, command=cmd("true"), mirror_base=STATE, fleet="f1",
                       script=slow, cap_s=6, cut=cut)
-t("reserve-recv-own-unknown-no-cut", ("unknown", []), (hostpush.gate_of(got), cut))
+t("recv-own-unknown-no-cut", ("unknown", []), (hostpush.gate_of(got), cut))
 hostpush.EMIT_TIMEOUT_S, hostpush.RUN_BASE_S = keep
+
+# Through the scheduler: a moved run is said `done cut` and granted again on
+# the same connection; a granted slot whose lock is held is said `orphan`;
+# the slot's lock is passed to push-recv.sh and held while it runs.
+SLOTS = os.path.join(TMP, "slots")
+os.makedirs(SLOTS)
+held = os.path.join(SLOTS, "F0")
+free_slot = os.path.join(SLOTS, "L0")
+holder = pushsched.take_slot(held)
+looks = os.path.join(TMP, "looks.sh")
+# Held by the run itself: push-recv.sh has the slot's file open (pass_fds),
+# so the lock lasts as long as the run even if the floor's thread is gone.
+open(looks, "w").write('flock -n %s true && seen=free || seen=held\n'
+                       'for f in /proc/$$/fd/*; do [ "$(readlink "$f")" = %s ] && seen="$seen inherited"; done\n'
+                       'echo "$seen" >"$HOME/../slot-seen"\n'
+                       "printf 'pushed %%s\\n' %s\n" % (free_slot, free_slot, SHA))
+fs = FakeSched(grants=[{"slot": "F0", "slot_path": held, "lane": "F", "cap_s": 20, "fast_s": 10, "fast_bytes": 100},
+                       {"slot": "L0", "slot_path": free_slot, "lane": "L", "cap_s": 30, "fast_s": 0,
+                        "fast_bytes": 0}])
+fresh = dict(push_msg(), **{hostpush.ACCEPTED: time.time()})
+got = hostpush.answer("b1", "m1", fresh, gh=GH3, command=cmd("head -c 5000 /dev/zero"), mirror_base=STATE,
+                      fleet="f1", script=looks, sched=fs)
+t("sched-held-slot-said-orphan", ("orphan",), fs.said[1])
+os.close(holder)
+fs = FakeSched(grants=[{"slot": "F0", "slot_path": held, "lane": "F", "cap_s": 20, "fast_s": 10, "fast_bytes": 100},
+                       {"slot": "L0", "slot_path": free_slot, "lane": "L", "cap_s": 30, "fast_s": 0,
+                        "fast_bytes": 0}])
+got = hostpush.answer("b1", "m1", fresh, gh=GH3, command=cmd("head -c 5000 /dev/zero"), mirror_base=STATE,
+                      fleet="f1", script=looks, sched=fs)
+seen = open(os.path.join(STATE, "pushes", "f1", "slot-seen")).read().strip() if os.path.exists(
+    os.path.join(STATE, "pushes", "f1", "slot-seen")) else "?"
+t("sched-moved-then-granted-long", (["want", "done", "done"], (True, False), (False, False), ""),
+  ([x[0] for x in fs.said], fs.said[1][1:], fs.said[2][1:], hostpush.gate_of(got)))
+t("sched-slot-lock-held-by-the-run", "held inherited", seen)
+t("sched-slot-let-go-after", True, pushsched.probe_slot(free_slot))
 fired = []
 recv_of("sleep 30", timeout=1, fired=fired)
 t("run-recv-says-its-timeout-fired", [True], fired)
@@ -1040,64 +1000,6 @@ z.kill()
 z.wait()
 
 
-# M3: two or three hostile boxes (each hand-over trickled 119 s, then rc 1)
-# never stop an honest push that needs more than the reserve's cap (the
-# review's bigstarve.py, on the real pool and the real settle()).
-def bigstarve(nh, need, hold=119.0, hours=6):
-    now = [0.0]
-    p = ghread.Reads(run=None, deliver_fn=None, refuse=lambda *a: None, workers=hostpush.WORKERS, deliverers=0,
-                     clock=lambda: now[0], start=False, max_queued=hostpush.MAX_QUEUED, rate_max=10 ** 9,
-                     reserve=hostpush.RESERVE, heavy_s=hostpush.HEAVY_S)
-    running, hostile, asked, out, k, pending = [], ["h%d" % i for i in range(nh)], {}, [0, 0], 0, False
-    for t_ in range(0, hours * 3600):
-        now[0] = float(t_)
-        for job in [j for j in running if j[0] <= t_]:
-            running.remove(job)
-            _, box, mid, st, res = job
-            p.charge(box, t_ - st)
-            r = hostpush.settle(p, box, mid, {}, res, t_ - st)
-            p.done(box, mid, None)
-            if box == "honest" and r is not None:
-                pending = False
-                out[0 if hostpush.gate_of(r) == "" else 1] += 1
-        for h in hostile:
-            with p._cv:
-                queued = len(p._queues.get(h, ())) + p._running.get(h, 0)
-            if queued < 2:
-                p.submit(h, "m%d" % t_, {})
-        if t_ >= 600 and not pending:
-            k += 1
-            asked["d%d" % k] = t_
-            p.submit("honest", "d%d" % k, {})
-            pending = True
-        while len(running) < hostpush.WORKERS:
-            with p._cv:
-                job = p.take()
-                regular_only = job is not None and job[1] in asked and job[2].get(hostpush.REQUEUED)
-                cap = hostpush.RESERVE_RUN_S if job is not None and p._reserved.get(job[0]) else None
-            if job is None:
-                break
-            box, mid, msg = job
-            if box == "honest":
-                may = hostpush.QUEUE_MAX_S + (hostpush.REQUEUE_S if regular_only else 0)
-                if t_ - asked[mid] > may:
-                    running.append((t_, box, mid, t_, ("answer", 0, hostpush.reply_body(
-                        mid, "refused", gate="host", reason="waited").encode(), b"")))
-                elif cap is not None and need > cap:
-                    running.append((t_ + cap, box, mid, t_, ("requeue", "cut")))
-                else:
-                    running.append((t_ + need, box, mid, t_, ("answer", 0, hostpush.reply_body(
-                        mid, "pushed", sha=SHA).encode(), b"")))
-            else:
-                d = hold if cap is None else min(hold, cap - 1)
-                running.append((t_ + d, box, mid, t_, ("answer", 0, hostpush.reply_body(
-                    mid, "refused", gate="time" if d > hostpush.EMIT_HELD_S else "host", reason="x").encode(), b"")))
-    return out[0], k
-
-
-for nh in (2, 3):
-    landed, asks = bigstarve(nh, 300)
-    t("bigstarve-%d-hostile-honest-lands" % nh, (True, True), (landed >= asks - 2, asks > 20))
 
 # A requeued ask is first in its box's queue, and first for a regular
 # worker; no id it took is kept (round 4).
@@ -1282,76 +1184,6 @@ t("stuck-sweep-lock-sweep-gives-up", (0, True, True), (swept_busy, os.path.isdir
 t("sweep-lock-free-again", 1, hostpush.sweep(SL))
 
 
-# Round 4, M1: boxes that are NEVER penalised (a regular run held up to
-# 239 s, then `refused bundle`; on the reserve, cut and queued again) keep a
-# push queued at all times; an honest box's pushes need more than the
-# reserve's cap. The review's smartstarve.py, on the real pool, the real
-# settle() and should_penalize(): every honest push lands but the rare one.
-def smartstarve(nh, need, hold, gap, hours=4):
-    now = [0.0]
-    p = ghread.Reads(run=None, deliver_fn=None, refuse=lambda *a: None, workers=hostpush.WORKERS, deliverers=0,
-                     clock=lambda: now[0], start=False, max_queued=hostpush.MAX_QUEUED, rate_max=10 ** 9,
-                     reserve=hostpush.RESERVE, heavy_s=hostpush.HEAVY_S)
-
-    def res(mid, gate):
-        return ("answer", 0, hostpush.reply_body(mid, "refused" if gate else "pushed", sha="" if gate else SHA,
-                                                 gate=gate, reason="x" if gate else "").encode(), b"")
-
-    running, hostile, st = [], ["h%d" % i for i in range(nh)], {"asks": 0, "landed": 0, "pen": 0}
-    pending, next_ask, k = False, 600, 0
-    for t_ in range(0, hours * 3600):
-        now[0] = float(t_)
-        for job in sorted([j for j in running if j[0] <= t_], key=lambda j: j[0]):
-            running.remove(job)
-            _, box, mid, s0, r, msg = job
-            p.charge(box, t_ - s0)
-            before = p._penalty.get(box, 0)
-            r = hostpush.settle(p, box, mid, msg, r, t_ - s0)
-            st["pen"] += box in hostile and p._penalty.get(box, 0) != before
-            p.done(box, mid, None)
-            if box == "honest" and r is not None:
-                pending, next_ask = False, t_ + gap
-                st["landed"] += hostpush.gate_of(r) == ""
-        for h in hostile:
-            with p._cv:
-                queued = len(p._queues.get(h, ())) + p._running.get(h, 0)
-            if queued < 2:
-                p.submit(h, "%s-%d" % (h, t_), {hostpush.ACCEPTED: t_})
-        if not pending and t_ >= next_ask:
-            k += 1
-            p.submit("honest", "d%d" % k, {hostpush.ACCEPTED: t_})
-            pending = True
-            st["asks"] += 1
-        while len(running) < hostpush.WORKERS:
-            with p._cv:
-                job = p.take()
-                cap = hostpush.RESERVE_RUN_S if job is not None and p._reserved.get(job[0]) else None
-            if job is None:
-                break
-            box, mid, msg = job
-            # answer()'s drop: past QUEUE_MAX_S, and REQUEUE_S more once requeued.
-            may = hostpush.QUEUE_MAX_S + (hostpush.REQUEUE_S if msg.get(hostpush.REQUEUED) is True else 0)
-            if t_ - msg[hostpush.ACCEPTED] > may:
-                running.append((t_, box, mid, t_, res(mid, "host"), msg))
-            elif box != "honest":
-                # On the reserve, the cap on a hand-over is `time`, penalised
-                # (round 5, L4): a box that is never penalised ends its run
-                # before it, `refused bundle`.
-                running.append((t_ + (hold if cap is None else min(hold, cap - 1)), box, mid, t_,
-                                res(mid, "bundle"), msg))
-            elif cap is not None and need > cap:
-                running.append((t_ + cap, box, mid, t_, ("requeue", "cut"), msg))
-            else:
-                running.append((t_ + need, box, mid, t_, res(mid, ""), msg))
-    return st
-
-
-keep_log, bus._log = bus._log, lambda *a: None
-for nh, need, gap, most in ((2, 300, 0, 2), (3, 300, 0, 2), (3, 160, 0, 6), (4, 300, 1200, 1), (6, 300, 1200, 1)):
-    st = smartstarve(nh, need, 239, gap)
-    t("smartstarve-%d-hostile-%ds-gap-%d-honest-lands" % (nh, need, gap), (True, True, 0),
-      (st["asks"] - st["landed"] <= most, st["asks"] >= 8, st["pen"]))
-bus._log = keep_log
 
 t("tool-reply-fits", True, bus.reply_fits(ghwrite.reply_body("m" * 120, "comment",
                                                              {"outcome": "failed", "reason": "é" * 4000})))

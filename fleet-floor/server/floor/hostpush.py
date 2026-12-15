@@ -27,10 +27,13 @@ WHAT THE ENGINE DOES, nothing taken on the box's word:
      resolved here with that credential — `<login>/<name>` when it is a fork
      of the repository, else the one fork of it the login owns — never the
      box's crew.fork-repository.
-     An ask that waited in the pool's queue past QUEUE_MAX_S is dropped,
-     refused with "nothing was pushed": the box waits CREW_PUSH_WAIT_S, longer
-     than the host's whole deadline (HOST_DEADLINE_S), so it is never told
-     "nothing happened" about a push the host then makes.
+     Then it asks the HOST's push scheduler (floor/pushsched.py, #1024 PR
+     3a) for a slot, with what is left of the box's own wait (the ask's
+     wait_s, CREW_PUSH_WAIT_S in the box): the scheduler admits it with a
+     bound fixed now, or refuses it at once ("busy": nothing was pushed). No
+     ask is dropped for its wait once admitted (N5). It holds the slot's lock
+     (pushes/.slots/<slot>) for the push's whole life and hands it to
+     push-recv.sh, which runs under `timeout -k`.
   2. Takes the bundle over the one door into the box (`crew-push.sh --emit
      <nonce>`, as the agent, no login shell), into a file of the host's, at
      most MAX_BUNDLE bytes and EMIT_TIMEOUT_S seconds, and at EMIT_MIN_RATE
@@ -56,16 +59,17 @@ WHAT THE ENGINE DOES, nothing taken on the box's word:
      box's `PUSH REFUSED check=host-secrets` duty_log line in the floor's
      store (the sentinel's push-refused), so a box cannot hide one.
 
-Turns: WORKERS run pushes, one per box at once; the last RESERVE of them only
-for a box that has not used the pool for HEAVY_S lately, so two boxes that
-keep their pushes slow never hold every worker and a third box's push runs.
-A push the reserved worker's cap (RESERVE_RUN_S) cuts off in the host's own
-work (push-recv.sh), before its push to GitHub began, is no fault of its
-box: it is queued again, for a regular worker only and ahead of other boxes'
-asks, with no penalty (round 3, M3; round 4, M1). A hand-over the cap cuts
-off is the box's own pace, and its `time`, penalised: a box that stalls its
-hand-over never buys that place in the queue (round 5, L4). A push that
-landed is never penalised for its length.
+Turns are the host's (floor/pushsched.py): FAST fast slots and LONG long
+slots, host-wide, SC3 with a guaranteed fast slot per fleet. A fast run has
+FAST_S for its host work before its push to GitHub begins and RUN_FAST in
+all; one cut at FAST_S before that, or whose bundle is past FAST_BYTES, is
+moved to the long lane by the scheduler, on the same connection, with no
+penalty. A hand-over cut short is the box's own pace, its `time`, penalised
+(round 5, L4). A fast run whose push to GitHub passes the total cap is
+killed mid-push and answered `unknown`, with no penalty; the box's re-run
+re-attaches (crew-push.sh's pending record). A push that landed is never
+penalised for its length. Every member role pushes through the host (N1);
+only builder and triage start in the fast lane.
 
 DISK: each push under way holds PUSH_DISK of the host's state disk (the
 bundle, its fetch into the scratch, the fork's fetch, the gate's two
@@ -97,12 +101,12 @@ import tempfile
 import threading
 import time
 
-from floor import bus, ghread
+from floor import bus, ghread, pushsched
 
 TYPE = "push"
-# Builders push (#1024 rolls out to the builder first); a member of another
-# role still pushes from the box until PR 3.
-ROLES = ("builder",)
+# Every member role has a fork remote, so every role pushes through the host
+# (#1024 PR 3a, N1); the scheduler gives only builder and triage the fast lane.
+ROLES = ghread.ROLES
 REQUIRED = ("body",)
 
 
@@ -126,19 +130,6 @@ EMIT_HELD_S = 30
 EMIT_MIN_RATE = _env_int("CREW_PUSH_EMIT_MIN_RATE", 1024 * 1024)
 RUN_BASE_S = 120
 RUN_TIMEOUT_S = _env_int("CREW_PUSH_RUN_S", 600)
-QUEUE_MAX_S = _env_int("CREW_PUSH_QUEUE_S", 300)
-# A push the reserved worker cut off waits again, for a regular worker, at
-# most this much longer than QUEUE_MAX_S, from the bus's accepting it.
-REQUEUE_S = 220
-# The longest the host takes over an ask, from the bus's accepting it to its
-# reply: the box's crew-push.sh waits longer (CREW_PUSH_WAIT_S, 1500).
-# The gh calls before the bundle (the login, the fork: at most three, each
-# under ghread's own deadline) count too (round 2, L-D).
-GH_CALLS_S = 3 * int(ghread.RUN_TIMEOUT_S)
-HOST_DEADLINE_S = QUEUE_MAX_S + REQUEUE_S + GH_CALLS_S + EMIT_TIMEOUT_S + RUN_TIMEOUT_S + 60
-# What the box's crew-push.sh waits by default (its CREW_PUSH_WAIT_S): the
-# host warns when its own settings take it past this.
-BOX_WAIT_S = 1500
 # What push-recv.sh may fetch from the fork (its branch, the commits the
 # bundle builds on), at most, on the host's disk (round 3, M2).
 MAX_FETCH = _env_int("CREW_PUSH_MAX_FETCH", MAX_BUNDLE)
@@ -168,20 +159,14 @@ PUSH_DISK = 2 * MAX_BUNDLE + MAX_FETCH + 2 * GATE_DISK
 MIN_FREE = _env_int("CREW_PUSH_MIN_FREE", MAX_BUNDLE)
 MAX_OUT = 64 * 1024
 MAX_ERR = 16 * 1024
-WORKERS = 3
-RESERVE = 1
-HEAVY_S = 60.0
-# A push on the reserved worker has RESERVE_RUN_S for all of it (the bundle
-# and the checks): an honest box waiting for that worker waits at most that
-# long behind any one box. A push that ends in a cap (time, size, the gate's
-# budget, unknown), or that ran past LONG_S and was refused, makes its box
-# heavy for PENALTY_S with no decay (round 2, M-B) — but never the reserve's
-# own cap on the host's work: that push is queued again for a regular worker
-# (round 3, M3; settle()), nor a push that landed (round 4, M1). The cap on
-# a hand-over is the box's `time` (round 5, L4).
-RESERVE_RUN_S = 150
+# Pool threads: each holds one box's ask while it waits for the host's
+# scheduler, one per box at once (ghread.MAX_RUNNING).
+WORKERS = 32
+# A push that ends in a cap (time, size, the gate's budget, unknown), or that
+# ran past LONG_S and was refused, is a strike for its box in the
+# scheduler's over order (round 2, M-B) — never a cut the scheduler moved
+# (round 3, M3), nor a push that landed (round 4, M1).
 LONG_S = 240
-PENALTY_S = 900
 PENALIZED = ("time", "size", "unscanned", "unknown")
 DELIVERERS = 2
 MAX_QUEUED = 4
@@ -195,7 +180,7 @@ RE_BOX = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 RE_FLEET = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 RE_GATE = re.compile(r"\A[a-z][a-z-]{0,31}\Z")
 RE_NOT_PRINTABLE = re.compile(r"[^ -~]")
-KEYS = ("branch", "head", "base", "force", "nonce", "repo")
+KEYS = ("branch", "head", "base", "force", "nonce", "repo", "wait_s")
 
 Refused = ghread.Refused
 
@@ -268,8 +253,12 @@ def parse(msg):
     repo = req.get("repo")
     if repo is not None and not (isinstance(repo, str) and ghread.RE_REPO.match(repo)):
         raise Refused("repo must be OWNER/NAME")
+    wait_s = req.get("wait_s", pushsched.WAIT_DEFAULT_S)
+    if not isinstance(wait_s, int) or isinstance(wait_s, bool) or not (
+            pushsched.WAIT_MIN_S <= wait_s <= pushsched.WAIT_MAX_S):
+        raise Refused("wait_s must be seconds from %d to %d" % (pushsched.WAIT_MIN_S, pushsched.WAIT_MAX_S))
     return {"branch": req["branch"], "head": req["head"], "base": base or "", "force": force,
-            "nonce": req["nonce"], "repo": repo}
+            "nonce": req["nonce"], "repo": repo, "wait_s": wait_s}
 
 
 def check(msg):
@@ -642,16 +631,20 @@ def _err_log(work):
         return b""
 
 
-def run_recv(argv, env, timeout=None, fired=None):
+def run_recv(argv, env, timeout=None, fired=None, pre_s=None, pass_fds=()):
     """(outcome, sha-or-gate, reason) of push-recv.sh ARGV: its last line,
     split on newlines alone (never str.splitlines, which splits on \\r,
     \\x0b, \\x1c-\\x1e, \\x85 and U+2028 too), and only with exit 0. Killed
     (a memory cap's kill) or out of memory is `refused size`. When TIMEOUT
-    stopped it, True is appended to the list FIRED."""
+    stopped it, True is appended to the list FIRED. PRE_S: when the run has
+    not begun its push to GitHub ($WORK/pushing) by then, it is stopped and
+    ("cut", "", "") answered: the scheduler moves it to the long lane.
+    PASS_FDS (the slot's lock) are inherited by the run, and held as long
+    as any of it runs."""
     timeout = RUN_TIMEOUT_S if timeout is None else timeout
     try:
         p = subprocess.Popen(argv, cwd=env["HOME"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, start_new_session=True)
+                             stderr=subprocess.PIPE, start_new_session=True, pass_fds=tuple(pass_fds))
     except OSError as e:
         return "refused", "host", "the host's push could not start: %s" % type(e).__name__
     out, err, over = [], [], threading.Event()
@@ -660,8 +653,21 @@ def run_recv(argv, env, timeout=None, fired=None):
     for r in readers:
         r.start()
     pushing = os.path.join(env.get("HOME", ""), "pushing")
+    end = time.monotonic() + timeout
     try:
-        p.wait(timeout)
+        if pre_s is not None and pre_s < timeout:
+            try:
+                p.wait(pre_s)
+            except subprocess.TimeoutExpired:
+                if not os.path.exists(pushing):
+                    _killpg(p)
+                    # It may have begun its push between the look and the kill.
+                    if os.path.exists(pushing):
+                        if fired is not None:
+                            fired.append(True)
+                        return "refused", "unknown", UNKNOWN % int(pre_s)
+                    return "cut", "", ""
+        p.wait(max(0, end - time.monotonic()))
     except subprocess.TimeoutExpired:
         _killpg(p)
         if fired is not None:
@@ -708,29 +714,31 @@ def reply_body(msg_id, outcome, sha="", gate="", reason=""):
     return text
 
 
+def _refused(msg_id, gate, reason):
+    return ("answer", 0, reply_body(msg_id, "refused", gate=gate, reason=reason).encode(), b"")
+
+
 def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None, mirror_base=None,
-           fleet=None, script=None, keep=None, cap_s=None, cut=None):
-    """("answer", 0, reply-json bytes, b"") whatever the outcome, or
-    ("refuse", why) for an ask the host would not take up. Never raises.
-    CAP_S: the most the bundle and the checks may take together (a push on
-    the reserved worker). When CAP_S, not the push's own deadlines, stopped
-    push-recv.sh: ("requeue", why) before its push to GitHub began, and
-    after, its `unknown` answer with True appended to the list CUT (no
-    penalty). A hand-over CAP_S cut short is the box's `time` (round 5,
-    L4)."""
-    work = owner = None
-    t_start = time.time()
+           fleet=None, script=None, keep=None, cap_s=None, cut=None, fast_s=None, fast_bytes=None, sched=None):
+    """("answer", 0, reply-json bytes, b"") whatever the outcome. Never
+    raises.
+
+    SCHED (a pushsched.Client: the floor's own run, run_pooled): the push
+    waits for the host scheduler's grant, with what is left of the box's
+    wait, and runs in the lane it is granted; a run the fast lane cuts is
+    moved by the scheduler and granted again on the same connection.
+    Without SCHED (the suites), one run: CAP_S the most the bundle and the
+    checks may take together; FAST_S the most before the push to GitHub
+    begins, past which ("move", why) is answered; FAST_BYTES the most a
+    bundle may be. When CAP_S stopped push-recv.sh after its push to GitHub
+    began, True is appended to the list CUT (no penalty)."""
+    t_in = time.time()
     try:
         if not ghread.enabled(config_dir):
             raise Refused("this fleet does not push through the host (HOST_MIRROR is off)")
         if not RE_BOX.match(box or "") or not bus.MSG_ID_RE.match(msg_id or ""):
             raise Refused("the host will not name a scratch for this box or id")
         req = parse(msg)
-        waited = time.time() - (msg.get(ACCEPTED) or time.time())
-        may = QUEUE_MAX_S + (REQUEUE_S if msg.get(REQUEUED) is True else 0)
-        if waited > may:
-            raise Refused("the push waited %ds in the host's queue, past the %ds it may; nothing was pushed: "
-                          "push again" % (waited, may))
         token, login = ghread.credential_of(box, config_dir, roster)
         login = login_of(token, login, gh)
         upstream = upstream_of(box, req, config_dir)
@@ -741,52 +749,109 @@ def answer(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
             raise Refused("%s is the fork's default branch; push a branch of your own" % default)
         parent = os.path.join(mirror_base or state_dir(), "pushes", fid)
         os.makedirs(parent, exist_ok=True)
-        work, owner = own_scratch(parent)
-        hold_disk(parent, work)
+        ctx = {"box": box, "msg_id": msg_id, "req": req, "token": token, "upstream": upstream, "fork": fork,
+               "default": default, "mirror": mirror, "parent": parent, "command": command, "script": script,
+               "keep": keep, "config_dir": config_dir}
+        if sched is None:
+            kind, res, flags = _attempt(ctx, cap_s=cap_s, fast_s=fast_s, fast_bytes=fast_bytes)
+            if flags["cut"] and cut is not None:
+                cut.append(True)
+            return ("move", res) if kind == "move" else res
+        # What is left of the box's own wait, from the bus's accepting the ask.
+        waited = max(0.0, t_in - (msg.get(ACCEPTED) or t_in))
+        left = int(req["wait_s"] - waited - (time.time() - t_in))
+        # Nothing left of it: the box has stopped waiting. Anything left is the
+        # scheduler's to admit or refuse (its bound, the hold, the margin).
+        if left <= 0:
+            raise Refused("the push reached the host's scheduler after the box's wait was over; nothing was"
+                          " pushed: push again")
+        sched.want(box, left)
+        while True:
+            g = sched.grant(left + 60)
+            fd = pushsched.take_slot(g.get("slot_path") or pushsched.slot_path(g["slot"]))
+            if fd is None:
+                sched.orphan()
+                continue
+            try:
+                kind, res, flags = _attempt(ctx, cap_s=g.get("cap_s") or None, fast_s=g.get("fast_s") or None,
+                                            fast_bytes=g.get("fast_bytes") or None, slot_fd=fd)
+            finally:
+                os.close(fd)
+            if kind == "move":
+                bus._log("%s: push %s moved to the long lane: %s" % (box, msg_id, res))
+                sched.done(cut=True)
+                continue
+            sched.done(penalize=not flags["cut"] and should_penalize(gate_of(res), flags["seconds"]))
+            return res
+    except pushsched.Refuse as e:
+        return _refused(msg_id, e.gate, e.reason)
+    except Refused as e:
+        return _refused(msg_id, getattr(e, "gate", "host"), str(e))
+    except Exception as e:                                  # noqa: BLE001
+        return _refused(msg_id, "host", "the host could not push: %s" % type(e).__name__)
+
+
+def _attempt(ctx, cap_s=None, fast_s=None, fast_bytes=None, slot_fd=None):
+    """One run of a push in a slot: ("answer", result, flags) or ("move",
+    why, flags) when the fast lane cut it before its push to GitHub began.
+    flags: cut (the cap stopped it after its push began: no penalty),
+    seconds (the run's length)."""
+    box, msg_id, req = ctx["box"], ctx["msg_id"], ctx["req"]
+    work = owner = None
+    t_start = time.time()
+    flags = {"cut": False, "seconds": 0.0}
+    try:
+        work, owner = own_scratch(ctx["parent"])
+        hold_disk(ctx["parent"], work)
         bundle = os.path.join(work, "in.bundle")
-        emit_s = EMIT_TIMEOUT_S if cap_s is None else max(5, min(EMIT_TIMEOUT_S, cap_s - (time.time() - t_start)))
-        # A hand-over late on the reserve is the box's `time`, as anywhere
-        # else: never requeued, or a box that stalls it buys a regular
-        # worker ahead of every other box (round 5, L4).
-        size = take_bundle(box, req["nonce"], bundle, command, timeout=emit_s)
-        argv = ["bash", script or recv_script(), mirror, work, bundle, box, msg_id, upstream, fork, default,
-                req["branch"], req["head"], req["base"] or "-", "1" if req["force"] else "0", str(size)]
-        t0 = time.time()
-        env = recv_env(token, work, config_dir)
-        prefix = scope_prefix()
-        if prefix:
-            env.update(scope_env())
+        lim = fast_s or cap_s
+        emit_s = EMIT_TIMEOUT_S if lim is None else max(5, min(EMIT_TIMEOUT_S, lim - (time.time() - t_start)))
+        # A hand-over late in a slot is the box's `time`, penalised: never
+        # moved, or a box that stalls it buys the long lane (round 5, L4).
+        size = take_bundle(box, req["nonce"], bundle, ctx["command"], timeout=emit_s)
+        if fast_bytes and size > fast_bytes:
+            return ("move", "its bundle is %d MiB, past the fast lane's %d MiB" % (
+                size >> 20, fast_bytes >> 20), flags)
         full_s = run_s = run_deadline(size)
         if cap_s is not None:
             run_s = max(5, min(run_s, int(cap_s - (time.time() - t_start))))
+        pre_s = None if fast_s is None else max(1, int(fast_s - (time.time() - t_start)))
+        argv = ["bash", ctx["script"] or recv_script(), ctx["mirror"], work, bundle, box, msg_id, ctx["upstream"],
+                ctx["fork"], ctx["default"], req["branch"], req["head"], req["base"] or "-",
+                "1" if req["force"] else "0", str(size)]
+        if slot_fd is not None:
+            # Self-bounded whatever happens to the floor: the slot's lock
+            # lives exactly as long as the run (N3, C2).
+            argv = ["timeout", "-k", str(pushsched.KILL_GRACE_S), str(run_s + pushsched.TIMEOUT_SLACK_S)] + argv
+        t0 = time.time()
+        env = recv_env(ctx["token"], work, ctx["config_dir"])
+        prefix = scope_prefix()
+        if prefix:
+            env.update(scope_env())
         fired = []
-        outcome, what, reason = run_recv(prefix + argv, env, run_s, fired=fired)
-        # The reserve's cap, and only when it is what fired (never the run's
-        # own deadline, never push-recv.sh's own `refused unknown`: round 4,
-        # L1): queued again before the push to GitHub began; after, answered
-        # `unknown` with no penalty.
+        outcome, what, reason = run_recv(prefix + argv, env, run_s, fired=fired, pre_s=pre_s,
+                                         pass_fds=() if slot_fd is None else (slot_fd,))
+        if outcome == "cut":
+            return ("move", "the host's work took past %ds before its push to GitHub began" % fast_s, flags)
+        # The slot's cap, when it is what fired (never the run's own
+        # deadline, never push-recv.sh's own `refused unknown`: round 4, L1):
+        # the host's, never the box's fault, so no strike (C2).
         if fired and run_s < full_s:
-            if what == "time":
-                return ("requeue", "the reserved worker's %ds ran out before the push to GitHub began" % cap_s)
-            if cut is not None:
-                cut.append(True)
+            flags["cut"] = True
         bus._log("%s: push %s %s:%s %s %s (%d bytes, %.1fs)" % (
-            box, msg_id, fork, req["branch"], outcome, what, size, time.time() - t0))
+            box, msg_id, ctx["fork"], req["branch"], outcome, what, size, time.time() - t0))
         if outcome == "refused" and what == "secrets":
             record_refusal(box, reason)
         if outcome == "pushed":
-            return ("answer", 0, reply_body(msg_id, "pushed", sha=what).encode(), b"")
-        return ("answer", 0, reply_body(msg_id, "refused", gate=what, reason=reason).encode(), b"")
+            return ("answer", ("answer", 0, reply_body(msg_id, "pushed", sha=what).encode(), b""), flags)
+        return ("answer", _refused(msg_id, what, reason), flags)
     except Refused as e:
-        return ("answer", 0, reply_body(msg_id, "refused", gate=getattr(e, "gate", "host"),
-                                        reason=str(e)).encode(), b"")
-    except Exception as e:                                  # noqa: BLE001
-        return ("answer", 0, reply_body(msg_id, "refused", gate="host",
-                                        reason="the host could not push: %s" % type(e).__name__).encode(), b"")
+        return ("answer", _refused(msg_id, getattr(e, "gate", "host"), str(e)), flags)
     finally:
+        flags["seconds"] = time.time() - t_start
         if work:
             free_disk(work)
-            if not keep:
+            if not ctx["keep"]:
                 shutil.rmtree(work, ignore_errors=True)
         if owner is not None:
             os.close(owner)
@@ -987,14 +1052,9 @@ def pool():
     global _pool
     with _pool_lock:
         if _pool is None:
-            if HOST_DEADLINE_S >= BOX_WAIT_S:
-                bus._log("push: the host's deadline for a push (%ds) is past what a box waits (%ds):"
-                         " a box may report a push as unknown that the host then makes" % (
-                             HOST_DEADLINE_S, BOX_WAIT_S))
             _pool = ghread.Reads(run=run_pooled, deliver_fn=deliver,
                                  refuse=refuse, workers=WORKERS, deliverers=DELIVERERS,
-                                 max_queued=MAX_QUEUED, rate_max=RATE_MAX, name="push", what="pushes",
-                                 reserve=RESERVE, heavy_s=HEAVY_S)
+                                 max_queued=MAX_QUEUED, rate_max=RATE_MAX, name="push", what="pushes")
     return _pool
 
 
@@ -1006,37 +1066,30 @@ def gate_of(result):
         return ""
 
 
-def run_pooled(box, mid, msg, pushes=None, answer_fn=None, clock=time.time):
-    """One push on the pool: capped at RESERVE_RUN_S on the reserved worker,
-    then settled."""
-    p = pushes or pool()
-    cap = RESERVE_RUN_S if p.on_reserve(box) else None
-    t0 = clock()
-    cut = []
-    res = (answer_fn or answer)(box, mid, msg, cap_s=cap, cut=cut)
-    return settle(p, box, mid, msg, res, clock() - t0, bool(cut))
+# Boxes that stopped (fleet.on_box_down), and when: an ask of theirs still
+# waiting for the scheduler stops waiting (its connection closes, so the
+# scheduler drops it: eligible asks only, N2); a run under way ends on its own.
+_down = {}
+_down_lock = threading.Lock()
 
 
-def settle(p, box, mid, msg, res, seconds, cut=False):
-    """What the pool does with a push's result RES: one the reserved
-    worker's cap stopped before its push began (`requeue`) is queued again,
-    for a regular worker only, and answered later (None now); one it
-    stopped after (CUT) is answered with no penalty, never the box's fault
-    (round 3, M3); any other that ended in a cap, or held its worker past
-    LONG_S and was refused, makes its box heavy for PENALTY_S."""
-    if res is not None and res[0] == "requeue":
-        again = dict(msg)
-        again[REQUEUED] = True
-        bus._log("%s: push %s requeued for a regular worker: %s" % (box, mid, res[1]))
-        p.requeue(box, mid, again)
-        return None
-    if not cut and should_penalize(gate_of(res), seconds):
-        p.penalize(box, PENALTY_S)
-    return res
+def run_pooled(box, mid, msg, answer_fn=None, client=None):
+    """One push on the pool: through the host's push scheduler."""
+    t0 = time.time()
+
+    def stopped():
+        with _down_lock:
+            return _down.get(box, 0) >= t0
+
+    c = client or pushsched.Client(stop=stopped)
+    try:
+        return (answer_fn or answer)(box, mid, msg, sched=c)
+    finally:
+        c.close()
 
 
 def should_penalize(gate, seconds):
-    """A push that ended in a cap, or that held its worker past LONG_S and
+    """A push that ended in a cap, or that held its slot past LONG_S and
     was refused. One that PUSHED is never struck for its length: its time is
     charged as use already, and a strike for it let boxes that are never
     penalised starve a long honest push (round 4, M1)."""
@@ -1044,21 +1097,23 @@ def should_penalize(gate, seconds):
 
 
 def on_box_down(box):
+    with _down_lock:
+        _down[box] = time.time()
+        if len(_down) > 4096:
+            for b, _ in sorted(_down.items(), key=lambda kv: kv[1])[:2048]:
+                _down.pop(b, None)
     if _pool is not None:
         _pool.forget(box)
 
 
 # When the bus accepted the ask, stamped by the HOST over anything the box
-# put in its message under that key; and whether the host queued it again
-# (never the box's to say).
+# put in its message under that key.
 ACCEPTED = "_crew_accepted"
-REQUEUED = "_crew_requeued"
 
 
 def on_message(box, mtype, msg, msg_id=None, pushes=None):
     if mtype != TYPE or not msg_id:
         return
     msg = dict(msg) if isinstance(msg, dict) else {}
-    msg.pop(REQUEUED, None)
     msg[ACCEPTED] = time.time()
     (pushes or pool()).submit(box, msg_id, msg)

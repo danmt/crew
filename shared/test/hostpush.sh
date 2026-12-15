@@ -34,6 +34,10 @@ ZERO=0000000000000000000000000000000000000000
 if out="$(python3 "$ROOT/fleet-floor/test/hostwrite.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep '^FAIL'; fi
 t engine-suite ok "$r"
 t engine-suite-ran-its-assertions 1 "$(grep -c '^hostwrite: passed [1-9][0-9]*, failed 0$' <<<"$out")"
+# The host's push scheduler (#1024 PR 3a): the rule, the grid, the socket.
+if out="$(python3 "$ROOT/fleet-floor/test/pushsched.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep '^FAIL'; fi
+t push-scheduler-suite ok "$r"
+t push-scheduler-suite-ran-its-assertions 1 "$(grep -c '^pushsched: passed [1-9][0-9]*, failed 0$' <<<"$out")"
 
 # --- "GitHub", the host's copy, the box ---------------------------------------
 GH="$TMP/github"
@@ -790,8 +794,14 @@ cp "$CONF/fleet.conf" "$DUTY/conf/fleet.conf"
 printf 'BOT_AGENT=claude\nBOT_ROLES="builder"\n' >"$DUTY/conf/instance.conf"
 cat >"$TMP/harness.py" <<'PY'
 import os, sys, time
-from floor import bus, hostpush
 tmp, until, state = sys.argv[1], sys.argv[2], sys.argv[3]
+# The host's push scheduler (#1024 PR 3a), as the front runs it: this
+# process is the front, and its own fleet the peer.
+os.environ["CREW_HOST_STATE_DIR"] = os.path.join(tmp, "hs")
+from floor import bus, hostpush, pushsched
+sched = pushsched.Scheduler(lambda pid: ("f1", os.environ["CREW_CONFIG_DIR"]) if pid == os.getpid() else None,
+                            mins={"f1": 1}, fast=3, long=1)
+assert sched.start()
 hostpush.register()
 hostpush.emit_command = lambda box, nonce: ["env", "DUTY_DIR=%s/duty-%s" % (tmp, box), "bash", "--noprofile",
                                             "--norc", "-c", hostpush.EMIT_SCRIPT, nonce]
@@ -801,7 +811,7 @@ b = bus.Bus(members=lambda: ["b1"],
             command=lambda box: ["env", "DUTY_DIR=%s/duty-%s" % (tmp, box), "bash",
                                  "%s/duty-%s/bin/crew-outbox-watch.sh" % (tmp, box)],
             roles_for=lambda box: ["builder"], on_accept=[hostpush.on_message]).start()
-deadline = time.time() + 150
+deadline = time.time() + 300
 while time.time() < deadline and not os.path.exists(until):
     time.sleep(0.2)
 b.stop()
@@ -812,7 +822,7 @@ git -C "$BOX" config crew.fork-upstream acme/app
 git -C "$BOX" config crew.fork-repository bot-one/app
 git -C "$BOX" config remote.fork.pushurl crew::bot-one/app
 git -C "$BOX" fetch -q fork
-inbox() { DUTY_DIR="$DUTY" PATH="$DUTY/.gh-shim:$PATH" CREW_PUSH_WAIT_S=60 "$@"; }
+inbox() { DUTY_DIR="$DUTY" PATH="$DUTY/.gh-shim:$PATH" CREW_PUSH_WAIT_S=600 "$@"; }
 git -C "$BOX" checkout -qb feat-e2e
 e1="$(commit e.txt e2e-one)"
 out="$(inbox git -C "$BOX" push -u fork feat-e2e 2>&1)"; rc=$?
@@ -851,10 +861,6 @@ out="$(inbox bash "$SHARED/bin/crew-push.sh" -C "$BOX" main 2>/dev/null)"; rc=$?
 t e2e-default-branch-refused "1 refused host" "$rc $(cut -d: -f1 <<<"$out")"
 t e2e-emit-bad-nonce 2 "$(DUTY_DIR="$DUTY" bash "$SHARED/bin/crew-push.sh" --emit ../x 2>/dev/null; echo $?)"
 t e2e-emit-none 3 "$(DUTY_DIR="$DUTY" bash "$SHARED/bin/crew-push.sh" --emit "$NONCE" 2>/dev/null; echo $?)"
-# The box waits longer than the host's whole deadline (review round 1, M4).
-wait_default="$(grep -m1 "^WAIT_S=" "$SHARED/bin/crew-push.sh" | tr -cd "0-9")"
-host_deadline="$(python3 -c 'from floor import hostpush; print(hostpush.HOST_DEADLINE_S)')"
-t box-waits-past-the-host-deadline yes "$([ "${wait_default:-0}" -gt "${host_deadline:-99999}" ] && echo yes || echo "no: $wait_default <= $host_deadline")"
 # A tag is never pushed through the host, nor as a branch named after it.
 git -C "$BOX" tag v1
 out="$(inbox git -C "$BOX" push fork v1 2>&1)"; rc=$?
@@ -881,10 +887,47 @@ t helper-pushed-another-sha-no-tracking none "$(git -C "$BOX" rev-parse -q --ver
 rm -f "$FD2/fake.reply"
 out="$(DUTY_DIR="$FD2" CREW_PUSH_WAIT_S=1 bash "$FB/crew-push.sh" -C "$BOX" feat-fake 2>&1)"; rc=$?
 t helper-no-answer-unknown "1 yes no" "$rc $(grep -q 'whether the push landed is unknown' <<<"$out" && echo yes || echo no) $(grep -q 'Nothing was pushed' <<<"$out" && echo yes || echo no)"
+# P5: the box's wait, 1800 s by default, travels in the ask as wait_s; a
+# value out of range is the default. (#1024 PR 3a)
+cat >"$FB/crew-post.sh" <<'STUB'
+#!/usr/bin/env bash
+id="fake$RANDOM$RANDOM"; mkdir -p "$DUTY_DIR/inbox/new"
+printf '%s\n' "$3" >>"$DUTY_DIR/posted"
+[ ! -f "$DUTY_DIR/fake.reply" ] || cp "$DUTY_DIR/fake.reply" "$DUTY_DIR/inbox/new/$id.reply"
+echo "$id"
+STUB
+head_now="$(git -C "$BOX" rev-parse HEAD)"
+printf '{"outcome":"pushed","sha":"%s"}\n' "$head_now" >"$FD2/fake.reply"
+rm -f "$FD2/posted"
+DUTY_DIR="$FD2" bash "$FB/crew-push.sh" -C "$BOX" feat-wait >/dev/null 2>&1
+DUTY_DIR="$FD2" CREW_PUSH_WAIT_S=99999 bash "$FB/crew-push.sh" -C "$BOX" feat-wait >/dev/null 2>&1
+DUTY_DIR="$FD2" CREW_PUSH_WAIT_S=600 bash "$FB/crew-push.sh" -C "$BOX" feat-wait >/dev/null 2>&1
+t crew-push-wait-1800 "1800 1800 600" "$(jq -r .wait_s "$FD2/posted" 2>/dev/null | paste -sd' ')"
+t crew-push-answered-leaves-no-record 0 "$(find "$FD2/push/pending" -type f ! -name '*.lock' 2>/dev/null | grep -c .)"
+# A refusal at admission is said as it is: nothing was pushed.
+printf '{"outcome":"refused","gate":"busy","reason":"4 pushes are ahead of yours (1 in your fleet); nothing was pushed; push again in a few minutes"}\n' >"$FD2/fake.reply"
+out="$(DUTY_DIR="$FD2" bash "$FB/crew-push.sh" -C "$BOX" feat-wait 2>&1)"; rc=$?
+t crew-push-busy-message "1 yes yes" "$rc $(grep -q 'refused busy: 4 pushes are ahead of yours' <<<"$out" && echo yes || echo no) $(grep -q 'Nothing was pushed' <<<"$out" && echo yes || echo no)"
+# N4: a run cut off while its push is queued, run again, re-attaches: it
+# waits for the SAME answer and posts no second ask.
+rm -f "$FD2/fake.reply" "$FD2/posted"
+DUTY_DIR="$FD2" timeout 3 bash "$FB/crew-push.sh" -C "$BOX" feat-again >/dev/null 2>&1
+rec="$(cat "$FD2"/push/pending/* 2>/dev/null | grep -v '^$' | head -1)"
+t crew-push-pending-record yes "$([[ "$rec" =~ ^fake[0-9]+\ [0-9a-f]{32}\ [0-9]+\ 1800$ ]] && echo yes || echo "no: $rec")"
+( sleep 2; printf '{"outcome":"pushed","sha":"%s"}\n' "$head_now" >"$FD2/inbox/new/${rec%% *}.reply" ) &
+answerer=$!
+out="$(DUTY_DIR="$FD2" bash "$FB/crew-push.sh" -C "$BOX" feat-again 2>&1)"; rc=$?
+wait "$answerer"
+t crew-push-reattach "0 1 yes" "$rc $(grep -c . "$FD2/posted") $(grep -q 'still queued with the host' <<<"$out" && echo yes || echo "no: $out")"
+t crew-push-reattach-record-gone 0 "$(find "$FD2/push/pending" -type f ! -name '*.lock' 2>/dev/null | grep -c .)"
+# Another branch is another push: never the old answer.
+DUTY_DIR="$FD2" timeout 3 bash "$FB/crew-push.sh" -C "$BOX" feat-other >/dev/null 2>&1
+DUTY_DIR="$FD2" timeout 3 bash "$FB/crew-push.sh" -C "$BOX" feat-other2 >/dev/null 2>&1
+t crew-push-other-push-posts-its-own 3 "$(grep -c . "$FD2/posted")"
 # The pre-push hook: a crew:: push is the host's to gate; a push straight
 # to the member's fork goes through the host; anywhere else is refused.
 HOOK=(bash "$SHARED/bin/push-gate.sh" --hook pre-push "$TMP/nohooks")
-hook() { (cd "$BOX" && DUTY_DIR="$DUTY" CONF_DIR="$DUTY/conf" CREW_PUSH_WAIT_S=60 "${HOOK[@]}" "$@"); }
+hook() { (cd "$BOX" && DUTY_DIR="$DUTY" CONF_DIR="$DUTY/conf" CREW_PUSH_WAIT_S=600 "${HOOK[@]}" "$@"); }
 e5="$(commit e.txt e2e-five)"
 t hook-crew-url-passes 0 "$(hook fork crew::bot-one/app <<<"refs/heads/feat-e2e $e5 refs/heads/feat-e2e $e3" >/dev/null 2>&1; echo $?)"
 t hook-crew-url-sends-nothing "$e3" "$(fork_sha feat-e2e)"

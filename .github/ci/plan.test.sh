@@ -75,6 +75,9 @@ for p in cli/lib/core.sh cli/lib/tick-run.sh cli/lib/help.sh; do
   t "plan-a-cli-module-runs-the-entry-points-suites[$p]" "$cli_entry" "$(suites_of "$(plan "$p")")"
   t "plan-a-cli-module-is-not-full[$p]" 0 "$(full_of "$(plan "$p")")"
 done
+# The host's push scheduler (#1024 PR 3a) runs the push suite, which runs its tests.
+t plan-the-push-scheduler-runs-the-push-suite "floor-no-browser,hostpush" "$(suites_of "$(plan fleet-floor/server/floor/pushsched.py)")"
+t plan-the-push-scheduler-tests-run-the-push-suite "hostpush" "$(suites_of "$(plan fleet-floor/test/pushsched.py)")"
 out="$(plan fleet-floor/src/app.js)"
 t plan-the-floor-runs-its-no-browser-suite "floor-no-browser" "$(suites_of "$out")"
 out="$(plan)"

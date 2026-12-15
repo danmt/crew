@@ -144,6 +144,17 @@ class Children:
             except subprocess.TimeoutExpired:
                 k["proc"].kill()
 
+    def peer_of(self, pid):
+        """(fleet id, its dir) of the live child floor whose pid is PID, or
+        None: the push scheduler's peer check (#1024 PR 3a), made at each
+        accept under the lock. A child not yet reaped (poll() is None) keeps
+        its pid, so no other process can hold it; poll() is what reaps."""
+        with self.lock:
+            for fid, k in self.kids.items():
+                if k["proc"].pid == pid and k["proc"].poll() is None:
+                    return fid, k["dir"]
+        return None
+
     def start_all(self):
         for fid, d in self.fleets():
             if d != self.home_dir:
