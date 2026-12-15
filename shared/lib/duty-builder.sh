@@ -1364,7 +1364,7 @@ _wt_line_secret() {
 # shape is left to the `"auth"` one there: every value it names is one of
 # `"auth"`'s, and its `.*` would make the match the whole line.
 _wt_line_keyed_secret() {
-  local line="$1" mode="${2:-}" m rest re matched long=0 whole
+  local line="$1" mode="${2:-}" m rest re matched long=0 keyed_hit
   local had_nocase=0
   [ "${#line}" -le "$WT_SCAN_MAX_LINE" ] || long=1
   shopt -q nocasematch && had_nocase=1
@@ -1372,12 +1372,12 @@ _wt_line_keyed_secret() {
   for re in "${WT_KEYED_RES[@]}"; do
     if [ "$long" -eq 1 ]; then
       case "$re" in '"auths"'*) continue ;; esac
-      while IFS= read -r whole; do
-        if [ "$whole" = $'\001long' ]; then
+      while IFS= read -r keyed_hit; do
+        if [ "$keyed_hit" = $'\001long' ]; then
           [ "$had_nocase" -eq 1 ] || shopt -u nocasematch
           return 0
         fi
-        [[ "$whole" =~ $re ]] || continue
+        [[ "$keyed_hit" =~ $re ]] || continue
         case "$re" in aws*) m="${BASH_REMATCH[1]}" ;; *) m="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}" ;; esac
         if ! _wt_value_fake "$m" && { [ "$mode" != name ] || _wt_name_value_real "$m"; }; then
           [ "$had_nocase" -eq 1 ] || shopt -u nocasematch
