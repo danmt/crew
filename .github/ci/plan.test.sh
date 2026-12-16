@@ -135,6 +135,10 @@ out="$(plan fleet-floor/server/floor/store.py)"
 t plan-the-store-plans-its-cli-suites "bus,cli-disk,cli-lifecycle,cli-reset,cli-store,floor-no-browser,host-sched,host-tick" "$(suites_of "$out")"
 out="$(plan shared/lib/host/pause.sh)"
 t plan-the-pause-shell-plans-its-callers "cli-lifecycle,cli-reset,floor-no-browser,host-tick" "$(suites_of "$out")"
+# run.sh's parts (#1066) sit above the floor's catch-all, so first match reaches them.
+for p in fleet-floor/test/lib.sh fleet-floor/test/parts/collector.sh fleet-floor/test/parts/page-live.sh; do
+  t "plan-the-floor-test-parts-run-their-suites[$p]" "common,floor-no-browser" "$(suites_of "$(plan "$p")")"
+done
 out="$(plan fleet-floor/server/floor/inflight.py)"
 t plan-the-rest-of-the-floor-is-the-floors "floor-no-browser" "$(suites_of "$out")"
 # run-suite.sh refuses an id it does not know and names it.

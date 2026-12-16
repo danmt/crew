@@ -159,5 +159,9 @@ fleet-floor/server/floor/fleetrepo.py	floor-no-browser,cli-world,maintain,engine
 fleet-floor/server/floor/feed.py	floor-no-browser
 fleet-floor/server/floor/traffic.py	floor-no-browser
 fleet-floor/test/events.py	floor-no-browser
+# run.sh's parts (#1066): what they share and each part's own entry. common's
+# pipefail guard reads them as sources of the floor modules (shared/test/lib.sh).
+fleet-floor/test/lib.sh	floor-no-browser,common
+fleet-floor/test/parts/*	floor-no-browser,common
 fleet-floor/*	floor-no-browser
 examples/*	cli-config,conf,cli-lifecycle,cli-reset,cli-host,cli-fleets

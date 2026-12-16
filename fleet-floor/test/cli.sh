@@ -2830,7 +2830,8 @@ fi
 # Both halves are asserted, because either one alone silently breaks the split:
 # run.sh not setting it loses the loud coverage the fixture exists to provide,
 # and the drill setting it puts the always-red walk straight back.
-if grep -qE '^export FLOOR_TEST_FIXTURE=1' "$CL_HERE/run.sh"; then
+# run.sh's shared preamble lives in lib.sh since #1066; the name below is the suite's.
+if grep -qE '^export FLOOR_TEST_FIXTURE=1' "$CL_HERE/lib.sh"; then
   ok "fixture gate: run.sh claims the fixture fleet"
 else
   fail "fixture gate: run.sh claims the fixture fleet" \
@@ -2980,7 +2981,7 @@ echo
 echo "== docs point at files that exist"
 
 CL_REFS="$(grep -rhoE 'test/[a-z][a-z-]*\.js' \
-             "$CL_HERE"/*.sh "$CL_HERE"/floor/*.sh "$CL_FLOOR/README.md" "$CL_ROOT/drill"/*.sh \
+             "$CL_HERE"/*.sh "$CL_HERE"/parts/*.sh "$CL_HERE"/floor/*.sh "$CL_FLOOR/README.md" "$CL_ROOT/drill"/*.sh \
              "$CL_ROOT/.github/workflows"/*.yml 2>/dev/null | sort -u)"
 
 # A grep that finds nothing would make every assertion below vacuous.

@@ -221,7 +221,7 @@ jobs:
       - name: bash -n (floor syntax)
         run: |
           set -e
-          for f in fleet-floor/build.sh fleet-floor/server/probe.sh fleet-floor/test/run.sh fleet-floor/test/*.sh fleet-floor/test/floor/*.sh fleet-floor/test/stub-box; do
+          for f in fleet-floor/build.sh fleet-floor/server/probe.sh fleet-floor/test/run.sh fleet-floor/test/*.sh fleet-floor/test/parts/*.sh fleet-floor/test/floor/*.sh fleet-floor/test/stub-box; do
             bash -n "$f"
           done
       - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
@@ -232,9 +232,11 @@ jobs:
       - if: steps.shellcheck-cache.outputs.cache-hit != 'true'
         run: .github/ci/fetch-shellcheck.sh
       - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # Through shellcheck.sh (#1066): each file timed, bounded and its peak
+      # measured, so a part that grows past the budget fails by name.
       - name: shellcheck (floor)
         run: |
-          shellcheck -x fleet-floor/build.sh fleet-floor/server/probe.sh fleet-floor/test/*.sh fleet-floor/test/floor/*.sh fleet-floor/test/stub-box
+          .github/ci/shellcheck.sh fleet-floor/build.sh fleet-floor/server/probe.sh fleet-floor/test/*.sh fleet-floor/test/parts/*.sh fleet-floor/test/floor/*.sh fleet-floor/test/stub-box
       - name: python syntax (collector)
         run: python3 -m py_compile fleet-floor/server/floor.py fleet-floor/server/floor/*.py
       - name: the built pages are up to date

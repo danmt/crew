@@ -19,17 +19,25 @@
 # member's Stop, Start or Pause on the page (and transition.js's stop) is
 # `crew <verb>` over shared/lib/host/, so cli/crew reaches the walks too.
 
-# The suite's own machinery: the runner, this map, the stub and its fixtures.
+# The suite's own machinery: the runner and what its parts share (lib.sh),
+# this map, the stub and its fixtures.
 fleet-floor/test/run.sh	all
+fleet-floor/test/lib.sh	all
 fleet-floor/test/parts.map	all
 fleet-floor/test/stub-box	all
 fleet-floor/test/fixtures/*	all
 
 # The parts' own files. cli.sh also reads some of them: its docs check greps
-# every test/*.sh, floor/*.sh and the README for `test/<name>.js` and fails
+# every test/*.sh, parts/*.sh, floor/*.sh and the README for `test/<name>.js` and fails
 # on one that is not there, and it greps browser.js and .gitignore by name.
 # So a shell suite or a walk is its own part plus cli.
 fleet-floor/test/cli.sh	cli
+# A part's own entry (#1066): its part, plus cli, whose docs check greps
+# test/parts/*.sh too.
+fleet-floor/test/parts/collector.sh	collector,cli
+fleet-floor/test/parts/cli.sh	cli
+fleet-floor/test/parts/page.sh	page,cli
+fleet-floor/test/parts/page-live.sh	page-live,cli
 fleet-floor/test/.gitignore	cli
 fleet-floor/test/floor/workspaces.sh	page-live,cli
 fleet-floor/test/floor/*	collector,cli
